@@ -115,34 +115,30 @@ def _parse_repo_list(value: str) -> list[str]:
     return [s.strip() for s in value.split(",") if s.strip()]
 
 
-def _parse_positive_int(value: str) -> int:
-    """Parse one strictly positive integer for a bounded CLI setting."""
-    try:
-        number = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            text("expected a positive integer, got %(value)r", value=value)
-        ) from exc
-    if number <= 0:
-        raise argparse.ArgumentTypeError(
-            text("expected a positive integer, got %(number)d", number=number)
-        )
-    return number
+def _parse_bounded_int(minimum: int, noun: str) -> Callable[[str], int]:
+    """Build a CLI parser for integers at or above ``minimum``.
+
+    ``noun`` keeps the rendered error text of each bounded setting unchanged.
+    """
+
+    def parse(value: str) -> int:
+        try:
+            number = int(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                text("expected a %(noun)s integer, got %(value)r", noun=noun, value=value)
+            ) from exc
+        if number < minimum:
+            raise argparse.ArgumentTypeError(
+                text("expected a %(noun)s integer, got %(number)d", noun=noun, number=number)
+            )
+        return number
+
+    return parse
 
 
-def _parse_non_negative_int(value: str) -> int:
-    """Parse one non-negative integer for an optional retention limit."""
-    try:
-        number = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            text("expected a non-negative integer, got %(value)r", value=value)
-        ) from exc
-    if number < 0:
-        raise argparse.ArgumentTypeError(
-            text("expected a non-negative integer, got %(number)d", number=number)
-        )
-    return number
+_parse_positive_int = _parse_bounded_int(1, "positive")
+_parse_non_negative_int = _parse_bounded_int(0, "non-negative")
 
 
 def _parse_podman_machine_name(value: str) -> str:

@@ -6,6 +6,7 @@ import re
 from typing import Any, cast
 
 import hephaestus.automation.github_api as _api
+from hephaestus.automation.github_api.reviews import _make_thread_page_fetcher
 from hephaestus.git.github.policy.pagination import (
     MAX_PR_REVIEW_THREAD_COMMENTS,
     collect_graphql_connection_nodes,
@@ -218,17 +219,9 @@ def gh_pr_list_unresolved_threads(  # noqa: C901 - complete thread pagination is
 
     def read_thread_ids() -> tuple[str, ...]:
         """Read one complete unresolved-thread traversal without hydrating it."""
-
-        def fetch_thread_page(after: str | None) -> dict[str, Any]:
-            variables: dict[str, int | str] = {
-                "owner": owner,
-                "name": repo,
-                "number": int(pr_number),
-            }
-            if after is not None:
-                variables["after"] = after
-            return _api.run_graphql(spec, variables)
-
+        fetch_thread_page = _make_thread_page_fetcher(
+            spec, owner, repo, pr_number, run_graphql=_api.run_graphql
+        )
         try:
             nodes = collect_graphql_connection_nodes(
                 fetch_thread_page,
