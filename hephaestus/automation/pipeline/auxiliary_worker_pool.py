@@ -17,7 +17,7 @@ from hephaestus.automation.athena_jobs import (
     athena_workspace_lease,
     cleanup_athena_workspace,
 )
-from hephaestus.automation.mnemosyne_delivery import valid_delivery_receipt
+from hephaestus.automation.mnemosyne.delivery import valid_delivery_receipt
 from hephaestus.git.source_worktree import _PreparationDeadline
 from hephaestus.utils import subprocess_registry
 

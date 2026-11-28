@@ -13,9 +13,9 @@ from typing import Any
 
 import pytest
 
-from hephaestus.automation.mnemosyne_delivery import LearnDeliveryError
-from hephaestus.automation.mnemosyne_learning_preparation import MnemosynePluginValidator
-from hephaestus.automation.mnemosyne_validator_dependencies import (
+from hephaestus.automation.mnemosyne.delivery import LearnDeliveryError
+from hephaestus.automation.mnemosyne.preparation import MnemosynePluginValidator
+from hephaestus.automation.mnemosyne.validator_dependencies import (
     _digests,
     bound_inputs,
     run_learning_subprocess,

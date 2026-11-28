@@ -10,21 +10,21 @@ from unittest.mock import patch
 from hephaestus.automation.athena_contract import AthenaContractReceipt
 from hephaestus.automation.athena_jobs import AthenaSkillRequest
 from hephaestus.automation.learning_intent import LearningIntent
-from hephaestus.automation.mnemosyne_binding import MnemosyneBindingError, MnemosyneBindingReceipt
-from hephaestus.automation.mnemosyne_corpus import MnemosyneCorpusResult
-from hephaestus.automation.mnemosyne_delivery import (
+from hephaestus.automation.mnemosyne.binding import MnemosyneBindingError, MnemosyneBindingReceipt
+from hephaestus.automation.mnemosyne.corpus import MnemosyneCorpusResult
+from hephaestus.automation.mnemosyne.delivery import (
     ExistingPullRequest,
     LearnDeliveryReceipt,
     LearnDeliveryService,
 )
-from hephaestus.automation.mnemosyne_learning_preparation import (
+from hephaestus.automation.mnemosyne.preparation import (
     MnemosyneLearningBuilder,
     MnemosyneLearningPreparationService,
     PostMergeLearningSource,
     PreparedLearningChange,
     PreparedLearningWorkspace,
 )
-from hephaestus.automation.mnemosyne_skill_host import (
+from hephaestus.automation.mnemosyne.skill_host import (
     DefaultLearnDeliveryBackend,
     MnemosyneSkillHost,
 )
@@ -246,7 +246,7 @@ def test_successful_pr_backed_learn_fixture(tmp_path: Path) -> None:
 
     with (
         patch(
-            "hephaestus.automation.mnemosyne_corpus_reader.DefaultCorpusReader.read",
+            "hephaestus.automation.mnemosyne.corpus_reader.DefaultCorpusReader.read",
             return_value=MnemosyneCorpusResult(context="", blocks=(), evidence={}),
         ),
         patch(

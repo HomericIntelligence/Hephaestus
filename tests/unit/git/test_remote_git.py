@@ -54,8 +54,8 @@ def test_automation_extra_root_arg_uses_the_library_type() -> None:
 
 @pytest.mark.parametrize("extra", [None, Path("/host/tools")])
 def test_default_host_transports_share_host_root(extra: Path | None) -> None:
-    from hephaestus.automation.mnemosyne_learning_preparation import BoundLearningWorkspace
-    from hephaestus.automation.mnemosyne_skill_host import (
+    from hephaestus.automation.mnemosyne.preparation import BoundLearningWorkspace
+    from hephaestus.automation.mnemosyne.skill_host import (
         DefaultLearnDeliveryBackend,
         MnemosyneSkillHost,
     )

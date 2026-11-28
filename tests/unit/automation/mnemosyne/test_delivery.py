@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from hephaestus.automation.mnemosyne_delivery import (
+from hephaestus.automation.mnemosyne.delivery import (
     ExistingPullRequest,
     LearnDeliveryError,
     LearnDeliveryRequest,

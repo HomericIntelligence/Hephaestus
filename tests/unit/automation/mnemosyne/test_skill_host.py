@@ -12,16 +12,16 @@ import pytest
 
 from hephaestus.automation.athena_contract import AthenaContractReceipt
 from hephaestus.automation.athena_jobs import AthenaSkillRequest
-from hephaestus.automation.mnemosyne_binding import MnemosyneBindingReceipt
-from hephaestus.automation.mnemosyne_corpus import (
+from hephaestus.automation.mnemosyne.binding import MnemosyneBindingReceipt
+from hephaestus.automation.mnemosyne.corpus import (
     MnemosyneCorpusError,
     MnemosyneCorpusResult,
     MnemosyneSkillBlock,
     SkillSelection,
 )
-from hephaestus.automation.mnemosyne_corpus_reader import DefaultCorpusReader
-from hephaestus.automation.mnemosyne_delivery import LearnDeliveryError, LearnDeliveryReceipt
-from hephaestus.automation.mnemosyne_skill_host import (
+from hephaestus.automation.mnemosyne.corpus_reader import DefaultCorpusReader
+from hephaestus.automation.mnemosyne.delivery import LearnDeliveryError, LearnDeliveryReceipt
+from hephaestus.automation.mnemosyne.skill_host import (
     GitHubLearnDeliveryAdapter,
     MnemosyneSkillHost,
     fence_untrusted_context,
@@ -179,7 +179,7 @@ def test_default_reader_selects_ranked_bound_skills_for_pipeline_advise_payload(
         )
 
     monkeypatch.setattr(
-        "hephaestus.automation.mnemosyne_corpus_reader.read_selected_skill_corpus",
+        "hephaestus.automation.mnemosyne.corpus_reader.read_selected_skill_corpus",
         read_selected,
     )
     request = _request("advise", tmp_path)
@@ -212,7 +212,7 @@ def test_default_reader_reads_committed_git_output(
     def run(*_args: object, **_kwargs: object) -> SimpleNamespace:
         return SimpleNamespace(returncode=0, stdout="skills/debugging.md\n", stderr="")
 
-    monkeypatch.setattr("hephaestus.automation.mnemosyne_corpus_reader.run_subprocess", run)
+    monkeypatch.setattr("hephaestus.automation.mnemosyne.corpus_reader.run_subprocess", run)
 
     output = DefaultCorpusReader._subprocess_git_output(
         tmp_path, ("ls-tree", "-r", "--name-only", "b" * 40)
@@ -241,7 +241,7 @@ def test_default_reader_reports_committed_git_read_failures(
             raise result
         return result
 
-    monkeypatch.setattr("hephaestus.automation.mnemosyne_corpus_reader.run_subprocess", run)
+    monkeypatch.setattr("hephaestus.automation.mnemosyne.corpus_reader.run_subprocess", run)
 
     with pytest.raises(MnemosyneCorpusError, match=message):
         DefaultCorpusReader._subprocess_git_output(
@@ -335,7 +335,7 @@ def test_default_host_defers_raw_delivery_without_source_evidence(
                 final_disposition="create",
             )
 
-    monkeypatch.setattr("hephaestus.automation.mnemosyne_skill_host.LearnDeliveryService", Service)
+    monkeypatch.setattr("hephaestus.automation.mnemosyne.skill_host.LearnDeliveryService", Service)
     host = MnemosyneSkillHost(contract_loader=_contract, binding_service=Binding())
     request = _request("learn", tmp_path)
     request.payload.update(

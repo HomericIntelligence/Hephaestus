@@ -21,9 +21,9 @@ from typing import Any, TypedDict
 
 import pytest
 
-from hephaestus.automation.mnemosyne_delivery import LearnDeliveryError
-from hephaestus.automation.mnemosyne_node_runtime import NodePackageTree, node_runtime_files
-from hephaestus.automation.mnemosyne_package_snapshot import (
+from hephaestus.automation.mnemosyne.delivery import LearnDeliveryError
+from hephaestus.automation.node_validator.runtime import NodePackageTree, node_runtime_files
+from hephaestus.automation.node_validator.snapshot import (
     DirectoryBinding,
     PackageSnapshot,
     verify_snapshot_base as strict_verify_snapshot_base,
@@ -37,10 +37,7 @@ _POSIX_DESCRIPTOR_TEST = os.name == "posix" and all(
 @pytest.fixture(autouse=True)
 def _use_controlled_snapshot_ancestry(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep functional snapshot tests independent of host ancestry."""
-    from hephaestus.automation import (
-        mnemosyne_node_runtime as runtime,
-        mnemosyne_package_snapshot as snapshot_module,
-    )
+    from hephaestus.automation.node_validator import runtime, snapshot as snapshot_module
 
     def verify(binding: DirectoryBinding) -> None:
         binding.verify()
@@ -136,7 +133,7 @@ def _npm_cli_fixture(
 
 def _node_package_tree(cli: Path) -> NodePackageTree:
     """Call the planned package-tree boundary without a collection error in RED."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     factory = getattr(runtime, "node_package_tree", None)
     if not callable(factory):
@@ -666,10 +663,7 @@ def test_snapshot_creation_cleanup_does_not_chmod_rejected_root_descriptor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Failed creation preserves a replacement root and its mode."""
-    from hephaestus.automation import (
-        mnemosyne_node_runtime as runtime,
-        mnemosyne_package_snapshot as snapshot_module,
-    )
+    from hephaestus.automation.node_validator import runtime, snapshot as snapshot_module
 
     _npm_root, cli_link, _dependency_file = _npm_cli_fixture(tmp_path)
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
@@ -716,7 +710,7 @@ def test_node_package_tree_rejects_oversized_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The package validator bounds the manifest before it loads JSON."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     _npm_root, cli_link, _dependency_file = _npm_cli_fixture(tmp_path)
     manifest = cli_link.resolve().parent / "package.json"
@@ -758,7 +752,7 @@ def test_node_package_tree_bounds_directory_enumeration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The package validator stops enumeration at the remaining entry limit."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     npm_root, cli_link, _dependency_file = _npm_cli_fixture(tmp_path)
     for index in range(10):
@@ -811,7 +805,7 @@ def test_node_package_tree_bounds_directory_depth_and_cleans_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A tree that exceeds the directory-depth limit leaves no snapshot."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     _npm_root, cli_link, dependency_file = _npm_cli_fixture(tmp_path)
     current = dependency_file.parent
@@ -852,7 +846,7 @@ def test_node_package_tree_bounds_encoded_paths_before_snapshot_allocation(
     entry_name: str,
 ) -> None:
     """An oversized encoded package path fails before its snapshot entry exists."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     npm_root, cli_link, _dependency_file = _npm_cli_fixture(tmp_path)
     (npm_root / entry_name).write_text("entry\n", encoding="utf-8")
@@ -866,7 +860,7 @@ def test_node_package_tree_bounds_symlink_target_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An oversized link target fails before metadata-record allocation."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     _npm_root, cli_link, dependency_file = _npm_cli_fixture(tmp_path)
     target = dependency_file.parent / "target-with-a-long-name.js"
@@ -884,7 +878,7 @@ def test_node_package_tree_bounds_aggregate_metadata_records(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Aggregate package metadata has an independent byte limit."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     _npm_root, cli_link, _dependency_file = _npm_cli_fixture(tmp_path)
     monkeypatch.setattr(runtime, "_MAX_PACKAGE_METADATA_BYTES", 64, raising=False)
@@ -898,7 +892,7 @@ def test_node_package_tree_bounds_active_descriptors_on_deep_tree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A deep tree fails before it can exceed the descriptor limit."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     _npm_root, cli_link, dependency_file = _npm_cli_fixture(tmp_path)
     real_open = os.open
@@ -969,7 +963,7 @@ def test_package_tree_records_closes_root_binding_when_initial_fstat_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An initial tree metadata failure closes the complete root binding."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     npm_root, _cli_link, _dependency_file = _npm_cli_fixture(tmp_path)
     real_open = os.open
@@ -1204,7 +1198,7 @@ def test_link_parent_close_failure_does_not_close_reused_descriptor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Link resolution disowns a released parent descriptor number."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     root = tmp_path / "node_modules"
     target = root / "first" / "second" / "target.js"
@@ -1260,7 +1254,7 @@ def test_package_tree_records_enforces_global_entry_budget_across_siblings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Pending sibling entries share one traversal-wide entry budget."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     root = tmp_path / "node_modules"
     subtree = root / "a"
@@ -1306,7 +1300,7 @@ def test_node_package_tree_bounds_open_directories_on_wide_tree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A wide valid tree stays within the total descriptor limit."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     npm_root, cli_link, _dependency_file = _npm_cli_fixture(tmp_path)
     descriptor_limit = runtime._MAX_PACKAGE_ACTIVE_DESCRIPTORS
@@ -1352,7 +1346,7 @@ def test_node_package_tree_keeps_nested_directory_binding_during_aba(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A nested replacement cannot redirect the descriptor-bound tree read."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     _npm_root, cli_link, dependency_file = _npm_cli_fixture(tmp_path)
     dependency = dependency_file.parent
@@ -1399,7 +1393,7 @@ def test_node_package_tree_enforces_elapsed_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
     """A slow package read or enumeration fails after the elapsed deadline."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     _npm_root, cli_link, dependency_file = _npm_cli_fixture(tmp_path)
     dependency_identity = dependency_file.stat()
@@ -1448,7 +1442,7 @@ def test_node_package_tree_keeps_admission_deadline_during_snapshot_digest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Snapshot digest work stays in the original admission time limit."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     _npm_root, cli_link, _dependency_file = _npm_cli_fixture(tmp_path)
     real_seal = PackageSnapshot.seal
@@ -1486,7 +1480,7 @@ def test_node_package_tree_fails_closed_without_descriptor_primitives(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A platform without safe descriptor primitives cannot admit a package."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     _npm_root, cli_link, _dependency_file = _npm_cli_fixture(tmp_path)
     monkeypatch.setattr(runtime, "_POSIX_PACKAGE_DESCRIPTOR_WALK", False, raising=False)
@@ -1506,7 +1500,7 @@ def test_module_import_does_not_require_posix_open_flags(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A platform without POSIX open flags can import the Node validator."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     names = ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")
     with monkeypatch.context() as scoped:
@@ -1655,7 +1649,7 @@ def test_package_file_close_failure_has_stable_error(
     message: str,
 ) -> None:
     """A file close error is stable and does not replace a primary error."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     path = tmp_path / "entry.js"
     path.write_bytes(b"x")
@@ -1980,7 +1974,7 @@ def test_node_package_tree_rejects_directory_replacement_after_enumeration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A directory replacement after enumeration cannot enter the package snapshot."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     _npm_root, cli_link, dependency_file = _npm_cli_fixture(tmp_path)
     dependency = dependency_file.parent
@@ -2058,7 +2052,7 @@ def test_bounded_regular_file_rejects_full_identity_change_before_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A changed regular-file mode fails before descriptor bytes are read."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     path = tmp_path / "entry.js"
     path.write_bytes(b"must not be read\n")
@@ -2116,7 +2110,7 @@ def test_node_package_tree_rejects_entry_symlink_replacement_before_target_consu
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An entry link replacement after binding cannot expose its attacker target."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     _npm_root, cli_link, dependency_file = _npm_cli_fixture(tmp_path)
     parent = dependency_file.parent
@@ -2258,7 +2252,7 @@ def test_node_package_tree_rejects_intermediate_symlink_replacement_before_targe
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An intermediate link replacement after binding cannot redirect link resolution."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     _npm_root, cli_link, dependency_file = _npm_cli_fixture(tmp_path)
     parent = dependency_file.parent
@@ -2419,7 +2413,7 @@ def test_node_package_tree_rejects_missing_native_link_capability_before_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A missing native link capability fails before target-read dispatch."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     _npm_root, cli_link, _dependency_file = _npm_cli_fixture(tmp_path)
     native_calls = 0
@@ -2444,7 +2438,7 @@ def test_package_link_capability_caches_the_complete_native_record(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cache one complete native link record for one platform resolution."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     resolutions = 0
 
@@ -2480,7 +2474,7 @@ def test_incomplete_cached_link_capability_rejects_before_link_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Reject an incomplete cached link record before its descriptor opens."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     entry = tmp_path / "entry-link.js"
     entry.symlink_to("target.js")
@@ -2530,7 +2524,7 @@ def test_node_package_tree_closes_link_descriptor_after_native_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A native link-read failure closes its descriptor before returning."""
-    from hephaestus.automation import mnemosyne_node_runtime as runtime
+    from hephaestus.automation.node_validator import runtime
 
     _npm_root, cli_link, dependency_file = _npm_cli_fixture(tmp_path)
     parent = dependency_file.parent

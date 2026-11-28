@@ -159,7 +159,7 @@ class Coordinator(
         if pool_factory is None:
             # Imported here, not module-top: WorkerPool is the pipeline's one
             # I/O-capable module and tests never need it.
-            from hephaestus.automation.mnemosyne_skill_host import MnemosyneSkillHost
+            from hephaestus.automation.mnemosyne.skill_host import MnemosyneSkillHost
             from hephaestus.automation.pipeline.rebase_adr_policy import (
                 select_rebase_policy,
             )
