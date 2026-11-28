@@ -35,6 +35,7 @@ from hephaestus.automation.pipeline.repository_validation_profiles import (
     plan_validation_checks,
     plan_validation_profile,
 )
+from hephaestus.io.file_identity import file_identity as _file_identity
 
 CAPABILITY_ROOT = Path("build/hephaestus-review-validation")
 MANIFEST_SCHEMA = "hephaestus-repository-validation-runtime-v1"
@@ -222,19 +223,6 @@ class AdmittedRuntime:
 
     root: Path
     manifest: RuntimeManifest
-
-
-def _file_identity(value: os.stat_result) -> tuple[int, ...]:
-    return (
-        value.st_dev,
-        value.st_ino,
-        value.st_mode,
-        value.st_uid,
-        value.st_nlink,
-        value.st_size,
-        value.st_mtime_ns,
-        value.st_ctime_ns,
-    )
 
 
 def _read_regular_file(
