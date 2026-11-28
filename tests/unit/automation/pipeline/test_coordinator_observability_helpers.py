@@ -80,11 +80,11 @@ def test_observe_timing_delegate_keeps_wall_time_patch_seam() -> None:
     host._wall_time = lambda: clock[0]
     item = WorkItem(repo="org/repo", kind=ItemKind.ISSUE, issue=1)
 
-    receipt = CoordinatorRuntime._observe_timing(host, item)
+    receipt = cast(Any, CoordinatorRuntime)._observe_timing(host, item)
 
     assert receipt.elapsed_s == 0.0
     clock[0] += 1.5
-    assert CoordinatorRuntime._observe_timing(host, item).elapsed_s == 1.5
+    assert cast(Any, CoordinatorRuntime)._observe_timing(host, item).elapsed_s == 1.5
 
 
 def test_job_result_event_fields_helper_uses_injected_callables() -> None:
