@@ -47,7 +47,7 @@ def test_record_stage_event_helper_encodes_closed_schema() -> None:
 
 def test_record_stage_event_delegate_keeps_record_event_patch_seam() -> None:
     """A patched ``_record_event`` still observes stage events."""
-    host = cast(Any, object.__new__(CoordinatorRuntime))
+    host = object.__new__(cast(Any, CoordinatorRuntime))
     seen: list[tuple[Any, ...]] = []
     host._record_event = lambda *args: seen.append(args)
 
@@ -76,7 +76,7 @@ def test_observe_timing_helper_tiles_windows_without_new_state() -> None:
 def test_observe_timing_delegate_keeps_wall_time_patch_seam() -> None:
     """The delegate resolves ``_wall_time`` on the host at call time."""
     clock = [2_000.0]
-    host = cast(Any, object.__new__(CoordinatorRuntime))
+    host = object.__new__(cast(Any, CoordinatorRuntime))
     host._wall_time = lambda: clock[0]
     item = WorkItem(repo="org/repo", kind=ItemKind.ISSUE, issue=1)
 
