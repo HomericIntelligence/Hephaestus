@@ -41,8 +41,8 @@ def test_file_identity_detects_a_size_change(tmp_path: Path) -> None:
 
 def test_both_callers_share_the_single_implementation() -> None:
     """Both callers import the one canonical helper."""
-    from hephaestus.automation.repository_validation_runtime import _file_identity
-    from hephaestus.fleet.build_artifacts import _fingerprint
+    from hephaestus.automation import repository_validation_runtime
+    from hephaestus.fleet import build_artifacts
 
-    assert cast(Any, _fingerprint) is file_identity
-    assert cast(Any, _file_identity) is file_identity
+    assert cast(Any, build_artifacts)._fingerprint is file_identity
+    assert cast(Any, repository_validation_runtime)._file_identity is file_identity
