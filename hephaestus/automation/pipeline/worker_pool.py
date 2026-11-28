@@ -2321,6 +2321,33 @@ def _repo_lock_path(repo: str, lock_dir: Path | None = None) -> Path:
     return repo_lock_path(repo, lock_dir)
 
 
+def _make_operation_deadline(
+    *,
+    shutdown: threading.Event,
+    deadline_s: float,
+    timeout_s: int,
+    operation: str,
+) -> Callable[[], int]:
+    """Build the checked remaining-time callback for one operation family.
+
+    ``operation`` renders the cancellation and deadline messages. Each caller
+    passes its own label so the exact diagnostics stay unchanged.
+    """
+
+    def remaining_timeout() -> int:
+        if shutdown.is_set():
+            raise InterruptedError(f"{operation} operation cancelled")
+        remaining = deadline_s - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(f"{operation} operation deadline", 0)
+        bounded = int(min(float(timeout_s), remaining))
+        if bounded <= 0:
+            raise subprocess.TimeoutExpired(f"{operation} operation deadline", 0)
+        return bounded
+
+    return remaining_timeout
+
+
 class WorkerPool:
     """Thread pool executor for submitting and tracking frozen jobs.
 
@@ -3196,17 +3223,12 @@ class WorkerPool:
         if job.deadline_s is not None:
             deadline_s = min(deadline_s, job.deadline_s)
 
-        def remaining_timeout() -> int:
-            """Return the checked time for the next recovery subprocess."""
-            if self._shutdown.is_set():
-                raise InterruptedError("agent operation cancelled")
-            remaining = deadline_s - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired("agent operation deadline", 0)
-            bounded = int(min(float(job.timeout_s), remaining))
-            if bounded <= 0:
-                raise subprocess.TimeoutExpired("agent operation deadline", 0)
-            return bounded
+        remaining_timeout = _make_operation_deadline(
+            shutdown=self._shutdown,
+            deadline_s=deadline_s,
+            timeout_s=job.timeout_s,
+            operation="agent",
+        )
 
         try:
             remaining_timeout()
@@ -3483,17 +3505,12 @@ class WorkerPool:
         if job.session_selection_error:
             return JobResult(ok=False, error=job.session_selection_error)
 
-        def remaining_timeout() -> int:
-            """Return checked time for session discovery or provider work."""
-            if self._shutdown.is_set():
-                raise InterruptedError("compact operation cancelled")
-            remaining = deadline_s - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired("compact operation deadline", 0)
-            bounded = int(min(float(job.timeout_s), remaining))
-            if bounded <= 0:
-                raise subprocess.TimeoutExpired("compact operation deadline", 0)
-            return bounded
+        remaining_timeout = _make_operation_deadline(
+            shutdown=self._shutdown,
+            deadline_s=deadline_s,
+            timeout_s=job.timeout_s,
+            operation="compact",
+        )
 
         compacted = compact_agent_session(
             repo=job.repo,
