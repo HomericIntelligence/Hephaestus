@@ -993,6 +993,16 @@ def reject_pi_unsupported_surface(agent: str, reason: str) -> None:
         )
 
 
+def requires_pi_session_isolation(agent: str) -> bool:
+    """Return True when session resume needs external Pi isolation.
+
+    A Pi session cannot be resumed from a bare session id. It needs an
+    external OS-isolation adapter and a queue-owned execution request. Callers
+    use this neutral predicate so provider identity stays inside the runtime.
+    """
+    return is_pi(agent)
+
+
 def agent_uses_configured_model_default(agent: str) -> bool:
     """Return whether the provider owns its model default."""
     return agent in AGENT_CHOICES
