@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any, cast
 
 from hephaestus.io.file_identity import file_identity
 
@@ -43,5 +44,5 @@ def test_both_callers_share_the_single_implementation() -> None:
     from hephaestus.automation.repository_validation_runtime import _file_identity
     from hephaestus.fleet.build_artifacts import _fingerprint
 
-    assert _fingerprint is file_identity
-    assert _file_identity is file_identity
+    assert cast(Any, _fingerprint) is file_identity
+    assert cast(Any, _file_identity) is file_identity
