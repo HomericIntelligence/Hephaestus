@@ -18,12 +18,6 @@ import pytest
 
 import hephaestus.fleet.codex_attention_cli as attention_cli
 from hephaestus.fleet.codex_attention import AttentionIdentity, CodexAttentionAdapter, sanitize_hook
-from hephaestus.fleet.codex_attention_cli import (
-    CodexAttentionServer,
-    build_hooks_config,
-    main,
-    send_hook,
-)
 
 pytestmark = pytest.mark.precommit
 
@@ -211,7 +205,7 @@ def test_state_is_bounded_and_invalid_payloads_are_rejected() -> None:
 
 def test_hooks_are_synchronous_bounded_and_never_control_codex() -> None:
     state_dir = Path("/private/allocation/attention")
-    config = build_hooks_config(Path("/opt/hephaestus/bin/python"), state_dir)
+    config = attention_cli.build_hooks_config(Path("/opt/hephaestus/bin/python"), state_dir)
     assert set(config) == {"hooks"}
     assert len(config["hooks"]) == 14
     for groups in config["hooks"].values():
@@ -232,11 +226,13 @@ def test_socket_boundary_emits_sanitized_ndjson_and_cleans_its_socket(
     adapter = CodexAttentionAdapter(identity(), clock=clock.time, monotonic=clock.tick)
     output = StringIO()
     errors = StringIO()
-    with CodexAttentionServer(socket_tmp_path, adapter, output=output, errors=errors) as server:
+    with attention_cli.CodexAttentionServer(
+        socket_tmp_path, adapter, output=output, errors=errors
+    ) as server:
         assert server.socket_path.stat().st_mode & 0o777 == 0o600
         worker = threading.Thread(target=server.handle_once)
         worker.start()
-        acknowledgement = send_hook(
+        acknowledgement = attention_cli.send_hook(
             server.socket_path,
             hook(
                 "PermissionRequest",
@@ -261,7 +257,7 @@ def test_invalid_socket_input_is_rejected_without_raw_error_content(
 ) -> None:
     output = StringIO()
     errors = StringIO()
-    with CodexAttentionServer(
+    with attention_cli.CodexAttentionServer(
         socket_tmp_path, CodexAttentionAdapter(identity()), output=output, errors=errors
     ) as server:
         worker = threading.Thread(target=server.handle_once)
@@ -282,7 +278,7 @@ def test_invalid_socket_input_is_rejected_without_raw_error_content(
 
 def test_private_state_and_unavailable_hook_fail_without_codex_output(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="absolute"):
-        CodexAttentionServer(
+        attention_cli.CodexAttentionServer(
             Path("relative"),
             CodexAttentionAdapter(identity()),
             output=StringIO(),
@@ -291,13 +287,13 @@ def test_private_state_and_unavailable_hook_fail_without_codex_output(tmp_path: 
     public = tmp_path / "public"
     public.mkdir(mode=0o755)
     with pytest.raises(ValueError, match="0700"):
-        CodexAttentionServer(
+        attention_cli.CodexAttentionServer(
             public, CodexAttentionAdapter(identity()), output=StringIO(), errors=StringIO()
         )
 
     stdout = StringIO()
     stderr = StringIO()
-    result = main(
+    result = attention_cli.main(
         ["hook", "--state-dir", str(tmp_path)],
         stdin=StringIO(json.dumps(hook(prompt="raw-secret"))),
         stdout=stdout,
@@ -326,7 +322,7 @@ def test_private_state_and_unavailable_hook_fail_without_codex_output(tmp_path: 
 def test_socket_rejects_ambiguous_json(socket_tmp_path: Path, raw: str) -> None:
     output = StringIO()
     errors = StringIO()
-    with CodexAttentionServer(
+    with attention_cli.CodexAttentionServer(
         socket_tmp_path, CodexAttentionAdapter(identity()), output=output, errors=errors
     ) as server:
         worker = threading.Thread(target=server.handle_once)
@@ -344,7 +340,7 @@ def test_socket_rejects_ambiguous_json(socket_tmp_path: Path, raw: str) -> None:
 def test_socket_path_has_a_portable_bound(tmp_path: Path) -> None:
     long_path = tmp_path / ("x" * 120)
     with pytest.raises(ValueError, match="socket path exceeds"):
-        CodexAttentionServer(
+        attention_cli.CodexAttentionServer(
             long_path, CodexAttentionAdapter(identity()), output=StringIO(), errors=StringIO()
         )
 
@@ -373,7 +369,7 @@ def test_hook_input_rejects_ambiguous_json_before_transport(
     stdout = StringIO()
     stderr = StringIO()
     assert (
-        main(
+        attention_cli.main(
             ["hook", "--state-dir", str(tmp_path)],
             stdin=StringIO(raw),
             stdout=stdout,
@@ -388,7 +384,7 @@ def test_hook_input_rejects_ambiguous_json_before_transport(
 def test_stalled_client_cannot_block_the_observer(socket_tmp_path: Path) -> None:
     output = StringIO()
     errors = StringIO()
-    with CodexAttentionServer(
+    with attention_cli.CodexAttentionServer(
         socket_tmp_path, CodexAttentionAdapter(identity()), output=output, errors=errors
     ) as server:
         worker = threading.Thread(target=server.handle_once, daemon=True)
@@ -442,7 +438,7 @@ def test_inconclusive_socket_probe_preserves_the_existing_owner(
     socket_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     adapter = CodexAttentionAdapter(identity())
-    with CodexAttentionServer(
+    with attention_cli.CodexAttentionServer(
         socket_tmp_path, adapter, output=StringIO(), errors=StringIO()
     ) as server:
 

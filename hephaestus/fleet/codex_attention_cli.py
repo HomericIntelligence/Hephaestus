@@ -277,6 +277,7 @@ class CodexAttentionServer:
             if identity == self._socket_identity:
                 self.socket_path.unlink()
         except FileNotFoundError:
+            # Another owner already removed the socket; close remains idempotent.
             pass
         finally:
             self._socket_identity = None
