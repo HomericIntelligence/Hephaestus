@@ -200,7 +200,7 @@ class TestWiring:
 
         monkeypatch.setattr("hephaestus.automation.pipeline.worker_pool.WorkerPool", SpyPool)
         monkeypatch.setattr(
-            "hephaestus.automation.mnemosyne_skill_host.MnemosyneSkillHost", SpyAthenaHost
+            "hephaestus.automation.mnemosyne.skill_host.MnemosyneSkillHost", SpyAthenaHost
         )
         gh_root = tmp_path / "custom-gh"
         monkeypatch.setattr("hephaestus.automation.host_capabilities.sys.platform", platform)

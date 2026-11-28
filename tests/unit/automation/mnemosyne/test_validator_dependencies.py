@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from hephaestus.automation.mnemosyne_delivery import LearnDeliveryError
-from hephaestus.automation.mnemosyne_validator_dependencies import (
+from hephaestus.automation.mnemosyne.delivery import LearnDeliveryError
+from hephaestus.automation.mnemosyne.validator_dependencies import (
     bound_inputs,
     prepare_dependencies,
 )
@@ -150,7 +150,7 @@ def test_successful_parent_does_not_leave_a_writer(tmp_path: Path) -> None:
     import sys
     import time
 
-    from hephaestus.automation import mnemosyne_validator_dependencies as dependencies
+    from hephaestus.automation.mnemosyne import validator_dependencies as dependencies
 
     marker = tmp_path / "late-write"
     child = f"import pathlib,time; time.sleep(0.3); pathlib.Path({str(marker)!r}).touch()"
@@ -180,7 +180,7 @@ def test_timeout_drain_is_bounded_for_an_escaped_pipe(tmp_path: Path) -> None:
     import sys
     import time
 
-    from hephaestus.automation.mnemosyne_validator_dependencies import run_learning_subprocess
+    from hephaestus.automation.mnemosyne.validator_dependencies import run_learning_subprocess
 
     identity = tmp_path / "child-pid"
     child = (

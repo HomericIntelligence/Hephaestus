@@ -8,9 +8,9 @@ from pathlib import Path, PurePosixPath
 import pytest
 
 from hephaestus.automation.learning_intent import LearningIntent
-from hephaestus.automation.mnemosyne_binding import MnemosyneBindingReceipt
-from hephaestus.automation.mnemosyne_delivery import LearnDeliveryError
-from hephaestus.automation.mnemosyne_learning_preparation import (
+from hephaestus.automation.mnemosyne.binding import MnemosyneBindingReceipt
+from hephaestus.automation.mnemosyne.delivery import LearnDeliveryError
+from hephaestus.automation.mnemosyne.preparation import (
     BoundLearningWorkspace,
     GitHubLearningSourceReader,
     MnemosyneLearningBuilder,
@@ -75,7 +75,7 @@ def test_preparation_creates_complete_bound_delivery_request(
     """Semantic intent becomes one validated, delivery-ready host request."""
     from types import SimpleNamespace
 
-    from hephaestus.automation.mnemosyne_corpus_reader import DefaultCorpusReader
+    from hephaestus.automation.mnemosyne.corpus_reader import DefaultCorpusReader
 
     monkeypatch.setattr(DefaultCorpusReader, "read", lambda *_: SimpleNamespace(blocks=()))
     binding = _binding(tmp_path)
@@ -265,7 +265,7 @@ def test_unusable_validator_boundary_has_a_safe_category(
     from contextlib import contextmanager
     from types import SimpleNamespace
 
-    from hephaestus.automation import mnemosyne_learning_preparation as preparation
+    from hephaestus.automation.mnemosyne import preparation
 
     @contextmanager
     def prepared(_path: Path, _runner: object) -> Iterator[SimpleNamespace]:
@@ -310,7 +310,7 @@ def test_prepared_interpreter_keeps_validation_failures_terminal(
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    from hephaestus.automation import mnemosyne_learning_preparation as preparation
+    from hephaestus.automation.mnemosyne import preparation
 
     node = tmp_path / "node"
     cli = tmp_path / "markdownlint-cli2"
@@ -491,8 +491,8 @@ def test_candidate_duplicate_defers_before_workspace_creation(
     """A supplied candidate cannot duplicate a selected corpus entry."""
     from types import SimpleNamespace
 
-    from hephaestus.automation.mnemosyne_corpus import MnemosyneSkillBlock
-    from hephaestus.automation.mnemosyne_corpus_reader import DefaultCorpusReader
+    from hephaestus.automation.mnemosyne.corpus import MnemosyneSkillBlock
+    from hephaestus.automation.mnemosyne.corpus_reader import DefaultCorpusReader
 
     monkeypatch.setattr(
         DefaultCorpusReader,
@@ -548,7 +548,7 @@ def test_markdownlint_failure_prevents_validation_receipt(
     from contextlib import contextmanager, nullcontext
     from types import SimpleNamespace
 
-    from hephaestus.automation import mnemosyne_learning_preparation as preparation
+    from hephaestus.automation.mnemosyne import preparation
 
     node = tmp_path / "node"
     cli = tmp_path / "markdownlint-cli2"
@@ -607,7 +607,7 @@ def test_markdownlint_runs_only_from_immutable_npm_snapshot(
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    from hephaestus.automation import mnemosyne_learning_preparation as preparation
+    from hephaestus.automation.mnemosyne import preparation
 
     node = tmp_path / "node"
     node.write_text("node")
@@ -732,7 +732,7 @@ def test_required_checks_adapter_binds_passing_evidence(bucket: str) -> None:
     """Only passing required checks at the same merged head supply evidence."""
     import json
 
-    from hephaestus.automation.mnemosyne_learning_preparation import GitHubLearningSourceAdapter
+    from hephaestus.automation.mnemosyne.preparation import GitHubLearningSourceAdapter
 
     def gh(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         if argv[1] == "checks":

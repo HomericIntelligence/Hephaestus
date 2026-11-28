@@ -2307,7 +2307,9 @@ The exhaustive classification is maintained in the
 - [`AthenaSkillJob(kind="learn")`](../hephaestus/automation/athena_jobs.py)
  is the only learning job accepted by the auxiliary pool. That pool also
  accepts only `remove_worktree` and `release_branch_reservation` Git cleanup.
- It has no generic agent-dispatch path.
+ It has no generic agent-dispatch path. The Mnemosyne adapter lives in
+`hephaestus/automation/mnemosyne/`; its self-contained node validator lives in
+`hephaestus/automation/node_validator/`.
 
 After a confirmed merge, the coordinator creates a compact
 `PostProcessingRecord`. It retains the primary result, intent keys, resume

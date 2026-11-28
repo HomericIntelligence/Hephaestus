@@ -30,8 +30,8 @@ from hephaestus.agents.execution_policy import AgentOperation, AgentRole, Sessio
 from hephaestus.agents.pi_plugins import inspect_pi_package_inventory, load_pi_package_catalog
 from hephaestus.agents.runtime import pi_private_redaction_tokens, redact_pi_private_values
 from hephaestus.automation.athena_contract import load_athena_contract_receipt
-from hephaestus.automation.mnemosyne_binding import default_mnemosyne_root
-from hephaestus.automation.mnemosyne_delivery import valid_delivery_receipt
+from hephaestus.automation.mnemosyne.binding import default_mnemosyne_root
+from hephaestus.automation.mnemosyne.delivery import valid_delivery_receipt
 from hephaestus.automation.pipeline.stages.implementation.implementation import (
     PRE_PR_TEST_ARGV,
 )

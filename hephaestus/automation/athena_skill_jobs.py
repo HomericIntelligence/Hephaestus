@@ -3,7 +3,7 @@
 A bare session id supplies no repository, issue, or workspace. This module
 expresses that request and states the source-evidence decision explicitly.
 It does not create a delivery receipt and does not weaken the queue-owned
-evidence rules in :mod:`hephaestus.automation.mnemosyne_skill_host`.
+evidence rules in :mod:`hephaestus.automation.mnemosyne.skill_host`.
 """
 
 from __future__ import annotations

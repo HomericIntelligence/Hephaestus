@@ -10,11 +10,11 @@ A session that the queue did not create has no queue-owned source. The learning
 lane admits one source: a merged PR that closes an issue and passed its required
 checks. `GitHubLearningSourceReader._post_merge` requires the merged state, the
 merge commit, and the closing-issue reference
-(`hephaestus/automation/mnemosyne_learning_preparation.py:227-269`). It then
+(`hephaestus/automation/mnemosyne/preparation.py:227-269`). It then
 requires every required check to pass and reads the PR head again
 (`:181-197`). A bare session identifier satisfies none of these conditions. The
 host defers such a request with `learning_deferred:source_evidence_required`
-(`hephaestus/automation/mnemosyne_skill_host.py:262`).
+(`hephaestus/automation/mnemosyne/skill_host.py:262`).
 
 This record refines ADR-0026 and ADR-0032. It does not replace them. Those
 records make the auxiliary lane and the host re-read the unit of admission. This

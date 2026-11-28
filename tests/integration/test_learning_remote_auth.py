@@ -10,8 +10,8 @@ from unittest.mock import patch
 
 import pytest
 
-from hephaestus.automation.mnemosyne_binding import MnemosyneBindingService
-from hephaestus.automation.mnemosyne_learning_preparation import BoundLearningWorkspace
+from hephaestus.automation.mnemosyne.binding import MnemosyneBindingService
+from hephaestus.automation.mnemosyne.preparation import BoundLearningWorkspace
 
 
 @pytest.mark.parametrize("backend", ["learning", "binding"])
@@ -72,7 +72,7 @@ def test_learning_probe_uses_trusted_helper(tmp_path: Path, admitted: bool, back
                 return_value=str(helper) if admitted else None,
             ),
             patch(
-                "hephaestus.automation.mnemosyne_binding.trusted_gh_executable",
+                "hephaestus.automation.mnemosyne.binding.trusted_gh_executable",
                 return_value=str(helper) if admitted else None,
             ),
         ):

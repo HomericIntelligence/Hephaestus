@@ -9,9 +9,9 @@ from pathlib import Path
 
 import pytest
 
-import hephaestus.automation.mnemosyne_binding as mnemosyne_binding
+import hephaestus.automation.mnemosyne.binding as mnemosyne_binding
 from hephaestus.automation.athena_contract import AthenaContractReceipt
-from hephaestus.automation.mnemosyne_binding import (
+from hephaestus.automation.mnemosyne.binding import (
     MnemosyneBindingError,
     MnemosyneBindingService,
     _origin_matches,
@@ -664,7 +664,7 @@ def test_default_remote_git_keeps_approved_tokens_out_of_local_git(
 
     with (
         patch.dict("os.environ", {token_name: "synthetic-token"}, clear=True),
-        patch("hephaestus.automation.mnemosyne_binding.run_subprocess", side_effect=run),
+        patch("hephaestus.automation.mnemosyne.binding.run_subprocess", side_effect=run),
     ):
         service = MnemosyneBindingService(remote_git_config=("-c", "credential.helper=trusted"))
         service._remote_git(tmp_path, "fetch", "origin", "main")
@@ -688,7 +688,7 @@ def test_default_remote_boundary_redacts_launch_and_decode_failure(
 ) -> None:
     from unittest.mock import patch
 
-    with patch("hephaestus.automation.mnemosyne_binding.run_subprocess", side_effect=error):
+    with patch("hephaestus.automation.mnemosyne.binding.run_subprocess", side_effect=error):
         service = MnemosyneBindingService(remote_git_config=())
         with pytest.raises(MnemosyneBindingError, match=r"^remote Git transport failed$") as caught:
             service._remote_git(tmp_path, "clone", "origin", "candidate")

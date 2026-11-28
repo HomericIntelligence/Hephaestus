@@ -538,7 +538,7 @@ def test_no_learn_and_no_advise_keep_cleanup_on_separate_pool(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     """Disabling host skills does not collapse cleanup into the main pool."""
-    import hephaestus.automation.mnemosyne_skill_host as host_module
+    import hephaestus.automation.mnemosyne.skill_host as host_module
 
     monkeypatch.setattr(
         host_module,

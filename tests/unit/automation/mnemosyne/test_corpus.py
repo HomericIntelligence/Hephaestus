@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 
 from hephaestus.automation.athena_contract import AthenaContractReceipt
-from hephaestus.automation.mnemosyne_binding import MnemosyneBindingReceipt
-from hephaestus.automation.mnemosyne_corpus import (
+from hephaestus.automation.mnemosyne.binding import MnemosyneBindingReceipt
+from hephaestus.automation.mnemosyne.corpus import (
     MnemosyneCorpusError,
     SkillSelection,
     read_selected_skill_corpus,
