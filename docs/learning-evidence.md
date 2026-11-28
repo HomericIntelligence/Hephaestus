@@ -39,12 +39,12 @@ this decision.
 
 The admission predicate is closed. The host requires a merged PR, a reference
 that closes the issue, and passing required checks
-(`hephaestus/automation/mnemosyne_learning_preparation.py:227-269` and
+(`hephaestus/automation/mnemosyne/preparation.py:227-269` and
 `:181-197`). A bare session identifier supplies no repository, issue, or
 working-directory binding. Those values cannot satisfy the predicate, so
 delivery stays deferred with
 `learning_deferred:source_evidence_required`
-(`hephaestus/automation/mnemosyne_skill_host.py:262`).
+(`hephaestus/automation/mnemosyne/skill_host.py:262`).
 
 Session registration was the rejected alternative. No session record can
 satisfy the merged-PR predicate, and a record would let an operator assertion
