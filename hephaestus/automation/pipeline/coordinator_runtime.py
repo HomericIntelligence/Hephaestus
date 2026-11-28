@@ -5,7 +5,6 @@ import logging
 import signal
 import time
 from contextlib import suppress
-from datetime import UTC, datetime
 from pathlib import Path
 
 import hephaestus.automation.pipeline.coordinator_observability as _observability
@@ -21,7 +20,7 @@ from hephaestus.automation.direct_review_recovery import (
     list_direct_review_recovery_paths,
 )
 from hephaestus.automation.issue_waves import IssueWaveError, IssueWaveStore
-from hephaestus.automation.pipeline.events import StageEvent, encode_stage_event
+from hephaestus.automation.pipeline.events import StageEvent
 from hephaestus.automation.pipeline.github_jobs import MergeWaitCycleCompleted
 from hephaestus.automation.pipeline.jobs import WORKTREE_MATERIALIZED_KEY, GitJob, JobResult
 from hephaestus.automation.pipeline.routing import Disposition, Route
@@ -34,8 +33,6 @@ from .coordinator_handoffs import PendingHandoffCoordinator
 from .coordinator_shutdown import shutdown_signal_message
 from .diagnostics import (
     bounded_source_workspace_recovery,
-    rebase_conflict_event_fields,
-    redact_bounded_diagnostic_tails,
     redact_diagnostic_text,
 )
 from .job_failures import (
@@ -159,8 +156,7 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
 
     def _record_stage_event(self, event: StageEvent) -> None:
         """Validate and persist a closed-schema event emitted by a stage."""
-        event_name, fields = encode_stage_event(event)
-        self._record_event(event_name, fields)
+        _observability.record_stage_event(event, record_fn=self._record_event)
 
     def _record_event(self, event: str, *fields: ct.Any) -> None:
         """Append an event to memory and, when configured, to JSONL on disk."""
@@ -178,18 +174,12 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         Consecutive observations tile time: a new window starts where the
         previous receipt ended. The receipt is the only timing state retained.
         """
-        ended = datetime.fromtimestamp(self._wall_time(), UTC)
-        previous = item.timing_receipt
-        started = (
-            datetime.fromisoformat(previous.end.replace("Z", "+00:00"))
-            if previous is not None
-            else ended
-        )
-        return item.record_timing(
-            started=started,
-            ended=ended,
+        return _observability.observe_timing(
+            item,
             activity=activity,
-            retry_cause=(retry_cause if retry_cause is not None else _bounded_retry_cause(item)),
+            retry_cause=retry_cause,
+            now_fn=self._wall_time,
+            retry_cause_fn=_bounded_retry_cause,
         )
 
     def _observability_snapshot(self) -> dict[str, ct.Any]:
@@ -866,31 +856,19 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         result: JobResult, *, job: object | None = None
     ) -> dict[str, ct.Any]:
         """Return bounded, output-free job result fields for durable event logs."""
-        fields: dict[str, ct.Any] = {
-            "ok": result.ok,
-            "interrupted": result.interrupted,
-            "error": CoordinatorRuntime._job_result_error_class(result),
-            "duration_s": round(result.duration_s, 3),
-        }
-        if result.worker_id:
-            fields["worker_id"] = result.worker_id
-        value = result.value
-        diagnostics = redact_bounded_diagnostic_tails(
-            result.stdout_tail, result.stderr_tail, limit=4000
+        return _observability.job_result_event_fields(
+            result,
+            job=job,
+            error_class_fn=CoordinatorRuntime._job_result_error_class,
+            add_lock_fields_fn=CoordinatorRuntime._maybe_add_lock_fields,
+            add_source_workspace_recovery_fn=(
+                CoordinatorRuntime._maybe_add_source_workspace_recovery
+            ),
+            add_rebase_failure_diagnostic_fn=(
+                CoordinatorRuntime._maybe_add_rebase_failure_diagnostic
+            ),
+            add_merge_admission_fn=CoordinatorRuntime._maybe_add_merge_admission,
         )
-        if diagnostics:
-            fields["diagnostics"] = diagnostics
-        CoordinatorRuntime._maybe_add_lock_fields(fields, value, result.error)
-        CoordinatorRuntime._maybe_add_source_workspace_recovery(fields, value)
-        CoordinatorRuntime._maybe_add_rebase_failure_diagnostic(fields, value, diagnostics)
-        if isinstance(job, GitJob) and job.op in {
-            "validate_rebase_conflict",
-            "continue_rebase",
-        }:
-            fields |= rebase_conflict_event_fields(value, result.error)
-        # Record merge admission outcome and bounded evidence for merge_wait_admission_cycle jobs.
-        CoordinatorRuntime._maybe_add_merge_admission(fields, value)
-        return fields
 
     @staticmethod
     def _maybe_add_lock_fields(fields: dict[str, ct.Any], value: object, error: str | None) -> None:
