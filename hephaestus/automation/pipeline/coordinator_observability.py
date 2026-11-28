@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from hephaestus.automation.event_log_io import (
     EventLogCandidate,
@@ -16,7 +17,11 @@ from hephaestus.automation.event_log_io import (
 from hephaestus.observability.alerts import evaluate_alerts
 
 from .coordinator_types import _json_safe
+from .diagnostics import rebase_conflict_event_fields, redact_bounded_diagnostic_tails
+from .events import StageEvent, encode_stage_event
+from .jobs import GitJob, JobResult
 from .routing import AUXILIARY_PIPELINE_ORDER, MAIN_PIPELINE_ORDER
+from .work_item import PhaseActivity, RetryCause, TimingReceipt
 
 
 def _append_event_log(
@@ -135,3 +140,78 @@ def health_snapshot(
         status = "ok"
     snapshot["status"] = status
     return snapshot
+
+
+def record_stage_event(
+    event: StageEvent,
+    *,
+    record_fn: Callable[[str, dict[str, Any]], None],
+) -> None:
+    """Validate and persist one closed-schema event emitted by a stage."""
+    event_name, fields = encode_stage_event(event)
+    record_fn(event_name, fields)
+
+
+def observe_timing(
+    item: Any,
+    *,
+    activity: PhaseActivity = PhaseActivity.ACTIVE,
+    retry_cause: RetryCause | None = None,
+    now_fn: Callable[[], float],
+    retry_cause_fn: Callable[[Any], RetryCause],
+) -> TimingReceipt:
+    """Update one item's single timing receipt without changing routing."""
+    ended = datetime.fromtimestamp(now_fn(), UTC)
+    previous = item.timing_receipt
+    started = (
+        datetime.fromisoformat(previous.end.replace("Z", "+00:00"))
+        if previous is not None
+        else ended
+    )
+    return cast(
+        TimingReceipt,
+        item.record_timing(
+            started=started,
+            ended=ended,
+            activity=activity,
+            retry_cause=(retry_cause if retry_cause is not None else retry_cause_fn(item)),
+        ),
+    )
+
+
+def job_result_event_fields(
+    result: JobResult,
+    *,
+    job: object | None = None,
+    error_class_fn: Callable[[JobResult], str | None],
+    add_lock_fields_fn: Callable[[dict[str, Any], object, str | None], None],
+    add_source_workspace_recovery_fn: Callable[[dict[str, Any], object], None],
+    add_rebase_failure_diagnostic_fn: Callable[[dict[str, Any], object, dict[str, str]], None],
+    add_merge_admission_fn: Callable[[dict[str, Any], object], None],
+) -> dict[str, Any]:
+    """Return bounded, output-free job result fields for durable event logs."""
+    fields: dict[str, Any] = {
+        "ok": result.ok,
+        "interrupted": result.interrupted,
+        "error": error_class_fn(result),
+        "duration_s": round(result.duration_s, 3),
+    }
+    if result.worker_id:
+        fields["worker_id"] = result.worker_id
+    value = result.value
+    diagnostics = redact_bounded_diagnostic_tails(
+        result.stdout_tail, result.stderr_tail, limit=4000
+    )
+    if diagnostics:
+        fields["diagnostics"] = diagnostics
+    add_lock_fields_fn(fields, value, result.error)
+    add_source_workspace_recovery_fn(fields, value)
+    add_rebase_failure_diagnostic_fn(fields, value, diagnostics)
+    if isinstance(job, GitJob) and job.op in {
+        "validate_rebase_conflict",
+        "continue_rebase",
+    }:
+        fields |= rebase_conflict_event_fields(value, result.error)
+    # Record merge admission outcome and bounded evidence for merge_wait_admission_cycle jobs.
+    add_merge_admission_fn(fields, value)
+    return fields
