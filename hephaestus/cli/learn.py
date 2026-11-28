@@ -19,7 +19,7 @@ from hephaestus.agents.claude_invoke import resume_claude_session
 from hephaestus.agents.invocation_config import agent_default_timeout
 from hephaestus.agents.runtime import (
     add_agent_argument,
-    is_pi,
+    requires_pi_session_isolation,
     resolve_agent,
     resume_agent_session,
 )
@@ -99,7 +99,7 @@ def _run(args: list[str] | None) -> int:
     if not cwd.is_dir():
         raise InvalidInputError(text("The --cwd path is not a directory: %(path)s", path=str(cwd)))
 
-    if is_pi(parsed.agent or ""):
+    if requires_pi_session_isolation(parsed.agent or ""):
         raise ConfigurationError(
             "Pi session resume needs an external OS-isolation adapter and a "
             "queue-owned execution request; a bare session id cannot supply them",
