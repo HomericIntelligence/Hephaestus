@@ -457,3 +457,34 @@ def test_json_reports_prompt_catalog_preflight_failure(
     payload = json.loads(capsys.readouterr().out)
     assert payload["exit_code"] == 1
     assert payload["message"].startswith("ERROR: Prompt templates missing or unreadable")
+
+
+def test_bounded_int_accepts_minimum_and_rejects_below_minimum() -> None:
+    """Each bounded setting keeps its own inclusive lower bound."""
+    cli = _cli()
+    assert cli._parse_positive_int("1") == 1
+    assert cli._parse_non_negative_int("0") == 0
+
+    with pytest.raises(argparse.ArgumentTypeError, match="expected a positive integer, got 0"):
+        cli._parse_positive_int("0")
+    with pytest.raises(argparse.ArgumentTypeError, match="expected a non-negative integer, got -1"):
+        cli._parse_non_negative_int("-1")
+
+
+def test_bounded_int_error_messages_are_unchanged() -> None:
+    """The shared factory renders the exact prior messages for both settings."""
+    cli = _cli()
+    cases = (
+        (cli._parse_positive_int, "abc", "expected a positive integer, got 'abc'"),
+        (cli._parse_positive_int, "0", "expected a positive integer, got 0"),
+        (
+            cli._parse_non_negative_int,
+            "abc",
+            "expected a non-negative integer, got 'abc'",
+        ),
+        (cli._parse_non_negative_int, "-2", "expected a non-negative integer, got -2"),
+    )
+    for parser, value, message in cases:
+        with pytest.raises(argparse.ArgumentTypeError) as exc_info:
+            parser(value)
+        assert str(exc_info.value) == message

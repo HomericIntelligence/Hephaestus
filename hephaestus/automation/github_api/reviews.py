@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import tempfile
+from collections.abc import Callable
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,33 @@ import hephaestus.automation.github_api as _api
 from hephaestus.git.github.policy.pagination import collect_graphql_connection_nodes
 
 ReviewCommentIndexKey = tuple[str, Any] | tuple[str, Any, str]
+
+
+def _make_thread_page_fetcher(
+    spec: Any,
+    owner: str,
+    repo: str,
+    number: int,
+    *,
+    run_graphql: Callable[..., dict[str, Any]],
+) -> Callable[[str | None], dict[str, Any]]:
+    """Build the shared GraphQL review-thread page fetcher.
+
+    The caller supplies ``run_graphql`` so each module's ``_api`` patch seam
+    stays in effect.
+    """
+
+    def fetch_thread_page(after: str | None) -> dict[str, Any]:
+        variables: dict[str, int | str] = {
+            "owner": owner,
+            "name": repo,
+            "number": int(number),
+        }
+        if after is not None:
+            variables["after"] = after
+        return run_graphql(spec, variables)
+
+    return fetch_thread_page
 
 
 def _fetch_pr_inline_review_thread_nodes(pr_number: int) -> list[dict[str, Any]]:
@@ -28,16 +56,9 @@ def _fetch_pr_inline_review_thread_nodes(pr_number: int) -> list[dict[str, Any]]
     if not re.match(r"^[a-zA-Z0-9_-]+$", owner) or not re.match(r"^[a-zA-Z0-9_-]+$", repo):
         raise _api.GraphQLDeterministicError("invalid repository identity")
     spec = _api.inline_review_threads_page_query(owner, repo, pr_number)
-
-    def fetch_thread_page(after: str | None) -> dict[str, Any]:
-        variables: dict[str, int | str] = {
-            "owner": owner,
-            "name": repo,
-            "number": int(pr_number),
-        }
-        if after is not None:
-            variables["after"] = after
-        return _api.run_graphql(spec, variables)
+    fetch_thread_page = _make_thread_page_fetcher(
+        spec, owner, repo, pr_number, run_graphql=_api.run_graphql
+    )
 
     try:
         nodes = collect_graphql_connection_nodes(
