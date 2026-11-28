@@ -14,6 +14,7 @@ from hephaestus.automation.pipeline.routing import Disposition, StageName, Stage
 from hephaestus.automation.pipeline.seeding import SeedEntry
 from hephaestus.automation.pipeline.stage_base import Stage
 from hephaestus.automation.pipeline.work_item import ItemKind, ItemResult, WorkItem
+from hephaestus.observability.metrics import MetricsRegistry
 from tests.unit.automation.pipeline.conftest import (
     FakeWorkerPool,
     fake_worker_factories,
@@ -85,6 +86,26 @@ def test_coordinator_metric_policy_rejects_unknown_stage(tmp_path: Path) -> None
             1,
             labels={"stage": "adversarial"},
         )
+
+
+def test_gauge_emitter_resolves_host_seams_at_each_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The emitter reads patched host accessors on the next tick."""
+    coordinator = _coordinator(tmp_path)
+    coordinator._emit_observability_tick()
+    snapshot = coordinator._observability_snapshot()
+    snapshot["stalled_ticks"] = 9
+    fresh_registry = MetricsRegistry()
+    recorded: list[str] = []
+
+    monkeypatch.setattr(coordinator, "_observability_snapshot", lambda: snapshot)
+    monkeypatch.setattr(coordinator, "_metrics_registry", fresh_registry)
+    monkeypatch.setattr(coordinator, "_record_event", lambda name, *fields: recorded.append(name))
+    coordinator._emit_observability_tick()
+
+    assert "hephaestus_pipeline_stalled_ticks 9" in fresh_registry.render_prometheus()
+    assert recorded[0] == "metrics_snapshot"
 
 
 class _TerminalStage(Stage):
