@@ -106,7 +106,10 @@ def test_archive_capture_preserves_bytes_limits_and_failure_details(
 
     monkeypatch.setattr(subprocess, "Popen", spawn_archive_child)
     limit = len(payload) - 1 if outcome == "limit" else len(payload)
-    monkeypatch.setattr(worker_pool, "_HOST_VERIFICATION_ARCHIVE_MAX_BYTES", limit)
+    monkeypatch.setattr(
+        "hephaestus.automation.pipeline.worker_pool_environment_a._HOST_VERIFICATION_ARCHIVE_MAX_BYTES",
+        limit,
+    )
     if outcome == "binary":
         archive, _stderr = worker_pool._bounded_git_archive(tmp_path, "a" * 40, timeout_s=5)
         assert archive == payload

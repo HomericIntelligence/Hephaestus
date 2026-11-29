@@ -7,20 +7,15 @@ touch coordinator state. Closed GitHub jobs use a separately injected runner.
 
 from __future__ import annotations
 
-import csv
 import hashlib
-import io
 import json
 import logging
 import os
 import queue as queue_mod
 import re
-import shutil
-import signal
-import stat
+import shutil  # noqa: F401  # patch seam: tests patch worker_pool.shutil module attributes
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
@@ -32,10 +27,9 @@ from contextlib import (
     ExitStack,
     contextmanager,
     nullcontext,
-    suppress,
 )
 from contextvars import copy_context
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -50,10 +44,6 @@ from hephaestus.agents.codex_isolation import (
     stage_linux_executable,
 )
 from hephaestus.agents.execution_policy import (
-    AgentOperation,
-    AgentRole,
-    ExecutionRequest,
-    SessionLifecycle,
     resolve_policy,
 )
 from hephaestus.agents.pi_session import AgentSessionBinding
@@ -66,8 +56,6 @@ from hephaestus.agents.runtime import (
     resolve_agent,
     resume_agent_session,
     run_agent_session,
-    run_agent_text,
-    uses_direct_agent_runner,
     validate_agent_execution_support,
 )
 from hephaestus.agents.session_errors import AgentSessionLostError
@@ -80,7 +68,6 @@ from hephaestus.agents.workspace import (
     WorkspaceKind,
     validate_workspace_binding,
 )
-from hephaestus.automation.agent_config import AGENT_COMMIT_MESSAGE
 from hephaestus.automation.athena_jobs import (
     AthenaSkillExecutor,
     AthenaSkillJob,
@@ -89,10 +76,7 @@ from hephaestus.automation.athena_jobs import (
 )
 from hephaestus.automation.first_publication_recovery import FirstPublicationStore
 from hephaestus.automation.host_capabilities import (
-    QuotaLifecycleError,
     UnavailableQuotaBackend,
-    hdiutil_create_argv,
-    quota_backed_volume,
 )
 from hephaestus.automation.learn import compact_agent_session
 from hephaestus.automation.models import DEFAULT_STATE_DIR
@@ -132,14 +116,9 @@ from hephaestus.automation.pipeline.host_capabilities import (
 )
 from hephaestus.automation.pipeline.host_verification_pyxis import (
     DEFAULT_HOST_VERIFICATION_PYXIS_IMAGE,
-    HOST_VERIFICATION_CPU_MAX_S as _HOST_VERIFICATION_CPU_MAX_S,
-    HOST_VERIFICATION_OPEN_FILES_MAX as _HOST_VERIFICATION_OPEN_FILES_MAX,
-    HOST_VERIFICATION_OUTPUT_FILE_MAX_BLOCKS as _HOST_VERIFICATION_OUTPUT_FILE_MAX_BLOCKS,
-    HOST_VERIFICATION_PROCESS_HEADROOM as _HOST_VERIFICATION_PROCESS_HEADROOM,
     PyxisExecutionPlacement,
     build_pyxis_environment as _build_pyxis_environment,
     build_pyxis_srun_command as _build_pyxis_srun_command,
-    pyxis_help_supports_container_execution as _pyxis_help_supports_container_execution,
     stage_verified_pyxis_image as _stage_verified_pyxis_image,
     validate_pyxis_image as _validate_pyxis_image,
     validate_pyxis_quota_root as _validate_pyxis_quota_root,
@@ -165,14 +144,12 @@ from hephaestus.automation.pipeline.jobs import (
     AgentJob,
     BuildTestJob,
     CompactJob,
-    DirtyDirectPlanInput,
     GitJob,
     HostCapabilityJob,
     JobHandle,
     JobResult,
     ProcessFailureMetadata,
     validate_build_test_repository_validation,
-    validate_job_workspace,
 )
 from hephaestus.automation.pipeline.queues import CompletionQueue
 from hephaestus.automation.pipeline.rebase_policy import (
@@ -292,28 +269,15 @@ from hephaestus.automation.repository_validation_runtime import (
     admit_execution_runtime,
     admit_runtime,
 )
-from hephaestus.automation.review_journal import (
-    IssueComment,
-    journal_snapshot,
-    parse_plan_review_state,
-    plan_fingerprint,
-)
 from hephaestus.automation.verified_runner import (
     bind_verified_runner_git_executable,
     build_verified_runner_argv,
 )
 from hephaestus.config.child_environments import (
-    build_git_child_env,
-    build_git_signing_env,
-    build_host_verification_env,
     build_python_phase_env,
 )
 from hephaestus.git.commit_paths import CommitPaths
 from hephaestus.git.gh.rate_limit import OperationDeadlineExpired
-from hephaestus.git.remote_git import (
-    trusted_gh_executable as _shared_trusted_gh_executable,
-    trusted_remote_git_config as _shared_trusted_remote_git_config,
-)
 from hephaestus.git.repo_intake import (
     RepoIntakeError,
     RepoIntakeManager,
@@ -371,1954 +335,147 @@ from hephaestus.resilience import (
     CircuitBreakerOpenError,
     get_circuit_breaker,
 )
-from hephaestus.utils.file_lock import LockUnavailableError, file_lock
 from hephaestus.utils.git import _is_full_commit_sha
 from hephaestus.utils.helpers import get_repo_root, run_subprocess
 from hephaestus.utils.worktree_identity import source_worktree_name
 
 from .jobs import _writer_publication_matches_refresh
 from .worker_completion import resolve_worker_future
+from .worker_pool_auth_a import (
+    _confirmed_pytest_failure as _confirmed_pytest_failure,
+    _host_validation_failure_kind as _host_validation_failure_kind,
+    _prepare_host_output_aliases as _prepare_host_output_aliases,
+    _pyxis_runtime_available as _pyxis_runtime_available,
+    _run_bounded_host_command as _run_bounded_host_command,
+    _scratch_usage_exceeds_limit as _scratch_usage_exceeds_limit,
+    _tail_file as _tail_file,
+    _terminate_process_group as _terminate_process_group,
+)
+from .worker_pool_auth_b import (
+    _HOST_SIGNING_CONFIG_KEYS as _HOST_SIGNING_CONFIG_KEYS,
+    _controlled_git_signing_env as _controlled_git_signing_env,
+    _git_job_checkout_candidate as _git_job_checkout_candidate,
+    _parse_host_git_signing_config as _parse_host_git_signing_config,
+    _read_host_git_signing_config as _read_host_git_signing_config,
+    _trusted_executable as _trusted_executable,
+    _trusted_gh_executable as _trusted_gh_executable,
+    _trusted_remote_git_config as _trusted_remote_git_config,
+    _trusted_uv_executable as _trusted_uv_executable,
+    _validated_signing_key as _validated_signing_key,
+)
+from .worker_pool_diagnostics import (
+    _agent_workspace_lease as _agent_workspace_lease,
+    _cleanup_launch_intake as _cleanup_launch_intake,
+    _dirty_agent_plan_identity as _dirty_agent_plan_identity,
+    _dirty_plan_from_read as _dirty_plan_from_read,
+    _dirty_plan_input_identity as _dirty_plan_input_identity,
+    _invoke_claude_commit_message as _invoke_claude_commit_message,
+    _validate_source_operation_job as _validate_source_operation_job,
+)
+from .worker_pool_environment_a import (
+    _bounded_git_archive as _bounded_git_archive,
+    _checkout_matches_immutable_head as _checkout_matches_immutable_head,
+    _extract_immutable_archive as _extract_immutable_archive,
+    _immutable_host_result as _immutable_host_result,
+    _prepare_immutable_git_metadata as _prepare_immutable_git_metadata,
+)
+from .worker_pool_environment_b import (
+    _repository_validation_argv as _repository_validation_argv,
+    _repository_validation_binding as _repository_validation_binding,
+    _repository_validation_environment as _repository_validation_environment,
+    _repository_validation_executable as _repository_validation_executable,
+    _repository_validation_host_environment as _repository_validation_host_environment,
+    _repository_validation_host_root as _repository_validation_host_root,
+    _repository_validation_mount as _repository_validation_mount,
+    _repository_validation_output as _repository_validation_output,
+    _repository_validation_timeout as _repository_validation_timeout,
+)
+from .worker_pool_errors import (
+    _HostVerificationBoundaryError as _HostVerificationBoundaryError,
+    _PendingRebaseRemoteReadError as _PendingRebaseRemoteReadError,
+)
+from .worker_pool_git_exec import (
+    _TRUSTED_GIT_EXEC_RELATIVE_PATH as _TRUSTED_GIT_EXEC_RELATIVE_PATH,
+    _TRUSTED_GIT_EXEC_ROOTS as _TRUSTED_GIT_EXEC_ROOTS,
+    _TRUSTED_GIT_SYSTEM_CONFIG_RELATIVE_PATH as _TRUSTED_GIT_SYSTEM_CONFIG_RELATIVE_PATH,
+    _absolute_directory_components as _absolute_directory_components,
+    _probed_git_exec_path as _probed_git_exec_path,
+    _sandbox_string as _sandbox_string,
+    _validate_git_exec_components as _validate_git_exec_components,
+    _validated_git_exec_directory as _validated_git_exec_directory,
+    _validated_git_exec_path as _validated_git_exec_path,
+    _validated_git_system_config as _validated_git_system_config,
+    _validated_system_git_executable as _validated_system_git_executable,
+)
+from .worker_pool_host import (
+    _FETCH_ENV_BLOCKLIST as _FETCH_ENV_BLOCKLIST,
+    _HOST_RUNTIME_CACHE_DIRNAME as _HOST_RUNTIME_CACHE_DIRNAME,
+    _HOST_RUNTIME_CACHE_FORMAT as _HOST_RUNTIME_CACHE_FORMAT,
+    _HOST_RUNTIME_MANIFEST_HEADER as _HOST_RUNTIME_MANIFEST_HEADER,
+    _HOST_VERIFICATION_ARCHIVE_MAX_BYTES as _HOST_VERIFICATION_ARCHIVE_MAX_BYTES,
+    _HOST_VERIFICATION_ARCHIVE_MAX_MEMBERS as _HOST_VERIFICATION_ARCHIVE_MAX_MEMBERS,
+    _HOST_VERIFICATION_DIAGNOSTIC_PROCESSING_MAX_BYTES as _HOST_VERIFICATION_DIAGNOSTIC_PROCESSING_MAX_BYTES,  # noqa: E501
+    _HOST_VERIFICATION_GIT_EXEC_OUTPUT_MAX_BYTES as _HOST_VERIFICATION_GIT_EXEC_OUTPUT_MAX_BYTES,
+    _HOST_VERIFICATION_POLL_S as _HOST_VERIFICATION_POLL_S,
+    _HOST_VERIFICATION_SCRATCH_MAX_BYTES as _HOST_VERIFICATION_SCRATCH_MAX_BYTES,
+    _HOST_VERIFICATION_SETUP_TIMEOUT_S as _HOST_VERIFICATION_SETUP_TIMEOUT_S,
+    _LINUX_RESOURCE_LIMIT_BOOTSTRAP as _LINUX_RESOURCE_LIMIT_BOOTSTRAP,
+    _TRUSTED_UV_CANDIDATES as _TRUSTED_UV_CANDIDATES,
+    _hdiutil_create_argv as _hdiutil_create_argv,
+)
+from .worker_pool_locks import (
+    _evidence_patch_digest as _evidence_patch_digest,
+    _git_common_lock_owner_identity as _git_common_lock_owner_identity,
+    _git_common_parent_identity as _git_common_parent_identity,
+    _git_evidence_fields as _git_evidence_fields,
+    _git_start_failure as _git_start_failure,
+    _GitCheckoutBindingError as _GitCheckoutBindingError,
+    _intake_common_lock_path as _intake_common_lock_path,
+    _interruptible_file_lock as _interruptible_file_lock,
+    _is_direct_writer_branch as _is_direct_writer_branch,
+    _prepare_compatibility_lock_specs as _prepare_compatibility_lock_specs,
+    _PreparedCompatibilityLock as _PreparedCompatibilityLock,
+    _PreparedGitLocks as _PreparedGitLocks,
+    _repo_lock_path as _repo_lock_path,
+    _revalidate_compatibility_lock_specs as _revalidate_compatibility_lock_specs,
+)
+from .worker_pool_runtime_limits import (
+    _CONFLICT_CONTEXT_MAX as _CONFLICT_CONTEXT_MAX,
+    _CONFLICT_CONTEXT_VERSION as _CONFLICT_CONTEXT_VERSION,
+    _CONFLICT_IGNORED_FILE_MAX as _CONFLICT_IGNORED_FILE_MAX,
+    _CONFLICT_IGNORED_PATHS_MAX_BYTES as _CONFLICT_IGNORED_PATHS_MAX_BYTES,
+    _CONFLICT_INDEX_MAX_BYTES as _CONFLICT_INDEX_MAX_BYTES,
+    _CONFLICT_PATH_INDEX_MAX_BYTES as _CONFLICT_PATH_INDEX_MAX_BYTES,
+    _CONFLICT_PATHS_MAX_BYTES as _CONFLICT_PATHS_MAX_BYTES,
+    _CONFLICT_RESOLUTION_OUTCOMES as _CONFLICT_RESOLUTION_OUTCOMES,
+    _GIT_LOCK_WAIT_POLL_S as _GIT_LOCK_WAIT_POLL_S,
+    _RESERVATION_CREATED as _RESERVATION_CREATED,
+)
+from .worker_pool_sealed_runtime import (
+    _host_verification_command as _host_verification_command,
+    _host_verification_profile as _host_verification_profile,
+    _linux_resource_limited_command as _linux_resource_limited_command,
+    _quota_backed_pi_smoke_logs as _quota_backed_pi_smoke_logs,
+    _quota_backed_scratch as _quota_backed_scratch,
+    _quota_backed_volume as _quota_backed_volume,
+    _verifier_owned_runtime_environment as _verifier_owned_runtime_environment,
+)
+from .worker_pool_verification import (
+    _host_runtime_fingerprint as _host_runtime_fingerprint,
+    _host_verification_env as _host_verification_env,
+    _is_sealed_runtime_cache as _is_sealed_runtime_cache,
+    _remove_corrupted_sealed_runtime as _remove_corrupted_sealed_runtime,
+    _rewrite_runtime_launchers as _rewrite_runtime_launchers,
+    _runtime_manifest_entries as _runtime_manifest_entries,
+    _seal_host_runtime as _seal_host_runtime,
+    _sealed_runtime_manifest as _sealed_runtime_manifest,
+    _sealed_runtime_manifest_matches as _sealed_runtime_manifest_matches,
+    _sealed_runtime_marker as _sealed_runtime_marker,
+    _sealed_runtime_marker_matches as _sealed_runtime_marker_matches,
+    _write_sealed_runtime_manifest as _write_sealed_runtime_manifest,
+)
 
 logger = logging.getLogger(__name__)
-
-_RESERVATION_CREATED = "_direct_scope_reservation_created"
-_CONFLICT_CONTEXT_MAX = 16000
-_CONFLICT_CONTEXT_VERSION = 1
-_CONFLICT_PATHS_MAX_BYTES = 64 * 1024
-# The current repository index is approximately 100 KiB. A conflicted path can
-# have three stage records, so keep a fixed limit with repository-scale margin.
-_CONFLICT_INDEX_MAX_BYTES = 1024 * 1024
-_CONFLICT_PATH_INDEX_MAX_BYTES = _CONFLICT_HUNK_MAX * 4
-_CONFLICT_IGNORED_PATHS_MAX_BYTES = 1024 * 1024
-_CONFLICT_IGNORED_FILE_MAX = 20_000
-_CONFLICT_RESOLUTION_OUTCOMES = frozenset(
-    {"no_edit", "residual_markers", "out_of_scope_edit", "resolved_content"}
-)
-_GIT_LOCK_WAIT_POLL_S = 0.1
-
-
-def _cleanup_launch_intake(
-    owner_context: AbstractContextManager[None],
-    manager: RepoIntakeManager,
-) -> RepoIntakeCleanupFailure | None:
-    """Remove one launch intake once; report preserved failures."""
-    try:
-        manager.cleanup()
-    except Exception as exc:
-        logger.exception("repository-intake cleanup failed; path retained")
-        return RepoIntakeCleanupFailure(
-            path=str(manager.launch_dir),
-            error=f"{type(exc).__name__}: {exc}",
-        )
-    finally:
-        try:
-            owner_context.__exit__(None, None, None)
-        except Exception:
-            logger.exception("repository-intake owner lock release failed")
-    return None
-
-
-def _invoke_claude_commit_message(
-    issue_number: int,
-    prompt: str,
-    worktree_path: Path,
-    agent: str,
-    timeout: int,
-    model: str,
-    pi_dir: Path | None,
-) -> str:
-    """Run a commit-message request from the approved worker adapter."""
-
-    def remaining_timeout() -> int:
-        """Check the active Git operation before session or provider work."""
-        remaining_s = cast(float, git_utils.remaining_operation_timeout(timeout))
-        if remaining_s < 1:
-            raise subprocess.TimeoutExpired("commit-message operation deadline", 0)
-        return min(timeout, int(remaining_s))
-
-    timeout = remaining_timeout()
-    if uses_direct_agent_runner(agent):
-        result = run_agent_text(
-            agent,
-            prompt,
-            cwd=worktree_path,
-            timeout=timeout,
-            model=model,
-            sandbox="read-only",
-            approval="never",
-            execution_request=ExecutionRequest(
-                AgentRole.IMPLEMENTER,
-                AgentOperation.GIT_MESSAGE,
-                SessionLifecycle.ONE_SHOT,
-            ),
-            pi_dir=pi_dir,
-        )
-        return (result.stdout or "").strip()
-    stdout, _ = claude_invoke.invoke_claude_with_session(
-        repo=git_utils.get_repo_slug(worktree_path),
-        issue=issue_number,
-        agent=AGENT_COMMIT_MESSAGE,
-        prompt=prompt,
-        model=model,
-        cwd=worktree_path,
-        timeout=timeout,
-        remaining_timeout=remaining_timeout,
-        output_format="text",
-        allowed_tools="Read,Glob,Grep",
-    )
-    return (stdout or "").strip()
-
-
-def _dirty_agent_plan_identity(job: AgentJob) -> DirtyPlanIdentity:
-    """Validate frozen plan inputs without using the claim as plan evidence."""
-    binding = job.workspace
-    if (
-        binding is None
-        or type(job.issue) is not int
-        or job.issue < 1
-        or job.issue != binding.item_number
-        or job.repo != binding.repository
-    ):
-        raise SourceWorkspaceError("dirty direct job owner does not match its claim")
-    if job.dirty_plan is None:
-        raise SourceWorkspaceError("dirty direct job plan is not approved")
-    return _dirty_plan_input_identity(job.dirty_plan)
-
-
-def _dirty_plan_input_identity(plan: DirtyDirectPlanInput) -> DirtyPlanIdentity:
-    """Recompute approval identity while retaining plan paths as metadata."""
-    if (
-        type(plan.revision) is not int
-        or plan.revision < 1
-        or parse_plan_review_state(plan.review) != "state:plan-go"
-    ):
-        raise SourceWorkspaceError("dirty direct job plan is not approved")
-    return DirtyPlanIdentity(
-        plan.revision,
-        plan_fingerprint(plan.plan),
-        hashlib.sha256(plan.review.encode("utf-8")).hexdigest(),
-        plan.allowed_paths,
-    )
-
-
-def _dirty_plan_from_read(receipt: DirtyDirectPrStateRead) -> DirtyDirectPlanInput:
-    """Validate complete current plan evidence from the fresh scoped runner."""
-    from hephaestus.automation.pipeline.admission import parse_publication_scope_files
-
-    if (
-        not receipt.absent
-        or receipt.issue_state != "OPEN"
-        or bool(set(receipt.issue_labels).intersection({"state:skip", "state:blocked"}))
-        or set(receipt.issue_labels).intersection({"state:plan-go", "state:plan-no-go"})
-        != {"state:plan-go"}
-        or receipt.plan_journal is None
-    ):
-        raise SourceWorkspaceError("dirty direct current plan evidence is unavailable")
-    rows = receipt.plan_journal.thaw()
-    if not isinstance(rows, list):
-        raise SourceWorkspaceError("dirty direct current plan journal is invalid")
-    try:
-        comments = [IssueComment(**row) for row in rows if isinstance(row, dict)]
-        if len(comments) != len(rows):
-            raise ValueError("invalid journal row")
-        snapshot = journal_snapshot(comments)
-        if not snapshot.current_plan:
-            raise SourceWorkspaceError("dirty direct current plan evidence is unavailable")
-        if snapshot.current_review_revision is None:
-            logger.warning(
-                "dirty direct plan review for the current lane carries no revision "
-                "marker; binding the review by its text"
-            )
-        elif snapshot.current_review_revision != snapshot.revision:
-            logger.warning(
-                "dirty direct plan review revision %s differs from plan revision %s; "
-                "binding the review by its text",
-                snapshot.current_review_revision,
-                snapshot.revision,
-            )
-        inputs = DirtyDirectPlanInput(
-            snapshot.revision,
-            snapshot.current_plan,
-            snapshot.current_review_revision,
-            snapshot.current_review,
-            tuple(sorted(parse_publication_scope_files(snapshot.current_plan))),
-        )
-        _dirty_plan_input_identity(inputs)
-        return inputs
-    except (TypeError, ValueError, RuntimeError) as exc:
-        raise SourceWorkspaceError("dirty direct current plan journal is invalid") from exc
-
-
-@contextmanager
-def _agent_workspace_lease(
-    job: AgentJob,
-    *,
-    deadline_s: float,
-    shutdown: threading.Event,
-    fleet_fence: FleetAttemptFence | None = None,
-) -> Iterator[Path]:
-    """Validate a job and hold its source-lane lock for the provider call."""
-    binding = job.workspace
-    deadline = _PreparationDeadline(deadline_s, time.monotonic, shutdown)
-    deadline.remaining()
-    if binding is None:
-        raise SourceWorkspaceError("agent job requires a workspace binding")
-    WorkspaceBinding.from_dict(binding.to_dict())
-    if binding.cwd != job.cwd:
-        raise SourceWorkspaceError("job cwd does not match its workspace binding")
-    if binding.kind is not WorkspaceKind.SOURCE:
-        yield validate_job_workspace(job, remaining_timeout=deadline.remaining, shutdown=shutdown)
-        return
-    if binding.reusable_root is None or binding.repository is None:
-        raise RuntimeError("source workspace binding is incomplete")
-    manager = SourceWorkspaceManager(
-        binding.reusable_root,
-        repository=binding.repository,
-        base_dir=binding.cwd.parent,
-    )
-    operation = job.source_operation
-    with manager.acquire(
-        binding,
-        allowed_tools=job.allowed_tools or "",
-        dirty_plan_identity=_dirty_agent_plan_identity(job)
-        if binding.schema_version == 2
-        else None,
-        deadline=deadline,
-        source_operation=operation,
-        **({"fleet_fence": fleet_fence} if fleet_fence is not None else {}),
-    ) as leased:
-        yield leased
-
-
-def _validate_source_operation_job(job: AgentJob) -> None:
-    """Require the job identity and tool scope for one dirty source operation."""
-    operation = job.source_operation
-    if operation is None:
-        return
-    binding = job.workspace
-    request = job.execution_request
-    expected_operation, tools = {
-        "inspect": (AgentOperation.IMPLEMENT_INSPECT, "Read,Glob,Grep"),
-        "rebase-conflict": (AgentOperation.REBASE_CONFLICT, "Read,Write,Edit,Glob,Grep"),
-        "test-fix": (AgentOperation.TEST_FIX, "Read,Write,Edit,Glob,Grep,Bash"),
-    }[operation.kind]
-    if (
-        binding is None
-        or binding.schema_version != 1
-        or binding.kind is not WorkspaceKind.SOURCE
-        or binding.lane is not SourceLane.IMPLEMENTATION
-        or job.issue != binding.item_number
-        or binding.repository is None
-        or job.repo.casefold()
-        not in {binding.repository.casefold(), binding.repository.rsplit("/", 1)[-1].casefold()}
-        or request is None
-        or request.role is not AgentRole.IMPLEMENTER
-        or request.operation is not expected_operation
-        or set((job.allowed_tools or "").split(",")) != set(tools.split(","))
-        or (operation.kind == "inspect" and job.sandbox != "read-only")
-    ):
-        raise SourceWorkspaceError("dirty source operation does not match its job")
-
-
-_FETCH_ENV_BLOCKLIST = frozenset(
-    {
-        "GIT_ASKPASS",
-        "GIT_COMMON_DIR",
-        "GIT_CONFIG",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_DIR",
-        "GIT_EXEC_PATH",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_SSH",
-        "GIT_SSH_COMMAND",
-        "GIT_SSL_CAINFO",
-        "GIT_SSL_CAPATH",
-        "GIT_SSL_NO_VERIFY",
-        "GIT_WORK_TREE",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "SSH_ASKPASS",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    }
-)
-
-_TRUSTED_UV_CANDIDATES = (
-    Path("/opt/homebrew/bin/uv"),
-    Path("/usr/local/bin/uv"),
-    Path.home() / ".local/bin/uv",
-)
-_HOST_RUNTIME_CACHE_DIRNAME = "hephaestus-host-validation-runtime"
-_HOST_RUNTIME_CACHE_FORMAT = b"sealed-runtime-v6-shell-launchers"
-_HOST_RUNTIME_MANIFEST_HEADER = "sealed-runtime-file-manifest-v1"
-
-
-# The host verification handles code from an untrusted pull request.  Bound
-# the Git archive before extraction and bound every child output/write path.
-_HOST_VERIFICATION_ARCHIVE_MAX_BYTES = 64 * 1024 * 1024
-_HOST_VERIFICATION_ARCHIVE_MAX_MEMBERS = 20_000
-# Full unit coverage includes package-lifecycle tests that build wheels and
-# sdists alongside coverage data. Keep that bounded workload below a fixed
-# 512 MiB quota; the measured nested-runtime fixture peaks near 234 MiB, so
-# smaller HFS+ images leave insufficient filesystem and SQLite headroom.
-_HOST_VERIFICATION_SCRATCH_MAX_BYTES = 512 * 1024 * 1024
-
-
-def _hdiutil_create_argv(image: Path) -> tuple[str, ...]:
-    """Return the common fixed-size quota image command."""
-    return hdiutil_create_argv(image, _HOST_VERIFICATION_SCRATCH_MAX_BYTES)
-
-
-# macOS ``ulimit -f`` uses 512-byte blocks. Coverage's SQLite data file exceeds
-# 1 MiB for the full unit suite, so retain a per-file ceiling with enough room
-# for that verifier-owned artifact. The separately mounted 512 MiB volume is
-# still the non-bypassable aggregate quota for every PR-visible write.
-_HOST_VERIFICATION_POLL_S = 0.05
-_HOST_VERIFICATION_SETUP_TIMEOUT_S = 30
-_HOST_VERIFICATION_GIT_EXEC_OUTPUT_MAX_BYTES = 4096
-_HOST_VERIFICATION_DIAGNOSTIC_PROCESSING_MAX_BYTES = 64 * 1024
-_LINUX_RESOURCE_LIMIT_BOOTSTRAP = (
-    "import os, resource, sys\n"
-    "limits = ((resource.RLIMIT_CPU, int(sys.argv[1])), "
-    "(resource.RLIMIT_FSIZE, int(sys.argv[2])), "
-    "(resource.RLIMIT_NPROC, int(sys.argv[3])), "
-    "(resource.RLIMIT_NOFILE, int(sys.argv[4])))\n"
-    "for resource_id, required in limits:\n"
-    "    _soft, hard = resource.getrlimit(resource_id)\n"
-    "    if hard != resource.RLIM_INFINITY and hard < required:\n"
-    "        raise SystemExit('required resource limit exceeds hard limit')\n"
-    "    resource.setrlimit(resource_id, (required, hard))\n"
-    "os.execvp(sys.argv[5], sys.argv[5:])\n"
-)
-
-
-class _HostVerificationBoundaryError(QuotaLifecycleError):
-    """Raised when a host verification cannot keep PR code contained."""
-
-
-class _PendingRebaseRemoteReadError(RuntimeError):
-    """Carry a failed remote observation through retained-source admission."""
-
-    def __init__(self, result: JobResult) -> None:
-        """Keep the original failure without treating it as remote drift."""
-        super().__init__(result.error)
-        self.result = result
-
-
-def _sandbox_string(path: Path) -> str:
-    """Canonicalize and quote a filesystem path for a sandbox profile literal."""
-    # macOS presents /var as a symlink to /private/var, but sandbox rules match
-    # the physical path. A lexical temporary-directory path would otherwise
-    # deny the declared snapshot's current working directory.
-    return str(path.resolve()).replace("\\", "\\\\").replace('"', '\\"')
-
-
-_TRUSTED_GIT_EXEC_ROOTS = (
-    Path("/Library/Developer/CommandLineTools"),
-    Path("/Applications/Xcode.app/Contents/Developer"),
-)
-_TRUSTED_GIT_EXEC_RELATIVE_PATH = Path("usr/libexec/git-core")
-_TRUSTED_GIT_SYSTEM_CONFIG_RELATIVE_PATH = Path("usr/share/git-core/gitconfig")
-
-
-def _validated_system_git_executable(git_executable: str | None) -> str:
-    """Return one safe canonical system Git executable."""
-    if git_executable is None:
-        raise _HostVerificationBoundaryError("host_verification_git_exec_path_unavailable")
-    git_path = Path(git_executable)
-    try:
-        canonical_git = git_path.resolve(strict=True)
-        git_mode = git_path.lstat().st_mode
-    except RuntimeError as exc:
-        raise _HostVerificationBoundaryError("host_verification_git_exec_path_unsafe") from exc
-    except OSError as exc:
-        raise _HostVerificationBoundaryError("host_verification_git_exec_path_unavailable") from exc
-    if (
-        not git_path.is_absolute()
-        or git_path.is_symlink()
-        or canonical_git != git_path
-        or not stat.S_ISREG(git_mode)
-        or not os.access(git_path, os.X_OK)
-    ):
-        raise _HostVerificationBoundaryError("host_verification_git_exec_path_unsafe")
-    return git_executable
-
-
-def _probed_git_exec_path(git_executable: str) -> Path:
-    """Run the bounded system Git probe and return its absolute result."""
-    probe_environment = build_git_child_env()
-    probe_environment["PATH"] = os.defpath
-    probe_environment.pop("GIT_EXEC_PATH", None)
-    probe_environment.pop("DEVELOPER_DIR", None)
-    try:
-        result = _run_bounded_git_output(
-            (git_executable, "--exec-path"),
-            cwd=Path(os.path.sep),
-            timeout=_HOST_VERIFICATION_SETUP_TIMEOUT_S,
-            max_bytes=_HOST_VERIFICATION_GIT_EXEC_OUTPUT_MAX_BYTES,
-            retain_text=True,
-            env=probe_environment,
-        )
-    except (
-        OSError,
-        RuntimeError,
-        subprocess.SubprocessError,
-    ) as exc:
-        raise _HostVerificationBoundaryError("host_verification_git_exec_path_unavailable") from exc
-
-    output = result.text
-    if (
-        not output.endswith("\n")
-        or output.count("\n") != 1
-        or not output[:-1]
-        or any(ord(character) < 32 or ord(character) == 127 for character in output[:-1])
-    ):
-        raise _HostVerificationBoundaryError("host_verification_git_exec_path_unsafe")
-    candidate = Path(output[:-1])
-    if not candidate.is_absolute():
-        raise _HostVerificationBoundaryError("host_verification_git_exec_path_unsafe")
-    return candidate
-
-
-def _absolute_directory_components(path: Path) -> tuple[Path, ...]:
-    """Return each absolute directory component from the filesystem root."""
-    current = Path(path.anchor)
-    components = [current]
-    for part in path.parts[1:]:
-        current /= part
-        components.append(current)
-    return tuple(components)
-
-
-def _validate_git_exec_components(path: Path) -> None:
-    """Reject an indirect or non-directory path component.
-
-    The host umask sets the mode of system directories. The loop does not
-    read that mode.
-    """
-    for directory in _absolute_directory_components(path):
-        mode = directory.lstat().st_mode
-        if directory.is_symlink() or not stat.S_ISDIR(mode):
-            raise _HostVerificationBoundaryError("host_verification_git_exec_path_unsafe")
-
-
-def _validated_git_exec_directory(candidate: Path) -> Path:
-    """Return the approved canonical directory for one Git probe result."""
-    try:
-        expected = next(
-            (
-                root / _TRUSTED_GIT_EXEC_RELATIVE_PATH
-                for root in _TRUSTED_GIT_EXEC_ROOTS
-                if candidate == root / _TRUSTED_GIT_EXEC_RELATIVE_PATH
-            ),
-            None,
-        )
-        if expected is None:
-            raise _HostVerificationBoundaryError("host_verification_git_exec_path_unsafe")
-        _validate_git_exec_components(expected)
-        exec_path = candidate.resolve(strict=True)
-        if exec_path != expected:
-            raise _HostVerificationBoundaryError("host_verification_git_exec_path_unsafe")
-    except RuntimeError as exc:
-        raise _HostVerificationBoundaryError("host_verification_git_exec_path_unsafe") from exc
-    except OSError as exc:
-        raise _HostVerificationBoundaryError("host_verification_git_exec_path_unavailable") from exc
-    return exec_path
-
-
-def _validated_git_system_config(toolchain_root: Path) -> Path:
-    """Return the validated system configuration file for one Git toolchain."""
-    candidate = toolchain_root / _TRUSTED_GIT_SYSTEM_CONFIG_RELATIVE_PATH
-    try:
-        _validate_git_exec_components(candidate.parent)
-        canonical = candidate.resolve(strict=True)
-        mode = candidate.lstat().st_mode
-    except RuntimeError as exc:
-        raise _HostVerificationBoundaryError("host_verification_git_exec_path_unsafe") from exc
-    except OSError as exc:
-        raise _HostVerificationBoundaryError("host_verification_git_exec_path_unavailable") from exc
-    if candidate.is_symlink() or canonical != candidate or not stat.S_ISREG(mode):
-        raise _HostVerificationBoundaryError("host_verification_git_exec_path_unsafe")
-    return canonical
-
-
-def _validated_git_exec_path() -> tuple[str, Path, Path]:
-    """Return the direct Git executable, support directory, and system config."""
-    system_git = _validated_system_git_executable(_trusted_executable("git", path=os.defpath))
-    candidate = _probed_git_exec_path(system_git)
-    exec_path = _validated_git_exec_directory(candidate)
-    toolchain_root = exec_path.parents[2]
-    developer_git = toolchain_root / "usr" / "bin" / "git"
-    try:
-        _validate_git_exec_components(developer_git.parent)
-    except OSError as exc:
-        raise _HostVerificationBoundaryError("host_verification_git_exec_path_unavailable") from exc
-    return (
-        _validated_system_git_executable(str(developer_git)),
-        exec_path,
-        _validated_git_system_config(toolchain_root),
-    )
-
-
-def _host_verification_env(
-    scratch: Path,
-    executable: str,
-    runtime_environment: Path,
-    git_executable: str | None = None,
-) -> dict[str, str]:
-    """Build the minimal disposable environment for host verification.
-
-    Deliberately do not inherit the automation process environment: a PR test
-    must not receive GitHub, package-index, or cloud credentials by accident.
-    The executable is resolved before this point, so ``PATH`` only needs its
-    containing directory and the platform defaults.
-    """
-    # Keep environment paths consistent with the physical paths granted to
-    # sandbox-exec; on macOS, /var is an alias for /private/var.
-    scratch = scratch.resolve()
-    runtime_environment = runtime_environment.resolve()
-    home = scratch / "home"
-    temporary = scratch / "tmp"
-    cache = scratch / "cache"
-    for directory in (home, temporary, cache):
-        directory.mkdir(parents=True, exist_ok=True)
-
-    return build_host_verification_env(
-        home=home,
-        temporary=temporary,
-        cache=cache,
-        runtime_environment=runtime_environment,
-        executable=Path(executable),
-        git_executable=Path(git_executable) if git_executable else None,
-    )
-
-
-def _host_runtime_fingerprint(runtime: Path) -> str:
-    """Return a stable cache key for a host process's installed runtime."""
-    hasher = hashlib.sha256()
-    hasher.update(_HOST_RUNTIME_CACHE_FORMAT)
-    hasher.update(sys.version.encode())
-    try:
-        hasher.update((runtime / "pyvenv.cfg").read_bytes())
-    except OSError:
-        hasher.update(str(runtime).encode())
-    manifests = sorted(
-        (
-            *runtime.rglob("*.dist-info/RECORD"),
-            *runtime.rglob("*.egg-info/PKG-INFO"),
-        ),
-        key=lambda path: path.as_posix(),
-    )
-    for manifest in manifests:
-        hasher.update(manifest.relative_to(runtime).as_posix().encode())
-        hasher.update(b"\0")
-        hasher.update(manifest.read_bytes())
-        hasher.update(b"\0")
-    return hasher.hexdigest()
-
-
-def _seal_host_runtime(runtime: Path) -> None:
-    """Remove write bits without following runtime symlinks."""
-    for path in (runtime, *runtime.rglob("*")):
-        if path.is_symlink():
-            continue
-        mode = path.stat().st_mode
-        path.chmod(mode & ~0o222)
-
-
-def _rewrite_runtime_launchers(runtime: Path, source_runtime: Path) -> None:
-    """Point copied console-script shebangs at the sealed runtime.
-
-    A uv-managed environment records its original ``.venv`` path in console
-    scripts such as ``bin/mypy``. The verifier copies that environment outside
-    the mutable checkout, so those launchers must name the copied interpreter
-    before the runtime is sealed.
-    """
-    source_path = str(source_runtime.resolve()).encode()
-    target_path = str(runtime.resolve()).encode()
-    source_prefix = b"#!" + source_path
-    target_prefix = b"#!" + target_path
-    shell_source_prefix = b"'''exec' '" + source_path + b"/"
-    shell_target_prefix = b"'''exec' '" + target_path + b"/"
-    for launcher in (runtime / "bin").iterdir():
-        if launcher.is_symlink() or not launcher.is_file():
-            continue
-        try:
-            content = launcher.read_bytes()
-        except OSError:
-            continue
-        first_line, separator, remainder = content.partition(b"\n")
-        if first_line.startswith(source_prefix):
-            launcher.write_bytes(
-                target_prefix + first_line[len(source_prefix) :] + separator + remainder
-            )
-            continue
-        if first_line != b"#!/bin/sh":
-            continue
-        trampoline, trampoline_separator, script = remainder.partition(b"\n")
-        if not (
-            trampoline.startswith(shell_source_prefix) and trampoline.endswith(b'\' "$0" "$@"')
-        ):
-            continue
-        launcher.write_bytes(
-            first_line
-            + separator
-            + shell_target_prefix
-            + trampoline[len(shell_source_prefix) :]
-            + trampoline_separator
-            + script
-        )
-
-
-def _sealed_runtime_marker(target: Path) -> Path:
-    """Return the immutable completion marker for a cached runtime."""
-    return target.with_name(f"{target.name}.sealed")
-
-
-def _sealed_runtime_manifest(target: Path) -> Path:
-    """Return the verifier-owned file manifest for a cached runtime."""
-    return target.with_name(f"{target.name}.manifest")
-
-
-def _sealed_runtime_marker_matches(target: Path) -> bool:
-    """Return whether *target* has this verifier's structurally valid marker."""
-    marker = _sealed_runtime_marker(target)
-    try:
-        return (
-            target.is_dir()
-            and not target.is_symlink()
-            and marker.is_file()
-            and not marker.is_symlink()
-            and marker.read_text(encoding="utf-8") == f"{target.name}\n"
-            and not (marker.stat().st_mode & 0o222)
-        )
-    except OSError:
-        return False
-
-
-def _runtime_manifest_entries(runtime: Path) -> tuple[str, ...]:
-    """Return verifier-owned relative paths that must exist in a runtime cache."""
-    root = runtime.resolve()
-    entries: set[str] = set()
-    for required in (runtime / "pyvenv.cfg", runtime / "bin" / "python"):
-        candidate = required.resolve()
-        if not candidate.is_relative_to(root) or not candidate.is_file():
-            raise FileNotFoundError(required)
-        entries.add(candidate.relative_to(root).as_posix())
-    for path in runtime.rglob("*"):
-        if not path.is_file():
-            continue
-        candidate = path.resolve()
-        if not candidate.is_relative_to(root):
-            raise FileNotFoundError(path)
-        entries.add(candidate.relative_to(root).as_posix())
-    return tuple(sorted(entries))
-
-
-def _write_sealed_runtime_manifest(target: Path) -> None:
-    """Persist the expected runtime-cache files outside the sealed directory."""
-    content = io.StringIO()
-    writer = csv.writer(content, lineterminator="\n")
-    writer.writerow([_HOST_RUNTIME_MANIFEST_HEADER, target.name])
-    for entry in _runtime_manifest_entries(target):
-        writer.writerow([entry])
-    write_secure(
-        _sealed_runtime_manifest(target),
-        content.getvalue(),
-        permissions=0o400,
-    )
-
-
-def _sealed_runtime_manifest_matches(target: Path) -> bool:
-    """Return whether the verifier-owned manifest matches files in *target*."""
-    manifest_path = _sealed_runtime_manifest(target)
-    try:
-        root = target.resolve()
-        if (
-            not manifest_path.is_file()
-            or manifest_path.is_symlink()
-            or manifest_path.stat().st_mode & 0o222
-        ):
-            return False
-        with manifest_path.open(encoding="utf-8", newline="") as manifest:
-            reader = csv.reader(manifest)
-            if next(reader, None) != [_HOST_RUNTIME_MANIFEST_HEADER, target.name]:
-                return False
-            for row in reader:
-                if len(row) != 1 or not row[0]:
-                    return False
-                candidate = (root / row[0]).resolve()
-                if not candidate.is_relative_to(root) or not candidate.is_file():
-                    return False
-    except (OSError, csv.Error):
-        return False
-    return True
-
-
-def _is_sealed_runtime_cache(target: Path) -> bool:
-    """Return whether *target* is marked, sealed, and manifest-complete."""
-    return _sealed_runtime_marker_matches(target) and _sealed_runtime_manifest_matches(target)
-
-
-def _remove_corrupted_sealed_runtime(target: Path) -> None:
-    """Remove a marked cache after making its sealed directories removable."""
-    for path in (target, *target.rglob("*")):
-        if path.is_symlink():
-            continue
-        path.chmod(path.stat().st_mode | (0o700 if path.is_dir() else 0o600))
-    shutil.rmtree(target)
-    _sealed_runtime_marker(target).unlink()
-    _sealed_runtime_manifest(target).unlink(missing_ok=True)
-
-
-def _verifier_owned_runtime_environment(checkout: Path) -> Path:
-    """Return a read-only runtime outside the mutable review checkout.
-
-    The worker environment can be inside or outside the checkout.  In either
-    case, snapshot it once into the user-private temp area, seal it, and use
-    only that external copy for immutable host validation.  This prevents the
-    sandboxed command from resolving a live worker ``.venv`` path and ensures
-    the verifier has one consistent read-only runtime contract.
-    """
-    from hephaestus.automation.runtime_diagnostics import require_virtual_environment
-
-    runtime = Path(sys.prefix).resolve()
-    try:
-        require_virtual_environment(runtime)
-    except RuntimeError as exc:
-        raise _HostVerificationBoundaryError(str(exc)) from exc
-    try:
-        checkout.resolve()
-    except OSError as exc:
-        raise _HostVerificationBoundaryError("host_verification_runtime_unavailable") from exc
-
-    cache_root = Path(tempfile.gettempdir()) / _HOST_RUNTIME_CACHE_DIRNAME
-    if cache_root.is_symlink():
-        raise _HostVerificationBoundaryError("host_verification_runtime_cache_unsafe")
-    cache_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    cache_root.chmod(0o700)
-    target = cache_root / _host_runtime_fingerprint(runtime)
-    if _is_sealed_runtime_cache(target):
-        return target
-    lock_path = cache_root / f"{target.name}.lock"
-    preparation_step = "lock"
-    try:
-        with _interruptible_file_lock(
-            lock_path,
-            shutdown=current_operation_shutdown() or threading.Event(),
-            timeout_s=float(cast(float, git_utils.remaining_operation_timeout(45))),
-        ):
-            if _is_sealed_runtime_cache(target):
-                return target
-            if target.exists() or target.is_symlink():
-                if _sealed_runtime_marker_matches(target):
-                    _remove_corrupted_sealed_runtime(target)
-                else:
-                    raise _HostVerificationBoundaryError("host_verification_runtime_cache_unsafe")
-            preparation_step = "staging"
-            staging = Path(tempfile.mkdtemp(prefix="runtime-", dir=cache_root))
-            copied = staging / "environment"
-            try:
-                # A uv environment's Python launcher is commonly an absolute
-                # symlink. Preserve the environment boundary by dereferencing
-                # it into the cache; otherwise UV resolves it back to the
-                # mutable host interpreter rather than this sealed snapshot.
-                preparation_step = "copy"
-                shutil.copytree(runtime, copied, symlinks=False)
-                preparation_step = "publish"
-                copied.replace(target)
-                try:
-                    preparation_step = "launchers"
-                    _rewrite_runtime_launchers(target, runtime)
-                    preparation_step = "manifest"
-                    _write_sealed_runtime_manifest(target)
-                    preparation_step = "seal"
-                    _seal_host_runtime(target)
-                    write_secure(
-                        _sealed_runtime_marker(target),
-                        f"{target.name}\n",
-                        permissions=0o400,
-                    )
-                    if not _is_sealed_runtime_cache(target):
-                        raise OSError("sealed runtime cache failed validation")
-                except OSError:
-                    _sealed_runtime_manifest(target).unlink(missing_ok=True)
-                    _sealed_runtime_marker(target).unlink(missing_ok=True)
-                    shutil.rmtree(target, ignore_errors=True)
-                    raise
-            finally:
-                shutil.rmtree(staging, ignore_errors=True)
-    except _HostVerificationBoundaryError:
-        raise
-    except (OSError, RuntimeError, LockUnavailableError) as exc:
-        raise _HostVerificationBoundaryError(
-            "host_verification_runtime_prepare_failed: "
-            f"step={preparation_step} cause={type(exc).__name__}"
-        ) from exc
-    return target
-
-
-def _host_verification_profile(
-    *,
-    source: Path,
-    scratch: Path,
-    runtime_environment: Path,
-    git_metadata: Path,
-    pi_smoke_logs: Path,
-    executable: Path,
-    git_executable: Path,
-    git_exec_path: Path,
-    git_system_config: Path,
-) -> str:
-    """Build the macOS profile; only the declared scratch tree is writable."""
-    allowed_roots = (
-        Path("/bin"),
-        Path("/sbin"),
-        Path("/usr"),
-        Path("/System"),
-        Path("/opt/homebrew"),
-        Path("/usr/local"),
-    )
-    canonical_tmp = Path(os.path.sep) / "tmp"
-    return "\n".join(
-        (
-            "(version 1)",
-            "(deny default)",
-            # ``system.sb`` supplies the macOS runtime IPC, loader, and
-            # device-read allowances needed even by /usr/bin/true. It does
-            # not grant user-workspace writes; this profile still grants
-            # writes only to the disposable scratch directory below.
-            '(import "system.sb")',
-            "(allow process*)",
-            # Every process in this one-off sandbox instance belongs to the
-            # verifier command. Permit process-group cleanup across descendants
-            # without granting signals to unrelated host processes.
-            "(allow signal (target same-sandbox))",
-            # Python multiprocessing names its spawned semaphores ``/mp-``.
-            # Limit cross-process synchronization to that private namespace.
-            '(allow ipc-posix-sem (ipc-posix-name-prefix "/mp-"))',
-            "(allow file-read*",
-            f'  (subpath "{_sandbox_string(source)}")',
-            f'  (subpath "{_sandbox_string(scratch)}")',
-            f'  (subpath "{_sandbox_string(runtime_environment)}")',
-            f'  (subpath "{_sandbox_string(git_metadata)}")',
-            f'  (subpath "{_sandbox_string(pi_smoke_logs)}")',
-            f'  (literal "{_sandbox_string(executable)}")',
-            f'  (literal "{_sandbox_string(git_executable)}")',
-            f'  (subpath "{_sandbox_string(git_exec_path)}")',
-            f'  (literal "{_sandbox_string(git_system_config)}")',
-            *(f'  (subpath "{_sandbox_string(root)}")' for root in allowed_roots),
-            ")",
-            # ``getcwd`` and dynamic-loader path checks need metadata on the
-            # ancestors of the explicitly allowed paths, not read access to
-            # their contents. Without these, macOS reports a nonexistent CWD.
-            *(
-                f'(allow file-read-metadata (path-ancestors "{_sandbox_string(path)}"))'
-                for path in (
-                    source,
-                    scratch,
-                    runtime_environment,
-                    git_metadata,
-                    pi_smoke_logs,
-                    executable,
-                    git_executable,
-                    git_exec_path,
-                    git_system_config,
-                )
-            ),
-            # A secure descriptor walk opens each directory from the root to
-            # the scratch path. Permit directory read data only on this exact
-            # ancestor chain. The scratch subtree rule supplies later access.
-            f'(allow file-read-data (path-ancestors "{_sandbox_string(scratch)}"))',
-            # Tests and validation helpers commonly use the stable ``/tmp``
-            # spelling for inert fixture paths.  macOS resolves that symlink
-            # through ``/private/tmp`` before a mocked boundary can observe
-            # it, so permit metadata for the directory itself without
-            # granting reads of its contents.
-            f'(allow file-read-metadata (literal "{_sandbox_string(canonical_tmp)}"))',
-            f'(allow file-write* (subpath "{_sandbox_string(scratch)}"))',
-            f'(allow file-write* (subpath "{_sandbox_string(pi_smoke_logs)}"))',
-            # Permit Unix socket creation. Limit its bind path to scratch.
-            "(allow system-socket (socket-domain AF_UNIX))",
-            f'(allow network-bind (local unix-socket (subpath "{_sandbox_string(scratch)}")))',
-            "(deny network-inbound)",
-            "(deny network-outbound)",
-        )
-    )
-
-
-def _host_verification_command(
-    *,
-    argv: tuple[str, ...],
-    source: Path,
-    scratch: Path,
-    runtime_environment: Path,
-    git_metadata: Path,
-    pi_smoke_logs: Path,
-    git_executable: Path,
-    git_exec_path: Path,
-    git_system_config: Path,
-) -> tuple[str, ...]:
-    """Return a command that denies network access and host writes to PR code.
-
-    A disposable Git archive protects the reviewer checkout, but it is not a
-    complete trust boundary by itself: test code could still access the host.
-    On supported macOS hosts, ``sandbox-exec`` supplies the remaining boundary
-    (no inbound or outbound network access, read-only source, write access
-    only to ``scratch``). The profile permits a Unix socket bind only in
-    ``scratch``. We fail closed when that primitive is unavailable rather than
-    quietly widen a reviewer-stage capability.
-    """
-    if sys.platform != "darwin":
-        raise _HostVerificationBoundaryError("unsupported_host_verification_boundary")
-
-    sandbox_exec = Path("/usr/bin/sandbox-exec")
-    if not sandbox_exec.is_file() or not os.access(sandbox_exec, os.X_OK):
-        raise _HostVerificationBoundaryError("host_verification_boundary_unavailable")
-
-    executable = Path(argv[0])
-    profile = scratch / "host-verification.sb"
-    write_secure(
-        profile,
-        _host_verification_profile(
-            source=source,
-            scratch=scratch,
-            runtime_environment=runtime_environment,
-            git_metadata=git_metadata,
-            pi_smoke_logs=pi_smoke_logs,
-            executable=executable,
-            git_executable=git_executable,
-            git_exec_path=git_exec_path,
-            git_system_config=git_system_config,
-        ),
-    )
-    # Start through a constant trusted shell so resource limits are inherited
-    # by ``sandbox-exec`` and every process launched by UV/pytest. Some macOS
-    # launch contexts reject unprivileged hard-limit changes, so this local
-    # boundary deliberately lowers the macOS-supported soft CPU and
-    # output-file limits. The process cap is the host's live baseline plus a
-    # fixed small headroom, so the verifier can spawn tools without removing
-    # a per-PR bound. The separately mounted scratch volume remains the
-    # non-bypassable disk quota. No PR text enters the shell program; the
-    # fixed argv follows the ``--`` sentinel.
-    limits = (
-        "set -e; "
-        'limit() { hard=$(ulimit -H "$1"); target=$2; '
-        'if [ "$hard" != unlimited ] && [ "$hard" -lt "$target" ]; then target=$hard; fi; '
-        'ulimit -S "$1" "$target"; }; '
-        f"limit -t {_HOST_VERIFICATION_CPU_MAX_S}; "
-        f"limit -f {_HOST_VERIFICATION_OUTPUT_FILE_MAX_BLOCKS}; "
-        'active=$(/bin/ps -u "$(/usr/bin/id -u)" -o pid= | /usr/bin/wc -l | /usr/bin/tr -d " "); '
-        f'limit -u "$((active + {_HOST_VERIFICATION_PROCESS_HEADROOM}))"; '
-        'exec "$@"'
-    )
-    return (
-        "/bin/sh",
-        "-c",
-        limits,
-        "host-verification-limits",
-        str(sandbox_exec),
-        "-f",
-        str(profile),
-        *argv,
-    )
-
-
-def _linux_resource_limited_command(command: tuple[str, ...], *, timeout_s: int) -> tuple[str, ...]:
-    """Apply inherited Linux limits before Slurm dispatches the fixed command."""
-    if timeout_s < 1:
-        raise _HostVerificationBoundaryError("host_verification_timeout_invalid")
-    cpu_limit = min(timeout_s, _HOST_VERIFICATION_CPU_MAX_S)
-    return (
-        sys.executable,
-        "-I",
-        "-S",
-        "-c",
-        _LINUX_RESOURCE_LIMIT_BOOTSTRAP,
-        str(cpu_limit),
-        str(_HOST_VERIFICATION_OUTPUT_FILE_MAX_BLOCKS * 512),
-        str(_HOST_VERIFICATION_PROCESS_HEADROOM),
-        str(_HOST_VERIFICATION_OPEN_FILES_MAX),
-        *command,
-    )
-
-
-@contextmanager
-def _quota_backed_volume(root: Path, image_name: str, mountpoint: Path) -> Iterator[Path]:
-    """Use the common quota lifecycle with the existing execution limits."""
-    with quota_backed_volume(
-        root,
-        image_name,
-        mountpoint,
-        maximum_bytes=_HOST_VERIFICATION_SCRATCH_MAX_BYTES,
-        timeout_s=_HOST_VERIFICATION_SETUP_TIMEOUT_S,
-        error_type=_HostVerificationBoundaryError,
-    ) as mounted:
-        yield mounted
-
-
-@contextmanager
-def _quota_backed_scratch(root: Path) -> Iterator[Path]:
-    """Mount the general fixed-size scratch volume before PR code runs."""
-    scratch = root / "scratch"
-    scratch.mkdir()
-    with _quota_backed_volume(root, "scratch.dmg", scratch) as mounted:
-        yield mounted
-
-
-@contextmanager
-def _quota_backed_pi_smoke_logs(root: Path, source: Path) -> Iterator[Path]:
-    """Mount Pi smoke logs directly at their validated non-symlink path."""
-    logs = source / "pi-smoke-logs"
-    logs.mkdir()
-    with _quota_backed_volume(root, "pi-smoke-logs.dmg", logs) as mounted:
-        yield mounted
-
-
-def _checkout_matches_immutable_head(checkout: Path, expected_head_sha: str) -> str | None:
-    """Return an error when *checkout* no longer names the expected clean commit."""
-    env = _controlled_git_env()
-    try:
-        head = subprocess.run(
-            ("git", "rev-parse", "HEAD"),
-            cwd=str(checkout),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        if head.returncode != 0 or head.stdout.strip() != expected_head_sha:
-            return "review_checkout_head_changed"
-        for argv in (
-            ("git", "diff", "--quiet", expected_head_sha, "--"),
-            ("git", "diff", "--cached", "--quiet", expected_head_sha, "--"),
-        ):
-            clean = subprocess.run(
-                argv,
-                cwd=str(checkout),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            if clean.returncode != 0:
-                return "review_checkout_not_clean"
-    except (OSError, subprocess.TimeoutExpired):
-        return "review_checkout_verification_failed"
-    return None
-
-
-def _extract_immutable_archive(archive: bytes, destination: Path) -> None:
-    """Extract a Git archive while rejecting links and path traversal."""
-    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
-        members = tar.getmembers()
-        if len(members) > _HOST_VERIFICATION_ARCHIVE_MAX_MEMBERS:
-            raise _HostVerificationBoundaryError("git_archive_member_limit_exceeded")
-        declared_size = 0
-        for member in members:
-            member_path = Path(member.name)
-            if (
-                member_path.is_absolute()
-                or ".." in member_path.parts
-                or member.issym()
-                or member.islnk()
-                or member.isdev()
-            ):
-                raise _HostVerificationBoundaryError("unsafe_git_archive_member")
-            declared_size += member.size
-            if declared_size > _HOST_VERIFICATION_ARCHIVE_MAX_BYTES:
-                raise _HostVerificationBoundaryError("git_archive_size_limit_exceeded")
-        # Materialize only regular files and directories ourselves.  This
-        # avoids tarfile's version-dependent extraction filters and keeps the
-        # already-validated destination as the sole write root.
-        for member in members:
-            target = destination / member.name
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-                target.chmod(member.mode & 0o777)
-                continue
-            if not member.isfile():
-                raise _HostVerificationBoundaryError("unsupported_git_archive_member")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            extracted = tar.extractfile(member)
-            if extracted is None:
-                raise _HostVerificationBoundaryError("unreadable_git_archive_member")
-            with extracted, target.open("wb") as output:
-                shutil.copyfileobj(extracted, output)
-            target.chmod(member.mode & 0o777)
-
-
-def _bounded_git_archive(
-    checkout: Path, expected_head_sha: str, timeout_s: int
-) -> tuple[bytes, str]:
-    """Export one commit within the active deadline and archive size limit."""
-    try:
-        output = _run_bounded_git_output(
-            ("git", "archive", "--format=tar", expected_head_sha),
-            cwd=checkout,
-            timeout=timeout_s,
-            max_bytes=_HOST_VERIFICATION_ARCHIVE_MAX_BYTES,
-            retain_text=True,
-            env=_controlled_git_env(),
-            shutdown=current_operation_shutdown(),
-        )
-    except _GitInspectionResourceLimitError as exc:
-        raise _HostVerificationBoundaryError("git_archive_size_limit_exceeded") from exc
-    except subprocess.CalledProcessError as exc:
-        stderr_tail = str(exc.stderr or "")[-_ERR_MAX:]
-        raise _HostVerificationBoundaryError(
-            f"immutable_source_snapshot_failed:{stderr_tail}"
-        ) from exc
-    # The shared reader uses surrogateescape to preserve every output byte.
-    return output.text.encode("utf-8", errors="surrogateescape"), ""
-
-
-def _prepare_immutable_git_metadata(
-    checkout: Path, expected_head_sha: str, source: Path, root: Path, git_executable: str
-) -> Path:
-    """Attach a sealed Git snapshot so repository-aware tests remain valid.
-
-    ``git archive`` deliberately omits ``.git``. Several unit tests inspect
-    only Git's tracked inventory or commit graph, so prepare a separate local
-    bare clone at the already-proven head and point the archive's ``.git``
-    control file to it. Both source and metadata are read-only to PR code once
-    the macOS sandbox starts.
-    """
-    metadata = root / "metadata.git"
-    env = _controlled_git_env()
-    try:
-        clone = subprocess.run(
-            (git_executable, "clone", "--bare", "--no-local", str(checkout), str(metadata)),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=_HOST_VERIFICATION_SETUP_TIMEOUT_S,
-            check=False,
-        )
-        if clone.returncode != 0:
-            raise _HostVerificationBoundaryError("immutable_git_metadata_snapshot_failed")
-        head = subprocess.run(
-            (git_executable, f"--git-dir={metadata}", "rev-parse", "HEAD"),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=_HOST_VERIFICATION_SETUP_TIMEOUT_S,
-            check=False,
-        )
-        if head.returncode != 0 or head.stdout.strip() != expected_head_sha:
-            raise _HostVerificationBoundaryError("immutable_git_metadata_head_changed")
-        for key, value in (("core.bare", "false"), ("core.worktree", str(source.resolve()))):
-            configured = subprocess.run(
-                (git_executable, f"--git-dir={metadata}", "config", key, value),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=_HOST_VERIFICATION_SETUP_TIMEOUT_S,
-                check=False,
-            )
-            if configured.returncode != 0:
-                raise _HostVerificationBoundaryError("immutable_git_metadata_setup_failed")
-        origin = subprocess.run(
-            (git_executable, "-C", str(checkout), "remote", "get-url", "origin"),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=_HOST_VERIFICATION_SETUP_TIMEOUT_S,
-            check=False,
-        )
-        if origin.returncode == 0 and (origin_url := origin.stdout.strip()):
-            configured_origin = subprocess.run(
-                (
-                    git_executable,
-                    f"--git-dir={metadata}",
-                    "remote",
-                    "set-url",
-                    "origin",
-                    origin_url,
-                ),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=_HOST_VERIFICATION_SETUP_TIMEOUT_S,
-                check=False,
-            )
-            if configured_origin.returncode != 0:
-                raise _HostVerificationBoundaryError("immutable_git_metadata_setup_failed")
-        write_secure(source / ".git", f"gitdir: {metadata.resolve()}\n", permissions=0o400)
-        # A bare clone has no index. Populate it while metadata is still
-        # host-owned and writable so ``git ls-files`` remains a read-only
-        # operation for repository-aware tests.
-        indexed = subprocess.run(
-            (git_executable, f"--git-dir={metadata}", "read-tree", expected_head_sha),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=_HOST_VERIFICATION_SETUP_TIMEOUT_S,
-            check=False,
-        )
-        if indexed.returncode != 0:
-            raise _HostVerificationBoundaryError("immutable_git_metadata_setup_failed")
-        _seal_host_runtime(metadata)
-    except _HostVerificationBoundaryError:
-        raise
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise _HostVerificationBoundaryError("immutable_git_metadata_snapshot_failed") from exc
-    return metadata
-
-
-def _immutable_host_result(job: BuildTestJob, result: JobResult) -> JobResult:
-    """Attach the source proof after the immutable host check returns."""
-    return replace(
-        result,
-        value={
-            "head_sha": job.expected_head_sha,
-            "immutable_source": True,
-            "failure_kind": (
-                result.value.get("failure_kind", "runner")
-                if isinstance(result.value, dict)
-                else "runner"
-            ),
-            "platform": sys.platform,
-            "status": "passed" if result.ok else "failed",
-        },
-    )
-
-
-def _repository_validation_timeout(timeout_s: int) -> float:
-    """Return the finite time that remains for this validation job."""
-    remaining = git_utils.remaining_operation_timeout(timeout_s)
-    if remaining is None:
-        raise ValueError("The validation deadline is missing.")
-    return float(remaining)
-
-
-def _repository_validation_executable(
-    job: BuildTestJob, runtime: AdmittedRuntime | None
-) -> str | None:
-    """Select the sealed tool when repository metadata is present."""
-    if runtime is not None:
-        return str(runtime.root / "environment/bin/uv")
-    return (
-        _trusted_uv_executable()
-        if job.argv[0] == "uv"
-        else _trusted_executable(job.argv[0], path=os.defpath)
-    )
-
-
-def _repository_validation_host_environment(cwd: Path, runtime: AdmittedRuntime | None) -> Path:
-    """Select the existing host environment or the admitted sealed environment."""
-    if runtime is None:
-        return _verifier_owned_runtime_environment(cwd)
-    return runtime.root / "environment"
-
-
-def _repository_validation_binding(
-    runtime: AdmittedRuntime | None, bindings: ExitStack
-) -> CrossNodePathBinding | None:
-    """Retain the shared runtime path until the Pyxis command returns."""
-    if runtime is None:
-        return None
-    binding = bind_cross_node_root(runtime.root.parent)
-    bindings.callback(binding.close)
-    binding.bind_path(runtime.root, kind="directory", require_read_only=True)
-    return binding
-
-
-def _repository_validation_argv(
-    argv: tuple[str, ...], runtime: AdmittedRuntime | None
-) -> tuple[str, ...]:
-    """Keep legacy commands or select the sealed repository launcher."""
-    if runtime is None:
-        return argv
-    return (str(runtime.root / "environment/bin/uv"), *argv[1:])
-
-
-def _repository_validation_host_root() -> Path:
-    """Select the capability root from this host package."""
-    return Path(__file__).resolve().parents[3]
-
-
-def _repository_validation_output(source: Path, scratch: Path) -> None:
-    """Put documentation output in the bounded writable directory."""
-    alias = source / "site"
-    if alias.exists() or alias.is_symlink():
-        raise _HostVerificationBoundaryError("repository_validation_output_conflict")
-    target = scratch / "site"
-    target.mkdir(mode=0o700)
-    alias.symlink_to(target, target_is_directory=True)
-
-
-def _repository_validation_environment(
-    environment: dict[str, str], source: Path, runtime: AdmittedRuntime | None
-) -> dict[str, str]:
-    """Select sealed tools and source imports after generic environment settings."""
-    if runtime is None:
-        return environment
-    sealed = runtime.root / "environment"
-    return {
-        **environment,
-        "PATH": os.pathsep.join((str(sealed / "bin"), os.defpath)),
-        "UV_PROJECT_ENVIRONMENT": str(sealed),
-        "UV_OFFLINE": "1",
-        "UV_NO_SYNC": "1",
-        "PYTHONNOUSERSITE": "1",
-        "PYTHONPATH": os.pathsep.join((str(source / "src"), str(source))),
-    }
-
-
-def _repository_validation_mount(
-    command: tuple[str, ...], runtime: AdmittedRuntime | None
-) -> tuple[str, ...]:
-    """Add the sealed runtime to the existing read-only Pyxis mounts."""
-    if runtime is None:
-        return command
-    path = str(runtime.root / "environment")
-    if any(character in path for character in (",", ":", "\n", "\r")):
-        raise _HostVerificationBoundaryError("repository_validation_runtime_path_invalid")
-    indices = [index for index, arg in enumerate(command) if arg.startswith("--container-mounts=")]
-    if len(indices) != 1:
-        raise _HostVerificationBoundaryError("repository_validation_mount_unavailable")
-    index = indices[0]
-    return (*command[:index], command[index] + f",{path}:{path}:ro", *command[index + 1 :])
-
-
-def _prepare_host_output_aliases(
-    source: Path, scratch: Path, *, repository_runtime: AdmittedRuntime | None = None
-) -> None:
-    """Route the generic ignored build output into bounded scratch.
-
-    Pi smoke tests deliberately reject symlinked artifact roots.  Their
-    ``pi-smoke-logs`` directory is instead a second quota-backed volume mounted
-    directly at that source path by :func:`_quota_backed_pi_smoke_logs`.
-    """
-    alias = source / "build"
-    if alias.exists() or alias.is_symlink():
-        raise _HostVerificationBoundaryError("host_verification_output_alias_conflict")
-    coverage_alias = source / "coverage.xml"
-    if coverage_alias.exists() or coverage_alias.is_symlink():
-        raise _HostVerificationBoundaryError("host_verification_output_alias_conflict")
-    try:
-        target = scratch / "build"
-        target.mkdir()
-        alias.symlink_to(target, target_is_directory=True)
-        coverage_target = scratch / "coverage.xml"
-        # Keep the source-tree alias non-dangling while pytest is still
-        # running. Repository inventory tests may encounter it before the
-        # coverage plugin writes its final report.
-        coverage_target.touch(mode=0o600)
-        coverage_alias.symlink_to(coverage_target)
-    except OSError as exc:
-        raise _HostVerificationBoundaryError("host_verification_output_alias_failed") from exc
-
-    if repository_runtime is not None:
-        _repository_validation_output(source, scratch)
-
-
-def _scratch_usage_exceeds_limit(scratch: Path) -> bool:
-    """Return whether the PR-visible writable tree crossed its fixed quota."""
-    total = 0
-    for root, directories, filenames in os.walk(scratch, followlinks=False):
-        for name in (*directories, *filenames):
-            try:
-                stat_result = (Path(root) / name).lstat()
-            except OSError:
-                continue
-            total += stat_result.st_size
-            if total > _HOST_VERIFICATION_SCRATCH_MAX_BYTES:
-                return True
-    return False
-
-
-def _tail_file(path: Path) -> str:
-    """Read a bounded diagnostic tail from a resource-limited child log."""
-    try:
-        with path.open("rb") as output:
-            output.seek(0, os.SEEK_END)
-            size = output.tell()
-            start = max(size - _HOST_VERIFICATION_DIAGNOSTIC_PROCESSING_MAX_BYTES, 0)
-            output.seek(start)
-            return bounded_pipeline_diagnostic(
-                output.read(_HOST_VERIFICATION_DIAGNOSTIC_PROCESSING_MAX_BYTES),
-                limit=_TAIL,
-                prefix_truncated=start > 0,
-            )
-    except OSError:
-        return ""
-
-
-def _pyxis_runtime_available(*, shutdown: threading.Event) -> bool:
-    """Check runtime capability without starting candidate code."""
-    executable = _trusted_executable("srun", path="/usr/local/bin:/usr/bin:/bin")
-    if executable is None or shutdown.is_set():
-        return False
-    try:
-        root = Path.cwd() / "build" / "host-verification-preflight"
-        root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=root) as directory:
-            scratch = Path(directory)
-            environment = _host_verification_env(scratch, executable, Path(sys.prefix))
-            argv = (executable, "--help")
-            result = _run_bounded_host_command(
-                _linux_resource_limited_command(argv, timeout_s=_HOST_VERIFICATION_SETUP_TIMEOUT_S),
-                validation_argv=argv,
-                source=scratch,
-                scratch=scratch,
-                environment=environment,
-                timeout_s=_HOST_VERIFICATION_SETUP_TIMEOUT_S,
-                shutdown=shutdown,
-            )
-            if not result.ok:
-                return False
-            with (scratch / "outputs" / "stdout.log").open("rb") as output:
-                help_bytes = output.read(65_537)
-            if len(help_bytes) > 65_536:
-                return False
-            return _pyxis_help_supports_container_execution(help_bytes.decode("utf-8"))
-    except (OSError, ValueError):
-        return False
-
-
-def _confirmed_pytest_failure(returncode: int, stdout: str, stderr: str) -> bool:
-    """Return whether the fixed pytest command, not its runner, failed.
-
-    ``sandbox-exec``/UV/bootstrap errors also surface as nonzero exits.  Only
-    pytest's normal test-failure exit code plus either supported terminal
-    summary format is safe to send to the implementation agent as a
-    code-remediation task.
-    """
-    transcript = f"{stdout}\n{stderr}"
-    return returncode == 1 and bool(
-        re.search(
-            r"(?m)^(?:=+ .*?\b[1-9]\d* failed\b.*?\bin [0-9.]+s =+|"
-            r"[1-9]\d* failed(?:, [^\n]*)? in [0-9.]+s"
-            r"(?: \(\d+:\d{2}(?::\d{2})?\))?)$",
-            transcript,
-        )
-    )
-
-
-def _host_validation_failure_kind(
-    argv: tuple[str, ...], returncode: int, stdout: str, stderr: str
-) -> str:
-    """Classify fixed-tool failures without mistaking bootstrap faults for code work."""
-    transcript = f"{stdout}\n{stderr}"
-    if _confirmed_pytest_failure(returncode, stdout, stderr):
-        return "validation"
-    if len(argv) >= 3 and argv[:2] == ("uv", "run"):
-        tool = argv[2]
-        if (
-            tool == "ruff"
-            and returncode == 1
-            and re.search(
-                r"(?m)^(?:Found |Would reformat |unformatted: |"
-                r"[1-9]\d* files? would be reformatted$)",
-                transcript,
-            )
-        ):
-            return "validation"
-        if (
-            tool == "mypy"
-            and returncode == 1
-            and re.search(r"(?m)^Found [1-9]\d* errors? in \d+ files?", transcript)
-        ):
-            return "validation"
-    return "runner"
-
-
-def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
-    """Terminate a host-verification process tree after a hard boundary breach."""
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except OSError:
-        process.kill()
-
-
-def _run_bounded_host_command(
-    command: tuple[str, ...],
-    *,
-    validation_argv: tuple[str, ...],
-    source: Path,
-    scratch: Path,
-    environment: dict[str, str],
-    timeout_s: int,
-    shutdown: threading.Event,
-    additional_writable_paths: tuple[Path, ...] = (),
-    pre_launch: Callable[[], None] | None = None,
-) -> JobResult:
-    """Run the sandboxed child with bounded files, time, and scratch usage."""
-    output = scratch / "outputs"
-    output.mkdir()
-    stdout_path = output / "stdout.log"
-    stderr_path = output / "stderr.log"
-    try:
-        deadline = time.monotonic() + cast(float, git_utils.remaining_operation_timeout(timeout_s))
-        with (
-            git_utils.operation_deadline(deadline, shutdown=shutdown),
-            stdout_path.open("wb") as stdout,
-            stderr_path.open("wb") as stderr,
-        ):
-            git_utils.remaining_operation_timeout(timeout_s)
-            if pre_launch is not None:
-                pre_launch()
-            git_utils.remaining_operation_timeout(timeout_s)
-            process = subprocess.Popen(
-                command,
-                cwd=str(source),
-                env=environment,
-                stdin=subprocess.DEVNULL,
-                stdout=stdout,
-                stderr=stderr,
-                start_new_session=True,
-            )
-            resource_breach = False
-            with subprocess_registry.track_process_group(process.pid):
-                while process.poll() is None:
-                    if shutdown.is_set():
-                        _terminate_process_group(process)
-                        process.wait()
-                        return JobResult(
-                            ok=False,
-                            error="interrupted",
-                            value={"failure_kind": "runner"},
-                            interrupted=True,
-                        )
-                    if any(
-                        _scratch_usage_exceeds_limit(writable_path)
-                        for writable_path in (scratch, *additional_writable_paths)
-                    ):
-                        resource_breach = True
-                        _terminate_process_group(process)
-                        break
-                    if time.monotonic() >= deadline:
-                        _terminate_process_group(process)
-                        process.wait()
-                        return JobResult(
-                            ok=False,
-                            error="timeout",
-                            value={"failure_kind": "validation"},
-                        )
-                    time.sleep(_HOST_VERIFICATION_POLL_S)
-                process.wait()
-        stdout_tail = _tail_file(stdout_path)
-        stderr_tail = _tail_file(stderr_path)
-        if resource_breach:
-            return JobResult(
-                ok=False,
-                error="host_verification_resource_limit_exceeded",
-                value={"failure_kind": "runner"},
-                stdout_tail=stdout_tail,
-                stderr_tail=stderr_tail,
-            )
-        failure_kind = (
-            "none"
-            if process.returncode == 0
-            else _host_validation_failure_kind(
-                validation_argv, process.returncode, stdout_tail, stderr_tail
-            )
-        )
-        return JobResult(
-            ok=process.returncode == 0,
-            value={"failure_kind": failure_kind},
-            stdout_tail=stdout_tail,
-            stderr_tail=stderr_tail,
-            error=None if process.returncode == 0 else f"rc={process.returncode}",
-        )
-    except subprocess.TimeoutExpired:
-        return JobResult(ok=False, error="timeout", value={"failure_kind": "validation"})
-    except InterruptedError:
-        return JobResult(
-            ok=False, error="interrupted", value={"failure_kind": "runner"}, interrupted=True
-        )
-    except OSError as exc:
-        return JobResult(
-            ok=False,
-            error=f"host_verification_failed: {exc!s}"[:_ERR_MAX],
-            value={"failure_kind": "runner"},
-        )
-
-
-_HOST_SIGNING_CONFIG_KEYS = (
-    "user.name",
-    "user.email",
-    "gpg.format",
-    "user.signingkey",
-)
-
-
-def _parse_host_git_signing_config(raw: str) -> dict[str, str] | None:
-    """Parse the exact allowlisted signing keys from Git's NUL output."""
-    parsed: dict[str, str] = {}
-    for entry in raw.split("\0"):
-        if not entry:
-            continue
-        key, separator, value = entry.partition("\n")
-        if not separator or key not in _HOST_SIGNING_CONFIG_KEYS or key in parsed:
-            return None
-        parsed[key] = value
-    return parsed if set(parsed) == set(_HOST_SIGNING_CONFIG_KEYS) else None
-
-
-def _validated_signing_key(value: str) -> Path | None:
-    """Resolve an absolute, private, regular SSH signing key path."""
-    try:
-        signing_key = Path(value).expanduser()
-        resolved_key = signing_key.resolve(strict=True)
-    except (OSError, RuntimeError, ValueError):
-        return None
-    if not signing_key.is_absolute() or signing_key.is_symlink() or not resolved_key.is_file():
-        return None
-    return resolved_key
-
-
-def _read_host_git_signing_config(cwd: Path, *, timeout: int) -> dict[str, str] | None:
-    """Read and validate the minimum host identity needed for policy signing."""
-    trusted_git = _trusted_git_executable()
-    if trusted_git is None:
-        return None
-    env = build_git_signing_env()
-    env.pop("GIT_CONFIG_GLOBAL", None)
-    expression = "^(user\\.name|user\\.email|gpg\\.format|user\\.signingkey)$"
-    try:
-        result = subprocess.run(
-            [trusted_git, "config", "--global", "--null", "--get-regexp", expression],
-            cwd=cwd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if result.returncode != 0:
-        return None
-    parsed = _parse_host_git_signing_config(result.stdout)
-    if parsed is None:
-        return None
-    if parsed["gpg.format"] != "ssh":
-        return None
-    if any(
-        not value or len(value) > 4096 or any(ord(character) < 32 for character in value)
-        for value in parsed.values()
-    ):
-        return None
-    resolved_key = _validated_signing_key(parsed["user.signingkey"])
-    if resolved_key is None:
-        return None
-    parsed["user.signingkey"] = str(resolved_key)
-    return parsed
-
-
-def _controlled_git_signing_env(
-    cwd: Path,
-    *,
-    timeout: int,
-    private_metadata: bool = False,
-) -> dict[str, str] | JobResult:
-    """Return the controlled Git environment with an allowlisted signing identity."""
-    signing = _read_host_git_signing_config(cwd, timeout=timeout)
-    if signing is None:
-        return JobResult(
-            ok=False,
-            value={"failure_kind": "signing_configuration"},
-            error="host signing configuration unavailable",
-        )
-    signing_program = _trusted_executable("ssh-keygen", path=os.defpath)
-    if signing_program is None:
-        return JobResult(
-            ok=False,
-            value={"failure_kind": "signing_configuration"},
-            error="trusted SSH signing executable unavailable",
-        )
-    env = _isolated_checkout_git_env()
-    if private_metadata:
-        env.pop("GIT_CONFIG", None)
-    injected = {
-        **signing,
-        "commit.gpgsign": "true",
-        "gpg.ssh.program": signing_program,
-    }
-    env["GIT_CONFIG_COUNT"] = str(len(injected))
-    for index, (key, value) in enumerate(injected.items()):
-        env[f"GIT_CONFIG_KEY_{index}"] = key
-        env[f"GIT_CONFIG_VALUE_{index}"] = value
-    return env
-
-
-def _trusted_executable(name: str, *, path: str | None = None) -> str | None:
-    """Resolve a command to an absolute path before entering a controlled env."""
-    executable = shutil.which(name, path=path)
-    return str(Path(executable).resolve()) if executable is not None else None
-
-
-def _trusted_remote_git_config(gh_command: str) -> tuple[str, ...] | None:
-    """Return isolated GitHub HTTPS and SSH transport configuration."""
-    return _shared_trusted_remote_git_config(gh_command)
-
-
-def _trusted_uv_executable() -> str | None:
-    """Return an allowlisted, non-writable ``uv`` binary for host checks."""
-    for candidate in _TRUSTED_UV_CANDIDATES:
-        try:
-            resolved = candidate.resolve(strict=True)
-        except OSError:
-            continue
-        if not resolved.is_file() or not os.access(resolved, os.X_OK):
-            continue
-        return str(resolved)
-    return None
-
-
-def _trusted_gh_executable(extra_path_root: Path | None = None) -> str | None:
-    """Return the ``gh`` binary to run.
-
-    ``extra_path_root`` is an explicit operator choice from the loop CLI. It
-    contributes exactly ``<root>/bin/gh`` and is tested first. The fallback is
-    an ordinary ``PATH`` lookup.
-    """
-    return _shared_trusted_gh_executable(extra_path_root)
-
-
-def _git_job_checkout_candidate(job: GitJob) -> Path | None:
-    """Return one operation-supplied existing checkout candidate."""
-    candidates: list[object] = []
-    candidates.extend(
-        job.kwargs.get(name) for name in ("repo_root", "cwd", "worktree_path", "dest")
-    )
-    for value in candidates:
-        if not isinstance(value, (str, Path)) or not str(value):
-            continue
-        candidate = Path(value)
-        try:
-            if candidate.is_symlink():
-                continue
-            root = candidate.resolve(strict=True)
-        except (OSError, RuntimeError, UnicodeError):
-            continue
-        marker = root / ".git"
-        if marker.is_symlink() or not (marker.is_dir() or marker.is_file()):
-            continue
-        return root
-    return None
-
-
-def _git_common_lock_owner_identity(path: Path) -> str:
-    """Return a stable owner identity for one canonical Git common directory."""
-    common_dir = path.parent.resolve(strict=True)
-    digest = hashlib.sha256(os.fsencode(common_dir)).hexdigest()
-    return f"git-common:{digest}"
-
-
-def _git_common_parent_identity(path: Path) -> tuple[int, int]:
-    """Return the device and inode for one existing common directory."""
-    metadata = path.parent.stat(follow_symlinks=False)
-    if not stat.S_ISDIR(metadata.st_mode) or path.parent.is_symlink():
-        raise RuntimeError("Git common directory is unavailable")
-    return metadata.st_dev, metadata.st_ino
-
-
-def _intake_common_lock_path(manager: RepoIntakeManager) -> Path:
-    """Resolve intake metadata after validation or raise one bounded failure."""
-    try:
-        lock_path = WorktreeManager.git_metadata_lock_path(manager.caller_root)
-        common_dir = lock_path.parent.resolve(strict=True)
-        expected_common_dir = manager.common_dir.resolve(strict=True)
-    except (OSError, RuntimeError, UnicodeError) as exc:
-        raise RepoIntakeError("repository-intake Git metadata path is unavailable") from exc
-    if common_dir != expected_common_dir:
-        raise RepoIntakeError("Git common directory changed before lock admission")
-    return common_dir / lock_path.name
-
-
-def _git_start_failure(
-    job: GitJob,
-    *,
-    shutdown: threading.Event,
-    started_s: float,
-) -> JobResult | None:
-    """Return a failure when one Git job cannot start admission."""
-    if shutdown.is_set():
-        return JobResult(ok=False, error="interrupted", interrupted=True)
-    if job.deadline_s is not None and job.deadline_s <= started_s:
-        return JobResult(ok=False, error="timeout")
-    return None
-
-
-class _GitCheckoutBindingError(RuntimeError):
-    """Reject one checkout before its Git common directory can change."""
-
-
-@dataclass(frozen=True)
-class _PreparedCompatibilityLock:
-    """Bind one compatibility-lock path to its open parent identity."""
-
-    path: Path
-    parent_identity: tuple[int, int]
-
-
-@dataclass(frozen=True)
-class _PreparedGitLocks:
-    """Hold validated paths needed for one Git lock admission."""
-
-    common_lock_path: Path | None
-    intake_manager: RepoIntakeManager | None = None
-    operational_state_paths: tuple[Path, ...] = ()
-    compatibility_locks: tuple[_PreparedCompatibilityLock, ...] = ()
-    validated_compatibility_paths: tuple[Path, ...] = ()
-    authoritative_checkout: Path | None = None
-    expected_common_lock_path: Path | None = None
-    common_parent_identity: tuple[int, int] | None = None
-    validated_repository: str | None = None
-
-
-def _prepare_compatibility_lock_specs(
-    paths: Collection[Path],
-) -> tuple[_PreparedCompatibilityLock, ...]:
-    """Create and bind canonical compatibility-lock parent directories."""
-    if not _secure_dir_fd_supported():
-        raise RuntimeError("secure compatibility-lock directory access is unavailable")
-    canonical_paths = {Path(path).absolute() for path in paths}
-    prepared: list[_PreparedCompatibilityLock] = []
-    for path in sorted(canonical_paths, key=os.fsencode):
-        parent = path.parent
-        descriptor, _identity = _open_directory_no_follow(Path(parent.anchor))
-        try:
-            for component in parent.parts[1:]:
-                try:
-                    child, _identity = _open_directory_at_no_follow(descriptor, component)
-                except FileNotFoundError:
-                    with suppress(FileExistsError):
-                        os.mkdir(component, 0o700, dir_fd=descriptor)
-                    child, _identity = _open_directory_at_no_follow(descriptor, component)
-                os.close(descriptor)
-                descriptor = child
-            metadata = os.fstat(descriptor)
-            prepared.append(
-                _PreparedCompatibilityLock(
-                    path=path,
-                    parent_identity=(metadata.st_dev, metadata.st_ino),
-                )
-            )
-        finally:
-            os.close(descriptor)
-    return tuple(prepared)
-
-
-def _revalidate_compatibility_lock_specs(
-    specifications: Collection[_PreparedCompatibilityLock],
-) -> None:
-    """Require every prepared lock parent to retain its admitted identity."""
-    try:
-        for specification in specifications:
-            descriptor, _identity = _open_directory_no_follow(specification.path.parent)
-            try:
-                metadata = os.fstat(descriptor)
-                if (metadata.st_dev, metadata.st_ino) != specification.parent_identity:
-                    raise RuntimeError("compatibility-lock directory changed")
-            finally:
-                os.close(descriptor)
-    except (OSError, RuntimeError, UnicodeError) as exc:
-        raise RepoIntakeError("repository-intake lock path is unavailable") from exc
-
-
-@contextmanager
-def _interruptible_file_lock(
-    path: Path,
-    *,
-    shutdown: threading.Event,
-    timeout_s: float | None = None,
-    deadline_s: float | None = None,
-    lock_layer: str = "unknown",
-) -> Iterator[None]:
-    """Acquire ``path`` without an unbounded blocking flock wait."""
-    if deadline_s is None:
-        deadline = time.monotonic() + max(float(timeout_s or 0.0), 0.0)
-    else:
-        deadline = deadline_s
-
-    while True:
-        if shutdown.is_set():
-            raise _GitLockInterruptedError
-
-        with ExitStack() as stack:
-            try:
-                stack.enter_context(file_lock(path, blocking=False, require_exclusive=True))
-            except LockUnavailableError as exc:
-                now = time.monotonic()
-                if now >= deadline:
-                    raise _GitLockTimeoutError(lock_path=path, lock_layer=lock_layer) from exc
-
-                wait_s = min(_GIT_LOCK_WAIT_POLL_S, deadline - now)
-                if shutdown.wait(timeout=wait_s):
-                    raise _GitLockInterruptedError from exc
-                continue
-
-            if shutdown.is_set():
-                raise _GitLockInterruptedError
-            if time.monotonic() >= deadline:
-                raise _GitLockTimeoutError(lock_path=path, lock_layer=lock_layer)
-            yield
-            return
-
-
-def _evidence_patch_digest(cwd: Path, *revisions: str) -> str:
-    """Hash the exact Git patch tested or committed by the queue."""
-    result = git_utils.run(
-        ["git", "diff", "--binary", "--no-ext-diff", *revisions, "--"],
-        cwd=cwd,
-        timeout=30,
-    )
-    return hashlib.sha256(result.stdout.encode()).hexdigest()
-
-
-def _git_evidence_fields(job: GitJob, result: JobResult) -> dict[str, object]:
-    """Return immutable Git outcome fields for a private queue receipt."""
-    fields: dict[str, object] = {"job_type": "git", "operation": job.op}
-    if not isinstance(result.value, dict):
-        return fields
-    fields.update(
-        head_sha=result.value.get("head_sha"),
-        pushed=result.value.get("pushed"),
-    )
-    head_sha = result.value.get("head_sha")
-    worktree = job.kwargs.get("worktree_path")
-    if (
-        job.op == "commit_push"
-        and result.value.get("pushed") is True
-        and isinstance(head_sha, str)
-        and isinstance(worktree, str)
-    ):
-        fields["committed_patch_sha256"] = _evidence_patch_digest(
-            Path(worktree), f"{head_sha}^", head_sha
-        )
-    classification = result.value.get("conflict_resolution")
-    if job.op == "validate_rebase_conflict" and classification in _CONFLICT_RESOLUTION_OUTCOMES:
-        fields["rebase_conflict_resolution"] = classification
-        if result.error:
-            fields["rebase_conflict_diagnostic"] = redact_diagnostic_text(result.error)[:500]
-        summary = result.value.get("agent_summary")
-        if isinstance(summary, str) and summary:
-            fields["rebase_conflict_agent_summary"] = redact_diagnostic_text(summary)[:500]
-    return fields
-
-
-def _is_direct_writer_branch(issue: int, branch: str) -> bool:
-    """Accept the stable issue branch and legacy nonce branches for recovery."""
-    return (
-        branch == git_utils.issue_auto_impl_branch_name(issue)
-        or re.fullmatch(rf"{issue}-auto-impl-direct-[0-9a-f]{{32}}", branch) is not None
-    )
-
-
-def _repo_lock_path(repo: str, lock_dir: Path | None = None) -> Path:
-    """Return the shared primary repository-lock path."""
-    return repo_lock_path(repo, lock_dir)
 
 
 def _make_operation_deadline(

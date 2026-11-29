@@ -194,15 +194,19 @@ def test_runtime_cache_lock_keeps_the_build_job_budget(
         copies.append(True)
         raise OSError("fixture stopped the unexpected runtime copy")
 
-    monkeypatch.setattr(worker_pool, "file_lock", observed_lock)
+    monkeypatch.setattr("hephaestus.automation.pipeline.worker_pool_locks.file_lock", observed_lock)
     monkeypatch.setattr(sys, "prefix", str(runtime))
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
     monkeypatch.setattr(
-        worker_pool, "_host_runtime_fingerprint", lambda _runtime: "fixture-runtime"
+        "hephaestus.automation.pipeline.worker_pool_sealed_runtime._host_runtime_fingerprint",
+        lambda _runtime: "fixture-runtime",
     )
     monkeypatch.setattr(worker_pool, "_checkout_matches_immutable_head", lambda *_args: None)
-    monkeypatch.setattr(worker_pool, "_trusted_uv_executable", lambda: "/usr/bin/uv")
+    monkeypatch.setattr(
+        "hephaestus.automation.pipeline.worker_pool_environment_b._trusted_uv_executable",
+        lambda: "/usr/bin/uv",
+    )
     monkeypatch.setattr(
         worker_pool,
         "_validated_git_exec_path",
@@ -274,7 +278,7 @@ def test_initial_journal_lock_keeps_the_existing_job_budget(
         with file_lock(path, **kwargs):
             yield
 
-    monkeypatch.setattr(worker_pool, "file_lock", observed_lock)
+    monkeypatch.setattr("hephaestus.automation.pipeline.worker_pool_locks.file_lock", observed_lock)
     results: list[JobResult] = []
     thread = threading.Thread(target=lambda: results.append(pool._run_git(job)), daemon=True)
     try:

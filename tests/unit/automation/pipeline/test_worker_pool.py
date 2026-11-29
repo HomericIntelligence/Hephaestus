@@ -821,7 +821,7 @@ def test_controlled_git_signing_env_reinjects_only_validated_identity(
         "user.signingkey": str(tmp_path / "signing-key"),
     }
     with patch(
-        f"{_WP}._read_host_git_signing_config",
+        f"{_WP}_auth_b._read_host_git_signing_config",
         return_value=signing,
         create=True,
     ):
@@ -2210,8 +2210,8 @@ class TestHostVerificationGitExecPath:
     def test_unavailable_system_git_is_rejected(self) -> None:
         """A missing system Git has the stable unavailable category."""
         with (
-            patch(f"{_WP}._trusted_executable", return_value=None),
-            patch(f"{_WP}._run_bounded_git_output") as probe,
+            patch(f"{_WP}_git_exec._trusted_executable", return_value=None),
+            patch(f"{_WP}_git_exec._run_bounded_git_output") as probe,
             pytest.raises(
                 _HostVerificationBoundaryError,
                 match=r"^host_verification_git_exec_path_unavailable$",
@@ -2237,13 +2237,13 @@ class TestHostVerificationGitExecPath:
         )
 
         with (
-            patch(f"{_WP}._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
-            patch(f"{_WP}._trusted_executable", return_value=str(system_git)) as resolver,
+            patch(f"{_WP}_git_exec._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
+            patch(f"{_WP}_git_exec._trusted_executable", return_value=str(system_git)) as resolver,
             patch(
                 f"{_WP}._trusted_git_executable",
                 side_effect=AssertionError("snapshot Git discovery is not the launcher selector"),
             ),
-            patch(f"{_WP}._run_bounded_git_output", return_value=bounded) as probe,
+            patch(f"{_WP}_git_exec._run_bounded_git_output", return_value=bounded) as probe,
         ):
             selected_git, selected_exec_path, selected_system_config = _validated_git_exec_path()
 
@@ -2355,9 +2355,9 @@ class TestHostVerificationGitExecPath:
             byte_count=len(str(git_exec_path)) + 1,
         )
         with (
-            patch(f"{_WP}._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
-            patch(f"{_WP}._trusted_executable", return_value=str(system_git)),
-            patch(f"{_WP}._run_bounded_git_output", return_value=bounded),
+            patch(f"{_WP}_git_exec._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
+            patch(f"{_WP}_git_exec._trusted_executable", return_value=str(system_git)),
+            patch(f"{_WP}_git_exec._run_bounded_git_output", return_value=bounded),
             pytest.raises(
                 _HostVerificationBoundaryError,
                 match=r"^host_verification_git_exec_path_unavailable$",
@@ -2381,9 +2381,9 @@ class TestHostVerificationGitExecPath:
             byte_count=len(str(git_exec_path)) + 1,
         )
         with (
-            patch(f"{_WP}._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
-            patch(f"{_WP}._trusted_executable", return_value=str(system_git)),
-            patch(f"{_WP}._run_bounded_git_output", return_value=bounded),
+            patch(f"{_WP}_git_exec._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
+            patch(f"{_WP}_git_exec._trusted_executable", return_value=str(system_git)),
+            patch(f"{_WP}_git_exec._run_bounded_git_output", return_value=bounded),
             pytest.raises(
                 _HostVerificationBoundaryError,
                 match=r"^host_verification_git_exec_path_unsafe$",
@@ -2405,9 +2405,9 @@ class TestHostVerificationGitExecPath:
             byte_count=len(str(git_exec_path)) + 1,
         )
         with (
-            patch(f"{_WP}._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
-            patch(f"{_WP}._trusted_executable", return_value=str(system_git)),
-            patch(f"{_WP}._run_bounded_git_output", return_value=bounded),
+            patch(f"{_WP}_git_exec._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
+            patch(f"{_WP}_git_exec._trusted_executable", return_value=str(system_git)),
+            patch(f"{_WP}_git_exec._run_bounded_git_output", return_value=bounded),
             pytest.raises(
                 _HostVerificationBoundaryError,
                 match=r"^host_verification_git_exec_path_unsafe$",
@@ -2430,9 +2430,9 @@ class TestHostVerificationGitExecPath:
         """A failed or unbounded probe has one unavailable error category."""
         system_git, toolchain, _git_exec_path, _developer_git = _git_exec_path_fixture(tmp_path)
         with (
-            patch(f"{_WP}._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
-            patch(f"{_WP}._trusted_executable", return_value=str(system_git)),
-            patch(f"{_WP}._run_bounded_git_output", side_effect=probe_error),
+            patch(f"{_WP}_git_exec._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
+            patch(f"{_WP}_git_exec._trusted_executable", return_value=str(system_git)),
+            patch(f"{_WP}_git_exec._run_bounded_git_output", side_effect=probe_error),
             pytest.raises(
                 _HostVerificationBoundaryError,
                 match=r"^host_verification_git_exec_path_unavailable$",
@@ -2456,9 +2456,9 @@ class TestHostVerificationGitExecPath:
         system_git, toolchain, _git_exec_path, _developer_git = _git_exec_path_fixture(tmp_path)
         bounded = _BoundedGitOutput(text=output, sha256="0" * 64, byte_count=len(output))
         with (
-            patch(f"{_WP}._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
-            patch(f"{_WP}._trusted_executable", return_value=str(system_git)),
-            patch(f"{_WP}._run_bounded_git_output", return_value=bounded),
+            patch(f"{_WP}_git_exec._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
+            patch(f"{_WP}_git_exec._trusted_executable", return_value=str(system_git)),
+            patch(f"{_WP}_git_exec._run_bounded_git_output", return_value=bounded),
             pytest.raises(
                 _HostVerificationBoundaryError,
                 match=r"^host_verification_git_exec_path_unsafe$",
@@ -2480,8 +2480,8 @@ class TestHostVerificationGitExecPath:
         symlink_path.symlink_to(git_exec_path, target_is_directory=True)
 
         with (
-            patch(f"{_WP}._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
-            patch(f"{_WP}._trusted_executable", return_value=str(system_git)),
+            patch(f"{_WP}_git_exec._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
+            patch(f"{_WP}_git_exec._trusted_executable", return_value=str(system_git)),
         ):
             for candidate in (external, wrong_suffix, symlink_path):
                 bounded = _BoundedGitOutput(
@@ -2490,7 +2490,7 @@ class TestHostVerificationGitExecPath:
                     byte_count=len(str(candidate)) + 1,
                 )
                 with (
-                    patch(f"{_WP}._run_bounded_git_output", return_value=bounded),
+                    patch(f"{_WP}_git_exec._run_bounded_git_output", return_value=bounded),
                     pytest.raises(
                         _HostVerificationBoundaryError,
                         match=r"^host_verification_git_exec_path_unsafe$",
@@ -2512,9 +2512,9 @@ class TestHostVerificationGitExecPath:
             byte_count=len(str(git_exec_path)) + 1,
         )
         with (
-            patch(f"{_WP}._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
-            patch(f"{_WP}._trusted_executable", return_value=str(system_git)),
-            patch(f"{_WP}._run_bounded_git_output", return_value=bounded),
+            patch(f"{_WP}_git_exec._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
+            patch(f"{_WP}_git_exec._trusted_executable", return_value=str(system_git)),
+            patch(f"{_WP}_git_exec._run_bounded_git_output", return_value=bounded),
             pytest.raises(
                 _HostVerificationBoundaryError,
                 match=r"^host_verification_git_exec_path_unavailable$",
@@ -2539,9 +2539,9 @@ class TestHostVerificationGitExecPath:
             byte_count=len(str(git_exec_path)) + 1,
         )
         with (
-            patch(f"{_WP}._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
-            patch(f"{_WP}._trusted_executable", return_value=str(system_git)),
-            patch(f"{_WP}._run_bounded_git_output", return_value=bounded),
+            patch(f"{_WP}_git_exec._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
+            patch(f"{_WP}_git_exec._trusted_executable", return_value=str(system_git)),
+            patch(f"{_WP}_git_exec._run_bounded_git_output", return_value=bounded),
             pytest.raises(
                 _HostVerificationBoundaryError,
                 match=r"^host_verification_git_exec_path_unsafe$",
@@ -2575,9 +2575,9 @@ class TestHostVerificationGitExecPath:
             byte_count=len(str(git_exec_path)) + 1,
         )
         with (
-            patch(f"{_WP}._TRUSTED_GIT_EXEC_ROOTS", (approved_root,)),
-            patch(f"{_WP}._trusted_executable", return_value=str(system_git)),
-            patch(f"{_WP}._run_bounded_git_output", return_value=bounded),
+            patch(f"{_WP}_git_exec._TRUSTED_GIT_EXEC_ROOTS", (approved_root,)),
+            patch(f"{_WP}_git_exec._trusted_executable", return_value=str(system_git)),
+            patch(f"{_WP}_git_exec._run_bounded_git_output", return_value=bounded),
             pytest.raises(
                 _HostVerificationBoundaryError,
                 match=r"^host_verification_git_exec_path_unsafe$",
@@ -2599,9 +2599,9 @@ class TestHostVerificationGitExecPath:
             byte_count=len(str(git_exec_path)) + 1,
         )
         with (
-            patch(f"{_WP}._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
-            patch(f"{_WP}._trusted_executable", return_value=str(system_git)),
-            patch(f"{_WP}._run_bounded_git_output", return_value=bounded),
+            patch(f"{_WP}_git_exec._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
+            patch(f"{_WP}_git_exec._trusted_executable", return_value=str(system_git)),
+            patch(f"{_WP}_git_exec._run_bounded_git_output", return_value=bounded),
             pytest.raises(
                 _HostVerificationBoundaryError,
                 match=r"^host_verification_git_exec_path_unavailable$",
@@ -2614,9 +2614,9 @@ class TestHostVerificationGitExecPath:
         system_git, toolchain, _git_exec_path, _developer_git = _git_exec_path_fixture(tmp_path)
         system_git.chmod(0o644)
         with (
-            patch(f"{_WP}._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
-            patch(f"{_WP}._trusted_executable", return_value=str(system_git)),
-            patch(f"{_WP}._run_bounded_git_output") as probe,
+            patch(f"{_WP}_git_exec._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
+            patch(f"{_WP}_git_exec._trusted_executable", return_value=str(system_git)),
+            patch(f"{_WP}_git_exec._run_bounded_git_output") as probe,
             pytest.raises(
                 _HostVerificationBoundaryError,
                 match=r"^host_verification_git_exec_path_unsafe$",
@@ -2630,9 +2630,9 @@ class TestHostVerificationGitExecPath:
         system_git, toolchain, _git_exec_path, _developer_git = _git_exec_path_fixture(tmp_path)
         system_git.chmod(0o644)
         with (
-            patch(f"{_WP}._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
-            patch(f"{_WP}._trusted_executable", return_value=str(system_git)),
-            patch(f"{_WP}._run_bounded_git_output") as probe,
+            patch(f"{_WP}_git_exec._TRUSTED_GIT_EXEC_ROOTS", (toolchain,)),
+            patch(f"{_WP}_git_exec._trusted_executable", return_value=str(system_git)),
+            patch(f"{_WP}_git_exec._run_bounded_git_output") as probe,
             pytest.raises(
                 _HostVerificationBoundaryError,
                 match=r"^host_verification_git_exec_path_unsafe$",
@@ -3354,7 +3354,7 @@ class TestWorkerPoolSubmitComplete:
 
         with (
             patch(f"{_WP}.time.monotonic", side_effect=lambda: clock[0]),
-            patch(f"{_WP}.validate_job_workspace", side_effect=delayed_validation),
+            patch(f"{_WP}_diagnostics.validate_job_workspace", side_effect=delayed_validation),
             patch(f"{_WP}.resolve_agent", return_value="claude"),
             patch(
                 f"{_WP}.claude_invoke.invoke_claude_with_session", return_value=("ok", "id")
@@ -3798,7 +3798,7 @@ class TestWorkerPoolSubmitComplete:
                 ),
             ),
             patch(
-                f"{_WP}._verifier_owned_runtime_environment",
+                f"{_WP}_environment_b._verifier_owned_runtime_environment",
                 return_value=Path(sys.prefix),
             ),
             patch(
@@ -4188,7 +4188,7 @@ class TestWorkerPoolSubmitComplete:
             patch(f"{_WP}._checkout_matches_immutable_head", return_value=None),
             patch(f"{_WP}._trusted_executable", return_value=sys.executable),
             patch(
-                f"{_WP}._verifier_owned_runtime_environment",
+                f"{_WP}_environment_b._verifier_owned_runtime_environment",
                 return_value=Path(sys.prefix),
             ),
             patch(f"{_WP}._bounded_git_archive", archive),
@@ -4455,7 +4455,7 @@ class TestWorkerPoolSubmitComplete:
             path.mkdir()
 
         with patch(
-            f"{_WP}._scratch_usage_exceeds_limit", side_effect=(False, True)
+            f"{_WP}_auth_a._scratch_usage_exceeds_limit", side_effect=(False, True)
         ) as exceeds_limit:
             result = _run_bounded_host_command(
                 (sys.executable, "-c", "import time; time.sleep(30)"),
@@ -4807,7 +4807,9 @@ class TestWorkerPoolSubmitComplete:
         with (
             patch(f"{_WP}.sys.prefix", str(runtime)),
             patch(f"{_WP}.tempfile.gettempdir", return_value=str(cache_temp)),
-            patch(f"{_WP}._host_runtime_fingerprint", return_value="fixture-runtime"),
+            patch(
+                f"{_WP}_sealed_runtime._host_runtime_fingerprint", return_value="fixture-runtime"
+            ),
             pytest.raises(RuntimeError, match="host_verification_runtime_cache_unsafe"),
         ):
             _verifier_owned_runtime_environment(checkout)
@@ -15580,7 +15582,7 @@ class TestGitOps:
             with (
                 patch.object(pool, "_revalidate_review_conflict", return_value=None),
                 patch.object(pool, "_host_capabilities", _validated_signing_capabilities()),
-                patch(f"{_WP}._read_host_git_signing_config", return_value=signing),
+                patch(f"{_WP}_auth_b._read_host_git_signing_config", return_value=signing),
                 patch.object(
                     pool,
                     "_authenticated_remote_git_configuration",
@@ -20968,7 +20970,7 @@ def test_worker_rejects_session_selection_before_agent_work(
     )
     with (
         patch(f"{_WP}.resolve_agent") as resolve,
-        patch(f"{_WP}.validate_job_workspace") as workspace,
+        patch(f"{_WP}_diagnostics.validate_job_workspace") as workspace,
         patch(f"{_WP}.claude_invoke.invoke_claude_with_session") as claude,
         patch(f"{_WP}.run_agent_session") as start,
         patch(f"{_WP}.resume_agent_session") as resume,
@@ -21948,7 +21950,7 @@ def test_linux_immutable_build_test_runs_directly_without_configured_backend(
         patch(f"{_WP}._pyxis_runtime_available") as runtime,
         patch(f"{_WP}._validate_pyxis_image") as image,
         patch(f"{_WP}._checkout_matches_immutable_head", return_value=None),
-        patch(f"{_WP}._trusted_uv_executable", return_value="/usr/bin/uv"),
+        patch(f"{_WP}_environment_b._trusted_uv_executable", return_value="/usr/bin/uv"),
         patch(f"{_WP}._trusted_git_executable", return_value="/usr/bin/git"),
         patch(f"{_WP}._repository_validation_host_environment", return_value=tmp_path),
         patch(f"{_WP}._bounded_git_archive", return_value=(b"", b"")),
@@ -22093,12 +22095,12 @@ def test_pyxis_runtime_preflight_uses_bounded_scrubbed_runner(
         return JobResult(ok=case not in {"command", "timeout", "interrupted"}, error=case)
 
     with (
-        patch(f"{_WP}._trusted_executable", return_value="/usr/bin/srun"),
+        patch(f"{_WP}_auth_a._trusted_executable", return_value="/usr/bin/srun"),
         patch(
-            f"{_WP}._linux_resource_limited_command",
+            f"{_WP}_auth_a._linux_resource_limited_command",
             side_effect=lambda command, **kw: ("limited", *command),
         ),
-        patch(f"{_WP}._run_bounded_host_command", side_effect=run),
+        patch(f"{_WP}_auth_a._run_bounded_host_command", side_effect=run),
     ):
         assert worker_pool_module._pyxis_runtime_available(shutdown=shutdown) is (
             case == "supported"
@@ -22114,8 +22116,10 @@ def test_pyxis_runtime_preflight_stops_without_executable_or_on_shutdown(cancell
     if cancelled:
         shutdown.set()
     with (
-        patch(f"{_WP}._trusted_executable", return_value="/usr/bin/srun" if cancelled else None),
-        patch(f"{_WP}._run_bounded_host_command") as run,
+        patch(
+            f"{_WP}_auth_a._trusted_executable", return_value="/usr/bin/srun" if cancelled else None
+        ),
+        patch(f"{_WP}_auth_a._run_bounded_host_command") as run,
     ):
         assert not worker_pool_module._pyxis_runtime_available(shutdown=shutdown)
     run.assert_not_called()
@@ -23190,10 +23194,11 @@ def test_repository_validation_darwin_uses_sealed_runtime_and_reviewed_imports(
         patch(f"{_WP}._repository_validation_host_root", return_value=trusted, create=True),
         patch(f"{_WP}._checkout_matches_immutable_head", return_value=None),
         patch(
-            f"{_WP}._trusted_uv_executable", side_effect=AssertionError("No ambient uv is allowed.")
+            f"{_WP}_environment_b._trusted_uv_executable",
+            side_effect=AssertionError("No ambient uv is allowed."),
         ),
         patch(
-            f"{_WP}._verifier_owned_runtime_environment",
+            f"{_WP}_environment_b._verifier_owned_runtime_environment",
             side_effect=AssertionError("No ambient runtime is allowed."),
         ),
         patch(
@@ -23480,10 +23485,10 @@ def test_pyxis_runtime_child_uses_the_active_source_operation_deadline(
 
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     with (
-        patch(f"{_WP}._trusted_executable", return_value="/usr/bin/srun"),
+        patch(f"{_WP}_auth_a._trusted_executable", return_value="/usr/bin/srun"),
         patch(f"{_WP}.subprocess.Popen", side_effect=launch) as child,
         patch(f"{_WP}.subprocess_registry.track_process_group", return_value=nullcontext()),
-        patch(f"{_WP}._terminate_process_group") as terminate,
+        patch(f"{_WP}_auth_a._terminate_process_group") as terminate,
         patch(f"{_WP}.time.sleep", side_effect=AssertionError("The expired child must stop.")),
         git_utils.operation_deadline(100.2, shutdown=shutdown),
     ):

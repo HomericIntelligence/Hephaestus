@@ -78,6 +78,18 @@ _WORKER_SIDE_MODULES = (
     "worker_conflict_io.py",
     "worker_git_inspection.py",
     "worker_pool.py",
+    "worker_pool_auth_a.py",
+    "worker_pool_auth_b.py",
+    "worker_pool_diagnostics.py",
+    "worker_pool_environment_a.py",
+    "worker_pool_environment_b.py",
+    "worker_pool_errors.py",
+    "worker_pool_git_exec.py",
+    "worker_pool_host.py",
+    "worker_pool_locks.py",
+    "worker_pool_runtime_limits.py",
+    "worker_pool_sealed_runtime.py",
+    "worker_pool_verification.py",
 )
 _FORBIDDEN_WORKER_MODULES = ("github_api", "pr_manager")
 
