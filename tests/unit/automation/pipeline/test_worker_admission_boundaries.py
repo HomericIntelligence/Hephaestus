@@ -43,7 +43,9 @@ def test_agent_cancellation_after_validation_stops_provider(
         shutdown.set()
         return tmp_path
 
-    monkeypatch.setattr(worker_pool, "validate_job_workspace", validate)
+    monkeypatch.setattr(
+        "hephaestus.automation.pipeline.worker_pool_diagnostics.validate_job_workspace", validate
+    )
     monkeypatch.setattr(worker_pool, "resolve_agent", lambda *args, **kwargs: "claude")
     provider = Mock(return_value=("ok", "session"))
     monkeypatch.setattr(claude_invoke, "invoke_claude_with_session", provider)

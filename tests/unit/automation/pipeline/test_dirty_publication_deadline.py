@@ -94,7 +94,7 @@ def test_dirty_publication_stops_while_its_source_lane_is_held(
             yield
 
     monkeypatch.setattr(source_worktree, "file_lock", observed_lock)
-    monkeypatch.setattr(worker_pool, "file_lock", observed_lock)
+    monkeypatch.setattr("hephaestus.automation.pipeline.worker_pool_locks.file_lock", observed_lock)
     verify_plan = Mock(side_effect=AssertionError("publication reached live plan validation"))
     monkeypatch.setattr(pool, "_verify_dirty_direct_plan", verify_plan)
     job = GitJob(
