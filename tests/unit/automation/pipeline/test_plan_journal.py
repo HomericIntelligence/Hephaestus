@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from hephaestus.automation.pipeline.plan_journal import (
@@ -533,6 +535,93 @@ class TestDecompositionRecords:
         github.comments[8] = [github.comments[8][0]]
 
         assert recover_decomposition_draft(github.issue_comments(8), epoch) is None
+
+    def test_superseding_draft_replaces_the_stale_records(self) -> None:
+        """A re-draft with a different digest replaces each stale same-key record."""
+        github = FakeStageGitHub()
+        epoch = _epoch("one epoch")
+        nodes_a = [dict(node) for node in _seal(epoch=epoch).nodes] * 800
+        replacement = "X" + "Add the parser helper"[1:]
+        assert len(replacement) == len("Add the parser helper")
+        nodes_b = [dict(node) | {"title": replacement} for node in nodes_a]
+
+        total = publish_decomposition_draft(8, epoch, _digest("round-1"), nodes_a, github)
+
+        before = len(github.comments[8])
+        second_total = publish_decomposition_draft(8, epoch, _digest("round-2"), nodes_b, github)
+
+        assert total > 1
+        assert second_total == total
+        assert len(github.comments[8]) == before
+        recovered = recover_decomposition_draft(github.issue_comments(8), epoch)
+        assert recovered == tuple(nodes_b)
+        assert recovered is not None
+        assert recovered[0]["title"] == replacement
+        assert recover_decomposition_draft(
+            github.issue_comments(8), epoch, draft_digest=_digest("round-2")
+        ) == tuple(nodes_b)
+        assert (
+            recover_decomposition_draft(
+                github.issue_comments(8), epoch, draft_digest=_digest("round-1")
+            )
+            is None
+        )
+
+    def test_mixed_round_records_never_stitch_into_one_tree(self) -> None:
+        """A stale part from an earlier round must not combine with a newer part."""
+        github = FakeStageGitHub()
+        epoch = _epoch("one epoch")
+        nodes = [dict(node) for node in _seal(epoch=epoch).nodes] * 800
+        total = publish_decomposition_draft(8, epoch, _digest("round-1"), nodes, github)
+        assert total > 1
+        second_marker = f"<!-- hephaestus-plan-decomposition-draft:v1:{epoch}:part=2-{total} -->"
+        replaced = False
+        for index, comment in enumerate(github.comments[8]):
+            body = comment if isinstance(comment, str) else comment.body
+            if not body.lstrip().startswith(second_marker):
+                continue
+            start = body.index("```json") + len("```json\n")
+            end = body.index("```", start)
+            payload = json.loads(body[start:end])
+            payload["draft_digest"] = _digest("round-2")
+            encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            github.comments[8][index] = f"{second_marker}\n```json\n{encoded}\n```"
+            replaced = True
+            break
+        assert replaced
+
+        assert recover_decomposition_draft(github.issue_comments(8), epoch) is None
+
+    def test_unreadable_same_key_record_fails_closed(self) -> None:
+        """A damaged same-key record is not silently replaced by the new payload."""
+        github = FakeStageGitHub()
+        epoch = _epoch("one epoch")
+        marker = f"<!-- hephaestus-plan-decomposition-draft:v1:{epoch}:part=1-1 -->"
+        github.comments[8] = [f"{marker}\n```json\nnot-a-json-payload\n```"]
+        nodes = [dict(node) for node in _seal(epoch=epoch).nodes]
+
+        with pytest.raises(PlanRecordConflictError):
+            publish_decomposition_draft(8, epoch, _digest("round-2"), nodes, github)
+
+    def test_incompatible_same_key_record_is_not_replaced_and_fails_closed(self) -> None:
+        """A damaged same-key record keeps the fail-closed error path."""
+        github = FakeStageGitHub()
+        epoch = _epoch("one epoch")
+        marker = f"<!-- hephaestus-plan-decomposition-draft:v1:{epoch}:part=1-1 -->"
+        payload = {
+            "schema_version": 1,
+            "requirements_epoch": epoch,
+            "draft_digest": _digest("round-1"),
+            "part": 2,
+            "parts": 1,
+            "tree_fragment": "x",
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        github.comments[8] = [f"{marker}\n```json\n{encoded}\n```"]
+        nodes = [dict(node) for node in _seal(epoch=epoch).nodes]
+
+        with pytest.raises(PlanRecordConflictError):
+            publish_decomposition_draft(8, epoch, _digest("round-2"), nodes, github)
 
     def test_summary_body_carries_the_ordered_tree(self) -> None:
         body = render_decomposition_summary_body(

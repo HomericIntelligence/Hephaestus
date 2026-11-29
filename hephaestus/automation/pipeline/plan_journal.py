@@ -998,6 +998,45 @@ def recover_decomposition_transition(
 _DRAFT_MARKER_PREFIX: Final[str] = "<!-- hephaestus-plan-decomposition-draft:v1:"
 
 
+def _replace_stale_draft_record(
+    issue_number: int,
+    key: str,
+    payload: dict[str, Any],
+    github: PlanJournalGitHub,
+) -> None:
+    """Replace a stale same-key draft record with its superseding payload.
+
+    A re-draft republishes the same `<epoch>:part=<n>-<total>` key with a new
+    `draft_digest`. Only that case replaces the stale record: both records must
+    be valid drafts for this epoch, and the digests must differ. Anything else
+    falls through to `_upsert_record`, which keeps failing closed.
+    """
+    for existing_key, raw in _parse_records(
+        github.issue_comments(issue_number), _DRAFT_MARKER_PREFIX
+    ):
+        if existing_key != key:
+            continue
+        existing = _decode_payload(existing_key, raw)
+        if existing is None:
+            return  # damaged record: let _upsert_record fail closed
+        existing.pop("_key", None)
+        if (
+            existing.get("schema_version") != RECORD_SCHEMA_VERSION
+            or existing.get("requirements_epoch") != payload["requirements_epoch"]
+            or existing.get("part") != payload["part"]
+            or existing.get("parts") != payload["parts"]
+            or not isinstance(existing.get("draft_digest"), str)
+        ):
+            return  # incompatible record: let _upsert_record fail closed
+        if existing["draft_digest"] == payload["draft_digest"]:
+            return  # identical digest: the idempotent path below handles it
+        marker = _draft_part_marker(
+            payload["requirements_epoch"], payload["part"], payload["parts"]
+        )
+        github.upsert_issue_comment(issue_number, marker, _render_record(marker, payload))
+        return
+
+
 def _draft_part_marker(epoch: str, part: int, total: int) -> str:
     """Return the chunked draft marker for one part."""
     return f"{_DRAFT_MARKER_PREFIX}{epoch}:part={part}-{total} -->"
@@ -1040,10 +1079,12 @@ def publish_decomposition_draft(
             "parts": total,
             "tree_fragment": chunk,
         }
+        key = f"{epoch}:part={part}-{total}"
+        _replace_stale_draft_record(issue_number, key, payload, github)
         _upsert_record(
             issue_number,
             _DRAFT_MARKER_PREFIX,
-            f"{epoch}:part={part}-{total}",
+            key,
             payload,
             github,
         )
@@ -1058,6 +1099,7 @@ def recover_decomposition_draft(
     """Recover the complete draft tree for one epoch from its parts."""
     fragments: dict[int, str] = {}
     total: int | None = None
+    seen_digest: str | None = None
     for key, raw in _parse_records(comments, _DRAFT_MARKER_PREFIX):
         payload = _decode_payload(key, raw)
         if payload is None or payload.get("requirements_epoch") != epoch:
@@ -1073,6 +1115,11 @@ def recover_decomposition_draft(
             or not isinstance(payload.get("tree_fragment"), str)
         ):
             continue
+        if seen_digest is None:
+            seen_digest = bound
+        elif bound != seen_digest:
+            # Records from different rounds must never be stitched into one tree.
+            return None
         if total is None:
             total = payload["parts"]
         if total != payload["parts"]:
