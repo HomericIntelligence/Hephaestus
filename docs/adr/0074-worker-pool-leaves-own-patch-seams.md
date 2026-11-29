@@ -8,10 +8,10 @@
 ## Context
 
 `worker_pool.py` grew into one god file. It held 109 module-level nodes and the
-`WorkerPool` class. Tests patched private names by string path. A re-export in
-the parent kept imports working, but it did not keep a patch firing when the
-call path resolved the name in another module. A scan found 194 patch sites in
-13 test files.
+`WorkerPool` class. Tests patched private names by string path. A parent
+re-export kept imports working. It did not keep a patch firing. The call path
+resolved the name in another module. A scan found 194 patch sites in 13 test
+files.
 
 The plan divides the module-level nodes into 12 contiguous anchor ranges. Each
 range becomes one leaf module. Constants stay with the leaf that declares them.
