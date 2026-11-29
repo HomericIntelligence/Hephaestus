@@ -87,3 +87,4 @@ confirm all three.
 | [0071](0071-github-throttle-is-node-local.md) | The GitHub throttle is node local | Accepted |
 | [0072](0072-codex-admission-artifact-identity.md) | Codex admission keeps one reviewed artifact manifest and one unsigned-tree digest | Accepted |
 | [0073](0073-github-throttle-waits-on-the-reported-budget.md) | The GitHub throttle waits on the reported budget | Accepted |
+| [0074](0074-worker-pool-leaves-own-patch-seams.md) | Worker pool leaves own patch seams and one-way dependencies | Accepted |
