@@ -117,23 +117,23 @@ def test_session_start_emits_exact_sanitized_contract() -> None:
 
 
 @pytest.mark.parametrize(
-    ("event", "extra", "activity", "source_state"),
+    ("event", "extra", "activity", "source_state", "outcome"),
     [
-        ("UserPromptSubmit", {}, "running", "user_prompt_submit"),
-        ("PreModelRequest", {}, "model_working", "pre_model_request"),
-        ("PostModelRequest", {"status": "completed"}, "running", "post_model_request"),
-        ("PostModelRequest", {"status": "failed"}, "failed", "post_model_request"),
-        ("PostModelRequest", {"status": "cancelled"}, "interrupted", "post_model_request"),
-        ("PreToolUse", {}, "tool_running", "pre_tool_use"),
-        ("PostToolUse", {}, "running", "post_tool_use"),
-        ("PermissionRequest", {}, "waiting_approval", "permission_request"),
-        ("Stop", {}, "idle", "stop"),
-        ("Interrupt", {}, "interrupted", "interrupt"),
-        ("PreCompact", {}, "running", "pre_compact"),
-        ("PostCompact", {}, "running", "post_compact"),
-        ("SubagentStart", {"agent_id": "researcher"}, "running", "subagent_start"),
-        ("SubagentStop", {"agent_id": "researcher"}, "idle", "subagent_stop"),
-        ("SessionEnd", {"reason": "other"}, "disconnected", "session_end"),
+        ("UserPromptSubmit", {}, "model_working", "user_prompt_submit", None),
+        ("PreModelRequest", {}, "model_working", "pre_model_request", None),
+        ("PostModelRequest", {"status": "completed"}, "idle", "post_model_request", "completed"),
+        ("PostModelRequest", {"status": "failed"}, "idle", "post_model_request", "failed"),
+        ("PostModelRequest", {"status": "cancelled"}, "idle", "post_model_request", "cancelled"),
+        ("PreToolUse", {}, "tool_running", "pre_tool_use", None),
+        ("PostToolUse", {}, "model_working", "post_tool_use", None),
+        ("PermissionRequest", {}, "waiting_approval", "permission_request", None),
+        ("Stop", {}, "idle", "stop", None),
+        ("Interrupt", {}, "idle", "interrupt", "interrupted"),
+        ("PreCompact", {}, "model_working", "pre_compact", None),
+        ("PostCompact", {}, "model_working", "post_compact", None),
+        ("SubagentStart", {"agent_id": "researcher"}, "model_working", "subagent_start", None),
+        ("SubagentStop", {"agent_id": "researcher"}, "idle", "subagent_stop", None),
+        ("SessionEnd", {"reason": "other"}, "disconnected", "session_end", None),
     ],
 )
 def test_supported_lifecycle_mapping(
@@ -141,11 +141,13 @@ def test_supported_lifecycle_mapping(
     extra: dict[str, object],
     activity: str,
     source_state: str,
+    outcome: str | None,
 ) -> None:
     frame = CodexAttentionAdapter(identity(), clock=Clock().time).handle(hook(event, **extra))
     interactive = frame["observation"]["interactive"]
     assert interactive["activity"] == activity
     assert interactive["sourceState"] == source_state
+    assert interactive.get("outcome") == outcome
     if event == "SessionEnd":
         assert interactive["summary"] == "Codex session ended"
 

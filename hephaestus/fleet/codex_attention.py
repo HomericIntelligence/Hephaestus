@@ -18,20 +18,25 @@ _AGENT_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}")
 _TOOL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
 _HOOK_SOURCES = {"startup", "resume", "clear", "compact", "fork"}
 _MODEL_STATUSES = {"completed", "failed", "cancelled"}
+# Activity values come from the Fleet Attention vocabulary in docs/fleet-worker.md.
+# An idle turn carries its outcome in a separate field, not in the activity.
 _ACTIVITY = {
     "SessionStart": "idle",
-    "UserPromptSubmit": "running",
+    "UserPromptSubmit": "model_working",
     "PreModelRequest": "model_working",
     "PreToolUse": "tool_running",
-    "PostToolUse": "running",
+    "PostToolUse": "model_working",
     "PermissionRequest": "waiting_approval",
     "Stop": "idle",
-    "Interrupt": "interrupted",
-    "PreCompact": "running",
-    "PostCompact": "running",
-    "SubagentStart": "running",
+    "Interrupt": "idle",
+    "PreCompact": "model_working",
+    "PostCompact": "model_working",
+    "SubagentStart": "model_working",
     "SubagentStop": "idle",
     "SessionEnd": "disconnected",
+}
+_IDLE_OUTCOME = {
+    "Interrupt": "interrupted",
 }
 _SOURCE_STATE = {name: re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower() for name in _ACTIVITY}
 SUPPORTED_HOOKS = frozenset((*_ACTIVITY, "PostModelRequest"))
@@ -113,6 +118,7 @@ class _SessionState:
     progress_at: str
     summary: str
     last_emitted: float
+    outcome: str | None
 
 
 def sanitize_hook(payload: dict[str, Any]) -> dict[str, Any]:
@@ -207,11 +213,12 @@ class CodexAttentionAdapter:
                 state = self._new_state(key)
                 self._sessions[key] = state
 
-        activity, source_state, summary = self._map_event(event)
+        activity, source_state, summary, outcome = self._map_event(event)
         now = _timestamp(self._clock())
         if state.activity != activity:
             state.since = now
         state.activity = activity
+        state.outcome = outcome
         state.source_state = source_state
         state.progress_at = now
         state.summary = summary
@@ -237,6 +244,7 @@ class CodexAttentionAdapter:
             progress_at=now,
             summary=_SUMMARY["SessionStart"],
             last_emitted=self._monotonic(),
+            outcome=None,
         )
 
     def _remove_session_states(self, session_id: str) -> None:
@@ -254,15 +262,13 @@ class CodexAttentionAdapter:
             and now - state.last_emitted >= self._heartbeat_seconds
         ]
 
-    def _map_event(self, event: dict[str, Any]) -> tuple[str, str, str]:
+    def _map_event(self, event: dict[str, Any]) -> tuple[str, str, str, str | None]:
         name = event["hook_event_name"]
         source_state = _SOURCE_STATE.get(name, "post_model_request")
+        outcome: str | None = _IDLE_OUTCOME.get(name)
         if name == "PostModelRequest":
-            activity = {
-                "completed": "running",
-                "failed": "failed",
-                "cancelled": "interrupted",
-            }[event["status"]]
+            activity = "idle"
+            outcome = event["status"]
             summary = f"Codex model request {event['status']}"
         else:
             activity = _ACTIVITY[name]
@@ -271,7 +277,7 @@ class CodexAttentionAdapter:
             summary = f"{summary} for {event['tool_name']}"
         elif name == "PreToolUse":
             summary = "Codex tool call started"
-        return activity, source_state, summary
+        return activity, source_state, summary, outcome
 
     def _emit(self, state: _SessionState) -> dict[str, Any]:
         state.sequence += 1
@@ -298,6 +304,8 @@ class CodexAttentionAdapter:
             "sourceState": state.source_state,
             "sourceHealth": "connected",
         }
+        if state.outcome is not None:
+            interactive["outcome"] = state.outcome
         if self.identity.slurm_job_id is not None:
             interactive["slurmJobId"] = self.identity.slurm_job_id
         return {

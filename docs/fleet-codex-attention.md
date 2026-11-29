@@ -104,8 +104,12 @@ Each NDJSON line has this envelope:
 
 The complete observation uses `hi/fleet-interactive/v1`. It includes the
 session, agent, adapter, epoch, sequence, activity, source health, and redacted
-summary required by the Odysseus consumer. Session tokens are hashes, not raw
-Codex session identifiers in the NATS subject.
+summary required by the Odysseus consumer. Activity uses the Fleet Attention
+vocabulary from `docs/fleet-worker.md`: `model_working`, `tool_running`,
+`waiting_approval`, `waiting_input`, `idle`, `disconnected`, and `unknown`. An
+idle turn carries `outcome`. The outcome is `completed`, `failed`,
+`interrupted`, or `cancelled`. Session tokens are hashes, not raw Codex session
+identifiers in the NATS subject.
 
 ## Privacy and state limits
 
