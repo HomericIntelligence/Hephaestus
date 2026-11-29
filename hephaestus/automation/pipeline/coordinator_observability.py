@@ -20,8 +20,18 @@ from .coordinator_types import _json_safe
 from .diagnostics import rebase_conflict_event_fields, redact_bounded_diagnostic_tails
 from .events import StageEvent, encode_stage_event
 from .jobs import GitJob, JobResult
-from .routing import AUXILIARY_PIPELINE_ORDER, MAIN_PIPELINE_ORDER
+from .routing import AUXILIARY_PIPELINE_ORDER, MAIN_PIPELINE_ORDER, StageName
 from .work_item import PhaseActivity, RetryCause, TimingReceipt
+
+logger = logging.getLogger("hephaestus.automation.pipeline.coordinator")
+
+_DYNAMIC_METRIC_SERIES_CAP = 100
+_PIPELINE_STAGE_LABELS = frozenset(stage.value for stage in StageName)
+_LANE_LABELS = frozenset({"main", "auxiliary"})
+_BREAKER_STATE_LABELS = frozenset({"closed", "open", "half_open"})
+_ALERT_NAME_LABELS = frozenset(
+    {"circuit_breaker_open", "queue_depth_exceeds", "queue_saturated", "pipeline_stalled"}
+)
 
 
 def _append_event_log(
@@ -215,3 +225,147 @@ def job_result_event_fields(
     # Record merge admission outcome and bounded evidence for merge_wait_admission_cycle jobs.
     add_merge_admission_fn(fields, value)
     return fields
+
+
+class CoordinatorGaugeEmitter:
+    """Emit coordinator gauges from host state supplied through injected calls.
+
+    The host owns every field. This class receives call-time accessors and two
+    shared mutable label caches, which it updates in place.
+    """
+
+    def __init__(
+        self,
+        *,
+        snapshot: Callable[[], dict[str, Any]],
+        record_event: Callable[[str, Any], None],
+        metrics_registry: Callable[[], Any],
+        alert_tracker: Callable[[], Any],
+        observed_inflight_repos: set[str],
+        observed_circuit_breaker_states: dict[str, str],
+    ) -> None:
+        """Bind the injected accessors and shared label caches."""
+        self._snapshot = snapshot
+        self._record_event = record_event
+        self._metrics_registry = metrics_registry
+        self._alert_tracker = alert_tracker
+        self._observed_inflight_repos = observed_inflight_repos
+        self._observed_circuit_breaker_states = observed_circuit_breaker_states
+
+    def emit_observability_tick(self) -> None:
+        """Update live gauges and record alert state transitions."""
+        registry = self._metrics_registry()
+        tracker = self._alert_tracker()
+        if registry is None or tracker is None:
+            return
+        snapshot = self._snapshot()
+        for stage, depth in snapshot["queue_depths"].items():
+            registry.gauge(
+                "hephaestus_pipeline_queue_depth",
+                "Queued pipeline work items by stage.",
+                allowed_labels={"stage": _PIPELINE_STAGE_LABELS},
+                series_cap=len(_PIPELINE_STAGE_LABELS),
+            ).set(depth, labels={"stage": stage})
+        registry.gauge(
+            "hephaestus_pipeline_inflight_jobs",
+            "Pipeline jobs currently owned by the worker pool.",
+            allowed_labels={},
+            series_cap=1,
+        ).set(snapshot["inflight_jobs"])
+        self.emit_lane_gauges(registry, snapshot)
+        inflight_by_repo = registry.gauge(
+            "hephaestus_pipeline_inflight_per_repo",
+            "Main-lane pipeline jobs currently in flight by repository.",
+            allowed_labels={"repo": None},
+            series_cap=_DYNAMIC_METRIC_SERIES_CAP,
+        )
+        current_repos: set[str] = set()
+        for repo, count in snapshot["inflight_per_repo"].items():
+            repo_name = str(repo)
+            current_repos.add(repo_name)
+            inflight_by_repo.set(count, labels={"repo": repo_name})
+        for repo in self._observed_inflight_repos - current_repos:
+            inflight_by_repo.set(0, labels={"repo": repo})
+        self._observed_inflight_repos.clear()
+        self._observed_inflight_repos.update(current_repos)
+
+        registry.gauge(
+            "hephaestus_pipeline_loops_total",
+            "Reseed passes run by this coordinator process.",
+            allowed_labels={},
+            series_cap=1,
+        ).set(snapshot["loops_run"])
+
+        registry.gauge(
+            "hephaestus_pipeline_stalled_ticks",
+            "Consecutive drain ticks without pipeline progress.",
+            allowed_labels={},
+            series_cap=1,
+        ).set(snapshot["stalled_ticks"])
+
+        breaker_states = registry.gauge(
+            "hephaestus_circuit_breaker_state",
+            "Circuit-breaker lifecycle state (active state has value 1).",
+            allowed_labels={"name": None, "state": _BREAKER_STATE_LABELS},
+            series_cap=_DYNAMIC_METRIC_SERIES_CAP,
+        )
+        current_breaker_states: dict[str, str] = {}
+        for name, breaker in snapshot["circuit_breakers"].items():
+            breaker_name = str(name)
+            if not isinstance(breaker, dict):
+                logger.warning("ignoring malformed circuit-breaker snapshot for %s", breaker_name)
+                continue
+            state = breaker.get("state")
+            if not isinstance(state, str) or state not in _BREAKER_STATE_LABELS:
+                logger.warning(
+                    "ignoring circuit-breaker snapshot with invalid state for %s: %r",
+                    breaker_name,
+                    state,
+                )
+                continue
+            previous_state = self._observed_circuit_breaker_states.get(breaker_name)
+            if previous_state is not None and previous_state != state:
+                breaker_states.set(0, labels={"name": breaker_name, "state": previous_state})
+            breaker_states.set(1, labels={"name": breaker_name, "state": state})
+            current_breaker_states[breaker_name] = state
+        for name, state in self._observed_circuit_breaker_states.items():
+            if name not in current_breaker_states:
+                breaker_states.set(0, labels={"name": name, "state": state})
+        self._observed_circuit_breaker_states.clear()
+        self._observed_circuit_breaker_states.update(current_breaker_states)
+
+        self._record_event("metrics_snapshot", snapshot)
+        for event in tracker.observe(snapshot):
+            registry.gauge(
+                "hephaestus_pipeline_alert_active",
+                "Current active pipeline alert state (1 active, 0 resolved).",
+                allowed_labels={"name": _ALERT_NAME_LABELS},
+                series_cap=len(_ALERT_NAME_LABELS),
+            ).set(int(event.status == "fired"), labels={"name": event.name})
+            self._record_event(
+                f"alert_{event.status}",
+                {
+                    "name": event.name,
+                    "severity": event.severity,
+                    "message": event.message,
+                },
+            )
+
+    @staticmethod
+    def emit_lane_gauges(registry: Any, snapshot: dict[str, Any]) -> None:
+        """Update the two fixed-cardinality auxiliary-lane gauges."""
+        queue_gauge = registry.gauge(
+            "hephaestus_pipeline_lane_queue_depth",
+            "Queued pipeline work items by worker lane.",
+            allowed_labels={"lane": _LANE_LABELS},
+            series_cap=len(_LANE_LABELS),
+        )
+        inflight_gauge = registry.gauge(
+            "hephaestus_pipeline_lane_inflight_jobs",
+            "Pipeline jobs currently in flight by worker lane.",
+            allowed_labels={"lane": _LANE_LABELS},
+            series_cap=len(_LANE_LABELS),
+        )
+        for lane in _LANE_LABELS:
+            queue_gauge.set(snapshot["lane_queue_depths"][lane], labels={"lane": lane})
+            inflight_gauge.set(snapshot["inflight_by_lane"][lane], labels={"lane": lane})
