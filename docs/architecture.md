@@ -229,7 +229,7 @@ unmapped role therefore falls through to the same read-only default rather
 than the most permissive scope (#2319). Every git operation crosses
 [`_repo_lock`](../hephaestus/automation/pipeline/worker_pool.py) (in-process
 thread lock, outer) **and**
-[`_interruptible_file_lock`](../hephaestus/automation/pipeline/worker_pool.py)
+[`_interruptible_file_lock`](../hephaestus/automation/pipeline/worker_pool_locks.py)
 (cross-process flock, inner). Worktrees share `.git`, so two concurrent
 operations on the same checkout would race.
 The only cross-thread **payload** channels are the bounded main and auxiliary
@@ -2875,6 +2875,9 @@ Each collaborator owns an explicit responsibility:
 | [`pipeline_github.py`](../hephaestus/automation/pipeline_github.py) | `pipeline_github_contract.py`, `pipeline_github_transport.py`, `pipeline_github_queries.py`, `pipeline_github_reviews.py`, `pipeline_github_mutations.py` | static host contract; adapter construction; transport; reads; review evidence; non-review mutations |
 | [`pipeline/stages/pr_review/pr_review.py`](../hephaestus/automation/pipeline/stages/pr_review/pr_review.py) | `pr_review_threads.py`, `pr_review_round_state.py`, `pr_review_jobs.py`, `pr_review_post.py`, `pr_review_gate.py` | public stage surface; thread parsing; round state; jobs/worktrees; review publication; GO/NO-GO gate |
 | [`pipeline/stages/durable_request.py`](../hephaestus/automation/pipeline/stages/durable_request.py) | `work_item.py` | shared pending GitHub request payload key and its two read predicates; each stage keeps its own pop timing, receipt keys, and terminal reasons |
+| [`pipeline/coordinator.py`](../hephaestus/automation/pipeline/coordinator.py) | `coordinator_observability.py` | event log, timing, gauge emission, and alert transitions; the coordinator owns every field and injects host state as call-time lambdas |
+| [`pipeline/stages/implementation/implementation.py`](../hephaestus/automation/pipeline/stages/implementation/implementation.py) | `implementation_diagnostics.py` | bounded Git and publication diagnostic helpers; the stage module keeps same-name re-exports for its private import paths |
+| [`pipeline/worker_pool.py`](../hephaestus/automation/pipeline/worker_pool.py) | 12 `worker_pool_*.py` leaves | bounded module-level nodes split by anchor range; constants stay with the declaring leaf; no leaf imports the parent |
 
 The automation entry modules own one-way dependencies. The Git-family
 collaborators move into the `hephaestus/git/` library subpackage under
@@ -2913,6 +2916,34 @@ The review stage reads the reviewer's text and optional JSON block through
 `review_audit.py` and places each comment on the diff with `review_anchors.py`.
 A comment that cannot be placed goes into the review body. GitHub review threads
 decide the outcome, and the grade and severity are informational.
+
+
+### Worker pool leaf map
+
+Issue #3524 splits the module-level nodes of `worker_pool.py` into 12 leaves.
+The parent keeps `logger`, `WorkerPool`, and the exception helper
+`_make_operation_deadline`. Constants stay with the leaf that declares them.
+The node ranges below are measured at the head of this change.
+
+| Leaf module | Nodes | Node lines |
+|---|---:|---|
+| `worker_pool_runtime_limits.py` | 10 | 9-38 |
+| `worker_pool_diagnostics.py` | 7 | 63-283 |
+| `worker_pool_host.py` | 14 | 11-93 |
+| `worker_pool_errors.py` | 2 | 13-23 |
+| `worker_pool_git_exec.py` | 11 | 25-181 |
+| `worker_pool_verification.py` | 12 | 23-231 |
+| `worker_pool_sealed_runtime.py` | 7 | 55-356 |
+| `worker_pool_environment_a.py` | 5 | 39-247 |
+| `worker_pool_environment_b.py` | 9 | 33-128 |
+| `worker_pool_auth_a.py` | 8 | 51-303 |
+| `worker_pool_auth_b.py` | 10 | 28-190 |
+| `worker_pool_locks.py` | 14 | 55-265 |
+
+A patch target follows the exercised call path (ADR-0074). A call that stays in
+the parent keeps a `worker_pool.<name>` target and a same-name re-export. A call
+that moves into a leaf uses a leaf target. A cross-leaf read patches the module
+that holds the caller. No leaf imports the parent.
 
 ## 12. Interrupt semantics and exit codes
 
