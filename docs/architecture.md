@@ -2917,7 +2917,6 @@ The review stage reads the reviewer's text and optional JSON block through
 A comment that cannot be placed goes into the review body. GitHub review threads
 decide the outcome, and the grade and severity are informational.
 
-
 ### Worker pool leaf map
 
 Issue #3524 splits the module-level nodes of `worker_pool.py` into 12 leaves.
