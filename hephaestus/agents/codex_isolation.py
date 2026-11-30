@@ -20,12 +20,6 @@ from typing import Never, Protocol, cast
 CODEX_ISOLATION_ADAPTER_ENTRY_POINT_GROUP = "hephaestus.codex_isolation_adapters"
 CODEX_ISOLATION_API_VERSION = 1
 CODEX_LINUX_TARGET = "aarch64-unknown-linux-musl"
-# Supported release line for the admitted Codex CLI. The admission accepts any
-# patch release inside the supported minor line; a new minor line is a reviewed
-# compatibility decision. This is a version/API-compatibility contract, not a
-# byte identity: upstream may change freely inside the range.
-SUPPORTED_CODEX_VERSION_MIN = (0, 153, 0)
-SUPPORTED_CODEX_VERSION_MAX_EXCLUSIVE = (0, 154, 0)
 _EXECUTABLE_COPY_CHUNK_SIZE = 1024 * 1024
 
 STABLE_ERROR_CODES = frozenset(
@@ -49,16 +43,13 @@ _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _ENTRY_POINT_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})?\Z")
 _NUM = r"(0|[1-9][0-9]{0,8})"
 _RELEASE_TAG_RE = re.compile(rf"rust-v{_NUM}\.{_NUM}\.{_NUM}\Z")
-_VERSION_OUTPUT_RE = re.compile(rf"codex-cli {_NUM}\.{_NUM}\.{_NUM}\Z")
+_VERSION_OUTPUT_RE = re.compile(
+    rf"codex-cli {_NUM}\.{_NUM}\.{_NUM}(?:-[A-Za-z0-9][A-Za-z0-9._-]*)?\Z"
+)
 _FILE_IDENTITY_LENGTH = 6
 FileIdentity = tuple[int, int, int, int, int, int]
 StringPairs = tuple[tuple[str, str], ...]
 NamedFileIdentities = tuple[tuple[str, FileIdentity], ...]
-
-
-def _supported_codex_version(version: tuple[int, int, int]) -> bool:
-    """Return whether *version* is inside the admitted release line."""
-    return SUPPORTED_CODEX_VERSION_MIN <= version < SUPPORTED_CODEX_VERSION_MAX_EXCLUSIVE
 
 
 def _parse_version(text: str, pattern: re.Pattern[str]) -> tuple[int, int, int] | None:
@@ -69,23 +60,17 @@ def _parse_version(text: str, pattern: re.Pattern[str]) -> tuple[int, int, int] 
 
 
 def parse_release_tag(tag: str) -> tuple[int, int, int] | None:
-    """Return the release tuple for one ``rust-vX.Y.Z`` tag, or None when unsupported."""
-    version = _parse_version(tag, _RELEASE_TAG_RE)
-    if version is None or not _supported_codex_version(version):
-        return None
-    return version
+    """Return the release tuple for one ``rust-vX.Y.Z`` tag, or None when invalid."""
+    return _parse_version(tag, _RELEASE_TAG_RE)
 
 
 def parse_version_output(output: str) -> tuple[int, int, int] | None:
-    """Return the release tuple for one ``codex-cli X.Y.Z`` --version line."""
-    version = _parse_version(output, _VERSION_OUTPUT_RE)
-    if version is None or not _supported_codex_version(version):
-        return None
-    return version
+    """Return the release tuple for one ``codex-cli X.Y.Z[-suffix]`` --version line."""
+    return _parse_version(output, _VERSION_OUTPUT_RE)
 
 
 def is_supported_codex_version_output(output: str) -> bool:
-    """Return whether *output* is the --version line of a supported Codex release."""
+    """Return whether *output* is a valid ``codex-cli X.Y.Z[-suffix]`` --version line."""
     return parse_version_output(output) is not None
 
 

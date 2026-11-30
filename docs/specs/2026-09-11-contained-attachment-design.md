@@ -57,7 +57,7 @@ The published standalone supervisor probe established direct contained
 exec-server transport and causal disposal. It did not establish normal Codex
 thread startup or model-to-tool routing.
 
-The pinned 0.153.4 schema accepts a named permission profile at `thread/start`.
+The installed Codex schema accepts a named permission profile at `thread/start`.
 The current restricted profile can require nested filesystem sandboxing during
 remote AGENTS instruction reads. The public `externalSandbox` setting exists at
 `turn/start`, after that startup operation. It cannot establish that earlier
