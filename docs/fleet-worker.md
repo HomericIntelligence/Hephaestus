@@ -1,14 +1,19 @@
 # Fleet worker
 
-The Fleet worker owns one installed Codex app-server process. It accepts admitted
-commands through a private Unix socket. Agamemnon owns task admission. Keystone
-supplies the authenticated transport. The worker does not discover issues, assign
-tasks, change state labels, or run another task queue.
-The CLI supports contained runtime startup and inspection. One fresh Linux
-session can execute through its matching supervisor-owned boundary at worker
-capacity one. Native macOS, Linux without that boundary, higher capacity, and
-cold resume remain unsupported. The deployment must separately validate the
-pinned provider's restricted startup and ordinary model/tool route.
+The Fleet worker owns one Codex app-server from the installed host Codex. It
+accepts admitted commands through a private Unix socket. Agamemnon owns task
+admission. Keystone supplies the authenticated transport. The worker does not
+discover issues, assign tasks, change state labels, or run another task queue.
+The worker measures the installed provider version at startup and records it in
+its private journal. It does not select a repository-pinned patch version.
+The CLI supports contained runtime startup and inspection. The managed `v2`
+topology runs the measured host Codex inside one per-agent container. A legacy
+`v1` topology keeps one shared host provider and a separate tool container. One
+fresh Linux session can execute through its matching supervisor-owned boundary
+at worker capacity one. Native macOS, Linux without that boundary, higher
+capacity, and cold resume remain unsupported. The deployment must separately
+validate the installed provider's restricted startup and ordinary model/tool
+route.
 The design record [Contained Codex attachment](specs/2026-09-11-contained-attachment-design.md)
 preserves an unadopted routing proposal from pull request 3330.
 
@@ -19,9 +24,11 @@ preserves an unadopted routing proposal from pull request 3330.
    the pinned process sandbox grants shared scratch access. Use the `automation`
    extra when the deployment also needs the existing issue pipeline. Linux
    container/VM enforcement and cluster mounts still require deployment validation.
-2. Establish native Codex authentication independently in the worker's private
-   `CODEX_HOME`, with `cli_auth_credentials_store="file"`. Do not copy another
-   runtime's credential files. The provider explicitly selects file storage.
+2. Select the host Codex configuration and credential material. The `v2`
+   topology mounts only the named files read-only into each agent Codex home.
+   It does not copy global sessions or history. The legacy `v1` topology keeps
+   native Codex authentication in the worker's private `CODEX_HOME`, with
+   `cli_auth_credentials_store="file"`.
 3. Create a private state directory and the admitted workspace directories.
    Keep state, authentication, and attachment-spool directories outside shared
    temporary trees. State, authentication, and workspace roots must not overlap.
@@ -49,9 +56,11 @@ mode `0600`. It is never exposed as a TCP listener. Commands run serially; Codex
 turns continue concurrently in their separate conversations.
 Use short private state paths: Unix socket addresses have a platform length
 limit. The same constraint applies to the supervisor's attachment socket paths.
-Use `--codex-bin /absolute/path/to/codex` when the pinned executable is outside
-the fixed runtime search path. Wrapper scripts must have their interpreter on
-that registered search path; the worker does not inherit the operator's `PATH`.
+Use `--codex-bin /absolute/path/to/codex` to select a non-default launcher for
+the legacy host-provider path. The default resolves `codex` through the approved
+host `PATH`. The resolver passes a Node launcher's interpreter explicitly, so
+the provider subprocess's sanitized `PATH` does not hide the host installation.
+The `v2` provider command comes from the runtime configuration instead.
 
 `inventory --state-dir PATH` reports worker and session identities. The command
 `events --state-dir PATH --after N` returns at most 500 metadata events. Its cursor
@@ -65,16 +74,16 @@ worker arguments. The configuration file must be a private regular file owned
 by the worker user. Its parent and all declared private roots must have mode
 `0700`; the file must have mode `0600`. Create the directories before startup.
 
-The following example prepares one session. Replace the paths, identities, and
-zero image digest with the deployment's verified values. Use the engine socket
-on the same Linux host as the worker. The attachment program must be the trusted
-Python executable in which Hephaestus is installed.
+The following `v2` example prepares one agent. Replace the paths, identities,
+and zero image digest with the deployment's verified values. Use the engine
+socket on the same Linux host as the worker. The attachment program must be the
+trusted Python executable in which Hephaestus is installed.
 The runtime retains the configured invocation path so a virtual environment
 keeps its installed packages. It validates the executable target separately.
 
 ```json
 {
-  "schema": "hi/fleet/contained-runtime/v1",
+  "schema": "hi/fleet/contained-runtime/v2",
   "supervisorState": "/srv/fleet/supervisor",
   "engine": {
     "executable": "/usr/bin/podman",
@@ -87,9 +96,16 @@ keeps its installed packages. It validates the executable target separately.
     "gateway": "/srv/fleet/gateway",
     "spool": "/srv/fleet/spool"
   },
+  "provider": {
+    "command": ["/home/fleet/.local/bin/codex"],
+    "stateRoot": "/home/fleet/.config/odysseus",
+    "configFiles": ["/home/fleet/.codex/config.toml"],
+    "credentialFiles": ["/home/fleet/.codex/auth.json"]
+  },
   "environments": [
     {
       "environmentId": "environment-1",
+      "agentId": "agent-1",
       "spec": {
         "workerId": "laptop-1",
         "sessionId": "session-1",
@@ -106,6 +122,34 @@ keeps its installed packages. It validates the executable target separately.
 }
 ```
 
+The `provider.command` entry can be the installed launcher or a native Codex
+executable. The runtime resolves the launcher on the host, finds its native
+platform executable, measures both, and requires the same version. It mounts
+the native installation directory read-only at `/opt/codex/bin` and uses
+`/opt/codex/bin/codex` as the app-server entrypoint. The container does not
+need the host Node runtime.
+
+`provider.stateRoot` defaults to `~/.config/odysseus`. Each agent gets
+`<stateRoot>/<agentId>` with mode `0700`, mounted read-write at
+`/home/agent/.codex`. The `configFiles` and `credentialFiles` entries are
+selected host regular files. Each is mounted read-only at
+`/home/agent/.codex/<name>`. Files that `config.toml` names explicitly, such as
+`model_catalog_json` and a configured authentication helper, are also mounted
+read-only at their original absolute paths. Session and history material is
+never part of this closure. The runtime rejects a source path or file name that
+identifies global sessions, history, logs, or thread state.
+
+The `v2` configuration accepts exactly one environment. One agent owns one
+container, and the provider container is retained for the worker session. The
+private job-result path still uses the disposable `v1` tool container because a
+job result requires container disposal. Do not use `v2` for that path until a
+provider restart path exists.
+
+The legacy `v1` schema has no `provider` object. It keeps one shared host
+app-server and mounts a disposable tool container at `/workspace`. The
+`environmentId` and `spec` fields match the `v2` example, but no `agentId` is
+present. Use `v1` only for the existing job-result and tool-container path.
+
 The configuration accepts 1–24 entries within the declared worker capacity.
 Execution currently requires capacity one and its single entry. Each entry needs separate
 session, execution, environment, and workspace identities. The worker and
@@ -119,24 +163,29 @@ root inventory. This configuration is a local resource description. It does
 not create an Agamemnon claim or authorize a task.
 
 Startup checks retained worker ownership before preparing containers. It starts
-the attachment server loops before the one shared app-server. The exact
-remote-only registry is written before provider startup. Each attachment must
-still complete its binding handshake and supervisor checks before it can
-forward bytes. Neither listener readiness nor provider initialization qualifies
-a deployment for execution.
+the attachment server loops before the provider. For `v2`, the provider
+transport connects through the same private attachment endpoint and the
+container starts the measured Codex app-server. The exact remote-only registry
+is written before provider startup. Each attachment must still complete its
+binding handshake and supervisor checks before it can forward bytes. Neither
+listener readiness nor provider initialization qualifies a deployment for
+execution.
 
 A complete inventory of unchanged, unstarted leases can be reused with the same
 registry. Partial, active, uncertain, or changed inventories require explicit
 reconciliation. Startup never repeats an uncertain create, start, or remove.
 
-For a fresh `start` command, the worker checks assignment ownership and the
-registry's exact retained bytes. It compares the immutable binding to the
-supervisor's lease and observes the valid stopped container in phase `created`.
-The attachment then activates that lease during `thread/start`; the worker
-does not hold the supervisor lock across this RPC. The reply's thread identity
-is journaled before the worker observes the active container and kernel boundary.
-Only a confirmed active boundary permits idle readiness. No model turn starts
-until a separate admitted `input` command arrives.
+For a fresh `start` command in the legacy `v1` topology, the worker checks
+assignment ownership and the registry's exact retained bytes. It compares the
+immutable binding to the supervisor's lease and observes the valid stopped
+container in phase `created`. The attachment then activates that lease during
+`thread/start`; the worker does not hold the supervisor lock across this RPC.
+In `v2`, the private provider transport activates the agent container before the
+worker accepts a session command. The same immutable binding and active-boundary
+checks apply. The reply's thread identity is journaled before the worker observes
+the active container and kernel boundary. Only a confirmed active boundary
+permits idle readiness. No model turn starts until a separate admitted `input`
+command arrives.
 
 Input, steering, and approval responses each recheck the active boundary before
 the provider effect. Checks include the engine, image and container policy,
@@ -148,8 +197,8 @@ An existing session becomes `unknown`; its known thread and reservation remain
 durable. Repeating the same command returns its retained receipt. Observation
 does not retry thread creation, attachment, or disposal.
 
-These checks retain the restricted filesystem profile, disabled tool network,
-native worker authentication, and disabled local fallback. They do not replace
+These checks retain the restricted filesystem profile, outbound-only container
+network, selected credentials, and disabled local fallback. They do not replace
 the deployment measurement of ordinary model/tool routing. Cold resume returns
 `environment_resume_requires_reconciliation`; higher worker capacity returns
 `contained_execution_requires_capacity_one`.
@@ -257,7 +306,7 @@ These private fields are not additions to the public Keystone control envelope.
 A `job-result` request supplies the same schema, job ID, target ID, generation,
 and binding digest. It omits the three input fields. The reply has `status` and
 `result`. An input acknowledgment leaves the job `pending`, with no result.
-Only the matching final provider item can supply the answer. Codex 0.153.4
+Only the matching final provider item can supply the answer. The selected Codex
 defines an `agentMessage` with `phase: final_answer` and null `delivery` for this
 path. Deltas, commentary, and asynchronous messages cannot supply this answer.
 See the pinned [ThreadItem source][fleet-job-thread-item] and
@@ -472,8 +521,8 @@ generation, allocation, session, task, execution, agent, provider thread, and
 turn. A missing identity makes capture unavailable. A completed item does not
 prove that the task passed tests or received independent approval.
 
-The stored output is the exact `aggregatedOutput` supplied by Codex 0.153.4,
-or its bounded UTF-8 prefix. It combines stdout and stderr. This provider field
+The stored output is the exact `aggregatedOutput` supplied by the selected
+Codex provider, or its bounded UTF-8 prefix. It combines stdout and stderr. This provider field
 does not establish output completeness or provider truncation. A null aggregate
 means output is unavailable or empty in the provider record. It does not mean
 exit zero. An actual empty string remains distinct from null.
@@ -539,7 +588,9 @@ The versioned bundle has exactly five top-level fields: `schema`, `identity`,
 `provider`, `capture`, and `items`. The identity contains `workerId`, positive
 integer `generation`, `allocationId`, `sessionId`, `executionId`, `taskId`,
 `agentId`, and `providerThreadId`. The provider is exactly
-`{"name":"codex","version":"0.153.4"}`. The capture object contains
+`{"name":"codex","version":"<measured version>"}` from the worker startup
+receipt. Export never starts the provider to discover the version. It refuses
+export when the receipt is absent or malformed. The capture object contains
 `profile: "completed_command_items"`, `complete: false`,
 `observedCompletedItems`, `retainedItems`, `omittedItems`, and `retentionLimited`.
 Observed items equal retained plus omitted items. The limit flag is true if
@@ -688,9 +739,9 @@ responsibility.
 
 The registry sets `include_local=false` and `default="none"`. The worker sends an
 explicit singleton `environments` array on every `thread/start` and `turn/start`.
-It validates the retained binding before a turn steer. The pinned provider can
-select every registered environment when a request omits its selection, so a
-default alone is insufficient. See the pinned
+It validates the retained binding before a turn steer. The installed provider
+can select every registered environment when a request omits its selection, so
+a default alone is insufficient. See the pinned
 [environment selector](https://github.com/openai/codex/blob/rust-v0.153.4/codex-rs/exec-server/src/environment.rs).
 
 The pinned `thread/resume` schema has no environment override. Remote resume
@@ -747,7 +798,7 @@ workspace and execution reservation. Codex's tracked-terminal list is not this
 evidence. Normal model tool calls can also require bubblewrap inside the tool
 container; the direct exec-server probe cannot establish that compatibility.
 
-The pinned provider has a possible next adapter contract:
+The installed provider has a possible next adapter contract:
 `turn/start` accepts `sandboxPolicy: {type: "externalSandbox", networkAccess:
 "restricted"}`. This is a thread/turn policy, not an environment registration
 field. It can leave shell and patch containment to an external executor instead
@@ -835,23 +886,30 @@ admitted command path and a private immutable response reference.
 `fleet_containment.ContainedExecSupervisor` owns a private single-writer journal.
 It records creation and removal intent before it calls the engine. Each lease
 binds a worker, session, execution, generation, immutable image ID, workspace, and
-resource budget. Restart reconciliation observes retained state; it does not
-repeat creation, attachment, or removal automatically.
+resource budget. A `v2` lease also binds the agent identity, writable Codex
+state, read-only service files, and the native Codex installation directory.
+Restart reconciliation observes retained state; it does not repeat creation,
+attachment, or removal automatically.
 
 `fleet_podman.PodmanEngine` requires an absolute executable, an explicit owned
 Unix socket, and private engine configuration. It suppresses image environment
-inheritance and proxy injection. The tool container has one workspace bind,
-64 MiB of private scratch, no network, no added capabilities, a read-only root,
-and fixed CPU, memory, and process limits. Rootless `keep-id` maps the engine
-owner to tool UID/GID 1000 without changing source ownership. Inspection must
-confirm the requested settings before attachment. Podman can report `keep-id`
-as a private user namespace plus its exact annotation and UID/GID maps. A
-created or running container can lack effective capability data in that response.
-Missing data validates only the declared capability-drop policy; it does not
-prove enforcement. Active attachment always requires kernel capability and
-namespace checks before the supervisor returns the endpoint to its caller.
-An engine home or control
-socket must not overlap the workspace.
+inheritance and proxy injection. A container has one workspace bind, 64 MiB of
+private scratch, outbound `slirp4netns` networking, no published ports, no added
+capabilities, a read-only root, and fixed CPU, memory, and process limits.
+Rootless `keep-id` maps the launching user's UID/GID without changing source
+ownership. Inspection must confirm the requested settings before attachment.
+Podman can report `keep-id` as a private user namespace plus its exact
+annotation and UID/GID maps. A created or running container can lack effective
+capability data in that response. Missing data validates only the declared
+capability-drop policy; it does not prove enforcement. Active attachment always
+requires kernel capability and namespace checks before the supervisor returns
+the endpoint to its caller. An engine home or control socket must not overlap
+the workspace, agent state, installation, or selected provider files.
+The `v2` container mounts the agent state read-write at `/home/agent/.codex`,
+the installation read-only at `/opt/codex/bin`, each selected file read-only
+under the agent home, and any configuration closure read-only at its original
+absolute path. Mount inspection rejects an unexpected writable provider file,
+an extra mount, or a missing read-only file.
 The hostname and its environment variable are fixed explicitly because Podman
 can add the variable when a container starts. The exclusive workspace bind uses
 private SELinux relabeling; SELinux enforcement remains enabled. The supervisor
@@ -878,9 +936,10 @@ The maintained domain permits more SELinux operations than `container_t`,
 including namespace filesystem mounts and generic PTY access. Its capability
 rules permit checks; they do not assign Linux capabilities. Child user namespaces
 can acquire namespace-local capabilities. The existing capability drop,
-no-new-privileges, private namespaces, read-only root, network denial, resource
-limits, and private workspace remain required. The domain retains MCS constraints;
-private workspace categories do not establish isolation of generic PTY objects.
+no-new-privileges, private namespaces, read-only root, outbound-only network
+with no inbound ports, resource limits, and private workspace remain required.
+The domain retains MCS constraints; private workspace categories do not
+establish isolation of generic PTY objects.
 See the [pinned domain policy](https://github.com/containers/container-selinux/blob/9715eb09108e9fabb0fbaeee9044636b349370eb/container.te#L1286)
 and [label initialization](https://github.com/podman-container-tools/podman/blob/8303f2e25b675ea7f82099d615c60969aec15870/vendor/github.com/opencontainers/selinux/go-selinux/label/label_linux.go#L22).
 No custom host policy or policy installation belongs to the worker.
@@ -937,5 +996,5 @@ Restricted startup, normal model-tool routing, and complete deployment private-r
 configuration still need evidence from the actual deployment. The default CLI
 does not provision contained environments; use the fixed contained configuration
 for the capacity-one fresh Linux path. Cold resume and higher capacity remain
-unsupported. Use the installed Codex version, the existing sandbox policy, disabled
-nested subagents, and disabled local fallback.
+unsupported. Retain the measured installed Codex version, the existing sandbox
+policy, disabled nested subagents, and disabled local fallback.

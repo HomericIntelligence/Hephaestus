@@ -32,7 +32,7 @@ def test_enforcing_host_selects_maintained_domain_without_changing_controls(
     assert "--security-opt=label=type:container_userns_t" in arguments
     assert "--security-opt=no-new-privileges" in arguments
     assert "--cap-drop=ALL" in arguments
-    assert "--network=none" in arguments and "--read-only" in arguments
+    assert "--network=slirp4netns" in arguments and "--read-only" in arguments
     assert arguments[arguments.index("--mount") + 1].endswith("relabel=private")
     assert engine.identity() == {**before, "selinuxType": "container_userns_t"}
 

@@ -77,8 +77,9 @@ def test_explicit_engine_context_and_finite_container_environment(engine_process
     args, environment = call["argv"], call["env"]
     assert args[:3] == ["--remote", "--url", "unix://" + str(private / "engine.sock")]
     assert "--unsetenv-all" in args and "--http-proxy=false" in args
-    assert "--pull=never" in args and "--network=none" in args
-    assert "--userns=keep-id:uid=1000,gid=1000" in args
+    assert "--pull=never" in args and "--network=slirp4netns" in args
+    assert "--userns=keep-id" in args
+    assert f"--user={os.getuid()}:{os.getgid()}" in args
     assert "--cap-drop=ALL" in args and "--read-only" in args
     assert "--security-opt=no-new-privileges" in args
     assert "--memory-swap=" + str(spec.memory_bytes) in args
@@ -97,6 +98,85 @@ def test_explicit_engine_context_and_finite_container_environment(engine_process
     }
     assert environment["HOME"] == str((private / "home").resolve())
     assert "--mount" in args and str(spec.workspace) in args[args.index("--mount") + 1]
+
+
+def _provider_spec(tmp_path: Path):
+    """Use a per-agent state directory and selected read-only provider files."""
+    from dataclasses import replace
+
+    from hephaestus.fleet.containment import ContainerProvider, ProviderMount
+
+    spec = specification(tmp_path)
+    state = tmp_path / "agent-1"
+    state.mkdir(mode=0o700)
+    installation = tmp_path / "codex-install"
+    installation.mkdir()
+    executable = installation / "codex"
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o700)
+    config = tmp_path / "config.toml"
+    config.write_text('model_provider = "comet"\n')
+    config.chmod(0o600)
+    auth = tmp_path / "auth.json"
+    auth.write_text("{}\n")
+    auth.chmod(0o600)
+    provider = ContainerProvider(
+        agent_id="agent-1",
+        state=state,
+        installation=installation,
+        executable="/opt/codex/bin/codex",
+        mounts=(
+            ProviderMount(config, "/home/agent/.codex/config.toml"),
+            ProviderMount(auth, "/home/agent/.codex/auth.json"),
+        ),
+    )
+    return replace(spec, provider=provider)
+
+
+def test_provider_container_uses_read_only_config_and_writable_agent_state(
+    engine_process, tmp_path: Path
+):
+    """Run the host installation in one agent container with outbound networking."""
+    from hephaestus.fleet.containment import AGENT_ENVIRONMENT, PROVIDER_APP_SERVER_ARGS
+
+    engine, private = engine_process
+    spec = _provider_spec(tmp_path)
+    assert engine.create(spec, "c" * 32) == "b" * 64
+    arguments = json.loads((private / "calls.jsonl").read_text().splitlines()[0])["argv"]
+    assert "--network=slirp4netns" in arguments
+    assert "--network=none" not in arguments
+    assert f"--user={os.getuid()}:{os.getgid()}" in arguments
+    assert "--userns=keep-id" in arguments
+    assert "--entrypoint=/opt/codex/bin/codex" in arguments
+    assert arguments[-len(PROVIDER_APP_SERVER_ARGS) :] == PROVIDER_APP_SERVER_ARGS
+    assert "exec-server" not in arguments
+    mounts = [arguments[index + 1] for index, value in enumerate(arguments) if value == "--mount"]
+    state_mount = next(
+        mount
+        for mount in mounts
+        if f"src={spec.provider.state}" in mount and "dst=/home/agent/.codex," in mount
+    )
+    assert ",rw," in state_mount and "relabel=private" in state_mount
+    installation_mount = next(
+        mount
+        for mount in mounts
+        if f"src={spec.provider.installation}" in mount and "dst=/opt/codex/bin" in mount
+    )
+    assert ",ro," in installation_mount
+    config_mount = next(mount for mount in mounts if "dst=/home/agent/.codex/config.toml" in mount)
+    credential_mount = next(
+        mount for mount in mounts if "dst=/home/agent/.codex/auth.json" in mount
+    )
+    assert ",ro," in config_mount and ",ro," in credential_mount
+    actual_environment = dict(
+        arguments[index + 1].split("=", 1)
+        for index, value in enumerate(arguments)
+        if value == "--env"
+    )
+    assert actual_environment == AGENT_ENVIRONMENT
+    assert "--publish" not in arguments and not any(
+        argument.startswith("--publish=") for argument in arguments
+    )
 
 
 def test_engine_attachment_uses_the_owned_full_id_and_real_stdio(engine_process):

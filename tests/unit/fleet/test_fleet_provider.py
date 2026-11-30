@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import platform
 import queue
 import sys
 import time
@@ -12,9 +13,122 @@ from typing import Any
 
 import pytest
 
-from hephaestus.fleet.provider import CodexAppServer, ProviderError
+from hephaestus.fleet.provider import (
+    CodexAppServer,
+    ProviderError,
+    provider_version_number,
+    read_provider_version,
+    resolve_codex_installation,
+    resolve_provider_command,
+)
 
 pytestmark = pytest.mark.precommit
+FIXTURE = Path(__file__).parents[2] / "fixtures" / "fleet_provider.py"
+
+
+@pytest.mark.parametrize(
+    "output",
+    ["codex-cli 0.172.0", "codex-cli 1.0.0-alpha.1", "codex-cli 0.153.4"],
+)
+def test_provider_accepts_installed_codex_versions(tmp_path: Path, output: str) -> None:
+    """Use the installed host Codex instead of one pinned patch release."""
+    executable = tmp_path / "codex"
+    executable.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write({output!r} + '\\n')\n")
+    executable.chmod(0o700)
+
+    assert read_provider_version((str(executable),), env={"PATH": "/usr/bin:/bin"}, timeout=2)
+
+
+@pytest.mark.parametrize("output", ["codex 0.172.0", "codex-cli latest", "codex-cli 0.172"])
+def test_provider_rejects_unbounded_codex_version_output(tmp_path: Path, output: str) -> None:
+    """Reject an executable that cannot report a concrete Codex version."""
+    executable = tmp_path / "codex"
+    executable.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write({output!r} + '\\n')\n")
+    executable.chmod(0o700)
+
+    with pytest.raises(ProviderError, match="provider_version_mismatch"):
+        read_provider_version((str(executable),), env={"PATH": "/usr/bin:/bin"}, timeout=2)
+
+
+def _version_script(path: Path, version: str = "0.172.0") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write('codex-cli {version}\\n')\n")
+    path.chmod(0o700)
+    return path
+
+
+def test_provider_version_number_is_the_measured_value() -> None:
+    """Report the installation's concrete version, not a repository pin."""
+    assert provider_version_number("codex-cli 0.172.0") == "0.172.0"
+    assert provider_version_number("codex-cli 1.0.0-alpha.1") == "1.0.0-alpha.1"
+
+
+def test_transport_mode_starts_the_configured_relay_without_provider_arguments(
+    tmp_path: Path,
+) -> None:
+    """A container provider uses the attachment relay and the measured version."""
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir(mode=0o700)
+    provider = CodexAppServer(
+        [sys.executable, "-u", str(FIXTURE)],
+        codex_home,
+        transport=True,
+        version="0.172.0",
+    )
+    try:
+        provider.start()
+        assert provider.process is not None
+        assert provider.version == "0.172.0"
+        assert provider.request("fixture/last-request", {"method": "initialize"}) == {}
+    finally:
+        assert provider.close() is True
+
+
+def test_transport_mode_rejects_an_unmeasured_version(tmp_path: Path) -> None:
+    """Do not start a container relay without a concrete measured version."""
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir(mode=0o700)
+    provider = CodexAppServer(
+        [sys.executable, "-u", str(FIXTURE)],
+        codex_home,
+        transport=True,
+        version="latest",
+    )
+    try:
+        with pytest.raises(ProviderError, match="provider_version_unavailable"):
+            provider.start()
+    finally:
+        provider.close()
+
+
+def test_resolve_provider_command_passes_the_launcher_interpreter(tmp_path: Path) -> None:
+    """A sanitized PATH must not hide the launcher's interpreter."""
+    launcher = _version_script(tmp_path / "bin" / "codex")
+
+    command = resolve_provider_command((str(launcher),))
+
+    assert command == (str(Path(sys.executable).resolve()), str(launcher.resolve()))
+
+
+def test_resolve_codex_installation_finds_the_native_binary(tmp_path: Path) -> None:
+    """Mount the platform executable rather than requiring Node in the container."""
+    package = tmp_path / "node_modules" / "@openai" / "codex"
+    launcher = _version_script(package / "bin" / "codex.js")
+    native = _version_script(
+        package
+        / "node_modules"
+        / "@openai"
+        / "codex-linux-x64"
+        / "vendor"
+        / f"{platform.machine()}-unknown-linux-musl"
+        / "bin"
+        / "codex"
+    )
+
+    installation = resolve_codex_installation((str(launcher),))
+
+    assert installation.executable == native.resolve()
+    assert installation.directory == native.parent.resolve()
 
 
 def _overflow_executable(tmp_path: Path, descriptor: int = 1) -> tuple[Path, Path]:
@@ -254,11 +368,20 @@ def test_read_provider_version_accepts_any_valid_line(tmp_path: Path) -> None:
         assert result == tag
 
 
-def test_read_provider_version_rejects_malformed_line(tmp_path: Path) -> None:
-    """read_provider_version fails closed on malformed --version output."""
+def test_read_provider_version_rejects_malformed_output(tmp_path: Path) -> None:
+    """read_provider_version fails closed for output outside the Codex CLI contract."""
     from hephaestus.fleet import provider as fleet_provider
 
-    for tag in ("codex", "", "codex-cli 0.153", "codex-cli 0.153.4x", "codex-cli 0.153.4-"):
+    for tag in (
+        "codex 0.172.0",
+        "codex-cli latest",
+        "codex-cli 0.172",
+        "codex",
+        "",
+        "codex-cli 0.153",
+        "codex-cli 0.153.4x",
+        "codex-cli 0.153.4-",
+    ):
         executable = tmp_path / f"codex-bad-{abs(hash(tag))}"
         executable.write_text(f"#!{sys.executable}\nprint({tag!r})\n")
         executable.chmod(0o755)

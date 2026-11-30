@@ -3094,13 +3094,17 @@ queue, or change implementation state labels. The existing pipeline keeps its
 label and publication authority. The Fleet modules move to `hephaestus/fleet/`
 under #3519.
 
-[`FleetWorker`](../hephaestus/fleet/worker.py) owns one pinned Codex
-installed Codex app-server process through
+[`FleetWorker`](../hephaestus/fleet/worker.py) owns one measured Codex
+app-server from the installed host Codex through
 [`CodexAppServer`](../hephaestus/fleet/provider.py). Each logical
 session has its own task, agent, workspace, execution generation, and provider
 thread. The target remains five provider runtimes: one with 12 laptop sessions
-and two with 24 sessions on each cluster. A shared provider process does not
-combine those task owners.
+and two with 24 sessions on each cluster. A provider process does not combine
+those task owners. The worker records the measured version before dispatch, and
+offline session-output export reads that receipt without starting a provider.
+The `v2` contained configuration replaces the shared host provider with one
+agent container that runs the same installation and owns a persistent Codex
+home below `~/.config/odysseus/<agentId>/`.
 
 [`WorkerJournal`](../hephaestus/fleet/journal.py) records command
 intent before provider dispatch and retains uncertain outcomes for recovery.
@@ -3228,10 +3232,24 @@ unresolved leases against them. Metadata alone cannot prove containment.
 startup and shutdown owner for this fixed resource set. The CLI selects it
 with an optional private `--contained-config` file. It checks retained worker
 ownership and the complete assignment inventory, prepares inert leases, and
-serves the attachment endpoints before starting the shared provider. A complete
+serves the attachment endpoints before starting the selected provider. A complete
 unchanged inventory of unstarted leases retains its identities across restart.
 Active, uncertain, partial, or changed inventories require reconciliation.
 The configuration has no task or command authority.
+
+The `v2` configuration resolves the installed host launcher to its native Codex
+executable, measures both, and requires the same version. It creates a private
+`<stateRoot>/<agentId>` home and binds that home, the native installation, and
+the named configuration and credential files into one agent container. The
+agent home is writable. Selected provider files and the installation are
+read-only. The runtime rejects global session, history, and log material and
+mounts only the files that `config.toml` names. The container has outbound
+`slirp4netns` networking for Comet and GitHub, no published ports, a read-only
+root, dropped capabilities, no-new-privileges, and the launcher UID/GID.
+One agent owns one container and the worker capacity remains one. The provider
+container is retained for the worker session. The private job-result path still
+uses the disposable `v1` tool container because job completion requires causal
+container disposal.
 
 One fresh Linux session can pass the local execution check when worker capacity
 is one. Before `thread/start`, the worker checks the assignment against the
@@ -3275,8 +3293,8 @@ the canonical issue claim; neither completes the issue.
 Native macOS and Linux without a verified owned boundary remain disabled by
 [`fleet_isolation`](../hephaestus/fleet/isolation.py).
 Capacity above one and cold resume remain unsupported. Deployment must still
-demonstrate restricted startup and ordinary model/tool routing with the pinned
-provider, native authentication, and its actual engine and kernel. Deterministic
+demonstrate restricted startup and ordinary model/tool routing with the installed
+provider, selected authentication, and its actual engine and kernel. Deterministic
 protocol tests do not supply that evidence. Keep the existing sandbox policy
 and disabled local fallback. The [Fleet worker design and runbook](fleet-worker.md)
 records the supported contracts, bounded probes, and remaining gates.
