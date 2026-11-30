@@ -81,7 +81,8 @@ def test_transport_mode_starts_the_configured_relay_without_provider_arguments(
         assert provider.version == "0.172.0"
         assert provider.request("fixture/last-request", {"method": "initialize"}) == {}
     finally:
-        assert provider.close() is True
+        closed = provider.close()
+        assert closed is True
 
 
 def test_transport_mode_rejects_an_unmeasured_version(tmp_path: Path) -> None:
