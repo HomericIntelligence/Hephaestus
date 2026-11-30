@@ -22,7 +22,7 @@ from hephaestus.agents.execution_policy import (
 )
 from hephaestus.agents.workspace import WorkspaceBinding
 from hephaestus.automation import agent_config
-from hephaestus.automation.pipeline import worker_pool
+from hephaestus.automation.pipeline import worker_pool, worker_pool_diagnostics
 from hephaestus.automation.pipeline.jobs import AgentJob
 from hephaestus.resilience.circuit_breaker import get_circuit_breaker, reset_all_circuit_breakers
 
@@ -88,6 +88,11 @@ def test_session_discovery_stops_before_provider_after_deadline_or_cancel(
     try:
         with (
             patch.object(worker_pool, "time", SimpleNamespace(monotonic=lambda: clock[0])),
+            patch.object(
+                worker_pool_diagnostics,
+                "time",
+                SimpleNamespace(monotonic=lambda: clock[0]),
+            ),
             patch.object(worker_pool, "resolve_agent", return_value="claude"),
             patch.object(
                 invocation_config,
@@ -132,6 +137,11 @@ def test_session_discovery_uses_the_remaining_operation_time(
     try:
         with (
             patch.object(worker_pool, "time", SimpleNamespace(monotonic=lambda: clock[0])),
+            patch.object(
+                worker_pool_diagnostics,
+                "time",
+                SimpleNamespace(monotonic=lambda: clock[0]),
+            ),
             patch.object(worker_pool, "resolve_agent", return_value="claude"),
             patch.object(
                 invocation_config,
@@ -175,6 +185,11 @@ def test_provider_launch_rechecks_the_operation_after_command_preparation(
     try:
         with (
             patch.object(worker_pool, "time", SimpleNamespace(monotonic=lambda: clock[0])),
+            patch.object(
+                worker_pool_diagnostics,
+                "time",
+                SimpleNamespace(monotonic=lambda: clock[0]),
+            ),
             patch.object(worker_pool, "resolve_agent", return_value="claude"),
             patch.object(
                 invocation_config,
@@ -260,6 +275,11 @@ def test_provider_start_race_stops_and_reaps_the_child(
     try:
         with (
             patch.object(worker_pool, "time", SimpleNamespace(monotonic=lambda: clock[0])),
+            patch.object(
+                worker_pool_diagnostics,
+                "time",
+                SimpleNamespace(monotonic=lambda: clock[0]),
+            ),
             patch.object(worker_pool, "resolve_agent", return_value="claude"),
             patch.object(
                 invocation_config,
