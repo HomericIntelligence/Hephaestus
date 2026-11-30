@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -73,7 +74,7 @@ class Engine:
             "Id": "b" * 64,
             "Image": spec.image_digest,
             "Config": {
-                "User": "1000:1000",
+                "User": f"{os.getuid()}:{os.getgid()}",
                 "Hostname": "fleet-tool",
                 "Entrypoint": ["/opt/codex-bin/codex"],
                 "Cmd": ["exec-server", "--listen", "stdio"],
@@ -95,10 +96,10 @@ class Engine:
             "HostConfig": {
                 "ReadonlyRootfs": True,
                 "Privileged": False,
-                "NetworkMode": "none",
+                "NetworkMode": "slirp4netns",
                 "PidMode": "private",
                 "IpcMode": "private",
-                "UsernsMode": "keep-id:uid=1000,gid=1000",
+                "UsernsMode": "keep-id",
                 "CgroupMode": "private",
                 "Tmpfs": {"/tmp": "rw,nosuid,nodev,noexec,size=64m,mode=1777"},
                 "SecurityOpt": ["no-new-privileges"],

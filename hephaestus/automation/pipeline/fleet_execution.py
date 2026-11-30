@@ -642,13 +642,26 @@ class FleetExecutor:
         _require(isinstance(turn, str) and 0 < len(turn) <= 1024, "fleet_result_turn_invalid")
         session = self._session(deadline, shutdown)
         disposal = result.get("disposal")
-        _require(
+        retained_provider = (
+            isinstance(disposal, dict) and disposal.get("kind") == "provider-container-retained"
+        )
+        retained_fields_valid = (
+            isinstance(disposal, dict)
+            and set(disposal) == {"leaseId", "digest", "kind"}
+            and session.get("providerBackgroundCleanup") == "confirmed_empty"
+            and session.get("backgroundCleanup") != "confirmed_empty"
+        )
+        disposed_fields_valid = (
             isinstance(disposal, dict)
             and set(disposal) == {"leaseId", "digest"}
+            and session.get("backgroundCleanup") == "confirmed_empty"
+        )
+        _require(
+            isinstance(disposal, dict)
             and disposal.get("leaseId") == attempt.lease_id
             and _sha(disposal.get("digest"))
             and session.get("containmentDisposal") == disposal
-            and session.get("backgroundCleanup") == "confirmed_empty"
+            and (retained_fields_valid if retained_provider else disposed_fields_valid)
             and session.get("providerTurnId") == turn
             and session.get("activity") == "idle"
             and session.get("outcome") == status,
