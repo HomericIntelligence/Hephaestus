@@ -8446,7 +8446,7 @@ class TestGitOps:
         with (
             patch.object(pool, "_revalidate_review_conflict", return_value=None),
             patch.object(pool, "_host_capabilities", _validated_signing_capabilities()),
-            patch(f"{_WP}._read_host_git_signing_config", return_value=signing),
+            patch(f"{_WP}_auth_b._read_host_git_signing_config", return_value=signing),
             patch.object(
                 pool,
                 "_authenticated_remote_git_configuration",
@@ -15207,7 +15207,7 @@ class TestGitOps:
         with (
             patch.object(pool, "_revalidate_review_conflict", return_value=None),
             patch.object(pool, "_host_capabilities", _validated_signing_capabilities()),
-            patch(f"{_WP}._read_host_git_signing_config", return_value=signing),
+            patch(f"{_WP}_auth_b._read_host_git_signing_config", return_value=signing),
             patch.object(
                 pool,
                 "_authenticated_remote_git_configuration",
@@ -16412,7 +16412,7 @@ class TestGitOps:
 
         with (
             patch.object(pool, "_host_capabilities", _validated_signing_capabilities()),
-            patch(f"{_WP}._read_host_git_signing_config", return_value=signing),
+            patch(f"{_WP}_auth_b._read_host_git_signing_config", return_value=signing),
             patch(
                 "hephaestus.git.commit_runtime._generate_commit_message",
                 return_value="test: keep hooks active",
