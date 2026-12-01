@@ -64,6 +64,11 @@ def test_start_records_uncertainty_before_provider_launch(
     monkeypatch.setattr(worker.provider, "start", observe_start)
     worker.start()
     assert worker.provider.process is not None
+    assert worker.provider.version == "0.153.4"
+    providers = [
+        record["value"] for record in worker.journal.records if record["kind"] == "provider"
+    ]
+    assert providers == [{"name": "codex", "version": "0.153.4"}]
     assert worker.journal.runtime_pid == worker.provider.process.pid
     assert worker.journal.runtime_uncertain is False
 

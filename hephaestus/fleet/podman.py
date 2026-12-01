@@ -14,6 +14,11 @@ from typing import Any
 
 from hephaestus.agents.pi_plugins import ProcessResult, run_bounded_command
 from hephaestus.fleet.containment import (
+    AGENT_ENVIRONMENT,
+    CONTAINER_CODEX_BIN,
+    CONTAINER_CODEX_HOME,
+    CONTAINER_WORKSPACE,
+    PROVIDER_APP_SERVER_ARGS,
     SELINUX_TOOL_TYPE,
     TOOL_ENVIRONMENT,
     ContainerSpec,
@@ -48,6 +53,16 @@ def _private_directory(path: Path) -> Path:
     if path.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("engine_directory_not_private")
     return path.resolve(strict=True)
+
+
+def _bind_mount(
+    source: str, destination: str, *, writable: bool = False, relabel: bool = False
+) -> str:
+    """Return one explicit bind mount; provider configuration stays read-only."""
+    options = ["rw" if writable else "ro", "bind-propagation=rprivate"]
+    if relabel:
+        options.append("relabel=private")
+    return f"type=bind,src={source},dst={destination},{','.join(options)}"
 
 
 def _stop_attachment(process: subprocess.Popen[bytes]) -> None:
@@ -129,28 +144,40 @@ class PodmanEngine:
         return result
 
     def create(self, spec: ContainerSpec, lease_id: str) -> str:
-        """Create an inert exec-server endpoint with no inherited authority or network."""
+        """Create one inert agent endpoint with no inherited host authority."""
         if not re.fullmatch(r"[0-9a-f]{32}", lease_id):
             raise ValueError("invalid_container_lease")
+        provider_paths = (
+            ()
+            if spec.provider is None
+            else (
+                spec.provider.state,
+                spec.provider.installation,
+                *(mount.source for mount in spec.provider.mounts),
+            )
+        )
         for protected in (self.home, self.socket_path.resolve(strict=True), self.executable):
-            if spec.workspace.is_relative_to(protected) or protected.is_relative_to(spec.workspace):
-                raise ValueError("engine_authority_overlap")
+            for path in (spec.workspace, *provider_paths):
+                if path.is_relative_to(protected) or protected.is_relative_to(path):
+                    raise ValueError("engine_authority_overlap")
         source = str(spec.workspace)
         if any(character in source for character in (",", "\n", "\r")):
             raise ValueError("unsupported_container_workspace")
         selinux_enabled = _selinux_enabled()
+        environment = TOOL_ENVIRONMENT if spec.provider is None else AGENT_ENVIRONMENT
+        hostname = environment["HOSTNAME"]
         arguments = [
             "create",
             "--pull=never",
             "--name=fleet-" + lease_id,
-            "--hostname=" + TOOL_ENVIRONMENT["HOSTNAME"],
+            "--hostname=" + hostname,
             "--label=hi.fleet.lease=" + lease_id,
             "--interactive",
-            "--user=1000:1000",
-            "--userns=keep-id:uid=1000,gid=1000",
+            f"--user={os.getuid()}:{os.getgid()}",
+            "--userns=keep-id",
             "--read-only",
             "--read-only-tmpfs=false",
-            "--network=none",
+            "--network=slirp4netns",
             "--pid=private",
             "--ipc=private",
             "--cgroupns=private",
@@ -164,16 +191,42 @@ class PodmanEngine:
             "--http-proxy=false",
             "--unsetenv-all",
             "--mount",
-            f"type=bind,src={source},dst=/workspace,rw,bind-propagation=rprivate,relabel=private",
-            "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777",
-            "--workdir=/workspace",
-            "--entrypoint=/opt/codex-bin/codex",
+            _bind_mount(source, CONTAINER_WORKSPACE, writable=True, relabel=True),
         ]
+        if spec.provider is not None:
+            arguments.extend(
+                [
+                    "--mount",
+                    _bind_mount(
+                        str(spec.provider.state),
+                        CONTAINER_CODEX_HOME,
+                        writable=True,
+                        relabel=True,
+                    ),
+                    "--mount",
+                    _bind_mount(str(spec.provider.installation), CONTAINER_CODEX_BIN),
+                ]
+            )
+            for mount in spec.provider.mounts:
+                arguments.extend(["--mount", _bind_mount(str(mount.source), mount.destination)])
+        arguments.extend(
+            [
+                "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777",
+                "--workdir=" + CONTAINER_WORKSPACE,
+                "--entrypoint="
+                + ("/opt/codex-bin/codex" if spec.provider is None else spec.provider.executable),
+            ]
+        )
         if selinux_enabled:
             arguments.append("--security-opt=label=type:" + SELINUX_TOOL_TYPE)
-        for name, value in TOOL_ENVIRONMENT.items():
+        for name, value in environment.items():
             arguments.extend(["--env", f"{name}={value}"])
-        result = self._run(*arguments, spec.image_digest, "exec-server", "--listen", "stdio")
+        command = (
+            ["exec-server", "--listen", "stdio"]
+            if spec.provider is None
+            else list(PROVIDER_APP_SERVER_ARGS)
+        )
+        result = self._run(*arguments, spec.image_digest, *command)
         if result.returncode:
             raise RuntimeError("engine_command_failed")
         return _container_id(result.stdout.strip())

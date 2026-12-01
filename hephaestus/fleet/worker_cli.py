@@ -183,7 +183,7 @@ def _run(argv: list[str] | None = None) -> int:
     for name in ("capacity", "generation"):
         serving.add_argument(f"--{name}", required=True, type=int)
     serving.add_argument("--allocation-id")
-    serving.add_argument("--codex-bin", default="codex")
+    serving.add_argument("--codex-bin")
     serving.add_argument("--contained-config", type=Path)
     exporting = subcommands.add_parser("export-output")
     exporting.add_argument("--state-dir", required=True, type=Path)
@@ -201,7 +201,8 @@ def _run(argv: list[str] | None = None) -> int:
         options.pop("operation")
         options.pop("json")
         contained_config = options.pop("contained_config")
-        options["provider_command"] = [options.pop("codex_bin")]
+        codex_bin = options.pop("codex_bin")
+        options["provider_command"] = None if codex_bin is None else [codex_bin]
         worker = FleetWorker(**options)
         runtime = (
             ContainedRuntime(worker, contained_config) if contained_config is not None else None

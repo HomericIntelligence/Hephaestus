@@ -13,7 +13,12 @@ from pathlib import Path
 from typing import Any
 
 from hephaestus.fleet.attachment import binding_digest
-from hephaestus.fleet.containment import TOOL_ENVIRONMENT, ContainedExecSupervisor
+from hephaestus.fleet.containment import (
+    AGENT_ENVIRONMENT,
+    CONTAINER_WORKSPACE,
+    TOOL_ENVIRONMENT,
+    ContainedExecSupervisor,
+)
 from hephaestus.fleet.environments import EnvironmentRegistry
 from hephaestus.fleet.isolation import (
     require_execution_platform,
@@ -113,6 +118,7 @@ class FleetWorker:
             "generation": generation,
         }
         self.provider = CodexAppServer(provider_command or ["codex"], self.codex_home)
+        self.provider_container = False
         self.environment_registry = environment_registry
         self.containment_supervisor = containment_supervisor
         self.pending: dict[str | int, dict[str, Any]] = {}
@@ -197,7 +203,7 @@ class FleetWorker:
         return True
 
     def _confirm_job_disposal(self, session: dict[str, Any]) -> None:
-        """Confirm provider idle state before cleanup and contained disposal."""
+        """Confirm provider idle state before cleanup and container disposition."""
         observed = self.provider.request(
             "thread/read", {"threadId": session["providerThreadId"], "includeTurns": False}
         ).get("thread", {})
@@ -208,8 +214,35 @@ class FleetWorker:
             raise ValueError("provider_not_confirmed_idle")
         if not self._clean_background_terminals(session):
             raise ValueError("background_cleanup_unconfirmed")
+        if self.provider_container:
+            self._confirm_provider_container_retention(session)
+            return
         if not self._confirm_contained_disposal(session):
             raise ValueError("container_disposal_unconfirmed")
+
+    def _confirm_provider_container_retention(self, session: dict[str, Any]) -> None:
+        """Record a live provider container as retained instead of disposed."""
+        if self.environment_registry is None:
+            raise ValueError("containment_supervisor_required")
+        lease = self.environment_registry.lease_for(session)
+        owner = self.containment_supervisor
+        if owner is None or lease.lease_id is None:
+            raise ValueError("containment_supervisor_required")
+        with owner.operation_lock:
+            retained = owner.inspect(lease.lease_id)
+            if binding_digest(retained) != lease.binding_digest:
+                raise ValueError("environment_binding_mismatch")
+            if (
+                retained["phase"] not in {"created", "active"}
+                or retained.get("disposal") is not None
+            ):
+                raise ValueError("provider_container_not_retained")
+        session["containmentDisposal"] = {
+            "leaseId": lease.lease_id,
+            "digest": lease.binding_digest,
+            "kind": "provider-container-retained",
+        }
+        self.journal.append("session", session)
 
     def preflight(self) -> None:
         """Check retained ownership before creating runtime resources."""
@@ -238,6 +271,12 @@ class FleetWorker:
         process = self.provider.process
         if process is None:
             raise ProviderError("provider_not_started")
+        version = self.provider.version
+        if not isinstance(version, str) or not version:
+            raise ProviderError("provider_version_unavailable")
+        # Persist the measured version before any turn so offline export does
+        # not need to start the provider or read its installation.
+        self.journal.append("provider", {"name": "codex", "version": version})
         self.journal.append("runtime", {"pid": process.pid})
         for session in list(self.journal.sessions.values()):
             if not session.get("released", False):
@@ -340,6 +379,37 @@ class FleetWorker:
         return result_for(command, "completed", sessionId=session["sessionId"])
 
     def _thread_parameters(self, session: dict[str, Any]) -> dict[str, Any]:
+        if self.provider_container:
+            # The provider and its tools share the agent container. There is no
+            # host-side environment selection or host path visible to Codex.
+            tool_environment = {
+                "inherit": "none",
+                "ignore_default_excludes": False,
+                "experimental_use_profile": False,
+                "set": dict(AGENT_ENVIRONMENT),
+            }
+            return {
+                "cwd": CONTAINER_WORKSPACE,
+                "runtimeWorkspaceRoots": [CONTAINER_WORKSPACE],
+                "permissions": "fleet",
+                "approvalPolicy": "on-request",
+                "approvalsReviewer": "user",
+                "config": {
+                    "permissions": {
+                        "fleet": {
+                            "filesystem": {":minimal": "read", CONTAINER_WORKSPACE: "write"},
+                            "network": {"enabled": True},
+                        }
+                    },
+                    "agents": {"enabled": False},
+                    "features": {
+                        "multi_agent": False,
+                        "multi_agent_v2": False,
+                        "shell_snapshot": False,
+                    },
+                    "shell_environment_policy": tool_environment,
+                },
+            }
         workspace = session["workspace"]
         selection = self._environment_parameters(session, "thread/start")
         tool_environment = shell_environment_policy(Path(workspace))
@@ -377,7 +447,7 @@ class FleetWorker:
         }
 
     def _environment_parameters(self, session: dict[str, Any], operation: str) -> dict[str, Any]:
-        if self.environment_registry is None:
+        if self.provider_container or self.environment_registry is None:
             return {}
         return self.environment_registry.parameters(session, operation)
 
@@ -398,7 +468,11 @@ class FleetWorker:
             with owner.operation_lock:
                 if binding_digest(owner.inspect(lease.lease_id)) != lease.binding_digest:
                     raise ValueError("environment_binding_mismatch")
-                owner.observe_execution(lease.lease_id, active=active)
+                # A containerized provider owns the app-server itself, so the
+                # container is active before the first session is created.
+                owner.observe_execution(
+                    lease.lease_id, active=True if self.provider_container else active
+                )
         except (KeyError, TypeError, OSError, RuntimeError) as error:
             if session.get("sessionId") in self.journal.sessions:
                 self._activity(session, "unknown", "container_observation_unavailable")

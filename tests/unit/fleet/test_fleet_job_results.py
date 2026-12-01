@@ -149,6 +149,55 @@ def test_completed_job_returns_private_answer_after_causal_disposal(contained_wo
     assert "Private final answer." not in json.dumps(worker.events(0))
 
 
+def test_long_lived_provider_container_completes_without_false_disposal(contained_worker):
+    """A provider container remains leased while its idle turn returns a result."""
+    worker, owner, lease = contained_worker
+    worker.provider_container = True
+    session = begin_job(worker)
+    thread_id, turn_id = session["providerThreadId"], session["providerTurnId"]
+    notify(
+        worker,
+        "item/completed",
+        {
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "completedAtMs": 1000,
+            "item": {
+                "type": "agentMessage",
+                "id": "final-1",
+                "text": "Private final answer.",
+                "phase": "final_answer",
+                "memoryCitation": None,
+                "delivery": None,
+                "questions": None,
+            },
+        },
+    )
+    worker.provider.request("fixture/status", {"threadId": thread_id, "status": "idle"})
+    notify(
+        worker,
+        "turn/completed",
+        {"threadId": thread_id, "turn": {"id": turn_id, "status": "completed", "error": None}},
+    )
+    observed = read_result(worker)
+    assert observed["status"] == "completed", {
+        "job": worker.journal.jobs["job-1"],
+        "session": worker.journal.sessions["session-1"],
+    }
+    assert observed["result"]["outcome"] == "completed"
+    assert observed["result"]["disposal"] == {
+        "leaseId": lease["leaseId"],
+        "digest": binding_digest(lease),
+        "kind": "provider-container-retained",
+    }
+    retained = worker.journal.sessions["session-1"]
+    assert retained["containmentDisposal"] == observed["result"]["disposal"]
+    assert retained["providerBackgroundCleanup"] == "confirmed_empty"
+    assert retained["backgroundCleanup"] != "confirmed_empty"
+    assert owner.inspect(lease["leaseId"])["phase"] == "created"
+    assert "remove" not in owner.engine.calls
+
+
 def complete_turn(worker, *, answer="Private answer.", status="completed", error=None):
     """Emit pinned provider fields through the synthetic transport."""
     session = worker.journal.sessions["session-1"]
