@@ -27,7 +27,7 @@ from hephaestus.io.utils import write_secure
 from hephaestus.utils.file_lock import LockUnavailableError, file_lock
 
 CATALOG_FILENAME = "codex_adapter_release_catalog.json"
-MAX_JOURNAL_RECORDS = 256
+MAX_JOURNAL_RECORDS = 64
 _MAX_DOCUMENT_BYTES = 64 * 1024
 _MECHANISM_RELEASE_OWNED = "release-owned"
 _MECHANISM_OPERATOR_OWNED = "operator-owned-compatible"
@@ -812,15 +812,29 @@ class InstallStateStore:
 
     def _ensure_state_dir(self) -> None:
         """Create the state directory with owner-only mode when it is absent."""
+        # Validate before any mutation so a symlinked root cannot redirect the create.
+        self._validate_paths()
         if self.state_dir.is_symlink():
             raise InstallStateValidationError("install-state directory is a symlink")
-        if not self.state_dir.exists():
+        if self.state_dir.exists():
+            self._validate_paths()
+            return
+        # A directory fd keeps the create relative to the validated root even if
+        # the path is replaced between validation and creation.
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            root_fd = os.open(self.root, flags)
+        except OSError as exc:
+            raise InstallStateValidationError(f"install root cannot be opened: {exc}") from exc
+        try:
             try:
-                os.mkdir(self.state_dir, _STATE_DIR_MODE)
+                os.mkdir(_STATE_DIR_NAME, _STATE_DIR_MODE, dir_fd=root_fd)
             except FileExistsError:
                 pass
             else:
-                os.chmod(self.state_dir, _STATE_DIR_MODE)
+                os.chmod(_STATE_DIR_NAME, _STATE_DIR_MODE, dir_fd=root_fd)
+        finally:
+            os.close(root_fd)
         self._validate_paths()
 
     @contextmanager
@@ -924,7 +938,10 @@ class InstallStateStore:
         except CodexAdapterDistributionError as exc:
             raise InstallStateValidationError("invalid journal entry") from exc
         records = [*(item.to_mapping() for item in entries), entry.to_mapping()]
-        self._write_bytes(self.journal_path, canonical_json(records))
+        encoded = canonical_json(records)
+        if len(encoded) > _MAX_DOCUMENT_BYTES:
+            raise InstallStateIntegrityError("install-state journal exceeds its byte bound")
+        self._write_bytes(self.journal_path, encoded)
 
     def load_active(self) -> InstallStateRecord | None:
         """Read the active record, or None when no deployment is active."""

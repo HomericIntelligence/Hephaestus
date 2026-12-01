@@ -71,12 +71,13 @@ def test_symlinked_state_root_is_rejected(tmp_path: Path) -> None:
 
 
 def test_symlinked_install_root_is_rejected(tmp_path: Path) -> None:
-    """Verify that a symlinked install root is refused."""
+    """Verify that a symlinked install root is refused without writing through it."""
     real_root = _root(tmp_path)
     link = tmp_path / "install-link"
     link.symlink_to(real_root, target_is_directory=True)
     with pytest.raises(InstallStateValidationError):
         _store(link).initialize()
+    assert list(real_root.iterdir()) == []
 
 
 def test_state_directory_wrong_mode_is_rejected(tmp_path: Path) -> None:
@@ -217,6 +218,21 @@ def test_journal_rejects_more_than_bounded_records(tmp_path: Path) -> None:
     write_secure(store.journal_path, canonical_json(oversized).decode(), permissions=0o600)
     with pytest.raises(InstallStateIntegrityError):
         store.read_journal()
+
+
+def test_maximum_length_journal_records_stay_readable(tmp_path: Path) -> None:
+    """Verify that the record bound never produces a journal the store rejects."""
+    root = _root(tmp_path)
+    store = _store(root)
+    store.initialize()
+    phase = "p" * 128
+    detail = "d" * 512
+    for _ in range(MAX_JOURNAL_RECORDS):
+        store.append_journal(phase, detail)
+    entries = store.read_journal()
+    assert len(entries) == MAX_JOURNAL_RECORDS
+    assert entries[-1].phase == phase
+    assert entries[-1].detail == detail
 
 
 def test_journal_rejects_noncanonical_line(tmp_path: Path) -> None:
