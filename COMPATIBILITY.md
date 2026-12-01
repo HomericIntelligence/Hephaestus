@@ -286,12 +286,13 @@ Lazy-loaded symbols (accessible via `hephaestus.<name>`): `add_logging_args`,
 
 | Symbol | Added | Notes |
 |--------|-------|-------|
+| `AGENT_SPEC_HELP` | TBD | Standard help text for unified agent-selection options |
+| `AGENT_SPEC_METAVAR` | TBD | Metavar for unified agent-selection options |
 | `Colors` | 0.1.0 | ANSI styles; automatic precedence is thread-local `enable()`/`disable()` → non-empty `NO_COLOR` → non-empty `FORCE_COLOR`/non-zero `CLICOLOR_FORCE` → `CLICOLOR=0` → stdout TTY detection. `auto()` restores automatic policy for the calling thread; callers must retain non-color status text or symbols. |
 | `CommandRegistry` | 0.1.0 | Registry type for CLI subcommands |
 | `COMMAND_REGISTRY` | 0.1.0 | Default shared `CommandRegistry` instance |
 | `DRY_RUN_HELP_CAVEAT` | 0.9.0 | Standard help text appended for dry-run flags |
 | `Localizer` | TBD | Immutable catalog-backed boundary for user-facing CLI text |
-| `MODEL_REFERENCE_HELP` | 0.9.8 | Standard help text for model-reference options |
 | `add_advise_timeout_arg` | 0.9.8 | Add an `--advise-timeout` flag to a parser |
 | `add_agent_timeout_arg` | 0.9.8 | Add an `--agent-timeout` flag to a parser |
 | `add_dry_run_arg` | 0.9.0 | Add a `--dry-run` flag to a parser |
@@ -303,7 +304,7 @@ Lazy-loaded symbols (accessible via `hephaestus.<name>`): `add_logging_args`,
 | `add_json_arg` | 0.6.0 | Add a `--json` output flag to a parser |
 | `add_learn_timeout_arg` | 0.9.8 | Add a `--learn-timeout` flag to a parser |
 | `add_logging_args` | 0.1.0 | Add `--verbose`/`--quiet` logging flags |
-| `add_role_agent_args` | TBD | Add tool overrides for planning, implementation, and review |
+| `add_role_agent_args` | TBD | Add per-step agent and loop-category selection flags |
 | `add_poll_max_wait_arg` | 0.9.8 | Add a `--poll-max-wait` flag to a parser |
 | `add_version_arg` | 0.1.0 | Add a `--version` flag to a parser |
 | `configure_cli_logging` | 0.9.8 | Configure standard stderr-safe logging for a CLI |

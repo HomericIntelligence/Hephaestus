@@ -2615,12 +2615,14 @@ class ImplementationStage(Stage):
         except (KeyError, TypeError, ValueError):
             return StageOutcome(Disposition.FINISH_FAIL, "source_workspace_ownership_unavailable")
         item.payload[_REBASE_AGENT_INFLIGHT] = True
+        rebase_reason = item.payload.get("rebase_reason")
+        rebase_slot = "merge-wait" if rebase_reason == "review_conflict" else "implementer"
         return JobRequest(
             AgentJob(
                 repo=item.repo,
                 issue=_issue_number(item),
-                agent=agent_provider(ctx, "implementer"),
-                model=stage_model(ctx, "implementer", implementer_model),
+                agent=agent_provider(ctx, rebase_slot),
+                model=stage_model(ctx, rebase_slot, implementer_model),
                 prompt_builder=build_rebase_preparation_prompt,
                 cwd=workspace.cwd,
                 workspace=workspace,
@@ -3024,11 +3026,13 @@ class ImplementationStage(Stage):
         logger.info("implementation:%d: requesting edit-only rebase resolution", issue)
         raw_hunks = item.payload.get("rebase_conflict_hunks")
         conflict_hunks = raw_hunks if isinstance(raw_hunks, dict) else {}
+        rebase_reason = item.payload.get("rebase_reason")
+        rebase_slot = "merge-wait" if rebase_reason == "review_conflict" else "implementer"
         job = AgentJob(
             repo=item.repo,
             issue=issue,
-            agent=agent_provider(ctx, "implementer"),
-            model=stage_model(ctx, "implementer", implementer_model),
+            agent=agent_provider(ctx, rebase_slot),
+            model=stage_model(ctx, rebase_slot, implementer_model),
             prompt_builder=get_rebase_conflict_prompt,
             cwd=_worktree_path(item, ctx),
             timeout_s=stage_timeout(ctx, "implementer", implementer_claude_timeout()),
@@ -3262,8 +3266,8 @@ class ImplementationStage(Stage):
         job = AgentJob(
             repo=item.repo,
             issue=issue,
-            agent=agent_provider(ctx, "implementer"),
-            model=stage_model(ctx, "implementer", implementer_model),
+            agent=agent_provider(ctx, "drive-green"),
+            model=stage_model(ctx, "drive-green", implementer_model),
             prompt_builder=build_test_fix_prompt,
             cwd=_worktree_path(item, ctx),
             timeout_s=stage_timeout(ctx, "implementer", implementer_claude_timeout()),

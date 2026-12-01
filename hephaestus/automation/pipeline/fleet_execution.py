@@ -769,16 +769,19 @@ def validate_fleet_config(config: PipelineConfig, executor: FleetExecutor | None
     )
     _require(
         requires_codex_implementation_isolation(config.agent)
-        and config.implementer_agent in {"", config.agent}
+        and config.implementer_spec.agent in {"", config.agent}
         and not any(
             (
-                config.model,
-                config.implementer_model,
-                config.planner_model,
-                config.reviewer_model,
-                config.fallback_model,
-                config.codex_isolation_adapter,
+                config.global_spec.model or config.global_spec.thinking,
+                config.planner_spec.model or config.planner_spec.thinking,
+                config.plan_reviewer_spec.model or config.plan_reviewer_spec.thinking,
+                config.implementer_spec.model or config.implementer_spec.thinking,
+                config.implementation_reviewer_spec.model
+                or config.implementation_reviewer_spec.thinking,
+                config.merge_wait_spec.model or config.merge_wait_spec.thinking,
+                config.drive_green_spec.model or config.drive_green_spec.thinking,
             )
-        ),
+        )
+        and not config.codex_isolation_adapter,
         "fleet_pipeline_provider_configuration_invalid",
     )

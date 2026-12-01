@@ -934,13 +934,16 @@ defaults. The common parser exposes role timeout options, `--poll-max-wait`,
 and `--git-message-timeout`. Host-owned advice and learning do not use agent
 provider timeout options.
 
-The automation loop selects tools and model strings independently. Use
-`--planner-agent`, `--implementer-agent`, and `--reviewer-agent` to override
-`--agent` for each role. Each role model overrides `--model`; a tool override
-does not clear the global model. Omitted models use the selected tool default.
-There is no model catalog or alias translation. Implementation helpers inherit
-the implementation tool and model. Supply `--fallback-model` explicitly to
-select a fallback. See ADR-0044.
+The automation loop selects the agent, model, and thinking per step. The six
+stage-specific flags `--planner`, `--plan-reviewer`, `--implementer`,
+`--implementation-reviewer`, `--merge-wait`, and `--drive-green` select the
+agent behind one step. They inherit from the loop-category flags
+`--plan-agent` (planner + plan-reviewer), `--impl-agent` (implementer +
+implementation-reviewer), and `--cicd-agent` (merge-wait + drive-green), which
+inherit from the global `--agent`, then the selected tool's defaults. Every
+flag uses the unified `<agent>[:<model>[:<thinking>]]` format; the first
+non-unset flag wins. There is no model catalog or alias translation.
+Implementation helpers inherit the implementation tool and model. See ADR-0044.
 
 The automation loop model options accept `MODEL[:EFFORT]`. The final nonempty
 colon segment is a free-form effort. The runtime maps it to Codex

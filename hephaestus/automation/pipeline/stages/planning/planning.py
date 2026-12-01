@@ -1162,8 +1162,8 @@ def _requirements_recovery_step(item: WorkItem, ctx: StageContext) -> StepResult
         job = AgentJob(
             repo=item.repo,
             issue=item.issue,
-            agent=agent_provider(ctx, "reviewer"),
-            model=stage_model(ctx, "reviewer", reviewer_model),
+            agent=agent_provider(ctx, "plan-reviewer"),
+            model=stage_model(ctx, "plan-reviewer", reviewer_model),
             prompt_builder=build_recovery_review_prompt,
             cwd=_planning_job_cwd(item, ctx, workspace),
             timeout_s=plan_reviewer_claude_timeout(),

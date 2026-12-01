@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 
+from hephaestus.agents.selection import AgentSpec
 from hephaestus.automation.pipeline.routing import Disposition
 from hephaestus.automation.pipeline.stages import StageOutcome
 from hephaestus.automation.pipeline.stages.implementation import ImplementationStage
@@ -183,8 +184,9 @@ def test_dirty_turn_uses_the_implementer_tool(
     ctx = make_ctx(
         config_overrides={
             "agent": global_agent,
-            "implementer_agent": implementer_agent,
-            "implementer_model": "gpt-6-astra:low",
+            "implementer_spec": AgentSpec(
+                agent=implementer_agent, model="gpt-6-astra", thinking="low"
+            ),
         }
     )
     result = ImplementationStage().step(item, ctx)

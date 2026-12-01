@@ -14,17 +14,19 @@ exact-head and label admission checks repeat before every request.
 
 ### Model effort selection
 
-Put an effort in the applicable model reference as `MODEL:EFFORT`. Remove these
+Put an effort in the applicable unified reference as
+`AGENT:MODEL:THINKING`. Remove these
 separate options from automation commands:
 
 | Removed option | Replacement |
 |---|---|
-| `--planner-reasoning-effort EFFORT` | `--planner-model MODEL:EFFORT` |
-| `--reviewer-reasoning-effort EFFORT` | `--reviewer-model MODEL:EFFORT` |
-| `--implementer-reasoning-effort EFFORT` | `--implementer-model MODEL:EFFORT` |
+| `--planner-reasoning-effort EFFORT` | `--planner AGENT:MODEL:EFFORT` |
+| `--reviewer-reasoning-effort EFFORT` | `--plan-reviewer AGENT:MODEL:EFFORT` |
+| `--implementer-reasoning-effort EFFORT` | `--implementer AGENT:MODEL:EFFORT` |
 
 Programmatic callers must use `PipelineConfig` and make the same change.
-Move each removed `*_reasoning_effort` field into the matching `*_model` value.
+Move each removed `*_reasoning_effort` field into the matching stage agent
+spec.
 
 The public `MODEL_REASONING_EFFORTS` export is removed. Use
 `parse_model_selection()` to separate the model and effort. The final nonempty

@@ -14,6 +14,7 @@ import pytest
 
 import hephaestus.automation.github_api as github_api_mod
 import hephaestus.automation.pipeline_github as pg
+from hephaestus.agents.selection import AgentSpec
 from hephaestus.agents.workspace import SourceLane
 from hephaestus.automation.athena_jobs import AthenaSkillJob, AthenaSkillResult
 from hephaestus.automation.issue_waves import (
@@ -2517,8 +2518,8 @@ class TestPlanningStageStep:
         ctx = make_ctx(
             config_overrides={
                 "agent": "codex",
-                "model": "gpt-default",
-                "planner_model": "gpt-plan",
+                "global_spec": AgentSpec(agent="codex", model="gpt-default"),
+                "planner_spec": AgentSpec(agent="codex", model="gpt-plan"),
             }
         )
         item = make_work_item(issue=9, state="PLAN_WAIT")

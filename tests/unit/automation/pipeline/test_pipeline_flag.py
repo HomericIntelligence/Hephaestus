@@ -25,6 +25,7 @@ import hephaestus.automation.event_log_io as event_log_io
 import hephaestus.automation.pipeline.coordinator as coordinator_mod
 import hephaestus.automation.pipeline_cli as loop_runner
 from hephaestus.agents.model_selection import parse_model_selection
+from hephaestus.agents.selection import AgentSpec
 from hephaestus.automation.event_log_retention import (
     DEFAULT_EVENT_LOG_RETENTION_COUNT,
     DEFAULT_EVENT_LOG_RETENTION_DAYS,
@@ -613,24 +614,25 @@ def test_build_pipeline_config_maps_agent_and_models(
     loop_runner.main(
         [
             "--agent",
-            "codex",
-            "--model",
-            "gpt-default",
-            "--planner-model",
-            "gpt-plan",
-            "--reviewer-model",
-            "gpt-review",
-            "--implementer-model",
-            "gpt-impl",
+            "codex:gpt-default",
+            "--planner",
+            "codex:gpt-plan",
+            "--plan-reviewer",
+            "codex:gpt-review",
+            "--implementer",
+            "codex:gpt-impl",
+            "--implementation-reviewer",
+            "codex:gpt-review-impl",
         ]
     )
 
     (config,) = dispatch["run_pipeline"].call_args.args
     assert config.agent == "codex"
-    assert config.model == "gpt-default"
-    assert config.planner_model == "gpt-plan"
-    assert config.reviewer_model == "gpt-review"
-    assert config.implementer_model == "gpt-impl"
+    assert config.global_spec.model == "gpt-default"
+    assert config.planner_spec.model == "gpt-plan"
+    assert config.plan_reviewer_spec.model == "gpt-review"
+    assert config.implementer_spec.model == "gpt-impl"
+    assert config.implementation_reviewer_spec.model == "gpt-review-impl"
 
 
 def test_build_pipeline_config_keeps_per_role_inline_reasoning_effort(
@@ -643,22 +645,19 @@ def test_build_pipeline_config_keeps_per_role_inline_reasoning_effort(
         [
             "--agent",
             "codex",
-            "--model",
-            "gpt-5.6",
-            "--planner-model",
-            "sol:high",
-            "--reviewer-model",
-            "terra:default",
-            "--implementer-model",
-            "luna:xhigh",
+            "--planner",
+            "codex:sol:high",
+            "--plan-reviewer",
+            "codex:terra:default",
+            "--implementer",
+            "codex:luna:xhigh",
         ]
     )
 
     (config,) = dispatch["run_pipeline"].call_args.args
-    assert config.planner_model == "sol:high"
-    assert config.reviewer_model == "terra:default"
-    assert config.implementer_model == "luna:xhigh"
-    assert not hasattr(config, "planner_reasoning_effort")
+    assert config.planner_spec.model_reference() == "sol:high"
+    assert config.plan_reviewer_spec.model_reference() == "terra:default"
+    assert config.implementer_spec.model_reference() == "luna:xhigh"
 
 
 @pytest.mark.parametrize("agent", ["opencode", "pi"])
@@ -673,64 +672,82 @@ def test_build_pipeline_config_preserves_agent_model_default(
     loop_runner.main(["--agent", agent])
 
     (config,) = dispatch["run_pipeline"].call_args.args
-    assert config.model == ""
-    assert config.planner_model == ""
-    assert config.reviewer_model == ""
-    assert config.implementer_model == ""
-    assert config.fallback_model == ""
+    assert config.agent == agent
+    for spec in (
+        config.global_spec,
+        config.planner_spec,
+        config.plan_reviewer_spec,
+        config.implementer_spec,
+        config.implementation_reviewer_spec,
+        config.merge_wait_spec,
+        config.drive_green_spec,
+    ):
+        assert spec.model == ""
+        assert spec.thinking == ""
 
 
 @pytest.mark.parametrize(
-    ("role", "model", "expected"),
+    ("role", "model", "thinking", "expected"),
     [
-        ("planner", "sol:xhigh", "sol:xhigh"),
-        ("implementer", "terra:high", "terra:high"),
-        ("reviewer", "terra:default", "terra:default"),
+        ("planner", "sol", "xhigh", "sol:xhigh"),
+        ("implementer", "terra", "high", "terra:high"),
+        ("plan-reviewer", "terra", "default", "terra:default"),
     ],
 )
 def test_stage_model_propagates_inline_reasoning_effort(
-    role: str, model: str, expected: str
+    role: str, model: str, thinking: str, expected: str
 ) -> None:
     """Every pipeline role transports its model reference to the runtime."""
+    spec = AgentSpec(agent="codex", model=model, thinking=thinking)
     config = SimpleNamespace(
         agent="codex",
-        model="",
-        planner_model=model if role == "planner" else "",
-        implementer_model=model if role == "implementer" else "",
-        reviewer_model=model if role == "reviewer" else "",
+        global_spec=AgentSpec(),
+        planner_spec=AgentSpec(agent="codex", model="sol", thinking="xhigh")
+        if role == "planner"
+        else AgentSpec(),
+        plan_reviewer_spec=spec if role == "plan-reviewer" else AgentSpec(),
+        implementer_spec=spec if role == "implementer" else AgentSpec(),
     )
 
     context = cast(StageContext, SimpleNamespace(config=config))
-    assert stage_model(context, role, lambda: model) == expected
+    assert stage_model(context, role, lambda: expected) == expected
 
 
 @pytest.mark.parametrize(
-    "model",
-    ["claude-sonnet-4-6:future-effort", ":provider-default"],
+    "spec",
+    [
+        AgentSpec(agent="claude", model="claude-sonnet-4-6", thinking="future-effort"),
+        AgentSpec(agent="claude", thinking="provider-default"),
+    ],
+    ids=["claude-sonnet-4-6:future-effort", ":provider-default"],
 )
-def test_stage_model_preserves_claude_selection_until_invocation(model: str) -> None:
+def test_stage_model_preserves_claude_selection_until_invocation(spec: AgentSpec) -> None:
     """The pipeline keeps the compact selection until Claude starts."""
+    expected = spec.model_reference()
     config = SimpleNamespace(
         agent="claude",
-        model="",
-        reviewer_model=model,
+        global_spec=AgentSpec(),
+        plan_reviewer_spec=spec,
     )
 
     context = cast(StageContext, SimpleNamespace(config=config))
-    assert stage_model(context, "reviewer", lambda: "fallback") == model
+    assert stage_model(context, "plan-reviewer", lambda: "fallback") == expected
 
 
 def test_stage_model_uses_the_explicit_pi_alias() -> None:
     """Pi jobs use the explicit role model rather than an ambient alias."""
+    spec = AgentSpec(agent="pi", model="operator-local-pi-alias", thinking="default")
     config = SimpleNamespace(
         agent="pi",
-        model="",
-        reviewer_model="operator-local-pi-alias:default",
+        global_spec=AgentSpec(),
+        plan_reviewer_spec=spec,
     )
 
     context = cast(StageContext, SimpleNamespace(config=config))
 
-    selection = parse_model_selection(stage_model(context, "reviewer", lambda: "claude-sonnet-4-6"))
+    selection = parse_model_selection(
+        stage_model(context, "plan-reviewer", lambda: "claude-sonnet-4-6")
+    )
 
     assert selection.model == "operator-local-pi-alias"
     assert selection.reasoning_effort == "default"
@@ -741,40 +758,42 @@ def test_stage_model_uses_agent_config_default_when_model_is_omitted(agent: str)
     """OpenCode and Pi do not receive a Claude role default."""
     config = SimpleNamespace(
         agent=agent,
-        model="",
-        reviewer_model="",
+        global_spec=AgentSpec(),
+        plan_reviewer_spec=AgentSpec(),
     )
 
     context = cast(StageContext, SimpleNamespace(config=config))
 
-    assert stage_model(context, "reviewer", lambda: "claude-sonnet-4-6") == ""
+    assert stage_model(context, "plan-reviewer", lambda: "claude-sonnet-4-6") == ""
 
 
 @pytest.mark.parametrize("agent", ["opencode", "pi"])
 def test_stage_model_adds_reasoning_for_supported_direct_agents(agent: str) -> None:
     """An inline free-form effort applies to a direct-agent model."""
+    spec = AgentSpec(agent=agent, model="k2-horizon-7", thinking="future-effort")
     config = SimpleNamespace(
         agent=agent,
-        model="",
-        reviewer_model="k2-horizon-7:future-effort",
+        global_spec=AgentSpec(),
+        plan_reviewer_spec=spec,
     )
 
     context = cast(StageContext, SimpleNamespace(config=config))
 
-    assert stage_model(context, "reviewer", lambda: "fallback") == ("k2-horizon-7:future-effort")
+    assert stage_model(context, "plan-reviewer", lambda: "fallback") == "k2-horizon-7:future-effort"
 
 
-@pytest.mark.parametrize("model", ["terra:default", "gpt-5.6-terra:default"])
+@pytest.mark.parametrize("model", ["terra", "gpt-5.6-terra"])
 def test_stage_model_preserves_existing_codex_reasoning_selector(model: str) -> None:
     """The model reference is the single reasoning-selection source."""
+    spec = AgentSpec(agent="codex", model=model, thinking="default")
     config = SimpleNamespace(
         agent="codex",
-        model="",
-        reviewer_model=model,
+        global_spec=AgentSpec(),
+        plan_reviewer_spec=spec,
     )
 
     context = cast(StageContext, SimpleNamespace(config=config))
-    assert stage_model(context, "reviewer", lambda: "fallback") == model
+    assert stage_model(context, "plan-reviewer", lambda: "fallback") == f"{model}:default"
 
 
 def test_phase_timeout_help_documents_agent_job_scope() -> None:

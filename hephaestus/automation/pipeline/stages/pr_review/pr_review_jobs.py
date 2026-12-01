@@ -330,12 +330,12 @@ class PrReviewJobs(_PrReviewHost):
             return self._cleanup_review_worktree_then(
                 item, StageOutcome(Disposition.FINISH_FAIL, "review_source_binding_failed")
             )
-        reviewer_agent = agent_provider(ctx, "reviewer")
+        reviewer_agent = agent_provider(ctx, "implementation-reviewer")
         job = AgentJob(
             repo=item.repo,
             issue=issue,
             agent=reviewer_agent,
-            model=stage_model(ctx, "reviewer", reviewer_model),
+            model=stage_model(ctx, "implementation-reviewer", reviewer_model),
             prompt_builder=build_bounded_pr_review_analysis_prompt,
             cwd=workspace.cwd,
             timeout_s=stage_timeout(ctx, "reviewer", pr_reviewer_claude_timeout),
@@ -377,9 +377,9 @@ class PrReviewJobs(_PrReviewHost):
         job = CompactJob(
             repo=item.repo,
             issue=_issue_number(item),
-            agent=agent_provider(ctx, "reviewer"),
+            agent=agent_provider(ctx, "implementation-reviewer"),
             session_agent=AGENT_PR_REVIEWER,
-            model=stage_model(ctx, "reviewer", reviewer_model),
+            model=stage_model(ctx, "implementation-reviewer", reviewer_model),
             cwd=_worktree_path(item, ctx),
             timeout_s=stage_timeout(ctx, "reviewer", pr_reviewer_claude_timeout()),
             session_id=item.session_ids.get(AGENT_PR_REVIEWER),

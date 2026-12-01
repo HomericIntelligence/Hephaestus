@@ -14,10 +14,12 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
+from typing import cast
 
 from hephaestus._version_lookup import get_version
 from hephaestus.agents.catalog import UnsupportedAgentError
 from hephaestus.agents.runtime import resolve_agent
+from hephaestus.agents.selection import AgentSpec, parse_agent_spec
 from hephaestus.automation._review_utils import build_automation_parser
 from hephaestus.automation.event_log_io import (
     EventLogCandidate,
@@ -48,7 +50,6 @@ from hephaestus.automation.podman_machine_supervisor import (
 from hephaestus.automation.role_selection import resolve_role_agents
 from hephaestus.cli.localization import text
 from hephaestus.cli.utils import (
-    MODEL_REFERENCE_HELP,
     add_github_read_cache_args,
     add_host_verification_pyxis_image_arg,
     add_role_agent_args,
@@ -68,6 +69,15 @@ _PIPELINE_DIAGNOSTICS_DIR = ".hephaestus-diagnostics"
 MAIN_STAGES = tuple(
     stage for stage in ROUTES if stage not in {StageName.LEARNING, StageName.FINISHED}
 )
+_STAGE_SLOTS: dict[StageName, tuple[str, ...]] = {
+    StageName.PLANNING: ("planner", "plan-reviewer"),
+    StageName.PLAN_REVIEW: ("planner", "plan-reviewer"),
+    StageName.IMPLEMENTATION: ("implementer", "merge-wait", "drive-green"),
+    StageName.PR_REVIEW: ("implementation-reviewer",),
+    StageName.MERGE_WAIT: (),
+}
+
+
 _PROFILES = {
     "full": ("hephaestus-automation-loop", MAIN_STAGES),
     "planning": ("hephaestus-plan-issues", (StageName.PLANNING, StageName.PLAN_REVIEW)),
@@ -591,6 +601,7 @@ def build_parser(*, profile: str = "full") -> argparse.ArgumentParser:
         add_github_throttle=True,
         add_gh_extra_path_root=True,
         dry_run_prefix="Preview queue work without agent calls, GitHub writes, or Git pushes.",
+        agent_unified=True,
     )
     parser.allow_abbrev = False
     add_github_read_cache_args(parser)
@@ -740,13 +751,6 @@ def build_parser(*, profile: str = "full") -> argparse.ArgumentParser:
         dest="rate_guard_enabled",
         help=text("Disable the GraphQL budget guard."),
     )
-    for name in ("model", "planner-model", "reviewer-model", "implementer-model", "fallback-model"):
-        parser.add_argument(
-            f"--{name}",
-            default="",
-            metavar="MODEL[:EFFORT]",
-            help=text(MODEL_REFERENCE_HELP),
-        )
     for name, default in (
         ("planner", 1800),
         ("reviewer", AGENT_REVIEW_TIMEOUT),
@@ -823,6 +827,22 @@ def parse_args(argv: list[str] | None = None, *, profile: str = "full") -> argpa
     """Parse one current command and reject conflicting issue scopes."""
     parser = build_parser(profile=profile)
     args = parser.parse_args(argv)
+    for flag, dest in (
+        ("agent", "agent"),
+        ("planner", "planner"),
+        ("plan-reviewer", "plan_reviewer"),
+        ("implementer", "implementer"),
+        ("implementation-reviewer", "implementation_reviewer"),
+        ("merge-wait", "merge_wait"),
+        ("drive-green", "drive_green"),
+        ("plan-agent", "plan_agent"),
+        ("impl-agent", "impl_agent"),
+        ("cicd-agent", "cicd_agent"),
+    ):
+        try:
+            setattr(args, f"{dest}_spec", parse_agent_spec(getattr(args, dest, None)))
+        except ValueError as exc:
+            parser.error(text("--%s: %s", flag, exc))
     if args.issue_limit is not None and (args.issues is not None or args.prs is not None):
         parser.error(text("--issue-limit cannot be combined with --issues or --prs"))
     if args.update_plan and not args.issues:
@@ -871,7 +891,6 @@ def build_config(
         "codex_isolation_adapter",
         "codex_isolation_deployment_lock",
         "codex_isolation_deployment_lock_sha256",
-        "model",
         "gh_extra_path_root",
         "rate_guard_enabled",
         "rate_guard_threshold",
@@ -908,10 +927,27 @@ def build_config(
         "podman_machine_preflight_failed",
     )
     options = {name: getattr(args, name) for name in common_fields}
-    agent = args.agent or "claude"
-    for role in ("planner", "implementer", "reviewer"):
-        options[f"{role}_agent"] = getattr(args, f"{role}_agent") or agent
-        options[f"{role}_model"] = getattr(args, f"{role}_model") or args.model
+    agent = args.agent_spec.agent or getattr(args, "agent", None) or "claude"
+
+    def _pick(stage_dest: str, category_dest: str) -> AgentSpec:
+        # Hierarchy: stage-specific -> loop-category -> global --agent.
+        stage = cast(AgentSpec | None, getattr(args, f"{stage_dest}_spec", None))
+        if stage is not None and not stage.is_unset:
+            return stage
+        category = cast(AgentSpec | None, getattr(args, f"{category_dest}_spec", None))
+        if category is not None and not category.is_unset:
+            return category
+        return cast(AgentSpec, args.agent_spec)
+
+    global_spec = cast(AgentSpec, args.agent_spec)
+    specs: dict[str, AgentSpec] = {
+        "planner_spec": _pick("planner", "plan_agent"),
+        "plan_reviewer_spec": _pick("plan_reviewer", "plan_agent"),
+        "implementer_spec": _pick("implementer", "impl_agent"),
+        "implementation_reviewer_spec": _pick("implementation_reviewer", "impl_agent"),
+        "merge_wait_spec": _pick("merge_wait", "cicd_agent"),
+        "drive_green_spec": _pick("drive_green", "cicd_agent"),
+    }
     breaker_snapshots = None
     if args.metrics_port:
         from hephaestus.resilience import all_circuit_breaker_snapshots
@@ -935,7 +971,13 @@ def build_config(
         if args.reset_plan_review_session
         else frozenset(),
         agent=agent,
-        fallback_model=args.fallback_model,
+        global_spec=global_spec,
+        planner_spec=specs["planner_spec"],
+        plan_reviewer_spec=specs["plan_reviewer_spec"],
+        implementer_spec=specs["implementer_spec"],
+        implementation_reviewer_spec=specs["implementation_reviewer_spec"],
+        merge_wait_spec=specs["merge_wait_spec"],
+        drive_green_spec=specs["drive_green_spec"],
         phase_timeout_s=args.phase_timeout if args.phase_timeout > 0 else None,
         enable_learn=not args.no_learn,
         budget_overrides=budgets,
@@ -1002,21 +1044,24 @@ def _run(args: argparse.Namespace, *, profile: str) -> int:
     if preflight_exit is not None:
         return preflight_exit
     selected = set(args.stages)
-    active_roles = tuple(
-        role
-        for role, needed in (
-            ("planner", {StageName.PLANNING, StageName.PLAN_REVIEW}),
-            ("implementer", {StageName.IMPLEMENTATION}),
-            ("reviewer", {StageName.PLAN_REVIEW, StageName.PR_REVIEW}),
+    active_slots = tuple(
+        dict.fromkeys(
+            slot
+            for stage, stage_slots in _STAGE_SLOTS.items()
+            if stage in selected
+            for slot in stage_slots
         )
-        if selected.intersection(needed)
     )
     try:
-        args.agent, role_agents = resolve_role_agents(args, active_roles, resolver=resolve_agent)
+        global_spec, resolved_slots = resolve_role_agents(
+            args, active_slots, resolver=resolve_agent
+        )
     except ValueError as exc:
         build_parser(profile=profile).error(_localize_cli_error(exc))
-    for role, provider in role_agents.items():
-        setattr(args, f"{role}_agent", provider)
+    args.agent_spec = global_spec
+    args.agent = global_spec.agent
+    for slot, spec in resolved_slots.items():
+        setattr(args, f"{slot.replace('-', '_')}_spec", spec)
     org, repos, error = _resolve_org_and_repos(args)
     if error:
         return _error_exit(args, _localize_cli_error(error), error)

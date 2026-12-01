@@ -69,6 +69,7 @@ from hephaestus.agents.runtime import (
     DEFAULT_AGENT,
     agent_uses_configured_model_default,
 )
+from hephaestus.agents.selection import AgentSpec
 from hephaestus.agents.workspace import SourceLane, WorkspaceBinding
 from hephaestus.automation.athena_jobs import AthenaSkillJob, AthenaSkillRequest, AthenaSkillResult
 from hephaestus.automation.operation_deadlines import operation_deadline_after
@@ -90,6 +91,7 @@ __all__ = [
     "GIT_JOB_TIMEOUT_S",
     "SOURCE_WORKSPACE_PREPARATION_TIMEOUT_S",
     "AgentJob",
+    "AgentSpec",
     "AthenaSkillJob",
     "AthenaSkillRequest",
     "AthenaSkillResult",
@@ -238,9 +240,25 @@ class StageContext:
             self.event_fn(event)
 
 
+def _spec_for_slot(config: PipelineConfig, role: str) -> AgentSpec:
+    """Return the resolved selection for one phase role.
+
+    ``advise`` and unknown roles use the global spec because they are not
+    stage-specific steps. An unset slot spec falls back to the global spec,
+    which is the single per-flag fallback shared by every step.
+    """
+    if role == "advise":
+        return config.global_spec
+    spec = cast(AgentSpec | None, getattr(config, f"{role.replace('-', '_')}_spec", None))
+    if spec is None or spec.is_unset:
+        return config.global_spec
+    return spec
+
+
 def agent_provider(ctx: StageContext, role: str = "") -> str:
-    """Return the role tool, global tool, or default tool."""
-    return getattr(ctx.config, f"{role}_agent", "") or ctx.config.agent or DEFAULT_AGENT
+    """Return the selected tool, global tool, or default tool."""
+    spec = _spec_for_slot(ctx.config, role)
+    return spec.agent or ctx.config.agent or DEFAULT_AGENT
 
 
 def stage_model(
@@ -252,9 +270,7 @@ def stage_model(
 ) -> str:
     """Return the normalized compact selection for one pipeline phase."""
     selected_provider = provider or agent_provider(ctx, phase)
-    phase_value = getattr(ctx.config, f"{phase}_model", "")
-    catch_all = getattr(ctx.config, "model", "")
-    configured_value = phase_value or catch_all
+    configured_value = _spec_for_slot(ctx.config, phase).model_reference()
     configured_model = str(
         configured_value
         or ("" if agent_uses_configured_model_default(selected_provider) else fallback())
