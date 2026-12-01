@@ -574,6 +574,25 @@ def test_create_candidate_machine_rejects_operator_home_mount(tmp_path: Path) ->
         create_candidate_machine(catalog, manifest, paths, fake.seams(), tmp_path / "operator-home")
 
 
+def test_create_candidate_machine_rejects_missing_mount_inspection(tmp_path: Path) -> None:
+    """Verify that an inspect document without Mounts fails closed."""
+    from hephaestus.automation.codex_adapter_distribution import ReleaseCatalog, ReleaseManifest
+
+    catalog_raw = _catalog_dict()
+    catalog = ReleaseCatalog.from_mapping(catalog_raw)
+    manifest = ReleaseManifest.from_mapping(_manifest_dict(catalog_raw))
+    fake = FakeSeams()
+    paths = _paths(tmp_path)
+    name = f"hephaestus-codex-{hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()}"
+    document = _machine_document()
+    del document["Mounts"]
+    fake.respond(["podman", "machine", "list", "--format", "json"], "[]")
+    fake.respond(["podman", "machine", "inspect", name, "--format", "json"], json.dumps([document]))
+
+    with pytest.raises(PodmanProvisioningError):
+        create_candidate_machine(catalog, manifest, paths, fake.seams(), tmp_path / "home")
+
+
 def test_create_candidate_machine_rejects_default_connection_change(tmp_path: Path) -> None:
     """Verify that changing the operator default connection fails closed."""
     from hephaestus.automation.codex_adapter_distribution import ReleaseCatalog, ReleaseManifest

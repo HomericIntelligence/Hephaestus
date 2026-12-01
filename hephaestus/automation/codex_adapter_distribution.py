@@ -1378,6 +1378,22 @@ def classify_podman_ownership(
     return OWNERSHIP_OPERATOR_INCOMPATIBLE
 
 
+def _require_no_operator_home_mount(document: Mapping[str, Any], operator_home: Path) -> None:
+    """Reject any mount of the operator home in a machine inspection document."""
+    if "Mounts" not in document:
+        raise PodmanProvisioningError("candidate machine mounts are absent")
+    mounts = document["Mounts"]
+    if not isinstance(mounts, list):
+        raise PodmanProvisioningError("candidate machine mounts are invalid")
+    home = Path(operator_home)
+    for mount in mounts:
+        if not isinstance(mount, dict) or not isinstance(mount.get("Source"), str):
+            raise PodmanProvisioningError("candidate machine mount is invalid")
+        source = Path(mount["Source"])
+        if source == home or source.is_relative_to(home):
+            raise PodmanProvisioningError("candidate machine mounts the operator home")
+
+
 def create_candidate_machine(
     catalog: ReleaseCatalog,
     manifest: ReleaseManifest,
@@ -1434,16 +1450,7 @@ def create_candidate_machine(
         raise PodmanProvisioningError("candidate machine provider is not AppleHV")
     if document.get("Rootful") is not False:
         raise PodmanProvisioningError("candidate machine is not rootless")
-    mounts = document.get("Mounts", [])
-    if not isinstance(mounts, list):
-        raise PodmanProvisioningError("candidate machine mounts are invalid")
-    home = Path(operator_home)
-    for mount in mounts:
-        if not isinstance(mount, dict) or not isinstance(mount.get("Source"), str):
-            raise PodmanProvisioningError("candidate machine mount is invalid")
-        source = Path(mount["Source"])
-        if source == home or source.is_relative_to(home):
-            raise PodmanProvisioningError("candidate machine mounts the operator home")
+    _require_no_operator_home_mount(document, operator_home)
     connections = _decode_documents(
         _require_success(
             seams.run(["podman", "system", "connection", "list", "--format", "json"], timeout),
