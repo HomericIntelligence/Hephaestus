@@ -3095,7 +3095,7 @@ label and publication authority. The Fleet modules move to `hephaestus/fleet/`
 under #3519.
 
 [`FleetWorker`](../hephaestus/fleet/worker.py) owns one pinned Codex
-0.153.4 app-server process through
+installed Codex app-server process through
 [`CodexAppServer`](../hephaestus/fleet/provider.py). Each logical
 session has its own task, agent, workspace, execution generation, and provider
 thread. The target remains five provider runtimes: one with 12 laptop sessions

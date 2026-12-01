@@ -1,6 +1,6 @@
 # Fleet worker
 
-The Fleet worker owns one Codex 0.153.4 app-server process. It accepts admitted
+The Fleet worker owns one installed Codex app-server process. It accepts admitted
 commands through a private Unix socket. Agamemnon owns task admission. Keystone
 supplies the authenticated transport. The worker does not discover issues, assign
 tasks, change state labels, or run another task queue.
@@ -937,5 +937,5 @@ Restricted startup, normal model-tool routing, and complete deployment private-r
 configuration still need evidence from the actual deployment. The default CLI
 does not provision contained environments; use the fixed contained configuration
 for the capacity-one fresh Linux path. Cold resume and higher capacity remain
-unsupported. Retain the Codex 0.153.4 pin, existing sandbox policy, disabled
+unsupported. Use the installed Codex version, the existing sandbox policy, disabled
 nested subagents, and disabled local fallback.

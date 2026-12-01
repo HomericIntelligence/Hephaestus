@@ -820,14 +820,15 @@ def test_result_evidence_accepts_provider_failure_but_keeps_isolation_checks(
     "tag",
     [
         "rust-v0.153.0",
-        "rust-v0.153.1",
         "rust-v0.153.4",
         "rust-v0.153.99",
+        "rust-v0.172.0",
+        "rust-v1.0.0",
         "rust-v0.153.999999999",
     ],
 )
-def test_parse_release_tag_accepts_supported_line(tag) -> None:
-    """Supported-line release tags are accepted and parsed into tuples."""
+def test_parse_release_tag_accepts_valid_line(tag) -> None:
+    """Any valid ``rust-vX.Y.Z`` release tag is accepted."""
     iso = _module()
     assert iso.parse_release_tag(tag) == tuple(int(p) for p in tag[len("rust-v") :].split("."))
 
@@ -836,9 +837,6 @@ def test_parse_release_tag_accepts_supported_line(tag) -> None:
     "tag",
     [
         "",
-        "rust-v0.152.9",
-        "rust-v0.154.0",
-        "rust-v1.0.0",
         "rust-v0.153",
         "rust-v0.153.4.5",
         "rust-v00.153.4",
@@ -847,10 +845,11 @@ def test_parse_release_tag_accepts_supported_line(tag) -> None:
         "rust-v0.153.4\n",
         "rust-v100000000000.0.0",
         "rust-v9223372036854775807.153.4",
+        "rust-v0.153.4-suffix",
     ],
 )
-def test_parse_release_tag_rejects_outside_supported_line(tag) -> None:
-    """Outside-line, malformed, or Unicode release tags are rejected."""
+def test_parse_release_tag_rejects_invalid_line(tag) -> None:
+    """Malformed, Unicode, or otherwise invalid release tags are rejected."""
     iso = _module()
     assert iso.parse_release_tag(tag) is None
 
@@ -861,47 +860,58 @@ def test_parse_release_tag_rejects_outside_supported_line(tag) -> None:
         "codex-cli 0.153.0",
         "codex-cli 0.153.4",
         "codex-cli 0.153.99",
+        "codex-cli 0.172.0",
+        "codex-cli 0.172.0-beta",
+        "codex-cli 0.172.0-x86_64",
+        "codex-cli 1.0.0",
+        "codex-cli 999999999.0.0",
     ],
 )
-def test_parse_version_output_accepts_supported_line(output) -> None:
-    """Supported-line --version output is accepted and parsed into tuples."""
+def test_parse_version_output_accepts_valid_line(output) -> None:
+    """Any valid ``codex-cli X.Y.Z[-suffix]`` --version output is accepted."""
     iso = _module()
-    assert iso.parse_version_output(output) == tuple(
-        int(p) for p in output[len("codex-cli ") :].split(".")
-    )
+    version = output.split()[1].split("-", 1)[0]
+    assert iso.parse_version_output(output) == tuple(int(p) for p in version.split("."))
 
 
 @pytest.mark.parametrize(
     "output",
     [
         "",
-        "codex-cli 0.152.9",
-        "codex-cli 0.154.0",
         "codex-cli 0.153",
         "codex-cli 0.153.4x",
         "codex-cli 0.153.4\n",
         "codex-cli 0.15٣.4",
-        "codex-cli 9999999999.153.4",
-        "codex-cli 0.153.9999999999",
+        "codex-cli 99999999999.153.4",
+        "codex-cli 0.153.99999999999",
+        "codex-cli 0.153.4-",
+        "codex-cli 0.153.4-!bad",
     ],
 )
-def test_parse_version_output_rejects_outside_supported_line(output) -> None:
-    """Outside-line or malformed --version output is rejected."""
+def test_parse_version_output_rejects_invalid_line(output) -> None:
+    """Malformed --version output is rejected."""
     iso = _module()
     assert iso.parse_version_output(output) is None
 
 
-def test_fleet_version_output_accepts_patch_variants() -> None:
-    """Fleet provider accepts any patch inside the supported line."""
+def test_fleet_version_output_accepts_any_valid_line() -> None:
+    """Fleet provider is not limited to a supported version range."""
     from hephaestus.agents import codex_isolation
 
-    for version in ("codex-cli 0.153.0", "codex-cli 0.153.1", "codex-cli 0.153.99"):
+    for version in (
+        "codex-cli 0.153.0",
+        "codex-cli 0.153.1",
+        "codex-cli 0.153.99",
+        "codex-cli 0.172.0",
+        "codex-cli 0.172.0-beta",
+        "codex-cli 1.0.0",
+    ):
         assert codex_isolation.is_supported_codex_version_output(version)
 
 
-def test_fleet_version_output_rejects_non_supported() -> None:
-    """Fleet provider fails closed outside the supported line."""
+def test_fleet_version_output_rejects_malformed_line() -> None:
+    """Malformed --version output is rejected."""
     from hephaestus.agents import codex_isolation
 
-    for version in ("codex-cli 0.154.0", "codex-cli 0.152.0", "codex-cli", "", "codex-cli 0.153"):
+    for version in ("codex-cli", "", "codex-cli 0.153", "codex-cli 0.153.4x"):
         assert not codex_isolation.is_supported_codex_version_output(version)
