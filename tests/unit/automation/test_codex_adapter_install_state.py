@@ -262,7 +262,7 @@ def test_diagnostics_report_degraded_state_without_mutating(tmp_path: Path) -> N
     )
 
     def _snapshot() -> dict[str, tuple[int, bytes | None]]:
-        result: dict[str, tuple[int, bytes | None]] = {"root": root.lstat().st_mode}
+        result: dict[str, tuple[int, bytes | None]] = {"root": (root.lstat().st_mode, None)}
         for path in store.paths():
             if path.is_symlink() or path.exists():
                 content = path.read_bytes() if path.is_file() and not path.is_symlink() else None
