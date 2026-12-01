@@ -8,7 +8,6 @@ from typing import Any
 
 import pytest
 
-import hephaestus.io.utils as io_utils
 from hephaestus.automation.codex_adapter_distribution import (
     MAX_JOURNAL_RECORDS,
     InstallStateBusyError,
@@ -146,7 +145,7 @@ def test_interrupted_write_preserves_prior_record(tmp_path: Path) -> None:
 
     monkeypatch = pytest.MonkeyPatch()
     try:
-        monkeypatch.setattr(io_utils.os, "replace", _fail_replace)
+        monkeypatch.setattr(os, "replace", _fail_replace)
         with pytest.raises(OSError):
             store.write_active(_record_b())
     finally:
