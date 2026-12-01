@@ -313,6 +313,7 @@ def test_real_codex_evidence_passes_public_production_admission(
         selected_entry_point="production",
     )
 
+    assert isinstance(result.lock, admission.CodexAdapterDeploymentLockV1)
     assert result.lock.codex_archive_sha256 == _ARCHIVE_SHA256
     assert result.lock.extracted_elf_sha256 == _ELF_SHA256
     assert imported == [("example_adapter", "factory")]

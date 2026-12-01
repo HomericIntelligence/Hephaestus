@@ -14,6 +14,7 @@ import platform
 import re
 import secrets
 import select
+import shutil
 import signal
 import stat
 import struct
@@ -29,11 +30,16 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
 
-from hephaestus.agents.codex_isolation import parse_release_tag
+from hephaestus.agents.codex_isolation import (
+    CODEX_LINUX_X86_64_TARGET,
+    parse_release_tag,
+    parse_version_output,
+)
 
 # path-reference-exempt: external adapter entry-point group, not a module
 _ENTRY_POINT_GROUP = "hephaestus.codex_isolation_adapters"
 _TARGET = "aarch64-unknown-linux-musl"
+_LINUX_X86_64_TARGET = CODEX_LINUX_X86_64_TARGET
 _FULCIO_ISSUER = "O=sigstore.dev, CN=sigstore-intermediate"
 _OIDC_ISSUER = "https://token.actions.githubusercontent.com"
 
@@ -227,10 +233,154 @@ class CodexAdapterDeploymentLockV1:
 
 
 @dataclass(frozen=True, slots=True)
+class CodexAdapterDeploymentLockV2:
+    """Bind one verified Linux x86_64 host Codex deployment (no release pin).
+
+    This lock binds the host-installed Codex executable and the adapter wheel.
+    It carries no downloaded release artifact, sigstore evidence, or release
+    tag: the executable on the host is the source of truth.
+    """
+
+    schema_version: int
+    adapter_distribution: str
+    adapter_version: str
+    deployment_lock_version: int
+    wheel_path: str
+    wheel_sha256: str
+    wheel_tags: tuple[str, ...]
+    installed_tree_root: str
+    installed_tree_manifest: tuple[LockedTreeFileV1, ...]
+    installed_tree_sha256: str
+    entry_point_group: str
+    entry_point_name: str
+    entry_point_module: str
+    entry_point_factory: str
+    adapter_api_version: int
+    request_schema_version: int
+    prepared_schema_version: int
+    result_schema_version: int
+    guest_image_sha256: str
+    guest_image_platform: str
+    codex_target: str
+    codex_version_output: str
+    codex_executable_size: int
+    extracted_elf_path: str
+    extracted_elf_sha256: str
+
+    @classmethod
+    def from_bytes(cls, value: bytes) -> CodexAdapterDeploymentLockV2:
+        """Parse only one canonical V2 lock with an exact field set."""
+        try:
+            decoded = json.loads(value)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CodexAdapterAdmissionError("deployment lock schema is invalid") from exc
+        if not isinstance(decoded, dict) or set(decoded) != {field.name for field in fields(cls)}:
+            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+        if value != _canonical_json(decoded):
+            raise CodexAdapterAdmissionError("deployment lock is not canonical")
+        converted = dict(decoded)
+        tags = converted["wheel_tags"]
+        manifest = converted["installed_tree_manifest"]
+        if not isinstance(tags, list) or not all(isinstance(tag, str) and tag for tag in tags):
+            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+        if not isinstance(manifest, list):
+            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+        converted["wheel_tags"] = tuple(tags)
+        converted["installed_tree_manifest"] = tuple(
+            LockedTreeFileV1.from_mapping(item) for item in manifest
+        )
+        lock = cls(**converted)
+        lock._validate_types()
+        paths = tuple(item.path for item in lock.installed_tree_manifest)
+        if paths != tuple(sorted(paths)) or len(paths) != len(set(paths)):
+            raise CodexAdapterAdmissionError("installed tree manifest must be sorted and unique")
+        return lock
+
+    def _validate_types(self) -> None:
+        if type(self.schema_version) is not int or self.schema_version != 2:
+            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+        integer_names = {
+            "deployment_lock_version",
+            "adapter_api_version",
+            "request_schema_version",
+            "prepared_schema_version",
+            "result_schema_version",
+        }
+        expected = {"deployment_lock_version": 2}
+        if any(
+            not isinstance(getattr(self, name), int)
+            or isinstance(getattr(self, name), bool)
+            or getattr(self, name) != expected.get(name, 1)
+            for name in integer_names
+        ):
+            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+        if (
+            not isinstance(self.codex_executable_size, int)
+            or isinstance(self.codex_executable_size, bool)
+            or self.codex_executable_size <= 0
+        ):
+            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+        tuple_names = {"wheel_tags", "installed_tree_manifest"}
+        for field in fields(self):
+            if field.name in integer_names | tuple_names | {
+                "schema_version",
+                "codex_executable_size",
+            }:
+                continue
+            if not isinstance(getattr(self, field.name), str) or not getattr(self, field.name):
+                raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+        for name in (field.name for field in fields(self) if field.name.endswith("sha256")):
+            if not _is_digest(getattr(self, name)):
+                raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+        if (
+            len(self.wheel_tags) != 3
+            or any(_WHEEL_TAG_RE.fullmatch(tag) is None for tag in self.wheel_tags)
+            or not Path(self.wheel_path).name.endswith(f"-{'-'.join(self.wheel_tags)}.whl")
+        ):
+            raise CodexAdapterAdmissionError("wheel tags do not match retained wheel")
+        if (
+            _ENTRY_POINT_NAME_RE.fullmatch(self.entry_point_name) is None
+            or any(
+                _PYTHON_NAME_RE.fullmatch(part) is None
+                for part in self.entry_point_module.split(".")
+            )
+            or _PYTHON_NAME_RE.fullmatch(self.entry_point_factory) is None
+        ):
+            raise CodexAdapterAdmissionError("installed adapter entry point is invalid")
+        # The executable target, guest image platform, version output and
+        # entry-point group are checked again at admission time.
+
+
+def _validate_fixed_identity_v2(lock: CodexAdapterDeploymentLockV2) -> None:
+    """Validate the host Codex identity recorded by one V2 lock."""
+    if (
+        lock.entry_point_group != _ENTRY_POINT_GROUP
+        or lock.codex_target != _LINUX_X86_64_TARGET
+        or lock.guest_image_platform != "x86_64-linux"
+        or parse_version_output(lock.codex_version_output) is None
+    ):
+        raise CodexAdapterAdmissionError("adapter identity is invalid")
+
+
+def release_identity(lock: CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2) -> str:
+    """Return the release-or-measured identity recorded by the lock."""
+    if isinstance(lock, CodexAdapterDeploymentLockV2):
+        return lock.codex_version_output
+    return lock.codex_release_tag
+
+
+def asset_name(lock: CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2) -> str:
+    """Return the executable asset name matching the lock's staged binary."""
+    if isinstance(lock, CodexAdapterDeploymentLockV2):
+        return f"codex-{lock.codex_target}"
+    return lock.codex_archive_asset
+
+
+@dataclass(frozen=True, slots=True)
 class CodexAdapterAdmission:
     """Return the host-verified adapter identity and exact factory."""
 
-    lock: CodexAdapterDeploymentLockV1
+    lock: CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2
     deployment_lock_sha256: str
     factory: object
 
@@ -445,7 +595,9 @@ def _validate_fixed_identity(lock: CodexAdapterDeploymentLockV1) -> None:
         raise CodexAdapterAdmissionError("guest image platform is invalid")
 
 
-def _validate_installed_tree(lock: CodexAdapterDeploymentLockV1) -> _VerifiedInstalledTree:
+def _validate_installed_tree(
+    lock: CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2,
+) -> _VerifiedInstalledTree:
     root = _validate_absolute_path(Path(lock.installed_tree_root), directory=True)
     expected = {entry.path: entry for entry in lock.installed_tree_manifest}
     if len(expected) != len(lock.installed_tree_manifest):
@@ -510,15 +662,15 @@ def _validate_installed_tree(lock: CodexAdapterDeploymentLockV1) -> _VerifiedIns
     )
 
 
-def _validate_elf(value: bytes) -> None:
+def _validate_elf(value: bytes, expected_e_machine: int) -> None:
     if (
         len(value) < 64
         or value[:4] != b"\x7fELF"
         or value[4] != 2
         or value[5] != 1
-        or int.from_bytes(value[18:20], "little") != 183
+        or int.from_bytes(value[18:20], "little") != expected_e_machine
     ):
-        raise CodexAdapterAdmissionError("locked Codex executable is not AArch64 ELF")
+        raise CodexAdapterAdmissionError("locked Codex executable is not a valid ELF")
 
 
 def _validate_locked_rekor_evidence(
@@ -639,48 +791,55 @@ def _verify_retained_sigstore(
         raise CodexAdapterAdmissionError("offline Sigstore verification failed") from exc
 
 
-def _default_offline_verifier(lock: CodexAdapterDeploymentLockV1) -> None:
-    """Verify the Codex artifact with locked Sigstore material and no refresh."""
+def _default_offline_verifier(
+    lock: CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2,
+) -> None:
+    """Verify offline artifact evidence with locked Sigstore material."""
+    if isinstance(lock, CodexAdapterDeploymentLockV2):
+        # Linux host Codex has no downloaded artifact to verify; the executable
+        # is validated against the locked digest and ELF identity already.
+        return
+    v1_lock = lock
     try:
         from cryptography.x509.oid import NameOID
         from sigstore.hashes import Hashed
         from sigstore_models.common.v1 import HashAlgorithm
 
         trusted_root_bytes = _require_artifact(
-            lock.trusted_root_path,
-            lock.trusted_root_sha256,
+            v1_lock.trusted_root_path,
+            v1_lock.trusted_root_sha256,
             label="offline trust artifact",
         )
         public_key_bytes = _require_artifact(
-            lock.rekor_public_key_path,
-            lock.rekor_public_key_sha256,
+            v1_lock.rekor_public_key_path,
+            v1_lock.rekor_public_key_sha256,
             label="offline trust artifact",
         )
         checkpoint_bytes = _require_artifact(
-            lock.rekor_checkpoint_path,
-            lock.rekor_checkpoint_sha256,
+            v1_lock.rekor_checkpoint_path,
+            v1_lock.rekor_checkpoint_sha256,
             label="offline trust artifact",
         )
         inclusion_proof_bytes = _require_artifact(
-            lock.rekor_inclusion_proof_path,
-            lock.rekor_inclusion_proof_sha256,
+            v1_lock.rekor_inclusion_proof_path,
+            v1_lock.rekor_inclusion_proof_sha256,
             label="offline trust artifact",
         )
         bundle_bytes = _require_artifact(
-            lock.sigstore_bundle_path,
-            lock.sigstore_bundle_sha256,
+            v1_lock.sigstore_bundle_path,
+            v1_lock.sigstore_bundle_sha256,
             label="Codex release artifact",
         )
         artifact = Hashed(
             algorithm=HashAlgorithm.SHA2_256,
-            digest=bytes.fromhex(lock.extracted_elf_sha256),
+            digest=bytes.fromhex(v1_lock.extracted_elf_sha256),
         )
         bundle, trusted_root = _verify_retained_sigstore(
             artifact=artifact,
             bundle_bytes=bundle_bytes,
             trusted_root_bytes=trusted_root_bytes,
-            identity=lock.workflow_certificate_identity,
-            issuer=lock.oidc_issuer,
+            identity=v1_lock.workflow_certificate_identity,
+            issuer=v1_lock.oidc_issuer,
             checkpoint_bytes=checkpoint_bytes,
             inclusion_proof_bytes=inclusion_proof_bytes,
         )
@@ -2813,48 +2972,52 @@ def _virtualization_framework_available() -> bool:
 
 
 def _admit_verified_lock(
-    lock: CodexAdapterDeploymentLockV1,
+    lock: CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2,
     *,
     actual_lock_sha256: str,
     selected_entry_point: str,
-    offline_verifier: Callable[[CodexAdapterDeploymentLockV1], None],
+    offline_verifier: Callable[[CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2], None],
     importer: Callable[..., object],
 ) -> CodexAdapterAdmission:
     """Complete admission while the caller holds the detached lock open."""
     if selected_entry_point != lock.entry_point_name:
         raise CodexAdapterAdmissionError("adapter selection does not match deployment lock")
-    _validate_fixed_identity(lock)
+    if isinstance(lock, CodexAdapterDeploymentLockV2):
+        _validate_fixed_identity_v2(lock)
+    else:
+        _validate_fixed_identity(lock)
 
     _require_artifact(lock.wheel_path, lock.wheel_sha256, label="adapter wheel")
     installed_tree = _validate_installed_tree(lock)
-    _require_artifact(lock.guest_image_path, lock.guest_image_sha256, label="guest image")
-    for path_name, digest_name in (
-        ("trusted_root_path", "trusted_root_sha256"),
-        ("rekor_public_key_path", "rekor_public_key_sha256"),
-        ("rekor_checkpoint_path", "rekor_checkpoint_sha256"),
-        ("rekor_inclusion_proof_path", "rekor_inclusion_proof_sha256"),
-    ):
+    if isinstance(lock, CodexAdapterDeploymentLockV1):
+        _require_artifact(lock.guest_image_path, lock.guest_image_sha256, label="guest image")
+        for path_name, digest_name in (
+            ("trusted_root_path", "trusted_root_sha256"),
+            ("rekor_public_key_path", "rekor_public_key_sha256"),
+            ("rekor_checkpoint_path", "rekor_checkpoint_sha256"),
+            ("rekor_inclusion_proof_path", "rekor_inclusion_proof_sha256"),
+        ):
+            _require_artifact(
+                cast(str, getattr(lock, path_name)),
+                cast(str, getattr(lock, digest_name)),
+                label="offline trust artifact",
+            )
         _require_artifact(
-            cast(str, getattr(lock, path_name)),
-            cast(str, getattr(lock, digest_name)),
-            label="offline trust artifact",
+            lock.codex_archive_path,
+            lock.codex_archive_sha256,
+            label="Codex release artifact",
         )
-    _require_artifact(
-        lock.codex_archive_path,
-        lock.codex_archive_sha256,
-        label="Codex release artifact",
-    )
-    _require_artifact(
-        lock.sigstore_bundle_path,
-        lock.sigstore_bundle_sha256,
-        label="Codex release artifact",
-    )
+        _require_artifact(
+            lock.sigstore_bundle_path,
+            lock.sigstore_bundle_sha256,
+            label="Codex release artifact",
+        )
     elf = _require_artifact(
         lock.extracted_elf_path,
         lock.extracted_elf_sha256,
         label="locked Codex executable",
     )
-    _validate_elf(elf)
+    _validate_elf(elf, 183 if isinstance(lock, CodexAdapterDeploymentLockV1) else 62)
     offline_verifier(lock)
     try:
         importer_root: str | _VerifiedInstalledTree = lock.installed_tree_root
@@ -2877,11 +3040,14 @@ def _admit_codex_adapter(  # noqa: C901 - one fail-closed admission transaction
     lock_path: Path,
     expected_sha256: str,
     selected_entry_point: str,
-    offline_verifier: Callable[[CodexAdapterDeploymentLockV1], None] | None = None,
+    offline_verifier: (
+        Callable[[CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2], None] | None
+    ) = None,
     importer: Callable[..., object] | None = None,
     host_platform: str | None = None,
     host_machine: str | None = None,
     virtualization_available: bool | None = None,
+    podman_available: bool | None = None,
 ) -> CodexAdapterAdmission:
     """Admit one exact adapter with explicit test seams."""
     if offline_verifier is None:
@@ -2898,7 +3064,13 @@ def _admit_codex_adapter(  # noqa: C901 - one fail-closed admission transaction
         host_machine = platform.machine()
     if virtualization_available is None:
         virtualization_available = _virtualization_framework_available()
-    if host_platform != "darwin" or host_machine != "arm64" or not virtualization_available:
+    if podman_available is None:
+        podman_available = shutil.which("podman") is not None
+    if host_platform == "darwin" and (host_machine != "arm64" or not virtualization_available):
+        raise CodexAdapterAdmissionError("Codex adapter host is not admitted")
+    if host_platform == "linux" and (host_machine != "x86_64" or not podman_available):
+        raise CodexAdapterAdmissionError("Codex adapter host is not admitted")
+    if host_platform not in {"darwin", "linux"}:
         raise CodexAdapterAdmissionError("Codex adapter host is not admitted")
 
     try:
@@ -2918,8 +3090,31 @@ def _admit_codex_adapter(  # noqa: C901 - one fail-closed admission transaction
             raise CodexAdapterAdmissionError("deployment lock identity changed")
         if actual_lock_sha256 != expected_sha256:
             raise CodexAdapterAdmissionError("deployment lock digest does not match expected value")
+        try:
+            decoded = json.loads(lock_bytes)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CodexAdapterAdmissionError("deployment lock schema is invalid") from exc
+        if not isinstance(decoded, dict):
+            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+        schema_version = decoded.get("schema_version")
+        if schema_version == 1:
+            if host_platform != "darwin" or host_machine != "arm64" or not virtualization_available:
+                raise CodexAdapterAdmissionError(
+                    "Codex adapter host is not admitted for lock schema 1"
+                )
+            lock: CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2 = (
+                CodexAdapterDeploymentLockV1.from_bytes(lock_bytes)
+            )
+        elif schema_version == 2:
+            if host_platform != "linux" or host_machine != "x86_64" or not podman_available:
+                raise CodexAdapterAdmissionError(
+                    "Codex adapter host is not admitted for lock schema 2"
+                )
+            lock = CodexAdapterDeploymentLockV2.from_bytes(lock_bytes)
+        else:
+            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
         return _admit_verified_lock(
-            CodexAdapterDeploymentLockV1.from_bytes(lock_bytes),
+            lock,
             actual_lock_sha256=actual_lock_sha256,
             selected_entry_point=selected_entry_point,
             offline_verifier=offline_verifier,
@@ -2947,6 +3142,9 @@ __all__ = [
     "CodexAdapterAdmission",
     "CodexAdapterAdmissionError",
     "CodexAdapterDeploymentLockV1",
+    "CodexAdapterDeploymentLockV2",
     "LockedTreeFileV1",
     "admit_codex_adapter",
+    "asset_name",
+    "release_identity",
 ]
