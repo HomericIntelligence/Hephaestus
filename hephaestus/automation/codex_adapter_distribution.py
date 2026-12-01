@@ -11,7 +11,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -21,8 +23,10 @@ from typing import Any, ClassVar, Self, cast
 
 from hephaestus.automation.podman_machine_supervisor import (
     PodmanMachineError,
+    _named_connection_matches_machine,
     validate_podman_machine_name,
 )
+from hephaestus.config.child_environments import read_approved_parent_env
 from hephaestus.io.utils import write_secure
 from hephaestus.utils.file_lock import LockUnavailableError, file_lock
 
@@ -47,6 +51,7 @@ _URL_RE = re.compile(r"https://[A-Za-z0-9.-]+(?:/[^\s]*)?\Z")
 _REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
 _TEST_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./:-]{0,511}\Z")
 _DETAIL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/=-]{0,511}\Z")
+_IDENTITY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()+/:-]{0,255}\Z")
 
 
 class CodexAdapterDistributionError(RuntimeError):
@@ -1059,3 +1064,499 @@ class InstallStateStore:
             degraded=bool(reasons),
             reasons=tuple(dict.fromkeys(reasons)),
         )
+
+
+class PodmanProvisioningError(CodexAdapterDistributionError):
+    """Report one fail-closed Podman provisioning or recovery failure."""
+
+
+OWNERSHIP_ABSENT = "absent"
+OWNERSHIP_RELEASE_OWNED = _MECHANISM_RELEASE_OWNED
+OWNERSHIP_OPERATOR_COMPATIBLE = _MECHANISM_OPERATOR_OWNED
+OWNERSHIP_OPERATOR_INCOMPATIBLE = "operator-owned-incompatible"
+
+_PODMAN_PACKAGE_ID = "io.podman.podman"
+_SUDO = "/usr/bin/sudo"
+_INSTALLER = "/usr/sbin/installer"
+_PKGUTIL = "/usr/sbin/pkgutil"
+_CODESIGN = "/usr/bin/codesign"
+_IDENTITY = _text(_IDENTITY_RE)
+
+CommandRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
+FileHasher = Callable[[Path], str]
+FileReader = Callable[[Path], bytes]
+FileWriter = Callable[[Path, bytes], None]
+PathExistence = Callable[[Path], bool]
+PathRemover = Callable[[Path], None]
+
+
+@dataclass(frozen=True, slots=True)
+class PodmanSeams:
+    """Hold every subprocess and filesystem seam used during provisioning."""
+
+    run: CommandRunner
+    file_sha256: FileHasher
+    read_bytes: FileReader
+    exists: PathExistence
+    write_bytes: FileWriter
+    remove: PathRemover
+
+
+def _run_host_command(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    """Run one bounded noninteractive host command through the approved environment."""
+    return subprocess.run(
+        command,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+        env=read_approved_parent_env(),
+    )
+
+
+def _hash_file(path: Path) -> str:
+    """Return the SHA-256 digest of one file in bounded read chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _write_marker(path: Path, data: bytes) -> None:
+    """Replace one marker file atomically with owner-only permissions."""
+    write_secure(path, data.decode("utf-8"), permissions=0o600)
+
+
+def _remove_candidate_path(path: Path) -> None:
+    """Remove one recorded candidate file or directory without following links."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+    else:
+        raise PodmanProvisioningError(f"candidate path cannot be removed: {path}")
+
+
+def default_podman_seams() -> PodmanSeams:
+    """Return the real host seams for production provisioning."""
+    return PodmanSeams(
+        run=_run_host_command,
+        file_sha256=_hash_file,
+        read_bytes=lambda path: path.read_bytes(),
+        exists=lambda path: path.exists(),
+        write_bytes=_write_marker,
+        remove=_remove_candidate_path,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PackageReceipt(_StrictModel):
+    """Record the verified locked installer package."""
+
+    package_id: str
+    version: str
+    signing_identity: str
+    installer_sha256: str
+
+    _FIELDS: ClassVar[dict[str, Validator]] = {
+        "package_id": _TEXT,
+        "version": _TEXT,
+        "signing_identity": _IDENTITY,
+        "installer_sha256": _DIGEST,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class AdapterPackageMarker(_StrictModel):
+    """Record the release that owns an adapter-installed Podman package."""
+
+    release_manifest_sha256: str
+    package_receipt: PackageReceipt
+
+    _FIELDS: ClassVar[dict[str, Validator]] = {
+        "release_manifest_sha256": _DIGEST,
+        "package_receipt": _nested(PackageReceipt),
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class PodmanPaths:
+    """Hold the host paths that provisioning reads or writes."""
+
+    executable: Path
+    package_receipt: Path
+    adapter_marker: Path
+    machine_image: Path
+
+
+def podman_paths(install_root: Path, machine_image_asset: str) -> PodmanPaths:
+    """Return the production Podman paths for one install root."""
+    if _TOKEN_RE.fullmatch(machine_image_asset) is None:
+        raise PodmanProvisioningError("machine image asset is invalid")
+    root = Path(install_root)
+    return PodmanPaths(
+        executable=Path("/usr/local/bin/podman"),
+        package_receipt=Path(f"/var/db/receipts/{_PODMAN_PACKAGE_ID}.bom"),
+        adapter_marker=root / "state" / "podman-package.json",
+        machine_image=root / "images" / machine_image_asset,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PodmanObservation:
+    """Hold the observed Podman facts gathered through the host seams."""
+
+    executable_present: bool = False
+    receipt_present: bool = False
+    version: str = ""
+    signing_identity: str = ""
+    adapter_release_digest: str | None = None
+    active_ownership: str | None = None
+
+
+def _require_success(
+    result: subprocess.CompletedProcess[str], message: str
+) -> subprocess.CompletedProcess[str]:
+    """Reject one failed host command with bounded diagnostic output."""
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()[:512]
+        raise PodmanProvisioningError(f"{message}: {detail}")
+    return result
+
+
+def _decode_documents(stdout: str) -> list[dict[str, Any]]:
+    """Parse one bounded JSON array of Podman inspection documents."""
+    try:
+        decoded = json.loads(stdout)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise PodmanProvisioningError("Podman returned invalid JSON") from exc
+    if not isinstance(decoded, list) or not all(isinstance(item, dict) for item in decoded):
+        raise PodmanProvisioningError("Podman returned invalid JSON documents")
+    return decoded
+
+
+def _signing_identity(output: str) -> str:
+    """Extract one code-signing identity from bounded command output."""
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Authority="):
+            return stripped.split("=", 1)[1].strip()
+        marker = "Developer ID Installer:"
+        if marker in stripped:
+            return stripped.split(marker, 1)[1].strip()
+    raise PodmanProvisioningError("installer signing identity is absent")
+
+
+def _normalize_version(output: str) -> str:
+    """Normalize Podman version output to the locked release form."""
+    value = output.strip()
+    prefix = "podman version "
+    if value.lower().startswith(prefix):
+        value = value[len(prefix) :].strip()
+    if value and not value.startswith("v"):
+        value = f"v{value}"
+    return value
+
+
+def verify_installer_package(
+    package_path: Path,
+    catalog: ReleaseCatalog,
+    seams: PodmanSeams,
+    *,
+    timeout: float = 30.0,
+) -> PackageReceipt:
+    """Verify the locked installer digest and identity before any installation."""
+    if not seams.exists(package_path):
+        raise PodmanProvisioningError("installer package is absent")
+    digest = seams.file_sha256(package_path)
+    if digest != catalog.podman.installer_sha256:
+        raise PodmanProvisioningError("installer package digest does not match the locked release")
+    result = seams.run([_PKGUTIL, "--check-signature", str(package_path)], timeout)
+    _require_success(result, "installer signature check failed")
+    identity = _signing_identity("\n".join((result.stdout, result.stderr)))
+    if identity != catalog.podman.signing_identity:
+        raise PodmanProvisioningError(
+            "installer signing identity does not match the locked release"
+        )
+    return PackageReceipt(
+        package_id=_PODMAN_PACKAGE_ID,
+        version=catalog.podman.version,
+        signing_identity=identity,
+        installer_sha256=digest,
+    )
+
+
+def install_locked_package(
+    package_path: Path,
+    catalog: ReleaseCatalog,
+    manifest: ReleaseManifest,
+    install_state: InstallStateStore,
+    seams: PodmanSeams,
+    marker_path: Path,
+    *,
+    timeout: float = 300.0,
+) -> PackageReceipt:
+    """Install one verified locked package and record its release ownership."""
+    receipt = verify_installer_package(package_path, catalog, seams, timeout=min(timeout, 30.0))
+    command = [_SUDO, _INSTALLER, "-pkg", str(package_path), "-target", "/"]
+    _require_success(seams.run(command, timeout), "privileged Podman installation failed")
+    marker = AdapterPackageMarker(
+        release_manifest_sha256=_mapping_digest(manifest),
+        package_receipt=receipt,
+    )
+    seams.write_bytes(marker_path, canonical_json(marker.to_mapping()))
+    install_state.append_journal("podman-package-installed", receipt.package_id)
+    return receipt
+
+
+def observe_podman_state(
+    paths: PodmanPaths,
+    install_state: InstallStateStore,
+    seams: PodmanSeams,
+    *,
+    timeout: float = 30.0,
+) -> PodmanObservation:
+    """Gather Podman facts through the injected seams without changing state."""
+    executable_present = seams.exists(paths.executable)
+    receipt_present = seams.exists(paths.package_receipt)
+    version = ""
+    identity = ""
+    if executable_present or receipt_present:
+        version_output = _require_success(
+            seams.run(["podman", "--version"], timeout), "Podman version failed"
+        )
+        version = _normalize_version(version_output.stdout)
+        signed = seams.run([_CODESIGN, "-dv", "--verbose=4", str(paths.executable)], timeout)
+        identity = _signing_identity("\n".join((signed.stdout, signed.stderr)))
+    release_digest: str | None = None
+    if seams.exists(paths.adapter_marker):
+        try:
+            marker = AdapterPackageMarker.from_mapping(
+                _parse_canonical(seams.read_bytes(paths.adapter_marker))
+            )
+        except CodexAdapterDistributionError as exc:
+            raise PodmanProvisioningError("adapter Podman marker is invalid") from exc
+        release_digest = marker.release_manifest_sha256
+    active = install_state.load_active()
+    return PodmanObservation(
+        executable_present=executable_present,
+        receipt_present=receipt_present,
+        version=version,
+        signing_identity=identity,
+        adapter_release_digest=release_digest,
+        active_ownership=active.podman_ownership if active is not None else None,
+    )
+
+
+def classify_podman_ownership(
+    observation: PodmanObservation,
+    catalog: ReleaseCatalog,
+    manifest: ReleaseManifest,
+) -> str:
+    """Classify existing Podman state into one of four ownership classes."""
+    if not observation.executable_present and not observation.receipt_present:
+        return OWNERSHIP_ABSENT
+    if observation.executable_present != observation.receipt_present:
+        raise PodmanProvisioningError("Podman state is ambiguous")
+    expected = _mapping_digest(manifest)
+    if observation.adapter_release_digest is not None:
+        if (
+            observation.adapter_release_digest != expected
+            or observation.active_ownership != OWNERSHIP_RELEASE_OWNED
+        ):
+            raise PodmanProvisioningError(
+                "adapter Podman ownership does not match the active release"
+            )
+        return OWNERSHIP_RELEASE_OWNED
+    if (
+        observation.version == catalog.podman.version
+        and observation.signing_identity == catalog.podman.signing_identity
+    ):
+        return OWNERSHIP_OPERATOR_COMPATIBLE
+    return OWNERSHIP_OPERATOR_INCOMPATIBLE
+
+
+def create_candidate_machine(
+    catalog: ReleaseCatalog,
+    manifest: ReleaseManifest,
+    paths: PodmanPaths,
+    seams: PodmanSeams,
+    operator_home: Path,
+    *,
+    timeout: float = 120.0,
+) -> str:
+    """Create one uniquely named rootless AppleHV candidate machine."""
+    name = f"hephaestus-codex-{_mapping_digest(manifest)}"
+    try:
+        validate_podman_machine_name(name)
+    except PodmanMachineError as exc:
+        raise PodmanProvisioningError("candidate machine name is invalid") from exc
+    machines = _decode_documents(
+        _require_success(
+            seams.run(["podman", "machine", "list", "--format", "json"], timeout),
+            "Podman machine list failed",
+        ).stdout
+    )
+    if any(machine.get("Name") == name for machine in machines):
+        raise PodmanProvisioningError("candidate machine already exists")
+    resources = catalog.resources
+    command = [
+        "podman",
+        "machine",
+        "init",
+        name,
+        "--provider",
+        catalog.host.provider,
+        "--rootful=false",
+        "--update-connection=false",
+        "--cpus",
+        str(resources.cpu_count),
+        "--memory",
+        str(resources.memory_mib),
+        "--disk-size",
+        str(resources.disk_gib),
+        "--image-path",
+        str(paths.machine_image),
+    ]
+    _require_success(seams.run(command, timeout), "candidate machine creation failed")
+    inspected = _decode_documents(
+        _require_success(
+            seams.run(["podman", "machine", "inspect", name, "--format", "json"], timeout),
+            "candidate machine inspection failed",
+        ).stdout
+    )
+    if len(inspected) != 1:
+        raise PodmanProvisioningError("candidate machine inspection is not unique")
+    document = inspected[0]
+    if str(document.get("VMType", "")).lower() != catalog.host.provider:
+        raise PodmanProvisioningError("candidate machine provider is not AppleHV")
+    if document.get("Rootful") is not False:
+        raise PodmanProvisioningError("candidate machine is not rootless")
+    mounts = document.get("Mounts", [])
+    if not isinstance(mounts, list):
+        raise PodmanProvisioningError("candidate machine mounts are invalid")
+    home = Path(operator_home)
+    for mount in mounts:
+        if not isinstance(mount, dict) or not isinstance(mount.get("Source"), str):
+            raise PodmanProvisioningError("candidate machine mount is invalid")
+        source = Path(mount["Source"])
+        if source == home or source.is_relative_to(home):
+            raise PodmanProvisioningError("candidate machine mounts the operator home")
+    connections = _decode_documents(
+        _require_success(
+            seams.run(["podman", "system", "connection", "list", "--format", "json"], timeout),
+            "Podman connection list failed",
+        ).stdout
+    )
+    for connection in connections:
+        if connection.get("Default") is True and _named_connection_matches_machine(
+            document, connection
+        ):
+            raise PodmanProvisioningError(
+                "candidate machine changed the operator default connection"
+            )
+    return name
+
+
+def remove_incomplete_candidate(
+    candidate_name: str,
+    candidate_paths: tuple[Path, ...],
+    install_root: Path,
+    manifest: ReleaseManifest,
+    install_state: InstallStateStore,
+    seams: PodmanSeams,
+    *,
+    timeout: float = 120.0,
+) -> None:
+    """Remove one incomplete candidate without changing the prior deployment."""
+    expected = f"hephaestus-codex-{_mapping_digest(manifest)}"
+    if candidate_name != expected:
+        raise PodmanProvisioningError(
+            "refusing to remove a machine that is not this release candidate"
+        )
+    try:
+        validate_podman_machine_name(candidate_name)
+    except PodmanMachineError as exc:
+        raise PodmanProvisioningError("candidate machine name is invalid") from exc
+    root_resolved = Path(install_root).resolve()
+    for candidate in candidate_paths:
+        resolved = candidate.resolve(strict=False)
+        if (
+            candidate.is_symlink()
+            or ".." in candidate.parts
+            or not resolved.is_relative_to(root_resolved)
+        ):
+            raise PodmanProvisioningError("candidate path escapes the install root")
+    prior = install_state.load_active()
+    install_state.append_journal("candidate-cleanup", candidate_name)
+    machines = _decode_documents(
+        _require_success(
+            seams.run(["podman", "machine", "list", "--format", "json"], timeout),
+            "Podman machine list failed",
+        ).stdout
+    )
+    if any(machine.get("Name") == candidate_name for machine in machines):
+        _require_success(
+            seams.run(["podman", "machine", "rm", "--force", candidate_name], timeout),
+            "candidate machine removal failed",
+        )
+    for candidate in candidate_paths:
+        if seams.exists(candidate):
+            seams.remove(candidate)
+    if install_state.load_active() != prior:
+        raise PodmanProvisioningError("active deployment changed during candidate cleanup")
+    install_state.append_journal("candidate-cleanup-complete", candidate_name)
+
+
+def restore_release_package(
+    retained_package: Path,
+    retained_receipt: PackageReceipt,
+    paths: PodmanPaths,
+    catalog: ReleaseCatalog,
+    manifest: ReleaseManifest,
+    install_state: InstallStateStore,
+    seams: PodmanSeams,
+    *,
+    ownership: str,
+    machine_name: str,
+    explicit_failure: bool,
+    prior_executable_sha256: str,
+    timeout: float = 300.0,
+    health_timeout: float = 60.0,
+) -> None:
+    """Restore one retained release-owned package after an explicit upgrade failure."""
+    if not explicit_failure:
+        raise PodmanProvisioningError("runtime upgrade failure was not recorded")
+    if ownership != OWNERSHIP_RELEASE_OWNED:
+        raise PodmanProvisioningError("refusing to restore Podman over operator-owned state")
+    try:
+        validate_podman_machine_name(machine_name)
+    except PodmanMachineError as exc:
+        raise PodmanProvisioningError("prior machine name is invalid") from exc
+    verified = verify_installer_package(
+        retained_package, catalog, seams, timeout=min(timeout, 30.0)
+    )
+    if verified != retained_receipt:
+        raise PodmanProvisioningError("retained Podman receipt does not match the retained package")
+    command = [_SUDO, _INSTALLER, "-pkg", str(retained_package), "-target", "/"]
+    _require_success(seams.run(command, timeout), "retained Podman package could not be restored")
+    if seams.file_sha256(paths.executable) != prior_executable_sha256:
+        raise PodmanProvisioningError("restored Podman executable identity changed")
+    inspected = _decode_documents(
+        _require_success(
+            seams.run(
+                ["podman", "machine", "inspect", machine_name, "--format", "json"],
+                health_timeout,
+            ),
+            "prior machine inspection failed",
+        ).stdout
+    )
+    if len(inspected) != 1 or str(inspected[0].get("State", "")).lower() != "running":
+        raise PodmanProvisioningError("prior Podman machine is not healthy")
+    _require_success(
+        seams.run(["podman", "--connection", machine_name, "info"], health_timeout),
+        "prior Podman machine health check failed",
+    )
+    install_state.append_journal("podman-package-restored", manifest.release_id)
