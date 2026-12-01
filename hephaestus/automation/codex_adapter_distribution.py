@@ -1,15 +1,20 @@
-"""Strict release-catalog and deployment-lock models for the Podman adapter.
+"""Strict release models and the install-state store for the Podman adapter.
 
-This module only parses and binds locked release identities. Installation,
-provisioning, transactions, and CLI commands belong to later slices.
+This module parses and binds locked release identities and owns the confined,
+atomic install-state records. Provisioning, transactions, and CLI commands
+belong to later slices.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
-from collections.abc import Callable, Mapping
+import stat
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, ClassVar, Self, cast
@@ -18,11 +23,22 @@ from hephaestus.automation.podman_machine_supervisor import (
     PodmanMachineError,
     validate_podman_machine_name,
 )
+from hephaestus.io.utils import write_secure
+from hephaestus.utils.file_lock import LockUnavailableError, file_lock
 
 CATALOG_FILENAME = "codex_adapter_release_catalog.json"
+MAX_JOURNAL_RECORDS = 256
 _MAX_DOCUMENT_BYTES = 64 * 1024
 _MECHANISM_RELEASE_OWNED = "release-owned"
 _MECHANISM_OPERATOR_OWNED = "operator-owned-compatible"
+_STATE_DIR_NAME = "state"
+_LOCK_NAME = "install-state.lock"
+_ACTIVE_NAME = "active.json"
+_PRIOR_ACTIVE_NAME = "prior-active.json"
+_JOURNAL_NAME = "journal.json"
+_STATE_DIR_MODE = 0o700
+_STATE_FILE_MODE = 0o600
+_LOCK_POLL_SECONDS = 0.005
 
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _SHA1_RE = re.compile(r"[0-9a-f]{40}\Z")
@@ -30,13 +46,42 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _URL_RE = re.compile(r"https://[A-Za-z0-9.-]+(?:/[^\s]*)?\Z")
 _REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
 _TEST_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./:-]{0,511}\Z")
+_DETAIL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/=-]{0,511}\Z")
 
 
 class CodexAdapterDistributionError(RuntimeError):
     """Report one fail-closed catalog, manifest, or deployment-lock failure."""
 
 
+class InstallStateError(CodexAdapterDistributionError):
+    """Report one fail-closed install-state failure."""
+
+
+class InstallStateValidationError(InstallStateError):
+    """Report an unsafe install-state path, owner, mode, or record."""
+
+
+class InstallStateBusyError(InstallStateError):
+    """Report that the install-state lock stayed held through its bounded wait."""
+
+
+class InstallStateIntegrityError(InstallStateError):
+    """Report a noncanonical or out-of-order install-state journal."""
+
+
 Validator = Callable[[object, str], Any]
+
+
+def _build_strict[StrictT: "_StrictModel"](model: type[StrictT], value: object) -> StrictT:
+    """Build one strict model without relying on classmethod super()."""
+    if not isinstance(value, Mapping) or set(value) != set(model._FIELDS):
+        raise CodexAdapterDistributionError(f"{model.__name__} has an invalid field set")
+    converted = {
+        name: validator(value[name], f"{model.__name__}.{name}")
+        for name, validator in model._FIELDS.items()
+    }
+    factory = cast(Callable[..., StrictT], model)
+    return factory(**converted)
 
 
 def _text(pattern: re.Pattern[str]) -> Validator:
@@ -136,14 +181,7 @@ class _StrictModel:
     @classmethod
     def from_mapping(cls, value: object) -> Self:
         """Build one model from an exact mapping without implicit defaults."""
-        if not isinstance(value, Mapping) or set(value) != set(cls._FIELDS):
-            raise CodexAdapterDistributionError(f"{cls.__name__} has an invalid field set")
-        converted = {
-            name: validator(value[name], f"{cls.__name__}.{name}")
-            for name, validator in cls._FIELDS.items()
-        }
-        factory = cast(Callable[..., Self], cls)
-        return factory(**converted)
+        return _build_strict(cls, value)
 
     def to_mapping(self) -> dict[str, Any]:
         """Return the canonical JSON-ready representation of this model."""
@@ -498,15 +536,23 @@ def _mapping_digest(value: _StrictModel) -> str:
     return hashlib.sha256(canonical_json(value.to_mapping())).hexdigest()
 
 
-def _parse_canonical(data: bytes) -> dict[str, Any]:
+def _parse_canonical_value(data: bytes) -> Any:
+    """Parse one bounded document only when its bytes are canonical JSON."""
     if not isinstance(data, (bytes, bytearray)) or not data or len(data) > _MAX_DOCUMENT_BYTES:
         raise CodexAdapterDistributionError("document exceeds the size limit")
     try:
         decoded = json.loads(data)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise CodexAdapterDistributionError("document is not valid JSON") from exc
-    if not isinstance(decoded, dict) or canonical_json(decoded) != bytes(data):
+    if canonical_json(decoded) != bytes(data):
         raise CodexAdapterDistributionError("document is not canonical JSON")
+    return decoded
+
+
+def _parse_canonical(data: bytes) -> dict[str, Any]:
+    decoded = _parse_canonical_value(data)
+    if not isinstance(decoded, dict):
+        raise CodexAdapterDistributionError("document is not a JSON object")
     return decoded
 
 
@@ -582,4 +628,417 @@ def validate_lock_against_release(
     ):
         raise CodexAdapterDistributionError(
             "deployment lock host, resources, or protocol do not match"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class InstallStateRecord(_StrictModel):
+    """Bind one installed deployment to its signed release and machine."""
+
+    schema_version: int
+    release_id: str
+    release_manifest_sha256: str
+    machine_name: str
+    podman_ownership: str
+    release_directory: str
+
+    _FIELDS: ClassVar[dict[str, Validator]] = {
+        "schema_version": _integer(1, 1),
+        "release_id": _TEXT,
+        "release_manifest_sha256": _DIGEST,
+        "machine_name": _machine_name,
+        "podman_ownership": _enum(_MECHANISM_RELEASE_OWNED, _MECHANISM_OPERATOR_OWNED),
+        "release_directory": _absolute_path,
+    }
+
+    @classmethod
+    def from_mapping(cls, value: object) -> Self:
+        """Build one install-state record with an install-state error."""
+        try:
+            return _build_strict(cls, value)
+        except CodexAdapterDistributionError as exc:
+            raise InstallStateValidationError(str(exc)) from exc
+
+
+@dataclass(frozen=True, slots=True)
+class JournalRecord(_StrictModel):
+    """Record one bounded transaction phase in the install journal."""
+
+    sequence: int
+    phase: str
+    detail: str
+
+    _FIELDS: ClassVar[dict[str, Validator]] = {
+        "sequence": _integer(0, 2**31 - 1),
+        "phase": _TEXT,
+        "detail": _text(_DETAIL_RE),
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class InstallStateDiagnostic:
+    """Describe the observed install state without changing it."""
+
+    root: str
+    state_dir_present: bool
+    active_present: bool
+    prior_active_present: bool
+    journal_present: bool
+    lock_present: bool
+    degraded: bool
+    reasons: tuple[str, ...]
+
+
+class InstallStateStore:
+    """Own the confined, atomic install-state files under one install root."""
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        uid: int | None = None,
+        lock_timeout_seconds: float = 0.25,
+    ) -> None:
+        """Bind the store to one install root and an optional bounded lock wait."""
+        self.root = Path(root)
+        self._uid = os.getuid() if uid is None else uid
+        if lock_timeout_seconds < 0 or lock_timeout_seconds > 60:
+            raise InstallStateValidationError("lock timeout is out of range")
+        self._lock_timeout_seconds = lock_timeout_seconds
+
+    @property
+    def state_dir(self) -> Path:
+        """Return the owner-only state directory."""
+        return self.root / _STATE_DIR_NAME
+
+    @property
+    def lock_path(self) -> Path:
+        """Return the stable exclusive-lock sentinel."""
+        return self.root / _LOCK_NAME
+
+    @property
+    def active_path(self) -> Path:
+        """Return the active deployment record path."""
+        return self.state_dir / _ACTIVE_NAME
+
+    @property
+    def prior_active_path(self) -> Path:
+        """Return the retained predecessor record path."""
+        return self.state_dir / _PRIOR_ACTIVE_NAME
+
+    @property
+    def journal_path(self) -> Path:
+        """Return the canonical transaction journal path."""
+        return self.state_dir / _JOURNAL_NAME
+
+    def paths(self) -> tuple[Path, ...]:
+        """Return every path that the store reads or writes."""
+        return (
+            self.lock_path,
+            self.state_dir,
+            self.active_path,
+            self.prior_active_path,
+            self.journal_path,
+        )
+
+    def _validate_file(self, path: Path) -> None:
+        metadata = path.lstat()
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != self._uid
+            or stat.S_IMODE(metadata.st_mode) != _STATE_FILE_MODE
+        ):
+            raise InstallStateValidationError(
+                f"install-state file has an unsafe owner or mode: {path}"
+            )
+
+    def _validate_root(self) -> Path:
+        """Require an owner-only real directory as the install root."""
+        if self.root.is_symlink() or not self.root.is_dir():
+            raise InstallStateValidationError("install root is not a real directory")
+        metadata = self.root.stat()
+        if metadata.st_uid != self._uid or stat.S_IMODE(metadata.st_mode) != _STATE_DIR_MODE:
+            raise InstallStateValidationError("install root has an unsafe owner or mode")
+        try:
+            return self.root.resolve(strict=True)
+        except OSError as exc:
+            raise InstallStateValidationError("install root cannot be resolved") from exc
+
+    def _validate_containment(self, root_resolved: Path) -> None:
+        """Require every managed path to stay inside the install root."""
+        for candidate in self.paths():
+            if candidate.is_symlink():
+                raise InstallStateValidationError(
+                    f"refusing symlinked install-state path: {candidate}"
+                )
+            try:
+                resolved = candidate.resolve(strict=False)
+            except OSError as exc:
+                raise InstallStateValidationError(
+                    f"cannot resolve install-state path: {candidate}"
+                ) from exc
+            if not resolved.is_relative_to(root_resolved):
+                raise InstallStateValidationError(
+                    f"install-state path escapes the install root: {candidate}"
+                )
+
+    def _validate_directories(self) -> None:
+        """Require owner-only mode on the state directory when it exists."""
+        if not self.state_dir.exists():
+            return
+        if not self.state_dir.is_dir():
+            raise InstallStateValidationError("install-state directory is not a directory")
+        metadata = self.state_dir.stat()
+        if metadata.st_uid != self._uid or stat.S_IMODE(metadata.st_mode) != _STATE_DIR_MODE:
+            raise InstallStateValidationError("install-state directory has an unsafe owner or mode")
+
+    def _validate_existing_files(self) -> None:
+        """Require owner-only mode on every state file that exists."""
+        for path in (
+            self.lock_path,
+            self.active_path,
+            self.prior_active_path,
+            self.journal_path,
+        ):
+            if path.exists():
+                self._validate_file(path)
+
+    def _validate_paths(self) -> None:
+        """Reject symlink escapes and unsafe owners or modes on every path."""
+        root_resolved = self._validate_root()
+        self._validate_containment(root_resolved)
+        self._validate_directories()
+        self._validate_existing_files()
+
+    def _ensure_state_dir(self) -> None:
+        """Create the state directory with owner-only mode when it is absent."""
+        if self.state_dir.is_symlink():
+            raise InstallStateValidationError("install-state directory is a symlink")
+        if not self.state_dir.exists():
+            try:
+                os.mkdir(self.state_dir, _STATE_DIR_MODE)
+            except FileExistsError:
+                pass
+            else:
+                os.chmod(self.state_dir, _STATE_DIR_MODE)
+        self._validate_paths()
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Hold the exclusive lock with a bounded wait and a clear busy error."""
+        self._validate_paths()
+        deadline = time.monotonic() + self._lock_timeout_seconds
+        lock: Any = None
+        while lock is None:
+            try:
+                candidate = file_lock(self.lock_path, blocking=False, require_exclusive=True)
+                candidate.__enter__()
+                lock = candidate
+            except LockUnavailableError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise InstallStateBusyError("install state is busy; retry later") from exc
+                time.sleep(min(_LOCK_POLL_SECONDS, remaining))
+            except (OSError, RuntimeError) as exc:
+                raise InstallStateValidationError(f"cannot lock install state: {exc}") from exc
+        try:
+            self._validate_paths()
+            yield
+        finally:
+            lock.__exit__(None, None, None)
+
+    def initialize(self) -> None:
+        """Create and validate the owner-only state directory."""
+        self._ensure_state_dir()
+        with self._locked():
+            return
+
+    def _read_bytes(self, path: Path) -> bytes | None:
+        """Read one no-follow state file, returning None when it is absent."""
+        if not path.exists():
+            return None
+        self._validate_file(path)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            raw_fd = os.open(path, flags)
+        except OSError as exc:
+            raise InstallStateValidationError(f"cannot open install-state file: {path}") from exc
+        try:
+            handle = os.fdopen(raw_fd, "rb")
+        except OSError as exc:
+            os.close(raw_fd)
+            raise InstallStateValidationError(f"cannot open install-state file: {path}") from exc
+        with handle:
+            data = handle.read(_MAX_DOCUMENT_BYTES + 1)
+        if len(data) > _MAX_DOCUMENT_BYTES:
+            raise InstallStateValidationError("install-state file exceeds the size limit")
+        return data
+
+    def _read_record(self, path: Path) -> InstallStateRecord | None:
+        data = self._read_bytes(path)
+        if data is None:
+            return None
+        try:
+            decoded = _parse_canonical(data)
+            return InstallStateRecord.from_mapping(decoded)
+        except InstallStateValidationError:
+            raise
+        except CodexAdapterDistributionError as exc:
+            raise InstallStateValidationError("install-state record is not canonical") from exc
+
+    def _write_bytes(self, path: Path, data: bytes) -> None:
+        """Replace one state file atomically through a restricted temporary file."""
+        write_secure(path, data.decode("utf-8"), permissions=_STATE_FILE_MODE)
+
+    def _write_record(self, path: Path, record: InstallStateRecord) -> None:
+        self._write_bytes(path, canonical_json(record.to_mapping()))
+
+    def _read_journal_unlocked(self) -> tuple[JournalRecord, ...]:
+        data = self._read_bytes(self.journal_path)
+        if data is None:
+            return ()
+        try:
+            decoded = _parse_canonical_value(data)
+            if not isinstance(decoded, list):
+                raise CodexAdapterDistributionError("install-state journal is not an array")
+            if len(decoded) > MAX_JOURNAL_RECORDS:
+                raise InstallStateIntegrityError("install-state journal exceeds its record bound")
+            entries = tuple(JournalRecord.from_mapping(item) for item in decoded)
+        except InstallStateIntegrityError:
+            raise
+        except CodexAdapterDistributionError as exc:
+            raise InstallStateIntegrityError("install-state journal is invalid") from exc
+        for expected, entry in enumerate(entries):
+            if entry.sequence != expected:
+                raise InstallStateIntegrityError("install-state journal is out of order")
+        return entries
+
+    def _append_journal_unlocked(self, phase: str, detail: str) -> None:
+        entries = self._read_journal_unlocked()
+        if len(entries) >= MAX_JOURNAL_RECORDS:
+            raise InstallStateIntegrityError("install-state journal is full")
+        try:
+            entry = JournalRecord.from_mapping(
+                {"sequence": len(entries), "phase": phase, "detail": detail}
+            )
+        except CodexAdapterDistributionError as exc:
+            raise InstallStateValidationError("invalid journal entry") from exc
+        records = [*(item.to_mapping() for item in entries), entry.to_mapping()]
+        self._write_bytes(self.journal_path, canonical_json(records))
+
+    def load_active(self) -> InstallStateRecord | None:
+        """Read the active record, or None when no deployment is active."""
+        with self._locked():
+            return self._read_record(self.active_path)
+
+    def load_prior_active(self) -> InstallStateRecord | None:
+        """Read the retained predecessor that recovery can restore."""
+        with self._locked():
+            return self._read_record(self.prior_active_path)
+
+    def write_active(self, record: InstallStateRecord) -> None:
+        """Retain the prior record, atomically activate one record, and journal it."""
+        self._ensure_state_dir()
+        with self._locked():
+            prior = self._read_record(self.active_path)
+            if prior is not None:
+                self._write_record(self.prior_active_path, prior)
+            self._write_record(self.active_path, record)
+            self._append_journal_unlocked("active", record.release_id)
+
+    def append_journal(self, phase: str, detail: str) -> None:
+        """Append one bounded, ordered transaction phase to the journal."""
+        self._ensure_state_dir()
+        with self._locked():
+            self._append_journal_unlocked(phase, detail)
+
+    def read_journal(self) -> tuple[JournalRecord, ...]:
+        """Read the validated, ordered transaction journal."""
+        with self._locked():
+            return self._read_journal_unlocked()
+
+    def _inspect_file(
+        self, path: Path, prefix: str, reasons: list[str], *, parse: bool = False
+    ) -> bool:
+        """Inspect one file by lstat without changing it."""
+        if path.is_symlink():
+            reasons.append(f"{prefix}_symlink")
+            return True
+        if not path.exists():
+            return False
+        try:
+            metadata = path.lstat()
+        except OSError:
+            reasons.append(f"{prefix}_unreadable")
+            return True
+        if not stat.S_ISREG(metadata.st_mode):
+            reasons.append(f"{prefix}_not_regular")
+            return True
+        if metadata.st_uid != self._uid:
+            reasons.append(f"{prefix}_owner")
+        if stat.S_IMODE(metadata.st_mode) != _STATE_FILE_MODE:
+            reasons.append(f"{prefix}_mode")
+        if parse:
+            try:
+                self._read_record(path)
+            except (CodexAdapterDistributionError, OSError):
+                reasons.append(f"{prefix}_invalid")
+        return True
+
+    def _diagnose_directories(self, reasons: list[str]) -> bool:
+        """Record the observed owner, mode, and type of both directories."""
+        if self.root.is_symlink():
+            reasons.append("root_symlink")
+        elif not self.root.is_dir():
+            reasons.append("root_missing")
+        else:
+            metadata = self.root.stat()
+            if metadata.st_uid != self._uid:
+                reasons.append("root_owner")
+            if stat.S_IMODE(metadata.st_mode) != _STATE_DIR_MODE:
+                reasons.append("root_mode")
+
+        if self.state_dir.is_symlink():
+            reasons.append("state_dir_symlink")
+            return False
+        if not self.state_dir.exists():
+            return False
+        if not self.state_dir.is_dir():
+            reasons.append("state_dir_not_directory")
+            return True
+        metadata = self.state_dir.stat()
+        if metadata.st_uid != self._uid:
+            reasons.append("state_dir_owner")
+        if stat.S_IMODE(metadata.st_mode) != _STATE_DIR_MODE:
+            reasons.append("state_dir_mode")
+        return True
+
+    def diagnose(self) -> InstallStateDiagnostic:
+        """Report the observed state and its degraded reasons without mutation."""
+        reasons: list[str] = []
+        state_dir_present = self._diagnose_directories(reasons)
+
+        active_present = self._inspect_file(self.active_path, "active", reasons, parse=True)
+        prior_present = self._inspect_file(
+            self.prior_active_path, "prior_active", reasons, parse=True
+        )
+        journal_present = self._inspect_file(self.journal_path, "journal", reasons)
+        lock_present = self._inspect_file(self.lock_path, "lock", reasons)
+        if journal_present:
+            try:
+                self._read_journal_unlocked()
+            except (CodexAdapterDistributionError, OSError):
+                reasons.append("journal_invalid")
+        if prior_present and not active_present:
+            reasons.append("prior_without_active")
+
+        return InstallStateDiagnostic(
+            root=str(self.root),
+            state_dir_present=state_dir_present,
+            active_present=active_present,
+            prior_active_present=prior_present,
+            journal_present=journal_present,
+            lock_present=lock_present,
+            degraded=bool(reasons),
+            reasons=tuple(dict.fromkeys(reasons)),
         )
