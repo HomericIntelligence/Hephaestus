@@ -532,7 +532,9 @@ def _validate_absolute_path(path: Path, *, directory: bool = False) -> Path:
     return path
 
 
-_MAX_ADMISSION_ARTIFACT_BYTES = 256 * 1024 * 1024
+# The cap is a memory bound, not a version gate. The x86_64 host Codex
+# binary measured for V2 deployment locks reaches ~306 MiB.
+_MAX_ADMISSION_ARTIFACT_BYTES = 512 * 1024 * 1024
 
 
 def _read_descriptor(descriptor: int, *, label: str) -> tuple[bytes, str]:
