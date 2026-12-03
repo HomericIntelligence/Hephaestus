@@ -107,7 +107,7 @@ def _fake_executable(tmp_path: Path) -> Path:
 
 
 def _fake_host_codex(monkeypatch, executable: Path, version_output: str = "codex-cli 0.172.0"):
-    import hephaestus.automation.codex_adapter_installer as installer
+    from hephaestus.automation import codex_adapter_installer as installer
 
     def _resolve(command):
         return SimpleNamespace(
@@ -232,7 +232,7 @@ def test_build_installed_tree_removes_a_traversal_entry(tmp_path: Path) -> None:
 
 def test_collect_host_codex_rejects_a_broken_install(monkeypatch, tmp_path: Path) -> None:
     """Verify that an unresolvable host Codex fails closed."""
-    import hephaestus.automation.codex_adapter_installer as installer
+    from hephaestus.automation import codex_adapter_installer as installer
 
     def _resolve(command):
         raise ProviderError("provider_installation_unresolved")
@@ -345,7 +345,7 @@ def test_install_adapter_removes_tree_on_failure(monkeypatch, tmp_path: Path) ->
     catalog_path = _catalog(tmp_path)
     root = tmp_path / "install-root"
 
-    import hephaestus.automation.codex_adapter_installer as installer
+    from hephaestus.automation import codex_adapter_installer as installer
 
     def _failing_lock(**kwargs):
         raise LinuxAdapterInstallError("forced failure")

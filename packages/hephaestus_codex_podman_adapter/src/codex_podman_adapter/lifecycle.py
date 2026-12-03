@@ -114,14 +114,14 @@ class CodexPodmanAdapter:
     def _measure_version(self, executable_path: str) -> str:
         """Run the locked executable's --version and return the first line."""
         try:
-            result = subprocess.run(
+            result = subprocess.run(  # noqa: UP022 - the isolated helper requires explicit pipes
                 [executable_path, "--version"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=10.0,
                 check=False,
-            )  # noqa: UP022 - the isolated helper requires explicit pipes
+            )
         except subprocess.TimeoutExpired as exc:
             raise AdapterError("launch_failed") from exc
         except Exception as exc:
@@ -158,11 +158,9 @@ class CodexPodmanAdapter:
                 request, prepared, started, "launch_failed", "codex_adapter_launch_failed", 1
             )
         output = ""
-        exit_status = 1
         error_code = None
         term_sent = False
         kill_sent = False
-        pipes_at = min(time.monotonic(), deadline)
         try:
             result = subprocess.run(
                 [_podman_executable(), "start", "--attach", name],
@@ -320,14 +318,14 @@ class CodexPodmanAdapter:
             request.guest_image_digest,
             *request.command[1:],
         ]
-        result = subprocess.run(
+        result = subprocess.run(  # noqa: UP022 - the isolated helper requires explicit pipes
             [_podman_executable(), *args],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=10.0,
             check=False,
-        )  # noqa: UP022 - the isolated helper requires explicit pipes
+        )
         if result.returncode != 0:
             raise AdapterError("launch_failed")
 
@@ -364,6 +362,7 @@ class CodexPodmanAdapter:
             )
             kill_sent = True
         except Exception:
+            # Termination is best effort; the caller records which signals were sent.
             pass
         return term_sent, kill_sent
 

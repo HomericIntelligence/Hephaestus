@@ -6,8 +6,8 @@ import subprocess
 import time
 from types import SimpleNamespace
 
-import codex_podman_adapter.lifecycle as lifecycle_module
 import pytest
+from codex_podman_adapter import lifecycle as lifecycle_module
 from codex_podman_adapter.lifecycle import (
     AdapterError,
     CodexPodmanAdapter,
