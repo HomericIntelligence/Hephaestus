@@ -160,7 +160,8 @@ class FleetJobResults:
             or params.get("threadId") != job["owner"]["providerThreadId"]
             or params.get("turnId") != job["providerTurnId"]
             or item.get("type") != "agentMessage"
-            or item.get("phase") != "final_answer"
+            or "phase" not in item
+            or item["phase"] not in {"final_answer", None}
             or item.get("delivery") is not None
         ):
             return None
@@ -188,10 +189,21 @@ class FleetJobResults:
                 self.unknown(job, "job_answer_conflict")
                 return "job_answer_conflict"
             return None
-        if job["answer"] is not None and job["answer"] != answer:
+        provisional = item["phase"] is None
+        if (
+            job["answer"] is not None
+            and job["answer"] != answer
+            and not job.get("answerProvisional", False)
+        ):
             self._store({**job, "phase": "unknown", "error": "job_answer_conflict"})
-        elif job["answer"] is None:
-            self._store({**job, "answer": answer})
+        else:
+            self._store(
+                {
+                    **job,
+                    "answer": answer,
+                    "answerProvisional": provisional and job.get("answerProvisional", True),
+                }
+            )
         return None
 
     def unknown(self, job: dict[str, Any], reason: str) -> None:

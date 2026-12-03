@@ -54,6 +54,7 @@ def engine_process(monkeypatch, tmp_path: Path):
             monkeypatch.setenv("CONTAINER_HOST", "unix:///untrusted.sock")
             monkeypatch.setenv("AGAMEMNON_API_KEY", "synthetic-only")
             monkeypatch.setenv("HTTP_PROXY", "http://synthetic.invalid")
+            monkeypatch.setattr(podman, "_execution_profile", lambda: "keep-id-cgroups")
             engine = podman.PodmanEngine(executable, socket_path, home)
             yield engine, private
             engine.close()
@@ -98,6 +99,31 @@ def test_explicit_engine_context_and_finite_container_environment(engine_process
     }
     assert environment["HOME"] == str((private / "home").resolve())
     assert "--mount" in args and str(spec.workspace) in args[args.index("--mount") + 1]
+
+
+def test_single_id_no_cgroup_profile_is_explicit_and_disables_budget_flags(
+    engine_process, tmp_path: Path, monkeypatch
+):
+    """Support a user-namespace-only engine without claiming cgroup resource enforcement."""
+    engine, private = engine_process
+    monkeypatch.setattr(podman, "_execution_profile", lambda: "single-id-no-cgroups")
+
+    assert engine.create(specification(tmp_path), "c" * 32) == "b" * 64
+    arguments = json.loads((private / "calls.jsonl").read_text().splitlines()[0])["argv"]
+    assert "--user=0:0" in arguments
+    assert "--userns=keep-id" not in arguments
+    assert "--cgroups=disabled" in arguments
+    assert not any(
+        argument.startswith(("--cpus=", "--memory=", "--pids-limit=")) for argument in arguments
+    )
+    assert [argument for argument in arguments if argument.startswith("--cap-add=")] == [
+        "--cap-add=SYS_ADMIN",
+        "--cap-add=SETUID",
+        "--cap-add=SETGID",
+        "--cap-add=SETFCAP",
+    ]
+    assert arguments[-2:] == ["--linux-sandbox-pid-namespace", "inherit"]
+    assert engine.identity()["executionProfile"] == "single-id-no-cgroups"
 
 
 def _provider_spec(tmp_path: Path):
@@ -370,6 +396,61 @@ def test_kernel_observation_binds_limits_namespaces_and_original_processes(kerne
     assert kernel.absent(before) is True
     (proc / "sys/kernel/random/boot_id").write_text("different-boot")
     assert kernel.absent(before) is False
+
+
+def test_kernel_no_cgroup_observation_uses_pid_namespace(kernel_files):
+    """Without delegated cgroups, retain process cleanup proof and disclose missing budgets."""
+    kernel, proc, _scope, snapshot, spec = kernel_files
+    snapshot["State"]["CgroupPath"] = ""
+
+    before = kernel.capture("b" * 64, snapshot, spec)
+    assert before["cgroupPath"] == ""
+    assert before["limitsEnforced"] is False
+    assert before["processes"] == [
+        {"pid": 123, "startTimeTicks": "1230"},
+        {"pid": 456, "startTimeTicks": "4560"},
+    ]
+    assert kernel.absent(before) is False
+    import shutil
+
+    for pid in (123, 456):
+        shutil.rmtree(proc / str(pid))
+    assert kernel.absent(before) is True
+
+
+def test_kernel_single_id_requires_exact_nested_sandbox_capabilities(kernel_files):
+    """The fallback kernel boundary permits only its four measured capabilities."""
+    kernel, proc, _scope, snapshot, spec = kernel_files
+    snapshot["State"]["CgroupPath"] = ""
+    mask = (1 << 31) | (1 << 21) | (1 << 7) | (1 << 6)
+    for pid in (123, 456):
+        (proc / str(pid) / "status").write_text(f"NoNewPrivs:\t1\nCapEff:\t{mask:016x}\n")
+
+    before = kernel.capture("b" * 64, snapshot, spec, execution_profile="single-id-no-cgroups")
+    assert before["limitsEnforced"] is False
+    (proc / "123/status").write_text("NoNewPrivs:\t1\nCapEff:\t0000000000000000\n")
+    with pytest.raises(ValueError, match="kernel_boundary_unconfirmed"):
+        kernel.capture("b" * 64, snapshot, spec, execution_profile="single-id-no-cgroups")
+
+
+def test_kernel_no_cgroup_skips_unreadable_unrelated_processes(kernel_files, monkeypatch):
+    """Hidepid on unrelated host processes must not hide the container namespace."""
+    kernel, proc, _scope, snapshot, spec = kernel_files
+    snapshot["State"]["CgroupPath"] = ""
+    unreadable = proc / "999/ns"
+    unreadable.mkdir(parents=True)
+    (unreadable / "pid").symlink_to("pid:[999]")
+    real_readlink = podman.os.readlink
+
+    def guarded_readlink(path):
+        if path == unreadable / "pid":
+            raise PermissionError("hidepid")
+        return real_readlink(path)
+
+    monkeypatch.setattr(podman.os, "readlink", guarded_readlink)
+
+    before = kernel.capture("b" * 64, snapshot, spec)
+    assert [process["pid"] for process in before["processes"]] == [123, 456]
 
 
 @pytest.mark.parametrize(
