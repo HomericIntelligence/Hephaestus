@@ -32,10 +32,14 @@ changed path in the current checkout. Prefer inline comments on changed lines.
 
 {{ terse_output_directive }}
 
-Respond to and resolve every earlier thread whose concern is fixed. After
-`state:implementation-go` is on the PR, run `gh pr merge --auto --squash` unless
-auto-merge is armed. After `state:implementation-no-go`, run
-`gh pr merge --disable-auto`. If your sandbox cannot run `gh`, skip these steps.
+Respond to and resolve every earlier thread whose concern is fixed. Do not write
+pipeline labels. The host applies `state:implementation-go` when no thread stays
+open and no finding remains; otherwise it applies `state:implementation-no-go`.
+Return `GO` only in the first case and `NOGO` in the second. The review body
+states the same verdict. After `state:implementation-go` is on the PR, run
+`gh pr merge --auto --squash` unless auto-merge is armed. After
+`state:implementation-no-go`, run `gh pr merge --disable-auto`. If your sandbox
+cannot run `gh`, skip these steps.
 
 End with one fenced JSON object:
 
@@ -43,5 +47,6 @@ End with one fenced JSON object:
 {"verdict":"GO","summary":"LGTM","comments":[{"path":"...","line":1,"body":"..."}]}
 ```
 
-`verdict` is `GO` or `NOGO`. `path` and `line` are optional. Use an empty
+`verdict` is `GO` only when no thread stays open and no finding remains;
+otherwise it is `NOGO`. `path` and `line` are optional. Use an empty
 `comments` list when there are no findings.

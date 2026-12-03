@@ -95,7 +95,6 @@
     "hephaestus/automation/pipeline_github_transport.py::B404": 1,
     "hephaestus/automation/podman_machine_supervisor.py::B404": 1,
     "hephaestus/automation/podman_machine_supervisor.py::B603": 1,
-    "hephaestus/automation/reconcile_implementation_labels.py::B404": 1,
     "hephaestus/ci/check_only.py::B404": 1,
     "hephaestus/ci/check_only.py::B603": 1,
     "hephaestus/ci/check_only.py::B607": 1,
