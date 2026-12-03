@@ -27,6 +27,8 @@ MAX_OBSERVED = 4096
 MAX_OUTPUT_BYTES = 64 * 1024
 MAX_ITEM_BYTES = 1024 * 1024
 MAX_BUNDLE_BYTES = 2 * 1024 * 1024
+# The recorded provider name is data from the worker receipt, not a dispatch branch.
+_WORKER_PROVIDER_NAME = "codex"
 _MAX_STATE_BYTES = 2 * 1024 * 1024
 _MAX_JOURNAL_BYTES = 64 * 1024 * 1024
 _SAFE_INTEGER = 2**53 - 1
@@ -312,7 +314,7 @@ def _retained_provider(state_dir: Path, data: bytes) -> str:
         if entry["kind"] != "provider":
             continue
         value = entry["value"]
-        if not isinstance(value, dict) or value.get("name") != "codex":
+        if not isinstance(value, dict) or value.get("name") != _WORKER_PROVIDER_NAME:
             raise ValueError("invalid_worker_provider")
         candidate = value.get("version")
         if (
