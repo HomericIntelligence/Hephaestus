@@ -1,5 +1,5 @@
 {
-  "generated_by": "PR #3788",
+  "generated_by": "PR #3814",
   "severity": "LOW",
   "counts": {
     "B101": 57,
@@ -8,8 +8,8 @@
     "B112": 1,
     "B311": 1,
     "B403": 3,
-    "B404": 97,
-    "B603": 61,
+    "B404": 98,
+    "B603": 62,
     "B607": 19
   },
   "files": {
@@ -26,6 +26,8 @@
     "hephaestus/agents/runtime.py::B603": 8,
     "hephaestus/agents/runtime.py::B607": 3,
     "hephaestus/agents/workspace.py::B404": 1,
+    "hephaestus/automation/codex_adapter_distribution.py::B404": 1,
+    "hephaestus/automation/codex_adapter_distribution.py::B603": 1,
     "hephaestus/automation/current_plan.py::B404": 1,
     "hephaestus/automation/ensure_state_labels.py::B404": 1,
     "hephaestus/automation/github_api/__init__.py::B404": 1,
