@@ -407,9 +407,7 @@ def _isolation_request(
         command_digest=protocol.canonical_sha256(command),
         executable_platform="linux",
         executable_target=protocol.CODEX_LINUX_TARGET,
-        executable_release=(
-            f"rust-v{'.'.join(str(part) for part in protocol.SUPPORTED_CODEX_VERSION_MIN)}"
-        ),
+        executable_release="rust-v0.172.0",
         executable_asset_name=f"codex-{protocol.CODEX_LINUX_TARGET}.zst",
         executable_path=str((tmp_path / "codex").resolve()),
         executable_digest="e" * 64,

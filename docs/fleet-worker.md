@@ -1004,5 +1004,5 @@ Restricted startup, normal model-tool routing, and complete deployment private-r
 configuration still need evidence from the actual deployment. The default CLI
 does not provision contained environments; use the fixed contained configuration
 for the capacity-one fresh Linux path. Cold resume and higher capacity remain
-unsupported. Retain the measured Codex version, existing sandbox policy,
-disabled nested subagents, and disabled local fallback.
+unsupported. Retain the measured installed Codex version, the existing sandbox
+policy, disabled nested subagents, and disabled local fallback.

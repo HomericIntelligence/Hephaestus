@@ -81,7 +81,8 @@ def test_transport_mode_starts_the_configured_relay_without_provider_arguments(
         assert provider.version == "0.172.0"
         assert provider.request("fixture/last-request", {"method": "initialize"}) == {}
     finally:
-        assert provider.close() is True
+        closed = provider.close()
+        assert closed is True
 
 
 def test_transport_mode_rejects_an_unmeasured_version(tmp_path: Path) -> None:
@@ -348,11 +349,17 @@ def test_exec_server_probe_stops_excess_version_output(
     assert not sentinel.exists()
 
 
-def test_read_provider_version_accepts_supported_line(tmp_path: Path) -> None:
-    """read_provider_version accepts any patch inside the supported line."""
+def test_read_provider_version_accepts_any_valid_line(tmp_path: Path) -> None:
+    """read_provider_version accepts any valid --version line."""
     from hephaestus.fleet import provider as fleet_provider
 
-    for tag in ("codex-cli 0.153.0", "codex-cli 0.153.4", "codex-cli 0.153.99"):
+    for tag in (
+        "codex-cli 0.153.0",
+        "codex-cli 0.153.4",
+        "codex-cli 0.153.99",
+        "codex-cli 0.172.0",
+        "codex-cli 1.0.0",
+    ):
         executable = tmp_path / f"codex-{tag.replace(' ', '_')}"
         executable.write_text(f"#!{sys.executable}\nprint({tag!r})\n")
         executable.chmod(0o755)
@@ -366,7 +373,16 @@ def test_read_provider_version_rejects_malformed_output(tmp_path: Path) -> None:
     """read_provider_version fails closed for output outside the Codex CLI contract."""
     from hephaestus.fleet import provider as fleet_provider
 
-    for tag in ("codex 0.172.0", "codex-cli latest", "codex-cli 0.172", "codex", ""):
+    for tag in (
+        "codex 0.172.0",
+        "codex-cli latest",
+        "codex-cli 0.172",
+        "codex",
+        "",
+        "codex-cli 0.153",
+        "codex-cli 0.153.4x",
+        "codex-cli 0.153.4-",
+    ):
         executable = tmp_path / f"codex-bad-{abs(hash(tag))}"
         executable.write_text(f"#!{sys.executable}\nprint({tag!r})\n")
         executable.chmod(0o755)

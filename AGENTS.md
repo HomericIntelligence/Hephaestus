@@ -99,8 +99,7 @@ Hephaestus/
 │   ├── discovery/              # Discovery of agents, skills, and code blocks
 │   ├── fleet/                  # Contained runtime, build controller, and worker entry points
 │   ├── forensics/              # Coredump capture + gdb post-mortem runner
-│   ├── git/                    # Git-family library subpackage; gh/ today; github/ under #3514, verification/ under #3517
-│   ├── github/                 # GitHub automation (PR merging, fleet sync, tidy, stats)
+│   ├── git/                    # Git-family library subpackage (gh/, github/, verification/)
 │   ├── io/                     # Input/output utilities
 │   ├── logging/                # Logging utilities
 │   ├── markdown/               # Markdown linting and link fixing
@@ -1007,7 +1006,7 @@ through the shared Claude invocation path.
 | `pipeline/worker_pool.py:WorkerPool._invoke_agent` | Job scope, role scope, or `Read,Glob,Grep` | The worker applies the selected tool scope, `dontAsk`, the source lease, and the operation deadline. |
 | `pipeline/stages/pr_review/pr_review_jobs.py:PrReviewJobs._submit_review_job` | `Read,Glob,Grep,Bash,Skill,Agent,WebFetch` | The queue submits a read-only review job for the exact source head. The host owns review publication, labels, and merge admission. |
 | `pipeline/stages/implementation/implementation.py` | `Read,Write,Edit,Glob,Grep,Bash` | The implementation job uses an isolated writer workspace. Host operations own Git publication and its policy checks. |
-| `github/fleet_sync/conflict_resolver.py:_run_conflict_agent` | `none` | The conflict planner returns JSON edits from fenced input. The host validates paths and owns Git continuation, signing, and push. |
+| `git/github/fleet_sync/conflict_resolver.py:_run_conflict_agent` | `none` | The conflict planner returns JSON edits from fenced input. The host validates paths and owns Git continuation, signing, and push. |
 
 Fleet-sync `--dry-run` is a preview contract: GitHub reads and writes, Git subprocesses, pushes,
 merges, and agent calls are suppressed or logged. The CLI may still allocate an ephemeral
