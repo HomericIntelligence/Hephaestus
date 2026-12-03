@@ -1315,6 +1315,7 @@ class WorkerPool:
                     executable = stage_linux_executable(
                         Path(admission.lock.extracted_elf_path),
                         job_root,
+                        executable_target=admission.lock.codex_target,
                     )
                     try:
                         with plugin_skills_context(job.plugin_skills_dir):
