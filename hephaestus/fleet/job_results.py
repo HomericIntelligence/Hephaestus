@@ -160,7 +160,8 @@ class FleetJobResults:
             or params.get("threadId") != job["owner"]["providerThreadId"]
             or params.get("turnId") != job["providerTurnId"]
             or item.get("type") != "agentMessage"
-            or item.get("phase") != "final_answer"
+            or "phase" not in item
+            or item["phase"] not in {"final_answer", None}
             or item.get("delivery") is not None
         ):
             return None
@@ -188,10 +189,22 @@ class FleetJobResults:
                 self.unknown(job, "job_answer_conflict")
                 return "job_answer_conflict"
             return None
-        if job["answer"] is not None and job["answer"] != answer:
+        provisional = item["phase"] is None
+        if (
+            job["answer"] is not None
+            and job["answer"] != answer
+            and not job.get("answerProvisional", False)
+        ):
             self._store({**job, "phase": "unknown", "error": "job_answer_conflict"})
-        elif job["answer"] is None:
-            self._store({**job, "answer": answer})
+        else:
+            self._store(
+                {
+                    **job,
+                    "answer": answer,
+                    "answerProvisional": provisional
+                    and (job["answer"] is None or job.get("answerProvisional", False)),
+                }
+            )
         return None
 
     def unknown(self, job: dict[str, Any], reason: str) -> None:
@@ -199,8 +212,15 @@ class FleetJobResults:
         if job["phase"] != "unknown" or job.get("error") != reason:
             self._store({**job, "phase": "unknown", "error": reason})
 
-    def complete(self, job: dict[str, Any], disposal: dict[str, Any], turn: dict[str, Any]) -> None:
-        """Persist the observed outcome after causal disposal."""
+    def complete(
+        self,
+        job: dict[str, Any],
+        disposal: dict[str, Any] | None,
+        turn: dict[str, Any],
+        *,
+        retention: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist the observed outcome with disposal or retained-provider evidence."""
         association = job["association"]
         receipt = self.journal.commands.get(association["inputIdempotencyKey"], {}).get("result")
         if (
@@ -239,6 +259,8 @@ class FleetJobResults:
             "error": error,
             "disposal": disposal,
         }
+        if retention is not None:
+            result["providerRetention"] = retention
         self._store(
             {
                 **job,

@@ -499,7 +499,9 @@ class ContainedRuntime:
     def _retained_leases(self, config: RuntimeConfiguration) -> list[dict[str, Any]]:
         if self.supervisor is None or self.engine is None:
             raise RuntimeError("contained_runtime_not_prepared")
-        retained = self.supervisor.inventory()
+        retained = [
+            self.supervisor.reconcile(lease["leaseId"]) for lease in self.supervisor.inventory()
+        ]
         registry = self.worker.codex_home / "environments.toml"
         if not retained:
             if registry.exists() or registry.is_symlink():
@@ -508,14 +510,27 @@ class ContainedRuntime:
         if len(retained) != len(config.environments):
             raise RuntimeError("contained_runtime_restart_requires_reconciliation")
         by_session = {item["spec"]["sessionId"]: item for item in retained}
+        current_identity = self.engine.identity()
+        engine_identity = {
+            **current_identity,
+            "executionProfile": current_identity.get("executionProfile", "keep-id-cgroups"),
+        }
         ordered = []
         for _identity, spec in config.environments:
             lease = by_session.get(spec.session_id)
+            retained_engine = (
+                None
+                if lease is None
+                else {
+                    **lease["engine"],
+                    "executionProfile": lease["engine"].get("executionProfile", "keep-id-cgroups"),
+                }
+            )
             if (
                 lease is None
                 or lease["phase"] != "created"
                 or lease["spec"] != spec.document()
-                or lease["engine"] != self.engine.identity()
+                or retained_engine != engine_identity
             ):
                 raise RuntimeError("contained_runtime_restart_requires_reconciliation")
             ordered.append(lease)

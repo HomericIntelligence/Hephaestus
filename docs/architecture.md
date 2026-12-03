@@ -3247,9 +3247,11 @@ mounts only the files that `config.toml` names. The container has outbound
 `slirp4netns` networking for Comet and GitHub, no published ports, a read-only
 root, dropped capabilities, no-new-privileges, and the launcher UID/GID.
 One agent owns one container and the worker capacity remains one. The provider
-container is retained for the worker session. The private job-result path still
-uses the disposable `v1` tool container because job completion requires causal
-container disposal.
+container is retained for the worker session. The private job-result path accepts
+two mutually exclusive lifecycle records. A disposable `v1` tool container
+supplies confirmed disposal evidence. A retained `v2` provider container supplies
+separate provider-retention evidence and a null disposal field. Retention does
+not claim container disposal.
 
 One fresh Linux session can pass the local execution check when worker capacity
 is one. Before `thread/start`, the worker checks the assignment against the

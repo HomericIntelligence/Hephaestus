@@ -185,13 +185,15 @@ def test_long_lived_provider_container_completes_without_false_disposal(containe
         "session": worker.journal.sessions["session-1"],
     }
     assert observed["result"]["outcome"] == "completed"
-    assert observed["result"]["disposal"] == {
+    assert observed["result"]["disposal"] is None
+    assert observed["result"]["providerRetention"] == {
         "leaseId": lease["leaseId"],
         "digest": binding_digest(lease),
         "kind": "provider-container-retained",
     }
     retained = worker.journal.sessions["session-1"]
-    assert retained["containmentDisposal"] == observed["result"]["disposal"]
+    assert retained["providerRetention"] == observed["result"]["providerRetention"]
+    assert "containmentDisposal" not in retained
     assert retained["providerBackgroundCleanup"] == "confirmed_empty"
     assert retained["backgroundCleanup"] != "confirmed_empty"
     assert owner.inspect(lease["leaseId"])["phase"] == "created"
@@ -504,11 +506,94 @@ def test_final_answer_bounds_use_bytes_and_fit_private_frames(contained_worker, 
     assert worker.inventory()["activeReservations"] == 1
 
 
-@pytest.mark.parametrize(
-    "field,value", [("phase", None), ("phase", "commentary"), ("delivery", "async")]
-)
+def test_codex_172_null_phase_final_item_completes_job(contained_worker):
+    """Codex 0.172 marks a foreground final agent message with a null phase."""
+    worker, _owner, _lease = contained_worker
+    begin_job(worker)
+    item = final_item(worker, "FLEET_V1_JOB_MODEL_OK")
+    item["item"]["phase"] = None
+    notify(worker, "item/completed", item)
+    complete_turn(worker, answer=None)
+    observed = read_result(worker)
+    assert observed["status"] == "completed"
+    assert observed["result"]["answer"]["text"] == "FLEET_V1_JOB_MODEL_OK"
+
+
+def test_codex_172_null_phase_uses_last_agent_message(contained_worker):
+    """Tool-turn commentary is provisional until the last null-phase message."""
+    worker, _owner, _lease = contained_worker
+    begin_job(worker)
+    commentary = final_item(worker, "I will run the tool.")
+    commentary["item"]["phase"] = None
+    answer = final_item(worker, "FLEET_V1_FINAL_MODEL_OK")
+    answer["item"]["id"] = "final-2"
+    answer["item"]["phase"] = None
+    notify(worker, "item/completed", commentary)
+    notify(worker, "item/completed", answer)
+    complete_turn(worker, answer=None)
+    observed = read_result(worker)
+    assert observed["status"] == "completed"
+    assert observed["result"]["answer"]["text"] == "FLEET_V1_FINAL_MODEL_OK"
+    assert observed["result"]["answer"]["itemId"] == "final-2"
+
+
+def test_null_phase_cannot_replace_an_explicit_final_answer(contained_worker):
+    """A later legacy message cannot displace an explicit final answer."""
+    worker, _owner, _lease = contained_worker
+    begin_job(worker)
+    notify(worker, "item/completed", final_item(worker, "Explicit final answer."))
+    later = final_item(worker, "Different legacy message.")
+    later["item"]["id"] = "final-2"
+    later["item"]["phase"] = None
+    notify(worker, "item/completed", later)
+    complete_turn(worker, answer=None)
+    assert read_result(worker)["status"] == "unknown"
+    assert read_result(worker)["result"] is None
+
+
+def test_legacy_explicit_answer_remains_immutable(contained_worker):
+    """A pre-upgrade explicit answer has no provisional marker to downgrade."""
+    worker, _owner, _lease = contained_worker
+    begin_job(worker)
+    job = worker.journal.jobs["job-1"]
+    job["answer"] = {
+        "itemId": "legacy-final",
+        "text": "Legacy final answer.",
+        "sha256": hashlib.sha256(b"Legacy final answer.").hexdigest(),
+    }
+    job.pop("answerProvisional", None)
+
+    replay = final_item(worker, "Legacy final answer.")
+    replay["item"]["id"] = "legacy-final"
+    replay["item"]["phase"] = None
+    notify(worker, "item/completed", replay)
+    job = worker.journal.jobs["job-1"]
+    assert job["answerProvisional"] is False
+
+    later = final_item(worker, "Later commentary.")
+    later["item"]["phase"] = None
+    notify(worker, "item/completed", later)
+    job = worker.journal.jobs["job-1"]
+    assert job["answer"]["itemId"] == "legacy-final"
+    assert job["phase"] == "unknown"
+    assert job["error"] == "job_answer_conflict"
+
+
+def test_missing_final_phase_is_not_a_completed_answer(contained_worker):
+    """A missing phase does not establish foreground final-answer semantics."""
+    worker, _owner, _lease = contained_worker
+    begin_job(worker)
+    item = final_item(worker, "Not a final answer.")
+    del item["item"]["phase"]
+    notify(worker, "item/completed", item)
+    complete_turn(worker, answer=None)
+    assert read_result(worker)["status"] == "unknown"
+    assert read_result(worker)["result"] is None
+
+
+@pytest.mark.parametrize("field,value", [("phase", "commentary"), ("delivery", "async")])
 def test_nonfinal_or_async_output_is_not_a_completed_answer(contained_worker, field, value):
-    """Only a foreground item with an explicit final phase supplies the answer."""
+    """Only a foreground final item supplies the answer."""
     worker, _owner, _lease = contained_worker
     begin_job(worker)
     item = final_item(worker, "Not a final answer.")
