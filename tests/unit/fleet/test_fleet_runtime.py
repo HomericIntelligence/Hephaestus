@@ -709,6 +709,23 @@ def test_restart_reuses_created_leases_and_exact_registry(
     assert (root / "auth" / "environments.toml").read_bytes() == registry
 
 
+def test_restart_migrates_legacy_engine_identity_before_reuse(
+    runtime_setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retained pre-profile lease inherits the original keep-id cgroup boundary."""
+    root, _config, _path, arguments, engine, providers = runtime_setup
+    monkeypatch.setattr(worker_cli, "serve", lambda _: None)
+    assert worker_cli.main(arguments) == 0
+    receipts = root / "supervisor" / "receipts.jsonl"
+    records = [json.loads(line) for line in receipts.read_text().splitlines()]
+    for record in records:
+        if record["kind"] == "containment":
+            record["value"]["engine"].pop("executionProfile", None)
+    receipts.write_text("".join(json.dumps(record) + "\n" for record in records))
+    assert worker_cli.main(arguments) == 0
+    assert len(providers) == 2 and len(engine.children) == 2
+
+
 def test_endpoint_listen_failure_removes_only_its_owned_socket(
     runtime_setup, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

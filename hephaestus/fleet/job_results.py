@@ -201,7 +201,8 @@ class FleetJobResults:
                 {
                     **job,
                     "answer": answer,
-                    "answerProvisional": provisional and job.get("answerProvisional", True),
+                    "answerProvisional": provisional
+                    and (job["answer"] is None or job.get("answerProvisional", False)),
                 }
             )
         return None

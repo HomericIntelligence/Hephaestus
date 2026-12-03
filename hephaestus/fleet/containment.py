@@ -671,7 +671,19 @@ class ContainedExecSupervisor:
         return [self.inspect(lease_id) for lease_id in self.leases]
 
     def _check_context(self, lease: dict[str, Any]) -> None:
-        if self.engine.identity() != lease["engine"]:
+        # Leases written before execution profiles existed used the original
+        # keep-id/cgroup boundary. Compare that meaning without changing the
+        # retained identity or any attachment binding derived from it.
+        retained_engine = {
+            **lease["engine"],
+            "executionProfile": lease["engine"].get("executionProfile", "keep-id-cgroups"),
+        }
+        current_identity = self.engine.identity()
+        current_engine = {
+            **current_identity,
+            "executionProfile": current_identity.get("executionProfile", "keep-id-cgroups"),
+        }
+        if current_engine != retained_engine:
             raise ValueError("engine_context_changed")
 
     def _capture(self, lease: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:

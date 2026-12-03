@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -418,6 +419,22 @@ def test_kernel_no_cgroup_observation_uses_pid_namespace(kernel_files):
     assert kernel.absent(before) is True
 
 
+def test_kernel_no_cgroup_rejects_unreadable_owned_processes(kernel_files, monkeypatch):
+    """An owned process with an ambiguous namespace read must fail observation closed."""
+    kernel, proc, _scope, snapshot, spec = kernel_files
+    snapshot["State"]["CgroupPath"] = ""
+    real_readlink = podman.os.readlink
+
+    def guarded_readlink(path):
+        if path == proc / "456/ns/pid":
+            raise PermissionError("hidepid-owned")
+        return real_readlink(path)
+
+    monkeypatch.setattr(podman.os, "readlink", guarded_readlink)
+    with pytest.raises(ValueError, match="kernel_boundary_unconfirmed"):
+        kernel.capture("b" * 64, snapshot, spec)
+
+
 def test_kernel_single_id_requires_exact_nested_sandbox_capabilities(kernel_files):
     """The fallback kernel boundary permits only its four measured capabilities."""
     kernel, proc, _scope, snapshot, spec = kernel_files
@@ -447,7 +464,15 @@ def test_kernel_no_cgroup_skips_unreadable_unrelated_processes(kernel_files, mon
             raise PermissionError("hidepid")
         return real_readlink(path)
 
+    real_stat = podman.Path.stat
+
+    def unrelated_owner(path, *args, **kwargs):
+        if path == proc / "999":
+            return SimpleNamespace(st_uid=podman.os.getuid() + 1)
+        return real_stat(path, *args, **kwargs)
+
     monkeypatch.setattr(podman.os, "readlink", guarded_readlink)
+    monkeypatch.setattr(podman.Path, "stat", unrelated_owner)
 
     before = kernel.capture("b" * 64, snapshot, spec)
     assert [process["pid"] for process in before["processes"]] == [123, 456]

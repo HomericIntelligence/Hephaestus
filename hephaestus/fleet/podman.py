@@ -458,10 +458,20 @@ class LinuxKernel:
                 continue
             try:
                 candidate_namespace = os.readlink(namespace_link)
-            except OSError:
-                # Hidepid can deny unrelated host processes. The container init
-                # and every matching namespace member still receive full checks.
+            except FileNotFoundError:
                 continue
+            except OSError as error:
+                # An unrelated hidden process may be skipped. An owned or
+                # otherwise ambiguous process must never disappear from proof.
+                try:
+                    owner = path.stat().st_uid
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    owner = None
+                if owner not in {None, os.getuid()}:
+                    continue
+                raise ValueError("kernel_process_observation_unavailable") from error
             if candidate_namespace == namespace:
                 pids.add(int(path.name))
         return pids

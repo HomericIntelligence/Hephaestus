@@ -551,6 +551,34 @@ def test_null_phase_cannot_replace_an_explicit_final_answer(contained_worker):
     assert read_result(worker)["result"] is None
 
 
+def test_legacy_explicit_answer_remains_immutable(contained_worker):
+    """A pre-upgrade explicit answer has no provisional marker to downgrade."""
+    worker, _owner, _lease = contained_worker
+    begin_job(worker)
+    job = worker.journal.jobs["job-1"]
+    job["answer"] = {
+        "itemId": "legacy-final",
+        "text": "Legacy final answer.",
+        "sha256": hashlib.sha256(b"Legacy final answer.").hexdigest(),
+    }
+    job.pop("answerProvisional", None)
+
+    replay = final_item(worker, "Legacy final answer.")
+    replay["item"]["id"] = "legacy-final"
+    replay["item"]["phase"] = None
+    notify(worker, "item/completed", replay)
+    job = worker.journal.jobs["job-1"]
+    assert job["answerProvisional"] is False
+
+    later = final_item(worker, "Later commentary.")
+    later["item"]["phase"] = None
+    notify(worker, "item/completed", later)
+    job = worker.journal.jobs["job-1"]
+    assert job["answer"]["itemId"] == "legacy-final"
+    assert job["phase"] == "unknown"
+    assert job["error"] == "job_answer_conflict"
+
+
 def test_missing_final_phase_is_not_a_completed_answer(contained_worker):
     """A missing phase does not establish foreground final-answer semantics."""
     worker, _owner, _lease = contained_worker
