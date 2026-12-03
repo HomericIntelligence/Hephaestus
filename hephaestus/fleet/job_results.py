@@ -211,8 +211,15 @@ class FleetJobResults:
         if job["phase"] != "unknown" or job.get("error") != reason:
             self._store({**job, "phase": "unknown", "error": reason})
 
-    def complete(self, job: dict[str, Any], disposal: dict[str, Any], turn: dict[str, Any]) -> None:
-        """Persist the observed outcome after causal disposal."""
+    def complete(
+        self,
+        job: dict[str, Any],
+        disposal: dict[str, Any] | None,
+        turn: dict[str, Any],
+        *,
+        retention: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist the observed outcome with disposal or retained-provider evidence."""
         association = job["association"]
         receipt = self.journal.commands.get(association["inputIdempotencyKey"], {}).get("result")
         if (
@@ -251,6 +258,8 @@ class FleetJobResults:
             "error": error,
             "disposal": disposal,
         }
+        if retention is not None:
+            result["providerRetention"] = retention
         self._store(
             {
                 **job,

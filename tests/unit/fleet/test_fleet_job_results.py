@@ -185,13 +185,15 @@ def test_long_lived_provider_container_completes_without_false_disposal(containe
         "session": worker.journal.sessions["session-1"],
     }
     assert observed["result"]["outcome"] == "completed"
-    assert observed["result"]["disposal"] == {
+    assert observed["result"]["disposal"] is None
+    assert observed["result"]["providerRetention"] == {
         "leaseId": lease["leaseId"],
         "digest": binding_digest(lease),
         "kind": "provider-container-retained",
     }
     retained = worker.journal.sessions["session-1"]
-    assert retained["containmentDisposal"] == observed["result"]["disposal"]
+    assert retained["providerRetention"] == observed["result"]["providerRetention"]
+    assert "containmentDisposal" not in retained
     assert retained["providerBackgroundCleanup"] == "confirmed_empty"
     assert retained["backgroundCleanup"] != "confirmed_empty"
     assert owner.inspect(lease["leaseId"])["phase"] == "created"
