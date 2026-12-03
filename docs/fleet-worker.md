@@ -141,9 +141,9 @@ identifies global sessions, history, logs, or thread state.
 
 The `v2` configuration accepts exactly one environment. One agent owns one
 container, and the provider container is retained for the worker session. The
-private job-result path still uses the disposable `v1` tool container because a
-job result requires container disposal. Do not use `v2` for that path until a
-provider restart path exists.
+private job-result path accepts either confirmed disposal for a disposable `v1`
+tool container or separate provider-retention evidence for `v2`. These lifecycle
+records are mutually exclusive. Retention does not claim container disposal.
 
 The legacy `v1` schema has no `provider` object. It keeps one shared host
 app-server and mounts a disposable tool container at `/workspace`. The
@@ -306,24 +306,32 @@ These private fields are not additions to the public Keystone control envelope.
 A `job-result` request supplies the same schema, job ID, target ID, generation,
 and binding digest. It omits the three input fields. The reply has `status` and
 `result`. An input acknowledgment leaves the job `pending`, with no result.
-Only the matching final provider item can supply the answer. The selected Codex
-defines an `agentMessage` with `phase: final_answer` and null `delivery` for this
-path. Deltas, commentary, and asynchronous messages cannot supply this answer.
-See the pinned [ThreadItem source][fleet-job-thread-item] and
+Only the matching final provider item can supply the answer. An explicit
+`agentMessage` with `phase: final_answer` and null `delivery` is immutable. Host
+Codex versions that emit a present null phase use the last such foreground
+`agentMessage` before turn completion as the provisional answer. A missing phase,
+commentary, deltas, and asynchronous messages cannot supply this answer. See the
+pinned [ThreadItem source][fleet-job-thread-item] and
 [TurnError source][fleet-job-turn-error].
 
 After a matching completed or failed turn, the worker confirms provider idle
-state, clears owned pending requests, cleans background terminals, and disposes
-the bound container through the existing supervisor. A successful result needs
-the final answer and the confirmed input receipt. A failed result can have a
-null answer, but must retain the actual provider error. Missing or invalid output
-still permits cleanup after confirmed provider termination. It leaves the job
-`unknown`, with no readable result and no permission to retry.
+state, clears owned pending requests, and cleans background terminals. For `v1`,
+it disposes the bound tool container through the existing supervisor. For `v2`,
+it confirms that the provider container remains retained and bound; it does not
+report disposal. A successful result needs the final answer and the confirmed
+input receipt. A failed result can have a null answer, but must retain the actual
+provider error. Missing or invalid output still permits cleanup after confirmed
+provider termination. It leaves the job `unknown`, with no readable result and no
+permission to retry.
 
 A ready result uses schema `hi/fleet/job-result/v1`. It contains the job and
 binding references, existing owner identity, input receipt references, provider
-turn ID, actual outcome, private answer or error, disposal reference, and a
-SHA-256 digest of the other result fields. The answer limit is 64 KiB of UTF-8.
+turn ID, actual outcome, private answer or error, lifecycle evidence, and a
+SHA-256 digest of the other result fields. A `v1` result has a two-field disposal
+reference and no provider-retention field. A `v2` result has null disposal and a
+separate `providerRetention` reference with the lease, binding digest, and
+`provider-container-retained` kind. Mixed lifecycle evidence is invalid. The
+answer limit is 64 KiB of UTF-8.
 Error details have a 64 KiB encoded JSON limit. A complete job journal record has
 a 768 KiB limit, below the existing 1 MiB journal and private socket frame limits.
 Prompts, answers, and native error details do not enter public activity events.

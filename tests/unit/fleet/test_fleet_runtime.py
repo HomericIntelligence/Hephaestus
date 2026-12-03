@@ -60,7 +60,11 @@ class RuntimeEngine:
         self.acquired = False
 
     def identity(self) -> dict[str, str]:
-        return {"socket": "fixture-engine", "home": "fixture-private-home"}
+        return {
+            "socket": "fixture-engine",
+            "home": "fixture-private-home",
+            "executionProfile": "keep-id-cgroups",
+        }
 
     def create(self, spec: Any, lease_id: str) -> str:
         if self.fail_create and self.children:
