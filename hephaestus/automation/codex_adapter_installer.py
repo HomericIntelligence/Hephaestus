@@ -40,6 +40,7 @@ from hephaestus.agents.codex_isolation import parse_version_output
 from hephaestus.automation.codex_adapter_distribution import (
     InstallStateRecord,
     InstallStateStore,
+    canonical_json,
 )
 from hephaestus.config.child_environments import read_approved_parent_env
 from hephaestus.fleet.provider import (
@@ -71,12 +72,6 @@ _ARCHIVE_SUFFIX = ".whl"
 
 class LinuxAdapterInstallError(RuntimeError):
     """Report one fail-closed host, wheel, tree, or lock failure."""
-
-
-def _canonical_json(value: object) -> bytes:
-    return json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode(
-        "utf-8"
-    )
 
 
 def _digest_bytes(value: bytes) -> str:
@@ -266,7 +261,7 @@ def load_linux_release_catalog(
         decoded = json.loads(data)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise LinuxAdapterInstallError("Linux release catalog is not canonical") from exc
-    if data != _canonical_json(decoded):
+    if data != canonical_json(decoded):
         raise LinuxAdapterInstallError("Linux release catalog is not canonical")
     return LinuxReleaseCatalog.from_mapping(decoded), target, _digest_bytes(data)
 
@@ -400,7 +395,7 @@ def _manifest_tree(root: Path) -> tuple[tuple[LockedTreeFileV1, ...], str]:
         {"mode": item.mode, "path": item.path, "sha256": item.sha256, "size": item.size}
         for item in manifest
     ]
-    return tuple(manifest), _digest_bytes(_canonical_json(manifest_value))
+    return tuple(manifest), _digest_bytes(canonical_json(manifest_value))
 
 
 def build_installed_tree(
@@ -475,7 +470,7 @@ def build_deployment_lock(
         "extracted_elf_path": host_codex.executable_path,
         "extracted_elf_sha256": host_codex.sha256,
     }
-    data = _canonical_json(lock_value)
+    data = canonical_json(lock_value)
     try:
         return CodexAdapterDeploymentLockV2.from_bytes(data), data
     except Exception as exc:
