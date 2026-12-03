@@ -425,7 +425,7 @@ class FleetWorker:
             tool_environment = {**tool_environment, "set": dict(TOOL_ENVIRONMENT)}
         profile = {
             "filesystem": filesystem,
-            "network": {"enabled": False},
+            "network": {"enabled": self.containment_supervisor is not None},
         }
         return {
             **selection,

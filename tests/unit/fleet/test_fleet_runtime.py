@@ -285,7 +285,7 @@ def test_contained_runtime_admits_one_fresh_session(contained_session) -> None:
     assert lease["runtime"]["containerId"] == lease["containerId"]
     assert requests[0][1]["config"]["permissions"]["fleet"] == {
         "filesystem": {":minimal": "read", "/workspace": "write"},
-        "network": {"enabled": False},
+        "network": {"enabled": True},
     }
     result = worker.handle(command("input", number=2, payload={"text": "approval"}))
     assert result["status"] == "completed", result
