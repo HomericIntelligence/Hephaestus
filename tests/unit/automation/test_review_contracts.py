@@ -266,18 +266,30 @@ def test_panel_policy_rejects_out_of_bounds_values(overrides: dict[str, Any]) ->
 
 
 @pytest.mark.parametrize(
-    "payload",
-    [
-        {},
-        {"schema_version": 2},
-        {"schema_version": True},
-        {"schema_version": "1"},
-    ],
+    "schema_version",
+    [None, 2, True, "1"],
+    ids=["missing", "newer", "boolean", "string"],
 )
-def test_contract_rejects_a_missing_or_unsupported_version(payload: dict[str, object]) -> None:
+def test_contract_rejects_a_missing_or_unsupported_version(schema_version: object) -> None:
     """Reject a missing, malformed, or unsupported schema version."""
+    payload = _slot("reviewer-1").to_dict()
+    if schema_version is None:
+        payload.pop("schema_version")
+    else:
+        payload["schema_version"] = schema_version
+
     with pytest.raises(ReviewContractError):
         ReviewerSlot.from_dict(payload)
+
+
+def test_contract_constructor_rejects_an_unsupported_version() -> None:
+    """Reject an unsupported schema version at construction time."""
+    with pytest.raises(ReviewContractError):
+        ReviewerSlot(
+            slot_key="reviewer-1",
+            selection=AgentSpec(agent="claude", model="claude-sonnet-4-6"),
+            schema_version=2,
+        )
 
 
 def test_contract_rejects_unknown_and_missing_fields() -> None:
@@ -357,6 +369,24 @@ def test_canonical_review_rejects_a_cross_stage_verdict() -> None:
             body="A review.",
             plan_verdict="GO",
         )
+
+
+@pytest.mark.parametrize("verdict", [["GO"], {"value": "GO"}])
+def test_plan_review_rejects_a_non_string_verdict(verdict: Any) -> None:
+    """Reject a non-string plan verdict through the contract error."""
+    with pytest.raises(ReviewContractError):
+        CanonicalReview(
+            stage="plan_review",
+            round_id=_ROUND_ID,
+            source_digest=_DIGEST,
+            body="The plan review result.",
+            plan_verdict=verdict,
+        )
+
+    payload = _canonical_plan_review().to_dict()
+    payload["plan_verdict"] = verdict
+    with pytest.raises(ReviewContractError):
+        CanonicalReview.from_dict(payload)
 
 
 @pytest.mark.parametrize("verdict", ["GO", "NOGO"])

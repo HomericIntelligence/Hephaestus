@@ -623,7 +623,7 @@ class CanonicalReview(_ReviewContract):
             max_chars=_AGGREGATE_OUTPUT_MAX_CHARS,
         )
         if self.stage == "plan_review":
-            if self.plan_verdict not in _PLAN_VERDICTS:
+            if not isinstance(self.plan_verdict, str) or self.plan_verdict not in _PLAN_VERDICTS:
                 raise ReviewContractError("The plan review verdict is unsupported.")
             if self.pr_verdict is not None or self.grade is not None:
                 raise ReviewContractError("A plan review has a pull-request result field.")
