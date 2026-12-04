@@ -1020,7 +1020,12 @@ class WorktreeManager:
                     if not is_clean_working_tree(path):
                         raise RuntimeError(f"deterministic review worktree is dirty: {path}")
                     self._remove_worktree_path_forcefully(path, timeout=timeout)
-                self._add_isolated_worktree_for_branch(path, branch_name, timeout=timeout)
+                self._add_isolated_worktree_for_branch(
+                    path,
+                    self._review_start_ref(branch_name, timeout=timeout),
+                    timeout=timeout,
+                    eventual_ref=True,
+                )
             self.worktrees[key] = path
             return path
         except (InterruptedError, subprocess.TimeoutExpired):
@@ -1634,6 +1639,7 @@ class WorktreeManager:
         branch_name: str,
         *,
         timeout: int | None = None,
+        eventual_ref: bool = False,
     ) -> None:
         """Create a detached checkout without reusing a writer worktree.
 
@@ -1643,6 +1649,15 @@ class WorktreeManager:
         before any reviewer runs. If a fork head is not locally available, use
         the base only as a temporary checkout; the existing pull-ref fallback
         in that synchronization path supplies the real reviewed commit.
+
+        Args:
+            worktree_path: Detached checkout directory to create.
+            branch_name: Branch or ref to check out.
+            timeout: Optional timeout in seconds for each git command.
+            eventual_ref: When True, the later synchronization replaces this
+                checkout content, so a base fallback is acceptable. When False,
+                a failed add is a hard failure.
+
         """
         try:
             run(
@@ -1651,6 +1666,8 @@ class WorktreeManager:
                 **_timeout_kw(timeout),
             )
         except subprocess.CalledProcessError:
+            if not eventual_ref:
+                raise
             # The head can be a fork branch which is not a local ref. Do not
             # attach or create that branch; the worker will fetch/reset it (or
             # its PR ref fallback) before the review agent receives it.
@@ -1666,6 +1683,78 @@ class WorktreeManager:
                 cwd=self.repo_root,
                 **_timeout_kw(timeout),
             )
+
+    def _review_start_ref(self, branch_name: str, *, timeout: int | None) -> str:
+        """Return the ref a detached review checkout starts from.
+
+        A fresh clone has no local branch. ``git worktree add`` resolves a
+        short branch name only against ``refs/heads/<branch>`` and fails with
+        ``fatal: invalid reference`` when that ref is absent, even though the
+        clone has ``origin/<branch>``. Use the remote-tracking ref, and fetch
+        it once when this clone has not fetched it yet.
+
+        Args:
+            branch_name: Pull-request head branch.
+            timeout: Optional timeout in seconds for each git command.
+
+        Returns:
+            ``origin/<branch>`` when that ref is available, else the branch
+            name. A later fetch in the review synchronization supplies a head
+            that only ``refs/pull/<N>/head`` holds.
+
+        Raises:
+            ValueError: If ``branch_name`` is empty or looks like an option.
+
+        """
+        if not branch_name or branch_name.startswith("-"):
+            raise ValueError(f"invalid review branch name: {branch_name!r}")
+        start_ref = f"origin/{branch_name}"
+        tracking_ref = f"refs/remotes/{start_ref}"
+
+        def _has_tracking_ref() -> bool:
+            return (
+                run(
+                    ["git", "rev-parse", "--verify", "--quiet", tracking_ref],
+                    cwd=self.repo_root,
+                    capture_output=True,
+                    check=False,
+                    **_timeout_kw(timeout),
+                ).returncode
+                == 0
+            )
+
+        if not _has_tracking_ref():
+            logger.info("Review branch %s has no remote-tracking ref; fetching it", branch_name)
+            fetched = (
+                run(
+                    [
+                        "git",
+                        *self._remote_git_config,
+                        "fetch",
+                        "origin",
+                        f"+refs/heads/{branch_name}:{tracking_ref}",
+                    ],
+                    cwd=self.repo_root,
+                    check=False,
+                    env=self._remote_git_env,
+                    **_timeout_kw(timeout),
+                ).returncode
+                == 0
+            )
+            if not fetched or not _has_tracking_ref():
+                logger.warning(
+                    "Could not fetch %s for the review checkout; it starts from the base "
+                    "branch until the review synchronization supplies the pull-request head",
+                    start_ref,
+                )
+                return branch_name
+        revision = run(
+            ["git", "rev-parse", "--verify", tracking_ref],
+            cwd=self.repo_root,
+            **_timeout_kw(timeout),
+        ).stdout.strip()
+        logger.info("Resolved review start ref %s at %s", start_ref, revision)
+        return start_ref
 
     def _prune_incomplete_worktree_registration(self) -> None:
         """Prune a stale registration after a staged removal does not complete."""
