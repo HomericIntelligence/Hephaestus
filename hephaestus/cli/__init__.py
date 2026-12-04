@@ -3,9 +3,10 @@
 from hephaestus.cli.colors import Colors
 from hephaestus.cli.localization import Localizer, get_localizer, text, using_localizer
 from hephaestus.cli.utils import (
+    AGENT_SPEC_HELP,
+    AGENT_SPEC_METAVAR,
     COMMAND_REGISTRY,
     DRY_RUN_HELP_CAVEAT,
-    MODEL_REFERENCE_HELP,
     CommandRegistry,
     add_advise_timeout_arg,
     add_agent_timeout_arg,
@@ -34,9 +35,10 @@ from hephaestus.cli.utils import (
 )
 
 __all__ = [
+    "AGENT_SPEC_HELP",
+    "AGENT_SPEC_METAVAR",
     "COMMAND_REGISTRY",
     "DRY_RUN_HELP_CAVEAT",
-    "MODEL_REFERENCE_HELP",
     "Colors",
     "CommandRegistry",
     "Localizer",

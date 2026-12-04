@@ -178,15 +178,16 @@ def test_loop_parser_rejects_superseded_timeout_spellings(removed_flag: str) -> 
 
 
 def test_role_model_precedence_is_role_then_global_then_empty(tmp_path: Path) -> None:
-    """Role choices override the global model and provider-owned default."""
+    """Stage-specific choices override the loop-category and global agent."""
     args = loop_runner.parse_args(
-        ["--projects-dir", str(tmp_path), "--model", "global", "--planner-model", "role"]
+        ["--projects-dir", str(tmp_path), "--agent", "codex:global", "--planner", "codex:role"]
     )
     config = loop_runner.build_config(args, "acme", ["widget"])
-    assert config.planner_model == "role"
-    assert config.reviewer_model == "global"
+    assert config.planner_spec.model == "role"
+    assert config.plan_reviewer_spec.model == "global"
+    assert config.implementer_spec.model == "global"
     args = loop_runner.parse_args(["--projects-dir", str(tmp_path)])
-    assert loop_runner.build_config(args, "acme", ["widget"]).planner_model == ""
+    assert loop_runner.build_config(args, "acme", ["widget"]).planner_spec.is_unset
 
 
 def test_rate_guard_ignores_removed_environment_configuration(

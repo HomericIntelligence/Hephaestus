@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from hephaestus.agents.selection import AgentSpec
 from hephaestus.automation import pipeline_cli as loop_runner
 from hephaestus.automation.loop_repo_manager import _detect_cwd_repo
 from hephaestus.automation.pipeline.coordinator_types import PipelineConfig
@@ -216,12 +217,13 @@ def test_parse_args_serialize_file_overlap_default_on() -> None:
     assert loop_runner.parse_args(["--no-serialize-file-overlap"]).serialize_file_overlap is False
 
 
-def test_parse_args_model_flag_wires_to_namespace() -> None:
-    """--model parses into args.model (the path main() reads into cfg.model)."""
-    args = loop_runner.parse_args(["--model", "claude-fable-5"])
-    assert args.model == "claude-fable-5"
-    # Default is empty so the catch-all is inert unless explicitly passed.
-    assert loop_runner.parse_args([]).model == ""
+def test_parse_args_agent_flag_wires_to_namespace() -> None:
+    """--agent parses into args.agent and the parsed agent_spec."""
+    args = loop_runner.parse_args(["--agent", "codex:gpt-6-astra:high"])
+    assert args.agent == "codex:gpt-6-astra:high"
+    assert args.agent_spec == AgentSpec(agent="codex", model="gpt-6-astra", thinking="high")
+    # Default is unset so auto-detection is deferred to resolution.
+    assert loop_runner.parse_args([]).agent_spec == AgentSpec()
 
 
 @pytest.mark.parametrize(
@@ -239,10 +241,13 @@ def test_parse_args_rejects_removed_reasoning_effort_flags(flag: str) -> None:
 
 
 def test_parse_args_keeps_a_free_form_effort_in_the_model_reference() -> None:
-    """The parser does not validate a provider effort value."""
-    args = loop_runner.parse_args(["--reviewer-model", "gpt-6-astra:future-effort"])
+    """The parser does not validate a provider thinking value."""
+    args = loop_runner.parse_args(["--planner", "codex:gpt-6-astra:future-effort"])
 
-    assert args.reviewer_model == "gpt-6-astra:future-effort"
+    assert args.planner_spec == AgentSpec(
+        agent="codex", model="gpt-6-astra", thinking="future-effort"
+    )
+    assert args.planner_spec.model_reference() == "gpt-6-astra:future-effort"
 
 
 # ---------------------------------------------------------------------------
@@ -931,7 +936,6 @@ def test_main_resolves_agent_before_building_config(monkeypatch: pytest.MonkeyPa
         auth_status_timeout=10,
         pi_isolation_adapter=None,
         pi_dir=None,
-        model_references=("",),
     )
     assert config.agent == "codex"  # type: ignore[attr-defined]
 
@@ -974,7 +978,7 @@ def test_main_reports_invalid_model_before_scope_resolution(
 
     def reject_invalid_fallback(agent: str | None, **kwargs: object) -> str:
         assert agent == "codex"
-        assert kwargs["model_references"] == ("", "unknown")
+        assert kwargs["model_references"] == ("unknown-model",)
         raise ValueError("Invalid model selection")
 
     monkeypatch.setattr(
@@ -986,7 +990,7 @@ def test_main_reports_invalid_model_before_scope_resolution(
     run_pipeline = patch("hephaestus.automation.pipeline.coordinator.run_pipeline")
     with resolve_scope as mock_resolve_scope, run_pipeline as mock_run_pipeline:
         with pytest.raises(SystemExit) as error:
-            main(["--agent", "codex", "--fallback-model", "unknown"])
+            main(["--agent", "codex:unknown-model"])
 
     assert error.value.code == 2
     mock_resolve_scope.assert_not_called()
@@ -1007,13 +1011,11 @@ def test_main_passes_inline_role_effort_before_pi_admission(
                 "--loops",
                 "1",
                 "--agent",
-                "pi",
-                "--model",
-                "private/custom-model",
-                "--planner-model",
-                "private/custom-model:default",
-                "--reviewer-model",
-                "private/custom-model:high",
+                "pi:private/custom-model",
+                "--planner",
+                "pi:private/custom-model:default",
+                "--plan-reviewer",
+                "pi:private/custom-model:high",
             ],
             monkeypatch,
         )
@@ -1063,18 +1065,48 @@ def test_main_wires_run_pre_pr_tests_to_pipeline_config(
 
 
 @pytest.mark.parametrize(
-    ("phase", "unused_role", "expected_roles"),
+    ("phase", "slots", "expected_roles"),
     [
-        ("planning,plan_review", "implementer", {"planner", "reviewer"}),
-        ("implementation,pr_review,merge_wait", "planner", {"implementer", "reviewer"}),
-        ("pr_review,merge_wait", "planner", {"reviewer"}),
-        ("pr_review,merge_wait", "implementer", {"reviewer"}),
+        (
+            "planning,plan_review",
+            [
+                "--planner",
+                "codex:planner",
+                "--plan-reviewer",
+                "codex:reviewer",
+                "--implementer",
+                "pi",
+            ],
+            {"planner", "reviewer"},
+        ),
+        (
+            "implementation,pr_review,merge_wait",
+            [
+                "--implementer",
+                "codex:implementer",
+                "--implementation-reviewer",
+                "codex:reviewer",
+                "--planner",
+                "pi",
+            ],
+            {"implementer", "reviewer"},
+        ),
+        (
+            "pr_review,merge_wait",
+            ["--implementation-reviewer", "codex:reviewer", "--planner", "pi"],
+            {"reviewer"},
+        ),
+        (
+            "pr_review,merge_wait",
+            ["--implementation-reviewer", "codex:reviewer", "--implementer", "pi"],
+            {"reviewer"},
+        ),
     ],
 )
 def test_scoped_loop_admits_only_tools_used_by_selected_phases(
     monkeypatch: pytest.MonkeyPatch,
     phase: str,
-    unused_role: str,
+    slots: list[str],
     expected_roles: set[str],
 ) -> None:
     """An excluded Pi role cannot block a scope that uses other tools."""
@@ -1083,8 +1115,10 @@ def test_scoped_loop_admits_only_tools_used_by_selected_phases(
     def resolve(agent: str | None, **kwargs: object) -> str:
         if agent == "pi":
             raise ValueError("Pi admission is unavailable")
-        reference = cast(tuple[str, ...], kwargs["model_references"])[0]
-        seen.add(reference)
+        references = kwargs.get("model_references")
+        if references:
+            assert isinstance(references, (tuple, list))
+            seen.add(str(references[0]))
         return agent or "codex"
 
     monkeypatch.setattr(loop_runner, "resolve_agent", resolve)
@@ -1094,14 +1128,7 @@ def test_scoped_loop_admits_only_tools_used_by_selected_phases(
             phase,
             "--agent",
             "codex",
-            f"--{unused_role}-agent",
-            "pi",
-            "--planner-model",
-            "planner",
-            "--implementer-model",
-            "implementer",
-            "--reviewer-model",
-            "reviewer",
+            *slots,
         ],
         monkeypatch,
     )
@@ -1123,7 +1150,7 @@ def test_review_profile_does_not_resolve_unused_implementer(
 
     monkeypatch.setattr(loop_runner, "resolve_agent", resolve)
     config = _capture_config(
-        ["--agent", "claude", "--implementer-agent", "pi"],
+        ["--agent", "claude", "--implementer", "pi"],
         monkeypatch,
         profile="review",
     )
@@ -1145,7 +1172,14 @@ def test_review_scope_requires_reviewer_admission(
     monkeypatch.setattr(loop_runner, "resolve_agent", resolve)
     with pytest.raises(SystemExit) as error:
         _capture_config(
-            ["--stages", "pr_review,merge_wait", "--agent", "codex", "--reviewer-agent", "pi"],
+            [
+                "--stages",
+                "pr_review,merge_wait",
+                "--agent",
+                "codex",
+                "--implementation-reviewer",
+                "pi",
+            ],
             monkeypatch,
         )
     assert error.value.code == 2

@@ -28,9 +28,10 @@ from hephaestus.utils.helpers import get_repo_root
 __version__ = get_version()
 
 __all__ = [
+    "AGENT_SPEC_HELP",
+    "AGENT_SPEC_METAVAR",
     "COMMAND_REGISTRY",
     "DRY_RUN_HELP_CAVEAT",
-    "MODEL_REFERENCE_HELP",
     "CommandRegistry",
     "add_advise_timeout_arg",
     "add_agent_timeout_arg",
@@ -63,10 +64,12 @@ _POSITIVE_TIMEOUT_HELP = (
     " Must be a positive integer; zero does not disable the timeout. "
     "Omit the flag to use the configured default."
 )
-MODEL_REFERENCE_HELP = (
-    "MODEL[:EFFORT]. Model names and effort values are literal strings. "
-    "The :default suffix selects the tool effort default. "
-    "Omit the model to use the tool configuration."
+
+AGENT_SPEC_METAVAR = "AGENT[:MODEL[:THINKING]]"
+
+AGENT_SPEC_HELP = (
+    "Agent selection in <agent>[:<model>[:<thinking>]] format, e.g. "
+    "codex:gpt-6-astra:high. Omit to inherit the next selection level."
 )
 
 
@@ -809,17 +812,44 @@ def add_follow_up_timeout_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def add_role_agent_args(parser: argparse.ArgumentParser) -> None:
-    """Add optional tool overrides for the three pipeline roles."""
-    from hephaestus.agents.runtime import AGENT_CHOICES
+_STAGE_FLAG_SPECS: tuple[tuple[str, str], ...] = (
+    ("planner", "PLANNING stage (issue plan production)"),
+    ("plan-reviewer", "PLAN_REVIEW stage (plan review)"),
+    ("implementer", "IMPLEMENTATION stage (initial implementation)"),
+    ("implementation-reviewer", "PR_REVIEW stage (implementation review)"),
+    ("merge-wait", "post-merge review-rebase conflict path in the IMPLEMENTATION stage"),
+    ("drive-green", "test-fix phase in the IMPLEMENTATION stage"),
+)
 
-    for role in ("planner", "implementer", "reviewer"):
+_CATEGORY_FLAG_SPECS: tuple[tuple[str, str], ...] = (
+    ("plan-agent", "plan loop (planner + plan-reviewer)"),
+    ("impl-agent", "implementation loop (implementer + implementation-reviewer)"),
+    ("cicd-agent", "CI/CD loop (merge-wait + drive-green)"),
+)
+
+
+def add_role_agent_args(parser: argparse.ArgumentParser) -> None:
+    """Add the stage-specific and loop-category agent-selection flags.
+
+    Every flag uses the unified ``<agent>[:<model>[:<thinking>]]`` format.
+    Stage-specific selection inherits its category flag, then ``--agent``;
+    the global ``--agent`` comes from the common automation parser.
+    """
+
+    def _add(flag: str, scope: str) -> None:
         parser.add_argument(
-            f"--{role}-agent",
-            choices=AGENT_CHOICES,
+            f"--{flag}",
             default=None,
-            help=text("Tool for the %(role)s role. Uses --agent when omitted.", role=role),
+            metavar=AGENT_SPEC_METAVAR,
+            help=text("%(scope)s. Inherits the category flag, then --agent.", scope=scope)
+            + " "
+            + AGENT_SPEC_HELP,
         )
+
+    for flag, scope in _STAGE_FLAG_SPECS:
+        _add(flag, f"Agent for the {scope}")
+    for flag, scope in _CATEGORY_FLAG_SPECS:
+        _add(flag, f"Agent for the {scope}")
 
 
 def add_host_verification_pyxis_image_arg(parser: argparse.ArgumentParser) -> None:

@@ -67,8 +67,8 @@ def test_loop_cli_values_are_typed_and_override_defaults() -> None:
     """Representative model, timeout, rate, path, and provider values resolve once."""
     args = loop_runner.build_parser().parse_args(
         [
-            "--planner-model",
-            "planner-explicit",
+            "--planner",
+            "codex:planner-explicit",
             "--implementer-timeout",
             "1811",
             "--git-message-timeout",
@@ -90,7 +90,7 @@ def test_loop_cli_values_are_typed_and_override_defaults() -> None:
         ]
     )
 
-    assert args.planner_model == "planner-explicit"
+    assert args.planner == "codex:planner-explicit"
     assert args.implementer_timeout == 1811
     assert args.git_message_timeout == 311
     assert args.gh_timeout == 19

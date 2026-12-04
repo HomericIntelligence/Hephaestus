@@ -1,6 +1,8 @@
 # ADR-0044: Independent tool and model selection
 
-- Status: Accepted
+- Status: Accepted (Superseded by the unified stage-specific agent-selection
+  contract; the flag-level mechanism changed, the model-selection principle
+  remains)
 - Date: 2026-09-07
 - Tracks: Operator request for arbitrary model names and role tool selection
 
@@ -35,6 +37,22 @@ ADR-0036. Their effort transport decisions remain applicable.
 
 Maintaining a larger catalog still requires changes for new models. Translating
 models when a role changes tools can silently change the operator's selection.
+
+## Update (v0.14.0)
+
+The per-role flag names and the global `--model` / role model /
+`--fallback-model` options are retired. Every agent-selectable flag now uses
+the unified `<agent>[:<model>[:<thinking>]]` format:
+
+- `--planner`, `--plan-reviewer`, `--implementer`, `--implementation-reviewer`,
+  `--merge-wait`, `--drive-green` — one per step.
+- `--plan-agent` (planner + plan-reviewer), `--impl-agent` (implementer +
+  implementation-reviewer), `--cicd-agent` (merge-wait + drive-green) — the
+  loop categories.
+- `--agent` — the global fallback.
+
+A step's selection comes from the first non-unset flag in the hierarchy:
+stage-specific flag → loop-category flag → global `--agent` → auto-detection.
 
 ## Consequences
 

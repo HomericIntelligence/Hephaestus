@@ -460,17 +460,36 @@ def _require_pi_isolation_adapter(adapter_name: str | None = None) -> None:
 # catalog. They are imported above so existing callers keep the same names.
 
 
-def add_agent_argument(parser: argparse.ArgumentParser) -> None:
-    """Add the common provider selector to an agent-driven CLI parser."""
-    parser.add_argument(
-        "--agent",
-        choices=AGENT_CHOICES,
-        default=None,
-        help=text(
-            "Agent backend to invoke for model-driven steps "
-            "(default: auto-detect authenticated backend, preferring claude when authenticated)"
-        ),
-    )
+def add_agent_argument(parser: argparse.ArgumentParser, *, unified: bool = False) -> None:
+    """Add the common provider selector to an agent-driven CLI parser.
+
+    By default ``--agent`` is a plain provider selector (choices, no model).
+    With ``unified=True`` the flag uses the queue-pipeline format instead:
+    ``<agent>[:<model>[:<thinking>]]`` — the single flag that supplies every
+    stage fallback.
+    """
+    if unified:
+        parser.add_argument(
+            "--agent",
+            default=None,
+            metavar="AGENT[:MODEL[:THINKING]]",
+            help=text(
+                "Agent selection for every pipeline stage not selected elsewhere "
+                "(format: <agent>[:<model>[:<thinking>]], e.g. codex:gpt-6-astra:high). "
+                "Omit to auto-detect the authenticated backend when authenticated,"
+                " preferring claude"
+            ),
+        )
+    else:
+        parser.add_argument(
+            "--agent",
+            choices=AGENT_CHOICES,
+            default=None,
+            help=text(
+                "Agent backend to invoke for model-driven steps "
+                "(default: auto-detect authenticated backend, preferring claude when authenticated)"
+            ),
+        )
     parser.add_argument(
         "--disable-pi-automation",
         action="store_true",

@@ -25,6 +25,7 @@ from hephaestus.agents.execution_policy import (
     ExecutionRequest,
     SessionLifecycle,
 )
+from hephaestus.agents.selection import AgentSpec
 from hephaestus.agents.workspace import SourceLane, WorkspaceBinding
 from hephaestus.automation.current_plan import CurrentPlanRead
 from hephaestus.automation.pipeline import fleet_execution, fleet_pipeline_runner
@@ -785,9 +786,9 @@ def test_coordinator_holds_without_stage_retry_or_source_cleanup(tmp_path, monke
         {"enable_learn": True},
         {"no_advise": False},
         {"agent": "claude"},
-        {"model": "operator-selected-model"},
-        {"implementer_model": "operator-selected-model"},
-        {"fallback_model": "operator-selected-model"},
+        {"global_spec": AgentSpec(agent="codex", model="operator-selected-model")},
+        {"implementer_spec": AgentSpec(agent="codex", model="operator-selected-model")},
+        {"plan_reviewer_spec": AgentSpec(agent="codex", model="operator-selected-model")},
         {"prs": [17]},
         {"rebase": True},
         {"update_plan": True},

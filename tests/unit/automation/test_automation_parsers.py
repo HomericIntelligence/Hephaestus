@@ -10,15 +10,13 @@ import pytest
 
 from hephaestus.automation import ensure_state_labels, pipeline_cli
 from hephaestus.automation._review_utils import build_automation_parser
-from hephaestus.cli.utils import DRY_RUN_HELP_CAVEAT, MODEL_REFERENCE_HELP
+from hephaestus.cli.utils import (
+    AGENT_SPEC_METAVAR,
+    DRY_RUN_HELP_CAVEAT,
+)
 
-AGENT_CHOICES = ("claude", "codex", "pi", "opencode", "opencode2")
 WORKER_CHOICES = tuple(range(1, 33))
 SUPPRESS_DEFAULT = "==SUPPRESS=="
-AGENT_HELP = (
-    "Agent backend to invoke for model-driven steps "
-    "(default: auto-detect authenticated backend, preferring claude when authenticated)"
-)
 JSON_HELP = "Emit machine-readable JSON output instead of human-readable text"
 NO_UI_HELP = "Disable curses UI (use plain logging instead)"
 THROTTLE_RATE_HELP = (
@@ -79,18 +77,6 @@ def _action_spec(
 def _dry_help(prefix: str) -> str:
     """Return the exact canonical dry-run help produced by add_dry_run_arg."""
     return f"{prefix} {DRY_RUN_HELP_CAVEAT}"
-
-
-def _agent_spec() -> ActionSpec:
-    """Return the common --agent action spec."""
-    return _action_spec(
-        ("--agent",),
-        "agent",
-        "_StoreAction",
-        None,
-        choices=AGENT_CHOICES,
-        help_text=AGENT_HELP,
-    )
 
 
 def _max_workers_spec(help_text: str, default: int = 3) -> ActionSpec:
@@ -335,16 +321,6 @@ _ENV_MIGRATION_ACTIONS = frozenset(
         "--log-file",
         "--log-format",
         "-q",
-        "--model",
-        "--planner-agent",
-        "--reviewer-agent",
-        "--implementer-agent",
-        "--planner-model",
-        "--reviewer-model",
-        "--implementer-model",
-        "--advise-model",
-        "--learn-model",
-        "--fallback-model",
         "--projects-dir",
         "--rate-guard",
         "--no-rate-guard",
@@ -486,20 +462,45 @@ def test_build_automation_parser_does_not_add_throttle_by_default() -> None:
 
 
 @pytest.mark.parametrize("profile", ["full", "planning", "implementation", "review"])
-def test_model_help_documents_literal_model_contract(profile: str) -> None:
-    """Model flags keep the provider model and optional effort contract."""
+def test_agent_and_stage_flags_use_unified_format(profile: str) -> None:
+    """Every agent flag documents the unified <agent>[:<model>[:<thinking>]] contract."""
     parser = pipeline_cli.build_parser(profile=profile)
-    for name in ("model", "planner-model", "implementer-model", "reviewer-model", "fallback-model"):
-        assert parser._option_string_actions[f"--{name}"].help == MODEL_REFERENCE_HELP
+    for flag in (
+        "--agent",
+        "--planner",
+        "--plan-reviewer",
+        "--implementer",
+        "--implementation-reviewer",
+        "--merge-wait",
+        "--drive-green",
+        "--plan-agent",
+        "--impl-agent",
+        "--cicd-agent",
+    ):
+        action = parser._option_string_actions[flag]
+        assert action.metavar == AGENT_SPEC_METAVAR
+        assert action.help is not None
+        assert "<agent>[:<model>[:<thinking>]]" in action.help
+        assert "Inherits" in action.help or "auto-detect" in action.help
 
 
 @pytest.mark.parametrize("profile", ["full", "planning", "implementation", "review"])
-def test_role_tool_options_are_optional_and_use_supported_tools(profile: str) -> None:
-    """Each role keeps an independent provider choice."""
+def test_agent_flags_are_optional_and_choice_free(profile: str) -> None:
+    """Every agent selection flag is optional and accepts the unified format."""
     parser = pipeline_cli.build_parser(profile=profile)
-    for role in ("planner", "implementer", "reviewer"):
-        action = parser._option_string_actions[f"--{role}-agent"]
+    for flag in (
+        "--agent",
+        "--planner",
+        "--plan-reviewer",
+        "--implementer",
+        "--implementation-reviewer",
+        "--merge-wait",
+        "--drive-green",
+        "--plan-agent",
+        "--impl-agent",
+        "--cicd-agent",
+    ):
+        action = parser._option_string_actions[flag]
         assert action.default is None
         assert action.required is False
-        assert action.choices is not None
-        assert tuple(action.choices) == AGENT_CHOICES
+        assert action.choices is None

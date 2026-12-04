@@ -21,6 +21,7 @@ import hephaestus.automation.pipeline.stages.implementation.implementation as im
 from hephaestus.agents.execution_policy import (
     SessionLifecycle,
 )
+from hephaestus.agents.selection import AgentSpec
 from hephaestus.agents.workspace import SourceLane, WorkspaceBinding
 from hephaestus.automation.agent_config import AGENT_IMPLEMENTER
 from hephaestus.automation.athena_jobs import AthenaSkillJob, AthenaSkillResult
@@ -5609,18 +5610,24 @@ class TestCommitPushAndPrCreate:
         assert result.job.workspace == binding
         assert result.job.kwargs["pi_dir"] == "/tmp/operator-pi"
 
-    @pytest.mark.parametrize("role_model", ["", "Literal:medium"])
+    @pytest.mark.parametrize(
+        "implementer_spec",
+        [
+            AgentSpec(agent="opencode"),
+            AgentSpec(agent="opencode", model="Literal", thinking="medium"),
+        ],
+        ids=["default", "Literal:medium"],
+    )
     def test_commit_push_uses_implementation_tool_and_model(
-        self, make_ctx: Any, make_work_item: Any, role_model: str
+        self, make_ctx: Any, make_work_item: Any, implementer_spec: AgentSpec
     ) -> None:
-        """Commit messages use the role tool and inherit the global model."""
+        """Commit messages use the role tool and provider defaults."""
         stage = ImplementationStage()
         ctx = make_ctx(
             config_overrides={
                 "agent": "codex",
-                "model": "Global:max",
-                "implementer_agent": "opencode",
-                "implementer_model": role_model,
+                "global_spec": AgentSpec(agent="codex", model="Global", thinking="max"),
+                "implementer_spec": implementer_spec,
             }
         )
         item = make_work_item(issue=1, state="COMMIT_PUSH_WAIT")
@@ -5634,7 +5641,7 @@ class TestCommitPushAndPrCreate:
         assert isinstance(result.job, GitJob)
         assert result.job.workspace == binding
         assert result.job.kwargs["agent"] == "opencode"
-        assert result.job.kwargs["agent_model"] == (role_model or "Global:max")
+        assert result.job.kwargs["agent_model"] == implementer_spec.model_reference()
 
     def test_commit_push_uses_configured_codex_implementer_model(
         self, make_ctx: Any, make_work_item: Any
@@ -5644,7 +5651,7 @@ class TestCommitPushAndPrCreate:
         ctx = make_ctx(
             config_overrides={
                 "agent": "codex",
-                "implementer_model": "sol:medium",
+                "implementer_spec": AgentSpec(agent="codex", model="sol", thinking="medium"),
                 "codex_isolation_adapter": "test-adapter",
                 "codex_isolation_deployment_lock": Path("/deployment/lock.json"),
                 "codex_isolation_deployment_lock_sha256": "a" * 64,

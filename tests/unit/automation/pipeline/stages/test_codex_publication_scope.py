@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
+from hephaestus.agents.selection import AgentSpec
 from hephaestus.automation.pipeline.github_jobs import (
     CurrentPlanScopeRead,
     GitHubJob,
@@ -131,7 +132,11 @@ def test_codex_implementation_role_retains_isolation_and_publication_scope(
         "codex_isolation_deployment_lock_sha256": "a" * 64,
     }
     ctx = make_ctx(
-        config_overrides={"agent": global_agent, "implementer_agent": "codex", **isolation}
+        config_overrides={
+            "agent": global_agent,
+            "implementer_spec": AgentSpec(agent="codex"),
+            **isolation,
+        }
     )
     item = make_work_item()
     plan = "## Files to Modify\n- `src/writer.py`\n"
@@ -147,7 +152,9 @@ def test_claude_implementation_role_does_not_require_global_codex_isolation(
     make_ctx: Callable[..., Any], make_work_item: Callable[..., Any]
 ) -> None:
     """A global Codex tool does not impose its writer contract on Claude."""
-    ctx = make_ctx(config_overrides={"agent": "codex", "implementer_agent": "claude"})
+    ctx = make_ctx(
+        config_overrides={"agent": "codex", "implementer_spec": AgentSpec(agent="claude")}
+    )
     item = make_work_item()
     assert _codex_isolation_job_kwargs(ctx) == {
         "codex_isolation_adapter": None,

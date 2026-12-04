@@ -129,6 +129,7 @@ def build_automation_parser(
     prog: str | None = None,
     formatter_class: type[argparse.HelpFormatter] | None = None,
     add_agent: bool = True,
+    agent_unified: bool = False,
     add_max_workers: bool = True,
     max_workers_default: int = DEFAULT_WORKER_COUNT,
     max_workers_help: str = "Maximum number of parallel workers, 1-32 (default: 3)",
@@ -150,6 +151,9 @@ def build_automation_parser(
         prog: Optional program name override.
         formatter_class: Optional argparse formatter class.
         add_agent: Add the common ``--agent`` provider selector.
+        agent_unified: Use the queue-pipeline unified ``--agent`` format
+            (``<agent>[:<model>[:<thinking>]]``) instead of the plain
+            provider-selector format.
         add_max_workers: Add the common validated ``--max-workers`` flag.
         max_workers_default: Default worker count when ``--max-workers`` is omitted.
         max_workers_help: Help text for ``--max-workers``.
@@ -172,7 +176,7 @@ def build_automation_parser(
     )
 
     if add_agent:
-        add_agent_argument(parser)
+        add_agent_argument(parser, unified=agent_unified)
     add_prompt_dir_argument(parser)
     if add_max_workers:
         add_max_workers_arg(parser, default=max_workers_default, help_text=max_workers_help)
