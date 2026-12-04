@@ -91,3 +91,4 @@ confirm all three.
 | [0075](0075-podman-codex-isolation-backend.md) | Podman codex isolation backend | Accepted |
 | [0076](0076-linux-podman-codex-adapter.md) | Linux x86_64 Podman Codex adapter | Accepted |
 | [0077](0077-review-exchange-carrier-reconciliation-retired.md) | Review-exchange carrier reconciliation is retired | Accepted |
+| [0078](0078-worker-owned-stage-execution.md) | A Fleet stage belongs to the worker that runs it | Proposed |
