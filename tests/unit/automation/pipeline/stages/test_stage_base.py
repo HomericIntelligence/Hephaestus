@@ -299,3 +299,31 @@ class TestPlanningSourceWorkspaceBinding:
         assert calls[0][0] == (12, SourceLane.REVIEW, expected_revision)
         assert calls[0][1]["branch"] is None
         assert calls[0][1]["deadline"].expires_at == 15.0
+
+    def test_bounds_the_git_lock_wait_with_the_configured_lock_budget(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Metadata contention waits for --git-lock-timeout, not the 45 s budget."""
+        calls: list[dict[str, Any]] = []
+
+        class Manager:
+            def prepare_bounded(self, *args: Any, **kwargs: Any) -> object:
+                del args
+                calls.append(kwargs)
+                return object()
+
+        item = make_work_item(
+            issue=12,
+            state="ADVISE_WAIT",
+            payload={"_synced_default_branch_sha": "a" * 40},
+        )
+        ctx = make_ctx(
+            paths=SimpleNamespace(source_workspaces=Manager()),
+            now_fn=lambda: 10.0,
+            config_overrides={"git_lock_timeout": 7200},
+        )
+
+        stage_base.planning_source_workspace_binding(item, ctx)
+
+        assert calls[0]["git_lock_timeout_s"] == 7200
+        assert calls[0]["deadline"].expires_at == 10.0 + 45.0

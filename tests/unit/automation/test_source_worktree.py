@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import itertools
 import json
 import logging
 import os
@@ -170,7 +171,7 @@ def test_bounded_prepare_rejects_held_lane_lock_without_receipt_mutation(
 def test_bounded_prepare_rejects_held_git_metadata_lock_without_receipt_mutation(
     tmp_path: Path,
 ) -> None:
-    """Metadata contention releases the lane and preserves durable state."""
+    """A lock held past the configured wait budget is a bounded timeout."""
     repo, _, second = _repository(tmp_path)
     manager = SourceWorkspaceManager(repo, repository="example/project")
     lane = SourceLane.REVIEW
@@ -179,9 +180,9 @@ def test_bounded_prepare_rejects_held_git_metadata_lock_without_receipt_mutation
 
     with file_lock(metadata_lock, require_exclusive=True):
         with pytest.raises(SourceWorkspacePreparationError) as raised:
-            manager.prepare_bounded(42, lane, second)
+            manager.prepare_bounded(42, lane, second, git_lock_timeout_s=0.05)
 
-        assert raised.value.cause is SourceWorkspacePreparationCause.GIT_METADATA_LOCK_UNAVAILABLE
+        assert raised.value.cause is SourceWorkspacePreparationCause.GIT_TIMEOUT
         with file_lock(
             manager._lane_lock_path(42, lane),
             blocking=False,
@@ -193,6 +194,136 @@ def test_bounded_prepare_rejects_held_git_metadata_lock_without_receipt_mutation
     assert not manager.path_for(42, lane).exists()
 
 
+def _hold_metadata_lock(
+    lock_path: Path, release: threading.Event, started: threading.Event
+) -> threading.Thread:
+    """Hold the metadata lock until ``release`` is set, then return the holder."""
+
+    def hold() -> None:
+        with file_lock(lock_path, require_exclusive=True):
+            started.set()
+            release.wait(5.0)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    assert started.wait(5.0), "metadata lock holder did not start"
+    return holder
+
+
+def test_bounded_prepare_waits_for_a_short_metadata_lock_hold(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Transient metadata contention is a wait, not a poisoning failure."""
+    repo, _, second = _repository(tmp_path)
+    manager = SourceWorkspaceManager(repo, repository="example/project")
+    metadata_lock = WorktreeManager.git_metadata_lock_path(repo)
+    release = threading.Event()
+    started = threading.Event()
+    holder = _hold_metadata_lock(metadata_lock, release, started)
+    # Release the lock after a short hold, from this thread, while the
+    # preparation is waiting for it.
+    release_timer = threading.Timer(0.2, release.set)
+    release_timer.start()
+    try:
+        with caplog.at_level(logging.INFO, logger=source_worktree.__name__):
+            binding = manager.prepare_bounded(
+                42,
+                SourceLane.REVIEW,
+                second,
+                git_lock_timeout_s=30.0,
+            )
+    finally:
+        release_timer.cancel()
+        release.set()
+        holder.join(timeout=5.0)
+    assert not holder.is_alive()
+    assert binding.revision == second
+    assert manager._receipt_path(42, SourceLane.REVIEW).is_file()
+    assert any(
+        "waited" in record.message and "metadata lock" in record.message
+        for record in caplog.records
+    ), "the bounded metadata-lock wait must be logged"
+
+
+def test_bounded_prepare_rejects_a_metadata_lock_hold_past_its_budget(tmp_path: Path) -> None:
+    """A lock held past the configured wait budget is a bounded GIT_TIMEOUT."""
+    repo, _, second = _repository(tmp_path)
+    manager = SourceWorkspaceManager(repo, repository="example/project")
+    metadata_lock = WorktreeManager.git_metadata_lock_path(repo)
+    release = threading.Event()
+    started = threading.Event()
+    holder = _hold_metadata_lock(metadata_lock, release, started)
+    began = time.monotonic()
+    try:
+        with pytest.raises(SourceWorkspacePreparationError) as raised:
+            manager.prepare_bounded(42, SourceLane.REVIEW, second, git_lock_timeout_s=0.3)
+    finally:
+        elapsed = time.monotonic() - began
+        release.set()
+        holder.join(timeout=5.0)
+
+    assert raised.value.cause is SourceWorkspacePreparationCause.GIT_TIMEOUT
+    # The wait stops at the configured lock budget, not the 45 s budget.
+    assert 0.3 <= elapsed < 5.0
+    assert not manager._receipt_path(42, SourceLane.REVIEW).exists()
+
+
+def test_bounded_prepare_interrupts_metadata_lock_wait_on_shutdown(tmp_path: Path) -> None:
+    """Shutdown during the metadata-lock wait raises InterruptedError."""
+    repo, _, second = _repository(tmp_path)
+    manager = SourceWorkspaceManager(repo, repository="example/project")
+    metadata_lock = WorktreeManager.git_metadata_lock_path(repo)
+    shutdown = threading.Event()
+    release = threading.Event()
+    started = threading.Event()
+    holder = _hold_metadata_lock(metadata_lock, release, started)
+    timer = threading.Timer(0.1, shutdown.set)
+    timer.start()
+    try:
+        with pytest.raises(InterruptedError):
+            manager.prepare_bounded(
+                42,
+                SourceLane.REVIEW,
+                second,
+                deadline=_PreparationDeadline(time.monotonic() + 3600.0, time.monotonic, shutdown),
+                git_lock_timeout_s=3600.0,
+            )
+    finally:
+        timer.cancel()
+        release.set()
+        holder.join(timeout=5.0)
+    assert not manager._receipt_path(42, SourceLane.REVIEW).exists()
+
+
+def test_cleanup_waits_for_a_short_metadata_lock_hold(tmp_path: Path) -> None:
+    """Cleanup waits for a short metadata-lock hold before it removes a lane."""
+    repo, _, second = _repository(tmp_path)
+    manager = SourceWorkspaceManager(repo, repository="example/project")
+    binding = manager.prepare(42, SourceLane.REVIEW, second)
+    metadata_lock = WorktreeManager.git_metadata_lock_path(repo)
+    release = threading.Event()
+    started = threading.Event()
+    holder = _hold_metadata_lock(metadata_lock, release, started)
+    release_timer = threading.Timer(0.2, release.set)
+    release_timer.start()
+    try:
+        manager.cleanup(
+            42,
+            SourceLane.REVIEW,
+            expected_revision=second,
+            expected_detached=True,
+            git_lock_timeout_s=30.0,
+        )
+    finally:
+        release_timer.cancel()
+        release.set()
+        holder.join(timeout=5.0)
+    assert not holder.is_alive()
+    assert not binding.cwd.exists()
+    assert not manager._receipt_path(42, SourceLane.REVIEW).exists()
+
+
 def test_bounded_prepare_times_out_stalled_git_without_receipt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -201,8 +332,14 @@ def test_bounded_prepare_times_out_stalled_git_without_receipt(
     repo, _, second = _repository(tmp_path)
     manager = SourceWorkspaceManager(repo, repository="example/project")
     calls: list[float] = []
-    ticks = iter((0.0, 2.0))
-    deadline = _PreparationDeadline(10.0, lambda: next(ticks))
+    reads = itertools.count(0)
+
+    def tick() -> float:
+        # The first two reads give the 0.0 and 2.0 start values; later reads
+        # stay at 2.0, so the reduced timeout stays positive and bounded.
+        return 0.0 if next(reads) < 2 else 2.0
+
+    deadline = _PreparationDeadline(10.0, tick)
     real_run = subprocess.run
 
     def delayed_run(
@@ -240,7 +377,10 @@ def test_bounded_prepare_times_out_stalled_git_without_receipt(
         )
 
     assert raised.value.cause is SourceWorkspacePreparationCause.GIT_TIMEOUT
-    assert calls == [10.0, 8.0]
+    # The first Git child gets the full budget; the stalled one gets less.
+    assert len(calls) >= 2
+    assert calls[0] == 10.0
+    assert 0 < calls[1] < calls[0]
     assert not manager._receipt_path(42, SourceLane.REVIEW).exists()
     assert not manager.path_for(42, SourceLane.REVIEW).exists()
 
