@@ -151,9 +151,20 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         """Validate and persist a closed-schema event emitted by a stage."""
         _observability.record_stage_event(event, record_fn=self._record_event)
 
-    def _record_event(self, event: str, *fields: ct.Any) -> None:
-        """Append an event to memory and, when configured, to JSONL on disk."""
-        _observability.record_event(self, event, *fields, now_fn=self._wall_time, logger=logger)
+    def _record_event(self, event: str, *fields: ct.Any, heartbeat: bool = True) -> None:
+        """Append an event to memory and, when configured, to JSONL on disk.
+
+        The emitter passes ``heartbeat=False`` for a deduplicated snapshot
+        tick that must stay in memory only.
+        """
+        _observability.record_event(
+            self,
+            event,
+            *fields,
+            now_fn=self._wall_time,
+            logger=logger,
+            heartbeat=heartbeat,
+        )
 
     def _observe_timing(
         self,
@@ -208,11 +219,14 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         if emitter is None:
             emitter = _observability.CoordinatorGaugeEmitter(
                 snapshot=lambda: self._observability_snapshot(),
-                record_event=lambda name, fields: self._record_event(name, fields),
+                record_event=lambda name, fields, **kwargs: self._record_event(
+                    name, fields, **kwargs
+                ),
                 metrics_registry=lambda: self._metrics_registry,
                 alert_tracker=lambda: self._alert_tracker,
                 observed_inflight_repos=self._observed_inflight_repos,
                 observed_circuit_breaker_states=self._observed_circuit_breaker_states,
+                clock=lambda: self._monotonic(),
             )
             self._gauge_emitter_instance = emitter
         return emitter

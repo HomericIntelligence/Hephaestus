@@ -28,6 +28,8 @@ from hephaestus.agents.model_selection import parse_model_selection
 from hephaestus.automation.event_log_retention import (
     DEFAULT_EVENT_LOG_RETENTION_COUNT,
     DEFAULT_EVENT_LOG_RETENTION_DAYS,
+    DEFAULT_EVENT_LOG_ROTATE_BYTES,
+    DEFAULT_EVENT_LOG_ROTATE_COUNT,
     event_log_lifecycle,
 )
 from hephaestus.automation.pipeline.routing import StageName
@@ -149,6 +151,8 @@ def test_build_pipeline_config_maps_cli_fields(
         retention_days=DEFAULT_EVENT_LOG_RETENTION_DAYS,
         retention_count=DEFAULT_EVENT_LOG_RETENTION_COUNT,
         dry_run=True,
+        rotate_bytes=DEFAULT_EVENT_LOG_ROTATE_BYTES,
+        rotate_count=DEFAULT_EVENT_LOG_ROTATE_COUNT,
         candidates=config.event_log_candidates,
     )
 
@@ -194,6 +198,8 @@ def test_event_log_retention_flags_reach_lifecycle(
         retention_days=14,
         retention_count=25,
         dry_run=True,
+        rotate_bytes=DEFAULT_EVENT_LOG_ROTATE_BYTES,
+        rotate_count=DEFAULT_EVENT_LOG_ROTATE_COUNT,
         candidates=config.event_log_candidates,
     )
 
