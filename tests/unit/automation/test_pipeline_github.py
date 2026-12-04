@@ -2909,6 +2909,125 @@ class TestGhPrState:
         assert adapter.gh_pr_state(7) is None
 
 
+def _check_run(
+    name: str,
+    conclusion: str | None,
+    started_at: str | None,
+    run_id: int,
+    *,
+    completed_at: str | None = None,
+) -> dict[str, Any]:
+    """Return one CheckRun entry shaped like ``gh pr view --json statusCheckRollup``."""
+    return {
+        "__typename": "CheckRun",
+        "name": name,
+        "conclusion": conclusion,
+        "state": conclusion or "PENDING",
+        "startedAt": started_at,
+        "completedAt": completed_at,
+        "databaseId": run_id,
+    }
+
+
+class TestGhPrFailingCheckNames:
+    """One check name reduces to its newest run before it is classified."""
+
+    @pytest.mark.parametrize(
+        ("case", "rollup", "expected"),
+        [
+            (
+                "older_failure_superseded_by_newer_success",
+                [
+                    _check_run("lint", "FAILURE", "2026-01-01T00:00:00Z", 1),
+                    _check_run("lint", "SUCCESS", "2026-01-02T00:00:00Z", 2),
+                ],
+                [],
+            ),
+            (
+                "older_success_then_newer_failure",
+                [
+                    _check_run("lint", "SUCCESS", "2026-01-01T00:00:00Z", 1),
+                    _check_run("lint", "FAILURE", "2026-01-02T00:00:00Z", 2),
+                ],
+                ["lint"],
+            ),
+            (
+                "pending_newer_run_hides_older_failure",
+                [
+                    _check_run("lint", "FAILURE", "2026-01-01T00:00:00Z", 1),
+                    _check_run("lint", None, "2026-01-02T00:00:00Z", 2),
+                ],
+                [],
+            ),
+            (
+                "tie_on_started_at_uses_newest_run_id",
+                [
+                    _check_run("lint", "SUCCESS", "2026-01-01T00:00:00Z", 7),
+                    _check_run("lint", "FAILURE", "2026-01-01T00:00:00Z", 9),
+                ],
+                ["lint"],
+            ),
+            (
+                "mixed_names_keep_each_newest_conclusion",
+                [
+                    _check_run("lint", "FAILURE", "2026-01-01T00:00:00Z", 1),
+                    _check_run("test", "FAILURE", "2026-01-01T00:00:00Z", 2),
+                    _check_run("test", "SUCCESS", "2026-01-03T00:00:00Z", 3),
+                    _check_run("docs", "SKIPPED", "2026-01-02T00:00:00Z", 4),
+                    _check_run("lint", "FAILURE", "2026-01-04T00:00:00Z", 5),
+                ],
+                ["lint"],
+            ),
+            (
+                "legacy_status_context_failure",
+                [
+                    {"__typename": "StatusContext", "context": "ci/legacy", "state": "FAILURE"},
+                    {"__typename": "StatusContext", "context": "ci/ok", "state": "SUCCESS"},
+                ],
+                ["ci/legacy"],
+            ),
+        ],
+    )
+    def test_newest_run_per_name_decides(
+        self,
+        adapter: PipelineGitHub,
+        command_runner: MagicMock,
+        case: str,
+        rollup: list[dict[str, Any]],
+        expected: list[str],
+    ) -> None:
+        """Only the newest run of each check name can report a failure."""
+        del case
+        command_runner.side_effect = lambda argv, **_kwargs: SimpleNamespace(
+            stdout=json.dumps({"statusCheckRollup": rollup})
+        )
+
+        assert adapter.gh_pr_failing_check_names(7) == expected
+
+    def test_unparseable_rollup_returns_none(
+        self, adapter: PipelineGitHub, command_runner: MagicMock
+    ) -> None:
+        """A response without a rollup list stays an unreadable read."""
+        command_runner.side_effect = lambda argv, **_kwargs: SimpleNamespace(stdout="not json")
+
+        assert adapter.gh_pr_failing_check_names(7) is None
+
+    def test_it_reads_the_rollup_for_the_requested_pr(
+        self, adapter: PipelineGitHub, command_runner: MagicMock
+    ) -> None:
+        """The read stays scoped to the requested pull request."""
+        calls: list[list[str]] = []
+
+        def fake_gh_call(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
+            calls.append(argv)
+            return SimpleNamespace(stdout=json.dumps({"statusCheckRollup": []}))
+
+        command_runner.side_effect = fake_gh_call
+
+        assert adapter.gh_pr_failing_check_names(7) == []
+        assert calls == [["pr", "view", "7", "--json", "statusCheckRollup"]]
+
+
 class TestRateLimitParsing:
     """Read the current quota through the injected command runner."""
 
