@@ -452,3 +452,197 @@ def test_lifecycle_handle_survives_parent_replacement(tmp_path: Path) -> None:
     record = json.loads((moved / "selected" / current.name).read_text(encoding="utf-8"))
     assert record["event"] == "probe"
     assert not (attacker / "selected" / current.name).exists()
+
+
+def test_size_cap_rotates_active_log_and_keeps_bounded_siblings(tmp_path: Path) -> None:
+    """Appends rotate the active log at the cap and keep at most N siblings."""
+    current = tmp_path / "pipeline-events-20260131T000000Z-102.jsonl"
+    limit = 40
+    lines = [f'{{"event": "e{i}", "pad": "xxxxxxxxxxxxxxxx"}}\n' for i in range(12)]
+
+    with event_log_lifecycle(
+        current,
+        retention_days=0,
+        retention_count=0,
+        dry_run=False,
+        rotate_bytes=limit,
+        rotate_count=2,
+    ) as handle:
+        assert handle is not None
+        for line in lines:
+            handle.append_line(line)
+        handled_names = set(handle.names())
+
+    active = [name for name in handled_names if name == current.name]
+    rotated = sorted(
+        name
+        for name in handled_names
+        if name.startswith(current.name + ".") and name.endswith(".jsonl")
+    )
+    assert active == [current.name]
+    assert len(rotated) == 2
+    # The newest line is in the fresh active file. The cap is a rotation
+    # threshold, so the active file holds at most the one line just written.
+    assert current.read_text(encoding="utf-8") == lines[-1]
+    # Retained files hold only contiguous newest lines, each exactly once.
+    retained = "".join(
+        (tmp_path / name).read_text(encoding="utf-8") for name in [*rotated, *active]
+    )
+    surviving = [line for line in lines if line in retained]
+    assert surviving == lines[-len(surviving) :]
+    assert len(surviving) > 0
+    for line in surviving:
+        assert retained.count(line) == 1
+
+
+def test_append_below_size_cap_does_not_rotate(tmp_path: Path) -> None:
+    """A small append stays in the active log without a rotated sibling."""
+    current = tmp_path / "pipeline-events-20260131T000000Z-102.jsonl"
+
+    with event_log_lifecycle(
+        current,
+        retention_days=0,
+        retention_count=0,
+        dry_run=False,
+        rotate_bytes=1024,
+        rotate_count=2,
+    ) as handle:
+        assert handle is not None
+        handle.append_line("{}\n")
+
+    assert current.read_text(encoding="utf-8") == "{}\n"
+    assert not [
+        name
+        for name in (entry.name for entry in tmp_path.iterdir())
+        if name.startswith(current.name + ".")
+    ]
+
+
+def test_clean_exit_removes_run_lock_file_and_prunes_stale_siblings(tmp_path: Path) -> None:
+    """A clean exit removes the run lock and stale rotated siblings only."""
+    current = tmp_path / "pipeline-events-20260131T000000Z-102.jsonl"
+    # Older runs' rotated siblings: same active name, out-of-count indices.
+    stale = [
+        tmp_path / f"{current.name}.2025010{day}T000000Z-100.{index}.jsonl"
+        for day in (1, 2, 3)
+        for index in (7,)
+    ]
+    for path in stale:
+        path.write_text("{}\n", encoding="utf-8")
+    run_lock = event_log_retention._event_log_lock_path(current)
+
+    with event_log_lifecycle(
+        current,
+        retention_days=0,
+        retention_count=0,
+        dry_run=False,
+        rotate_bytes=1024,
+        rotate_count=2,
+    ) as handle:
+        assert handle is not None
+        assert run_lock.exists()
+        assert all(path.exists() for path in stale)
+
+    assert not run_lock.exists()
+    assert sum(1 for path in stale if path.exists()) == 2
+    assert current.exists()
+
+
+def test_clean_exit_retains_locked_active_log(tmp_path: Path) -> None:
+    """A rotated sibling that another run holds stays on disk after exit."""
+    current = tmp_path / "pipeline-events-20260131T000000Z-102.jsonl"
+    other = tmp_path / "pipeline-events-20260131T000000Z-101.jsonl"
+    other.write_text('{"event": "peer"}\n', encoding="utf-8")
+    other_lock = event_log_retention._event_log_lock_path(other)
+
+    with event_log_lifecycle(
+        other,
+        retention_days=0,
+        retention_count=0,
+        dry_run=False,
+    ):
+        with event_log_lifecycle(
+            current,
+            retention_days=0,
+            retention_count=0,
+            dry_run=False,
+            rotate_bytes=1024,
+            rotate_count=2,
+        ):
+            assert other_lock.exists()
+
+        assert other.exists()
+
+
+def test_terminal_summary_lands_in_a_retained_file_after_rotation(tmp_path: Path) -> None:
+    """A rotation near exit keeps the final summary in a retained file."""
+    current = tmp_path / "pipeline-events-20260131T000000Z-102.jsonl"
+    noisy = [f'{{"event": "metrics_snapshot", "n": {i}}}\n' for i in range(8)]
+    terminal = '{"event": "terminal_timing_summary", "done": 1}\n'
+
+    with event_log_lifecycle(
+        current,
+        retention_days=0,
+        retention_count=0,
+        dry_run=False,
+        rotate_bytes=40,
+        rotate_count=2,
+    ) as handle:
+        assert handle is not None
+        for line in noisy:
+            handle.append_line(line)
+        handle.append_line(terminal)
+
+    retained = "".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted(tmp_path.iterdir())
+        if path.is_file() and path.name.endswith(".jsonl")
+    )
+    assert terminal in retained
+
+
+def test_dry_run_keeps_run_lock_file(tmp_path: Path) -> None:
+    """A dry run previews lock cleanup without unlinking the lock."""
+    current = tmp_path / "pipeline-events-20260131T000000Z-102.jsonl"
+    run_lock = event_log_retention._event_log_lock_path(current)
+
+    with event_log_lifecycle(
+        current,
+        retention_days=0,
+        retention_count=0,
+        dry_run=True,
+    ):
+        assert run_lock.exists()
+
+    assert run_lock.exists()
+
+
+def test_rotation_failure_is_logged_and_append_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failed rotation keeps the active log usable and warns once."""
+    current = tmp_path / "pipeline-events-20260131T000000Z-102.jsonl"
+    current.write_text("", encoding="utf-8")
+    monkeypatch.setattr(
+        EventLogHandle,
+        "_rotate_locked",
+        lambda self: (_ for _ in ()).throw(OSError("simulated rotation failure")),
+    )
+
+    with event_log_lifecycle(
+        current,
+        retention_days=0,
+        retention_count=0,
+        dry_run=False,
+        rotate_bytes=1,
+        rotate_count=2,
+    ) as handle:
+        assert handle is not None
+        with caplog.at_level("WARNING", logger="hephaestus.automation.pipeline.coordinator"):
+            handle.append_line("{}\n")
+            handle.append_line("{}\n")
+
+    assert current.read_text(encoding="utf-8") == "{}\n{}\n"
+    assert any("rotation" in record.message for record in caplog.records)

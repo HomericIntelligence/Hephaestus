@@ -29,6 +29,8 @@ from hephaestus.automation.event_log_io import (
 from hephaestus.automation.event_log_retention import (
     DEFAULT_EVENT_LOG_RETENTION_COUNT,
     DEFAULT_EVENT_LOG_RETENTION_DAYS,
+    DEFAULT_EVENT_LOG_ROTATE_BYTES,
+    DEFAULT_EVENT_LOG_ROTATE_COUNT,
     event_log_lifecycle,
 )
 from hephaestus.automation.github_api import configure_github_read_cache_from_args, gh_call
@@ -1136,6 +1138,8 @@ def _run(args: argparse.Namespace, *, profile: str) -> int:
             retention_days=args.event_log_retention_days,
             retention_count=args.event_log_retention_count,
             dry_run=args.dry_run,
+            rotate_bytes=DEFAULT_EVENT_LOG_ROTATE_BYTES,
+            rotate_count=DEFAULT_EVENT_LOG_ROTATE_COUNT,
             candidates=config.event_log_candidates,
         ) as event_log_handle:
             runtime_config = replace(

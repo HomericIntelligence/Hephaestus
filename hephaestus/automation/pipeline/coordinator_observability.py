@@ -7,6 +7,7 @@ import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 from typing import Any, cast
 
 from hephaestus.automation.event_log_io import (
@@ -26,6 +27,9 @@ from .work_item import PhaseActivity, RetryCause, TimingReceipt
 logger = logging.getLogger("hephaestus.automation.pipeline.coordinator")
 
 _DYNAMIC_METRIC_SERIES_CAP = 100
+# An unchanged snapshot is recorded this often so a quiet pipeline still has a
+# bounded liveness record. A changed snapshot is recorded on the next tick.
+OBSERVABILITY_HEARTBEAT_INTERVAL_S = 30.0
 _PIPELINE_STAGE_LABELS = frozenset(stage.value for stage in StageName)
 _LANE_LABELS = frozenset({"main", "auxiliary"})
 _BREAKER_STATE_LABELS = frozenset({"closed", "open", "half_open"})
@@ -56,9 +60,17 @@ def record_event(
     *fields: Any,
     now_fn: Callable[[], float],
     logger: logging.Logger,
+    heartbeat: bool = True,
 ) -> None:
-    """Append an event to memory and, when configured, to JSONL on disk."""
+    """Append an event to memory and, when configured, to JSONL on disk.
+
+    The bounded in-memory ring keeps every event. ``heartbeat=False`` marks a
+    snapshot tick that the emitter deduplicated, so it stays in memory only.
+    Every other event is durable by default.
+    """
     coordinator.event_log.append((event, *fields))
+    if not heartbeat:
+        return
     if coordinator._event_log_disabled:
         return
     path = coordinator.config.event_log_path
@@ -238,11 +250,13 @@ class CoordinatorGaugeEmitter:
         self,
         *,
         snapshot: Callable[[], dict[str, Any]],
-        record_event: Callable[[str, Any], None],
+        record_event: Callable[..., None],
         metrics_registry: Callable[[], Any],
         alert_tracker: Callable[[], Any],
         observed_inflight_repos: set[str],
         observed_circuit_breaker_states: dict[str, str],
+        clock: Callable[[], float] = monotonic,
+        heartbeat_interval_s: float = OBSERVABILITY_HEARTBEAT_INTERVAL_S,
     ) -> None:
         """Bind the injected accessors and shared label caches."""
         self._snapshot = snapshot
@@ -251,6 +265,30 @@ class CoordinatorGaugeEmitter:
         self._alert_tracker = alert_tracker
         self._observed_inflight_repos = observed_inflight_repos
         self._observed_circuit_breaker_states = observed_circuit_breaker_states
+        self._clock = clock
+        self._heartbeat_interval_s = heartbeat_interval_s
+        self._last_encoded_snapshot: str | None = None
+        self._last_recorded_at: float | None = None
+
+    def _record_snapshot(self, snapshot: dict[str, Any]) -> None:
+        """Record one snapshot in memory and durably on change or interval.
+
+        Every tick reaches the bounded in-memory ring. The durable write
+        happens only when the snapshot changed or the heartbeat interval
+        elapsed, so a quiet 1 Hz tick does not fill the event log.
+        """
+        encoded = json.dumps(snapshot, sort_keys=True, default=str)
+        now = self._clock()
+        changed = encoded != self._last_encoded_snapshot
+        due = (
+            self._last_recorded_at is None
+            or now - self._last_recorded_at >= self._heartbeat_interval_s
+        )
+        durable = changed or due
+        if durable:
+            self._last_encoded_snapshot = encoded
+            self._last_recorded_at = now
+        self._record_event("metrics_snapshot", snapshot, heartbeat=durable)
 
     def emit_observability_tick(self) -> None:
         """Update live gauges and record alert state transitions."""
@@ -334,7 +372,7 @@ class CoordinatorGaugeEmitter:
         self._observed_circuit_breaker_states.clear()
         self._observed_circuit_breaker_states.update(current_breaker_states)
 
-        self._record_event("metrics_snapshot", snapshot)
+        self._record_snapshot(snapshot)
         for event in tracker.observe(snapshot):
             registry.gauge(
                 "hephaestus_pipeline_alert_active",

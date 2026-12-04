@@ -30,6 +30,11 @@ LOG = logging.getLogger(__name__)
 
 DEFAULT_EVENT_LOG_RETENTION_DAYS = 30
 DEFAULT_EVENT_LOG_RETENTION_COUNT = 100
+# The active log rotates near this size. Heartbeat snapshots are bounded
+# separately, so a 50 MB cap keeps one active log plus its rotated siblings
+# small enough for a diagnostic directory.
+DEFAULT_EVENT_LOG_ROTATE_BYTES = 50 * 1024 * 1024
+DEFAULT_EVENT_LOG_ROTATE_COUNT = 3
 
 _EVENT_LOG_NAME = re.compile(
     r"\Apipeline-events-(?P<timestamp>\d{8}T\d{6}Z)-(?P<pid>[1-9]\d*)\.jsonl\Z"
@@ -200,6 +205,8 @@ def event_log_lifecycle(
     retention_days: int,
     retention_count: int,
     dry_run: bool,
+    rotate_bytes: int = DEFAULT_EVENT_LOG_ROTATE_BYTES,
+    rotate_count: int = DEFAULT_EVENT_LOG_ROTATE_COUNT,
     now: datetime | None = None,
     candidates: tuple[EventLogCandidate, ...] = (),
 ) -> Iterator[EventLogHandle | None]:
@@ -208,7 +215,13 @@ def event_log_lifecycle(
     Cleanup is deliberately best effort.  Lock, scan, stat, and unlink
     failures are logged and leave the pipeline's execution and exit status
     unchanged.
+
+    Clean exit removes this run's lock sidecar and prunes rotated siblings of
+    the active log to ``rotate_count``.  A sibling that another run holds is
+    retained.  On an exception exit the lock sidecar stays in place so a later
+    run can still distinguish the interrupted log from an inactive one.
     """
+    clean_exit = False
     if path is None:
         yield None
         return
@@ -223,7 +236,13 @@ def event_log_lifecycle(
     for candidate in options:
         candidate_stack = ExitStack()
         try:
-            candidate_handle = candidate_stack.enter_context(open_event_log_handle(candidate))
+            candidate_handle = candidate_stack.enter_context(
+                open_event_log_handle(
+                    candidate,
+                    rotate_bytes=rotate_bytes,
+                    rotate_count=rotate_count,
+                )
+            )
             candidate_handle.probe_write()
             candidate_stack.enter_context(
                 candidate_handle.lock(
@@ -261,8 +280,32 @@ def event_log_lifecycle(
         except Exception as exc:  # pragma: no cover - defensive final boundary
             LOG.warning("pipeline event-log cleanup failed: %s", exc)
         yield handle
+        clean_exit = True
     finally:
+        if clean_exit:
+            _finalize_event_log(handle, dry_run=dry_run)
         try:
             selected_stack.close()
         except Exception as exc:  # pragma: no cover - defensive final boundary
             LOG.warning("pipeline event-log lock release failed: %s", exc)
+
+
+def _finalize_event_log(handle: EventLogHandle, *, dry_run: bool) -> None:
+    """Prune rotated siblings and remove this run's lock on clean exit."""
+    try:
+        if not dry_run:
+            handle.prune_rotated()
+    except (LockUnavailableError, OSError, RuntimeError) as exc:
+        LOG.warning("pipeline event-log rotated-log cleanup skipped: %s", exc)
+    lock_name = _event_log_lock_path(handle.path).name
+    if dry_run:
+        LOG.info(
+            "[dry-run] would remove pipeline event-log lock %s",
+            handle.path.parent / lock_name,
+        )
+        return
+    try:
+        handle.unlink_name(lock_name)
+    except OSError as exc:
+        # The lock file can already be gone if a peer cleaner removed it.
+        LOG.warning("pipeline event-log lock cleanup skipped for %s: %s", handle.path, exc)
