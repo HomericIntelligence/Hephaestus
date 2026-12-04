@@ -88,3 +88,4 @@ confirm all three.
 | [0072](0072-codex-admission-artifact-identity.md) | Codex admission keeps one reviewed artifact manifest and one unsigned-tree digest | Accepted |
 | [0073](0073-github-throttle-waits-on-the-reported-budget.md) | The GitHub throttle waits on the reported budget | Accepted |
 | [0074](0074-worker-pool-leaves-own-patch-seams.md) | Worker pool leaves own patch seams and one-way dependencies | Accepted |
+| [0075](0075-review-panel-contracts-and-reference-composition.md) | Review panels use versioned contracts across compositions | Accepted |
