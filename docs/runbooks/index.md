@@ -12,7 +12,6 @@ needs operator action.
 | [Recover a corrupted worktree state](corrupted-worktree.md) | An issue's `build/.worktrees/issue-<N>` worktree is dirty, abandoned, or blocking a clean re-run. |
 | [Queue merge stall](ci-driver-stall.md) | A PR with loop-owned `state:implementation-go` remains blocked. |
 | [Queue saturation](queue-saturation.md) | A stage queue is at capacity, or `queue_saturated` fired. |
-| [Stale implementation label](stale-implementation-label.md) | A PR carries `state:implementation-go` while the verdict bound to its current head is `NO-GO`. |
 | [Claude quota exhausted (429)](claude-quota-exhausted.md) | A stage reports a 429 quota/session-limit infrastructure failure and the issue remains unlabeled. |
 | [Reviving a state:skip-labeled issue](state-skip-revival.md) | An issue was labeled `state:skip` after automation already started work on it (planned or opened a PR) and you want to resume driving it. |
 | [Pi issue #2519 evidence run](pi-e2e-2519.md) | You need to reproduce the live Pi/Codex conformance evidence run, regenerate the report, or re-attest the publication artifacts. |
