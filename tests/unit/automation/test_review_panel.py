@@ -1,0 +1,514 @@
+"""Behavior tests for the sequential review-panel controller."""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from hephaestus.agents.selection import AgentSpec
+from hephaestus.automation.review_contracts import (
+    AggregationRequest,
+    CanonicalReview,
+    ParticipantReviewRequest,
+    ParticipantReviewResult,
+    ReviewContractError,
+    ReviewerSlot,
+    ReviewPanelPolicy,
+    ReviewSourceSnapshot,
+)
+from hephaestus.automation.review_panel import (
+    ReviewPanel,
+    ReviewPanelDeadlineError,
+    ReviewPanelError,
+    ReviewPanelJob,
+)
+
+
+def _spec(agent: str = "claude", model: str = "sonnet") -> AgentSpec:
+    """Return one deterministic agent selection."""
+    return AgentSpec(agent=agent, model=model, thinking="")
+
+
+def _policy(
+    *,
+    reviewer_count: int = 2,
+    retry_max: int = 1,
+    aggregator: AgentSpec | None = None,
+    participant_max: int = 200_000,
+    aggregate_max: int = 60_000,
+    deadline_seconds: int = 3_600,
+) -> ReviewPanelPolicy:
+    """Return one small deterministic panel policy."""
+    reviewers = tuple(
+        ReviewerSlot(slot_key=f"slot-{index}", selection=_spec()) for index in range(reviewer_count)
+    )
+    return ReviewPanelPolicy(
+        reviewers=reviewers,
+        aggregator=aggregator or _spec("codex", "gpt-5"),
+        participant_output_max_chars=participant_max,
+        aggregate_output_max_chars=aggregate_max,
+        reviewer_retry_max=retry_max,
+        aggregator_retry_max=retry_max,
+        round_deadline_seconds=deadline_seconds,
+    )
+
+
+def _plan_source() -> ReviewSourceSnapshot:
+    """Return one deterministic plan snapshot."""
+    return ReviewSourceSnapshot(
+        source_kind="plan",
+        snapshot_id="plan-7",
+        content_digest="a" * 64,
+        plan_revision=7,
+    )
+
+
+def _pr_source() -> ReviewSourceSnapshot:
+    """Return one deterministic pull-request snapshot."""
+    return ReviewSourceSnapshot(
+        source_kind="pull_request",
+        snapshot_id="pr-7",
+        content_digest="b" * 64,
+        base_object_id="c" * 40,
+        head_object_id="d" * 40,
+    )
+
+
+def _start(
+    *,
+    policy: ReviewPanelPolicy | None = None,
+    source: ReviewSourceSnapshot | None = None,
+    now: int = 1_000,
+) -> ReviewPanel:
+    """Start one deterministic panel round."""
+    return ReviewPanel.start(
+        round_id="round-1",
+        policy=policy or _policy(),
+        source=source or _plan_source(),
+        context="Review the supplied plan and report concrete findings.",
+        now_epoch_seconds=now,
+    )
+
+
+def _next_job(panel: ReviewPanel, now: int = 1_000) -> ReviewPanelJob:
+    """Return the next job and assert that the panel is active."""
+    job = panel.next_job(now_epoch_seconds=now)
+    assert job is not None
+    return job
+
+
+def _completed(
+    panel: ReviewPanel,
+    slot_key: str,
+    *,
+    text: str = "One concrete finding.",
+    session_id: str | None = None,
+) -> ParticipantReviewResult:
+    """Return one completed participant result for the panel."""
+    return ParticipantReviewResult(
+        round_id=panel.round_id,
+        slot_key=slot_key,
+        session_id=session_id or f"session-{slot_key}",
+        source_digest=panel.source.content_digest,
+        raw_text=text,
+        completion_state="completed",
+    )
+
+
+def _canonical(panel: ReviewPanel, body: str = "One aggregate review.") -> CanonicalReview:
+    """Return one canonical plan review for the panel."""
+    return CanonicalReview(
+        stage="plan_review",
+        round_id=panel.round_id,
+        source_digest=panel.source.content_digest,
+        body=body,
+        plan_verdict="GO",
+    )
+
+
+def test_default_panel_starts_two_reviewers_and_then_aggregates() -> None:
+    """The default panel runs both reviewers before one aggregation job."""
+    panel = _start()
+
+    assert panel.progress.phase == "reviewing"
+    assert panel.progress.next_slot_key == "slot-0"
+
+    first = _next_job(panel)
+    assert isinstance(first.request, ParticipantReviewRequest)
+    assert first.request.slot.slot_key == "slot-0"
+    assert first.session_key == panel.reviewer_session_key("slot-0")
+
+    after_first = panel.accept_participant(_completed(panel, "slot-0"))
+    second = _next_job(after_first)
+    assert isinstance(second.request, ParticipantReviewRequest)
+    assert second.request.slot.slot_key == "slot-1"
+    assert second.session_key != first.session_key
+
+    after_second = after_first.accept_participant(_completed(after_first, "slot-1"))
+    aggregation = _next_job(after_second)
+    assert isinstance(aggregation.request, AggregationRequest)
+    assert [item.slot_key for item in aggregation.request.participants] == [
+        "slot-0",
+        "slot-1",
+    ]
+    assert aggregation.session_key == after_second.aggregator_session_key()
+    assert aggregation.session_key not in {first.session_key, second.session_key}
+    assert aggregation.deadline_epoch_seconds == after_second.progress.deadline_epoch_seconds
+
+
+def test_aggregation_waits_for_every_reviewer() -> None:
+    """The controller never returns an aggregate job for a partial panel."""
+    panel = _start()
+    panel = panel.accept_participant(_completed(panel, "slot-0"))
+
+    job = _next_job(panel)
+    assert isinstance(job.request, ParticipantReviewRequest)
+    assert job.request.slot.slot_key == "slot-1"
+
+    with pytest.raises(ReviewPanelError):
+        panel.accept_aggregate(_canonical(panel))
+
+
+def test_same_provider_and_model_still_have_distinct_sessions() -> None:
+    """Independent slots differ by slot identity, not by provider identity."""
+    policy = _policy()
+    panel = _start(policy=policy)
+
+    first = panel.reviewer_session_key("slot-0")
+    second = panel.reviewer_session_key("slot-1")
+    aggregate = panel.aggregator_session_key()
+
+    assert first != second
+    assert aggregate not in {first, second}
+    assert policy.reviewers[0].selection == policy.reviewers[1].selection
+
+
+def test_reviewer_retry_preserves_successful_siblings() -> None:
+    """A failed reviewer retries alone and earlier results remain usable."""
+    panel = _start()
+    panel = panel.accept_participant(_completed(panel, "slot-0"))
+
+    panel = panel.record_reviewer_failure(
+        slot_key="slot-1",
+        failure_class="provider_transport_timeout",
+        retryable=True,
+        now_epoch_seconds=1_010,
+    )
+
+    assert panel.progress.phase == "reviewing"
+    assert panel.progress.next_slot_key == "slot-1"
+    assert [result.slot_key for result in panel.participants] == ["slot-0"]
+    assert panel.attempt_count("slot-1") == 2
+
+    retry = _next_job(panel, 1_010)
+    assert isinstance(retry.request, ParticipantReviewRequest)
+    assert retry.request.slot.slot_key == "slot-1"
+
+    panel = panel.accept_participant(_completed(panel, "slot-1"))
+    aggregation = _next_job(panel, 1_010)
+    assert isinstance(aggregation.request, AggregationRequest)
+    assert [result.slot_key for result in aggregation.request.participants] == [
+        "slot-0",
+        "slot-1",
+    ]
+
+
+def test_terminal_reviewer_failure_never_produces_a_canonical_review() -> None:
+    """A terminal reviewer failure leaves the panel incomplete."""
+    panel = _start()
+    panel = panel.record_reviewer_failure(
+        slot_key="slot-0",
+        failure_class="provider_auth",
+        retryable=False,
+        now_epoch_seconds=1_010,
+    )
+
+    assert panel.progress.phase == "failed"
+    assert panel.progress.terminal_state == "failed"
+    assert panel.progress.failure_class == "provider_auth"
+    assert panel.next_job(now_epoch_seconds=1_010) is None
+    assert panel.completed_round is None
+
+    with pytest.raises(ReviewPanelError):
+        panel.accept_participant(_completed(panel, "slot-1"))
+
+
+def test_aggregator_retry_does_not_rerun_reviewers() -> None:
+    """An aggregation failure retries only the aggregation session."""
+    panel = _start()
+    panel = panel.accept_participant(_completed(panel, "slot-0"))
+    panel = panel.accept_participant(_completed(panel, "slot-1"))
+
+    panel = panel.record_aggregator_failure(
+        failure_class="provider_transport_timeout",
+        retryable=True,
+        now_epoch_seconds=1_020,
+    )
+
+    assert panel.progress.phase == "aggregating"
+    assert panel.aggregator_attempt_count == 2
+    assert [result.slot_key for result in panel.participants] == ["slot-0", "slot-1"]
+
+    retry = _next_job(panel, 1_020)
+    assert isinstance(retry.request, AggregationRequest)
+    assert retry.request.participants == panel.participants
+
+    panel = panel.accept_aggregate(_canonical(panel))
+    assert panel.progress.phase == "complete"
+    assert panel.completed_round == _canonical(_start())
+
+
+def test_terminal_aggregator_failure_never_produces_a_canonical_review() -> None:
+    """A terminal aggregation failure leaves the round incomplete."""
+    panel = _start()
+    panel = panel.accept_participant(_completed(panel, "slot-0"))
+    panel = panel.accept_participant(_completed(panel, "slot-1"))
+    panel = panel.record_aggregator_failure(
+        failure_class="invalid_aggregate_schema",
+        retryable=False,
+        now_epoch_seconds=1_020,
+    )
+
+    assert panel.progress.phase == "failed"
+    assert panel.progress.terminal_state == "failed"
+    assert panel.progress.failure_class == "invalid_aggregate_schema"
+    assert panel.next_job(now_epoch_seconds=1_020) is None
+    assert panel.completed_round is None
+
+
+def test_deadline_expiry_blocks_new_jobs_and_retries() -> None:
+    """A timed-out round cannot start another job or retry a failed slot."""
+    panel = _start(policy=_policy(deadline_seconds=10), now=1_000)
+
+    with pytest.raises(ReviewPanelDeadlineError):
+        panel.next_job(now_epoch_seconds=1_010)
+
+    panel = panel.record_reviewer_failure(
+        slot_key="slot-0",
+        failure_class="provider_transport_timeout",
+        retryable=True,
+        now_epoch_seconds=1_010,
+    )
+
+    assert panel.progress.phase == "failed"
+    assert panel.progress.failure_class == "deadline_exceeded"
+    assert panel.completed_round is None
+
+
+def test_cancellation_stops_the_round_without_a_canonical_review() -> None:
+    """A cancelled round keeps earlier work but publishes nothing."""
+    panel = _start()
+    panel = panel.accept_participant(_completed(panel, "slot-0"))
+
+    cancelled = panel.cancel()
+
+    assert cancelled.progress.phase == "cancelled"
+    assert cancelled.progress.terminal_state == "cancelled"
+    assert cancelled.next_job(now_epoch_seconds=1_010) is None
+    assert cancelled.completed_round is None
+    assert [result.slot_key for result in cancelled.participants] == ["slot-0"]
+
+    with pytest.raises(ReviewPanelError):
+        cancelled.accept_participant(_completed(cancelled, "slot-1"))
+
+
+def test_serialized_progress_restores_the_same_next_job() -> None:
+    """A serialized in-progress round resumes at the same reviewer job."""
+    panel = _start()
+    panel = panel.accept_participant(_completed(panel, "slot-0"))
+    before = _next_job(panel, 1_010)
+
+    restored = ReviewPanel.from_dict(panel.to_dict())
+
+    assert restored == panel
+    after = _next_job(restored, 1_010)
+    assert isinstance(after.request, ParticipantReviewRequest)
+    assert after == before
+
+
+def test_completed_round_round_trips_with_its_canonical_review() -> None:
+    """A complete round preserves its canonical review through serialization."""
+    panel = _start()
+    panel = panel.accept_participant(_completed(panel, "slot-0"))
+    panel = panel.accept_participant(_completed(panel, "slot-1"))
+    panel = panel.accept_aggregate(_canonical(panel))
+
+    restored = ReviewPanel.from_dict(panel.to_dict())
+
+    assert restored == panel
+    assert restored.completed_round == panel.completed_round
+    assert restored.next_job(now_epoch_seconds=1_010) is None
+
+
+def test_a_completed_round_accepts_only_one_aggregate() -> None:
+    """Accepting the aggregate charges one completed round, not two."""
+    panel = _start()
+    panel = panel.accept_participant(_completed(panel, "slot-0"))
+    panel = panel.accept_participant(_completed(panel, "slot-1"))
+    panel = panel.accept_aggregate(_canonical(panel))
+
+    with pytest.raises(ReviewPanelError):
+        panel.accept_aggregate(_canonical(panel))
+
+
+def test_resume_rejects_a_changed_policy_or_source() -> None:
+    """A changed roster, provider, model, or source cannot resume the round."""
+    panel = _start()
+    payload = panel.to_dict()
+
+    changed_roster = _policy()
+    changed_roster = replace(
+        changed_roster,
+        reviewers=(
+            ReviewerSlot(slot_key="slot-0", selection=_spec()),
+            ReviewerSlot(slot_key="slot-1", selection=_spec()),
+            ReviewerSlot(slot_key="slot-2", selection=_spec()),
+        ),
+    )
+    changed_model = replace(
+        _policy(),
+        reviewers=(
+            ReviewerSlot(slot_key="slot-0", selection=_spec(model="opus")),
+            ReviewerSlot(slot_key="slot-1", selection=_spec()),
+        ),
+    )
+    changed_source = replace(_plan_source(), content_digest="f" * 64)
+
+    with pytest.raises(ReviewPanelError):
+        ReviewPanel.resume(payload, policy=changed_roster, source=_plan_source())
+    with pytest.raises(ReviewPanelError):
+        ReviewPanel.resume(payload, policy=changed_model, source=_plan_source())
+    with pytest.raises(ReviewPanelError):
+        ReviewPanel.resume(payload, policy=_policy(), source=changed_source)
+
+    assert ReviewPanel.resume(payload, policy=_policy(), source=_plan_source()) == panel
+
+
+def test_participant_output_and_aggregate_output_bounds_are_enforced() -> None:
+    """A policy can tighten the contract bounds for one panel."""
+    panel = _start(policy=_policy(participant_max=5))
+
+    with pytest.raises(ReviewPanelError):
+        panel.accept_participant(_completed(panel, "slot-0", text="123456"))
+
+    panel = _start(policy=_policy(aggregate_max=5))
+    panel = panel.accept_participant(_completed(panel, "slot-0"))
+    panel = panel.accept_participant(_completed(panel, "slot-1"))
+
+    with pytest.raises(ReviewPanelError):
+        panel.accept_aggregate(_canonical(panel, body="123456"))
+
+
+def test_participant_result_must_match_the_round_and_current_slot() -> None:
+    """The controller rejects a stale, mismatched, or out-of-order result."""
+    panel = _start()
+
+    wrong_round = replace(_completed(panel, "slot-0"), round_id="other-round")
+    wrong_digest = replace(_completed(panel, "slot-0"), source_digest="f" * 64)
+    wrong_slot = _completed(panel, "slot-1")
+
+    with pytest.raises(ReviewPanelError):
+        panel.accept_participant(wrong_round)
+    with pytest.raises(ReviewPanelError):
+        panel.accept_participant(wrong_digest)
+    with pytest.raises(ReviewPanelError):
+        panel.accept_participant(wrong_slot)
+
+    with pytest.raises(ReviewContractError):
+        participant = _completed(panel, "slot-0")
+        replace(participant, completion_state="completed", raw_text="")
+
+
+def test_aggregate_must_match_the_expected_stage_and_source() -> None:
+    """A plan panel accepts only one canonical plan review for its source."""
+    panel = _start()
+    panel = panel.accept_participant(_completed(panel, "slot-0"))
+    panel = panel.accept_participant(_completed(panel, "slot-1"))
+
+    wrong_stage = CanonicalReview(
+        stage="pr_review",
+        round_id=panel.round_id,
+        source_digest=panel.source.content_digest,
+        body="Wrong stage.",
+    )
+    wrong_digest = replace(_canonical(panel), source_digest="f" * 64)
+
+    with pytest.raises(ReviewPanelError):
+        panel.accept_aggregate(wrong_stage)
+    with pytest.raises(ReviewPanelError):
+        panel.accept_aggregate(wrong_digest)
+
+
+def test_round_state_rejects_unknown_fields_and_versions() -> None:
+    """Serialized panel state uses one strict schema."""
+    payload = _start().to_dict()
+
+    unknown = dict(payload)
+    unknown["unexpected"] = True
+    with pytest.raises(ReviewPanelError):
+        ReviewPanel.from_dict(unknown)
+
+    missing = dict(payload)
+    missing.pop("progress")
+    with pytest.raises(ReviewPanelError):
+        ReviewPanel.from_dict(missing)
+
+    version = dict(payload)
+    version["schema_version"] = 99
+    with pytest.raises(ReviewPanelError):
+        ReviewPanel.from_dict(version)
+
+
+def test_controller_module_has_no_github_git_or_coordinator_imports() -> None:
+    """The controller remains free of transport, provider, and coordinator code."""
+    from hephaestus.automation import review_panel
+
+    source = Path(review_panel.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported.append(node.module)
+
+    forbidden = (
+        "subprocess",
+        "hephaestus.git",
+        "hephaestus.automation.pipeline",
+        "github",
+    )
+    for module_name in imported:
+        assert not module_name.startswith(forbidden), module_name
+
+
+def test_retry_policy_zero_fails_on_the_first_reviewer_error() -> None:
+    """A zero retry budget makes the first reviewer failure terminal."""
+    panel = _start(policy=_policy(retry_max=0))
+    panel = panel.record_reviewer_failure(
+        slot_key="slot-0",
+        failure_class="provider_transport_timeout",
+        retryable=True,
+        now_epoch_seconds=1_010,
+    )
+
+    assert panel.progress.phase == "failed"
+    assert panel.progress.terminal_state == "failed"
+    assert panel.completed_round is None
+
+
+def test_job_requires_an_active_round() -> None:
+    """A terminal round never returns another job."""
+    panel = _start()
+    panel = panel.record_reviewer_failure(
+        slot_key="slot-0",
+        failure_class="provider_auth",
+        retryable=False,
+        now_epoch_seconds=1_010,
+    )
+
+    job: ReviewPanelJob | None = panel.next_job(now_epoch_seconds=1_010)
+    assert job is None
