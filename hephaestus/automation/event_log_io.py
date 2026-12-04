@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import errno
+import logging
 import os
+import re
 import secrets
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 try:
@@ -18,8 +21,15 @@ except ImportError:  # pragma: no cover - unavailable on non-POSIX hosts
 
 from hephaestus.utils.file_lock import LockUnavailableError
 
+LOG = logging.getLogger(__name__)
+
 _DIRECTORY_MODE = 0o700
 _FILE_MODE = 0o600
+
+# One rotated sibling is named ``<active>.<UTC stamp>-<pid>.<index>.jsonl``.
+_ROTATED_SUFFIX = re.compile(
+    r"\.(?P<timestamp>\d{8}T\d{6}Z)-(?P<pid>[1-9]\d*)\.(?P<index>\d+)\.jsonl\Z"
+)
 
 
 def event_log_io_supported() -> bool:
@@ -74,10 +84,26 @@ class EventLogCandidate:
 class EventLogHandle:
     """Operate on one event log through a held parent-directory descriptor."""
 
-    def __init__(self, path: Path, directory_descriptor: int) -> None:
-        """Bind the display path and an externally owned directory descriptor."""
+    def __init__(
+        self,
+        path: Path,
+        directory_descriptor: int,
+        *,
+        rotate_bytes: int = 0,
+        rotate_count: int = 0,
+    ) -> None:
+        """Bind the display path, a directory descriptor, and rotation limits.
+
+        ``rotate_bytes == 0`` disables size rotation. ``rotate_count`` bounds
+        the rotated siblings retained next to the active log. All file
+        operations use the bound descriptor, so a renamed parent cannot
+        redirect a rename, append, or unlink.
+        """
         self.path = path
         self._directory_descriptor = directory_descriptor
+        self.rotate_bytes = rotate_bytes
+        self.rotate_count = rotate_count
+        self._append_count = 0
 
     def _open_file(
         self,
@@ -115,17 +141,139 @@ class EventLogHandle:
         return descriptor
 
     def append_line(self, line: str) -> None:
-        """Append one complete UTF-8 line to the bound event log."""
+        """Append one complete UTF-8 line to the bound event log.
+
+        When a size cap is set, a rotation check runs under the bound-directory
+        file lock before each append. The append, its rotation check, and any
+        rename share that lock, so a concurrent writer cannot split one line
+        across the active file and a rotated sibling.
+        """
+        if self.rotate_bytes > 0:
+            self._rotating_append(line)
+            return
         descriptor = self._open_file(self.path.name, append=True)
         try:
-            data = line.encode("utf-8")
-            while data:
-                written = os.write(descriptor, data)
-                if written == 0:
-                    raise OSError(errno.EIO, "event-log append did not make progress")
-                data = data[written:]
+            self._write_line(descriptor, line)
         finally:
             os.close(descriptor)
+
+    @staticmethod
+    def _write_line(descriptor: int, line: str) -> None:
+        """Write one complete UTF-8 line to an open descriptor."""
+        data = line.encode("utf-8")
+        while data:
+            written = os.write(descriptor, data)
+            if written == 0:
+                raise OSError(errno.EIO, "event-log append did not make progress")
+            data = data[written:]
+
+    def _rotating_append(self, line: str) -> None:
+        """Append with size rotation under this log's stable file lock.
+
+        The file descriptor in ``self.path`` carries the process-lifetime
+        run lock. This method opens a second descriptor on the same file, so
+        ``flock`` coordinates only this append and cannot disturb the run lock.
+        A rotation failure is logged and the append continues into the active
+        file, so a diagnostic capture failure never stops the pipeline.
+        """
+        try:
+            with self.lock(self.path.name, blocking=True):
+                if self._should_rotate():
+                    self._rotate_locked()
+                # Open after rotation so the descriptor names the active file.
+                descriptor = self._open_file(self.path.name, append=True)
+                try:
+                    self._write_line(descriptor, line)
+                finally:
+                    os.close(descriptor)
+        except OSError as exc:
+            LOG.warning(
+                "pipeline event-log rotation check failed for %s; appending in place: %s",
+                self.path,
+                exc,
+            )
+            descriptor = self._open_file(self.path.name, append=True)
+            try:
+                self._write_line(descriptor, line)
+            finally:
+                os.close(descriptor)
+
+    def _should_rotate(self) -> bool:
+        """Return whether the next append could exceed the size cap."""
+        try:
+            size = self.stat_name(self.path.name).st_size
+        except FileNotFoundError:
+            return False
+        return size > 0 and size >= self.rotate_bytes
+
+    def rotate_active(self) -> bool:
+        """Rotate the active log now under its lock; return whether it moved.
+
+        The caller holds no file lock. This method takes the same stable lock
+        that ``_rotating_append`` uses, so the rename never races an append.
+        """
+        with self.lock(self.path.name, blocking=True):
+            return self._rotate_locked()
+
+    def _rotate_locked(self) -> bool:
+        """Rename the active log to a bounded sibling; prune oldest first."""
+        try:
+            status = self.stat_name(self.path.name)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(status.st_mode):
+            return False
+        self._append_count += 1
+        target = (
+            f"{self.path.name}."
+            f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}.{self._append_count}.jsonl"
+        )
+        os.rename(
+            self.path.name,
+            target,
+            src_dir_fd=self._directory_descriptor,
+            dst_dir_fd=self._directory_descriptor,
+        )
+        LOG.info("rotated pipeline event log %s to %s", self.path, target)
+        # Prune after the rename so the retained count is exact.
+        self._prune_rotated()
+        return True
+
+    def rotated_names(self) -> list[str]:
+        """Return rotated sibling names for this active log, oldest first.
+
+        Rotation writes a monotonically increasing index, so the index orders
+        siblings even when the UTC second is the same.
+        """
+        prefix = self.path.name + "."
+        indexed: list[tuple[int, str]] = []
+        for name in self.names():
+            if not name.startswith(prefix):
+                continue
+            match = _ROTATED_SUFFIX.search(name)
+            if match is not None:
+                indexed.append((int(match.group("index")), name))
+        return [name for _index, name in sorted(indexed)]
+
+    def _prune_rotated(self, keep: int | None = None) -> None:
+        """Unlink the oldest rotated siblings beyond the retained count."""
+        limit = self.rotate_count if keep is None else keep
+        names = self.rotated_names()
+        for name in names[: max(0, len(names) - limit)]:
+            try:
+                self.unlink_name(name)
+                LOG.info("removed rotated pipeline event log %s", self.path.parent / name)
+            except OSError as exc:
+                LOG.warning(
+                    "pipeline event-log rotated-log cleanup failed for %s: %s",
+                    self.path.parent / name,
+                    exc,
+                )
+
+    def prune_rotated(self) -> None:
+        """Prune rotated siblings to the retained count under the log lock."""
+        with self.lock(self.path.name, blocking=True):
+            self._prune_rotated()
 
     def probe_write(self) -> None:
         """Create, write, and remove one private probe in the bound directory."""
@@ -184,8 +332,17 @@ def _absolute_path(path: Path) -> Path:
 
 
 @contextmanager
-def open_event_log_handle(candidate: EventLogCandidate) -> Iterator[EventLogHandle]:
-    """Create and bind one event-log directory without following components."""
+def open_event_log_handle(
+    candidate: EventLogCandidate,
+    *,
+    rotate_bytes: int = 0,
+    rotate_count: int = 0,
+) -> Iterator[EventLogHandle]:
+    """Create and bind one event-log directory without following components.
+
+    ``rotate_bytes`` and ``rotate_count`` bound the active log size and the
+    retained rotated siblings. The default zero values disable rotation.
+    """
     if not event_log_io_supported():
         raise OSError(errno.ENOTSUP, "descriptor-bound event logs are unavailable")
     path = _absolute_path(candidate.path)
@@ -228,6 +385,11 @@ def open_event_log_handle(candidate: EventLogCandidate) -> Iterator[EventLogHand
             os.close(descriptor)
             descriptor = child_descriptor
             current_path = child_path
-        yield EventLogHandle(path, descriptor)
+        yield EventLogHandle(
+            path,
+            descriptor,
+            rotate_bytes=rotate_bytes,
+            rotate_count=rotate_count,
+        )
     finally:
         os.close(descriptor)
