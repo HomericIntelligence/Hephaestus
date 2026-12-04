@@ -78,6 +78,7 @@ from hephaestus.agents.workspace import WorkspaceBinding
 from hephaestus.automation.agent_config import (
     AGENT_PLAN_REVIEWER,
     AGENT_PLANNER,
+    plan_review_clarification_timeout,
     plan_reviewer_claude_timeout,
     planner_claude_timeout,
     planner_model,
@@ -270,6 +271,24 @@ _PLAN_FEEDBACK_INTEGRATED = "plan_feedback_integrated"
 #: Bounds the in-stage ERROR retry loop without burning ``plan_review_iter``
 #: or stamping labels (#911). Reset whenever a real verdict arrives.
 REVIEW_ERROR_RETRY_CAP = 2
+
+#: Max bounded verdict-clarification re-asks for one reviewer response that
+#: carries review text but no plan-review state label (#3823). Each re-ask
+#: states the exact required format and shows the invalid text as an example
+#: of what not to return. After the last re-ask the item fails as malformed
+#: reviewer output, never as ``plan_no_go``.
+REVIEW_VERDICT_CLARIFICATION_ATTEMPTS = 3
+
+#: Payload key: count of verdict-clarification re-asks already requested for
+#: the current reviewer response. Reset on any real verdict or new plan cycle.
+_REVIEW_VERDICT_CLARIFICATION_KEY = "review_verdict_followup_attempt"
+
+#: Forensics payload key: the last raw reviewer output, logged at DEBUG (#3823).
+_RAW_REVIEW_OUTPUT_KEY = "raw_review_output"
+
+#: Prefix for a terminal plan-review failure caused by reviewer output that
+#: never carried a state label. Operators can tell it from ``plan_no_go``.
+MALFORMED_REVIEWER_OUTPUT_PREFIX = "reviewer_output_malformed"
 
 #: Max CONSECUTIVE source-workspace preparation failures before an agent runs.
 #: These failures are infrastructure, so they use this budget instead of the
@@ -1083,6 +1102,9 @@ def _record_review_value(item: WorkItem, value: object, ctx: StageContext) -> No
     """Record a parsed review and its immutable transcript artifact."""
     item.payload["review_verdict"] = value
     raw_review = getattr(value, "raw", "")
+    if isinstance(raw_review, str) and raw_review.strip():
+        # Operator forensics for a malformed verdict (#3823).
+        logger.debug("plan_review:%s: raw reviewer output:\n%s", item.issue, raw_review)
     if getattr(value, "verdict", None) == "ERROR" and isinstance(raw_review, str):
         item.payload["unclassified_review_text"] = raw_review.strip()
     cycle_id = str(item.payload.get("plan_review_cycle_id") or "")
@@ -1403,6 +1425,7 @@ class PlanReviewStage(Stage):
             item.payload.pop("unclassified_review_text", None)
             item.payload.pop("review_verdict_followup_attempted", None)
             item.payload.pop("review_verdict_followup_pending", None)
+            item.payload.pop(_REVIEW_VERDICT_CLARIFICATION_KEY, None)
         return None
 
     def step(self, item: WorkItem, ctx: StageContext) -> StepResult:
@@ -1506,6 +1529,11 @@ class PlanReviewStage(Stage):
         )
         workspace = planning_source_workspace_binding(item, ctx)
         verdict_followup = bool(item.payload.pop("review_verdict_followup_pending", False))
+        clarification_attempt = (
+            int(item.payload.get(_REVIEW_VERDICT_CLARIFICATION_KEY, 0) or 0)
+            if verdict_followup
+            else 0
+        )
         assert item.issue is not None  # noqa: S101 - step() validates the issue
         job = AgentJob(
             repo=item.repo,
@@ -1526,7 +1554,13 @@ class PlanReviewStage(Stage):
             ),
             prompt_builder=get_plan_loop_review_prompt,
             cwd=_review_job_cwd(item, ctx, workspace),
-            timeout_s=stage_timeout(ctx, "reviewer", plan_reviewer_claude_timeout),
+            # A clarification classifies an existing review, so it gets a
+            # small bounded timeout instead of the primary reviewer budget.
+            timeout_s=(
+                stage_timeout(ctx, "clarification", plan_review_clarification_timeout)
+                if verdict_followup
+                else stage_timeout(ctx, "reviewer", plan_reviewer_claude_timeout)
+            ),
             workspace=workspace,
             sandbox="read-only",
             allowed_tools="Read,Glob,Grep",
@@ -1594,6 +1628,8 @@ class PlanReviewStage(Stage):
                     else transcript
                 ),
                 "verdict_followup": verdict_followup,
+                "verdict_followup_attempt": clarification_attempt,
+                "verdict_followup_attempts": REVIEW_VERDICT_CLARIFICATION_ATTEMPTS,
             },
             parse=parse_plan_review_verdict,  # verdict parsed in-worker
             descr="review",
@@ -1637,23 +1673,52 @@ class PlanReviewStage(Stage):
             diagnostic = bounded_pipeline_diagnostic(raw_output, limit=500).strip()
             invalid_reason = diagnostic or "empty reviewer output"
             raw_review = str(item.payload.get("unclassified_review_text") or "").strip()
-            if raw_review and not item.payload.get("review_verdict_followup_attempted"):
-                logger.warning(
-                    "plan_review:%s: invalid review verdict: %s",
-                    item.issue,
-                    invalid_reason,
-                )
+            clarification_attempt = int(item.payload.get(_REVIEW_VERDICT_CLARIFICATION_KEY, 0) or 0)
+            if raw_review and clarification_attempt < REVIEW_VERDICT_CLARIFICATION_ATTEMPTS:
+                # One reviewer response with prose but no state label is not a
+                # NOGO. Re-ask with the exact required format and the invalid
+                # text as an example of what not to return (#3823).
+                clarification_attempt += 1
+                item.payload[_REVIEW_VERDICT_CLARIFICATION_KEY] = clarification_attempt
                 item.payload["review_verdict_followup_attempted"] = True
                 item.payload["review_verdict_followup_pending"] = True
+                # The next response replaces this text. The marker keeps the
+                # malformed reviewer output for the terminal reason.
+                item.payload[_RAW_REVIEW_OUTPUT_KEY] = raw_review
                 item.state = REVIEW_WAIT
                 logger.warning(
-                    "plan_review:%s: review has no GO or NOGO; asking the reviewer "
-                    "to classify its own review once",
+                    "plan_review:%s: invalid review verdict: %s; clarification "
+                    "attempt %d/%d requested",
                     item.issue,
+                    invalid_reason,
+                    clarification_attempt,
+                    REVIEW_VERDICT_CLARIFICATION_ATTEMPTS,
                 )
                 return StageOutcome(Disposition.RETRY, "review verdict clarification requested")
+            if raw_review and clarification_attempt >= REVIEW_VERDICT_CLARIFICATION_ATTEMPTS:
+                # Clarification exhausted: the reviewer produced review text
+                # but never a plan-review state label. This is malformed
+                # reviewer output, not a plan decision.
+                malformed = str(item.payload.pop(_RAW_REVIEW_OUTPUT_KEY, "") or raw_review)
+                malformed_diagnostic = (
+                    bounded_pipeline_diagnostic(malformed, limit=500).strip()
+                    or "empty reviewer output"
+                )
+                logger.error(
+                    "plan_review:%s: %s after %d clarification attempts: %s",
+                    item.issue,
+                    MALFORMED_REVIEWER_OUTPUT_PREFIX,
+                    REVIEW_VERDICT_CLARIFICATION_ATTEMPTS,
+                    malformed_diagnostic,
+                )
+                return StageOutcome(
+                    Disposition.FINISH_FAIL,
+                    f"{MALFORMED_REVIEWER_OUTPUT_PREFIX}: {malformed_diagnostic}",
+                )
             return _reviewer_failure(item, f"invalid review verdict: {invalid_reason}")
         item.payload.pop("unclassified_review_text", None)
+        item.payload.pop(_RAW_REVIEW_OUTPUT_KEY, None)
+        item.payload.pop(_REVIEW_VERDICT_CLARIFICATION_KEY, None)
         item.payload.pop("review_verdict_followup_attempted", None)
         item.payload.pop("review_verdict_followup_pending", None)
         revision = int(item.payload.get("plan_revision") or 0)

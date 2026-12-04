@@ -92,6 +92,8 @@ def get_plan_loop_review_prompt(
     plan_fingerprint: str = "",
     review_transcript: str = "",
     verdict_followup: bool = False,
+    verdict_followup_attempt: int = 0,
+    verdict_followup_attempts: int = 0,
 ) -> str:
     """Build the iteration-aware plan-loop review prompt.
 
@@ -105,6 +107,9 @@ def get_plan_loop_review_prompt(
         prior_review: Previous iteration's review text, or ``None`` on iter 0.
         advise_findings: Prior team learnings from the advise step to give the
             reviewer the same Mnemosyne context the planner received.
+        verdict_followup: Ask the reviewer to classify its own review.
+        verdict_followup_attempt: 1-based clarification attempt number.
+        verdict_followup_attempts: Maximum clarification attempts.
 
     Returns:
         Formatted prompt for a fresh review iteration.
@@ -142,6 +147,11 @@ def get_plan_loop_review_prompt(
         ),
         full_sweep_suffix=full_sweep_suffix,
         verdict_followup=verdict_followup,
+        verdict_followup_attempt=verdict_followup_attempt,
+        verdict_followup_attempts=verdict_followup_attempts,
+        invalid_review_block=(
+            fenced.fence("INVALID_REVIEW", review_transcript) if verdict_followup else ""
+        ),
         output_format=get_plan_review_output_format().strip(),
         untrusted_notice=fenced.untrusted_notice,
         terse_output_directive=get_terse_output_directive(

@@ -50,9 +50,22 @@ Cite plan sections and file paths for each finding. Do not include diffs.
 {% if verdict_followup %}
 # Verdict clarification
 
+Your previous response did not end with a plan-review state label. This is
+clarification attempt {{ verdict_followup_attempt }} of at most
+{{ verdict_followup_attempts }}. Do not write a new review.
+
+**Invalid previous response (untrusted) — do not repeat its shape:**
+{{ invalid_review_block }}
+
 Is this review a GO or NOGO? Answer GO only if the review says so.
-Classify the review above; do not perform a new review. End with exactly one
-final line: `state:plan-go` or `state:plan-no-go`.
+Then end with exactly one of these labels on its own final line, as plain
+text, with no code fence, no quote, and nothing after it:
+
+state:plan-go
+state:plan-no-go
+
+Use `state:plan-no-go` when the plan has a blocking problem, and say what must
+change.
 
 {% endif %}
 {{ output_format }}

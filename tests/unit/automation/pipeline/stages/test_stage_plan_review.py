@@ -2713,7 +2713,7 @@ def test_missing_verdict_requests_one_clarification_in_the_same_review(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """One clarification keeps its flow and the final failure keeps a safe tail."""
+    """Clarifications keep their flow and each failure keeps a safe tail."""
     github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
     _seed_canonical_plan(github, 3680, "Plan v1")
     store = PlanReviewSessionStore(lambda: tmp_path)
@@ -2749,28 +2749,43 @@ def test_missing_verdict_requests_one_clarification_in_the_same_review(
     assert "state:plan-go" in prompt
     assert "state:plan-no-go" in prompt
 
-    caplog.clear()
     secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"  # noqa: S105 - test sentinel
     raw = ("x" * 600) + f" token={secret} final-reviewer-tail"
-    stage.on_job_done(
-        item,
-        JobResult(ok=True, value=ReviewVerdict(grade=None, verdict="ERROR", raw=raw)),
-        ctx,
-    )
-    item.state = "EVAL"
-    with caplog.at_level("WARNING", logger=plan_review.__name__):
-        exhausted_followup = stage.step(item, ctx)
-
-    expected_tail = bounded_pipeline_diagnostic(raw, limit=500)
-    assert isinstance(exhausted_followup, StageOutcome)
-    assert exhausted_followup.disposition is Disposition.RETRY
-    assert "invalid review verdict" in exhausted_followup.note
-    assert expected_tail in exhausted_followup.note
-    assert expected_tail in caplog.text
-    assert sum(expected_tail in message for message in caplog.messages) == 1
-    assert secret not in exhausted_followup.note
-    assert secret not in caplog.text
-    assert item.payload["review_error_retries"] == 1
+    attempts = plan_review.REVIEW_VERDICT_CLARIFICATION_ATTEMPTS
+    # Responses 2..C re-ask; response C+1 is the terminal malformed outcome.
+    for attempt in range(2, attempts + 2):
+        caplog.clear()
+        stage.on_job_done(
+            item,
+            JobResult(ok=True, value=ReviewVerdict(grade=None, verdict="ERROR", raw=raw)),
+            ctx,
+        )
+        item.state = "EVAL"
+        with caplog.at_level("WARNING", logger=plan_review.__name__):
+            exhausted_followup = stage.step(item, ctx)
+        expected_tail = bounded_pipeline_diagnostic(raw, limit=500)
+        assert isinstance(exhausted_followup, StageOutcome)
+        if attempt <= attempts:
+            assert exhausted_followup.disposition is Disposition.RETRY
+            assert expected_tail in caplog.text
+            assert sum(expected_tail in message for message in caplog.messages) == 1
+            assert secret not in caplog.text
+            assert item.payload["review_verdict_followup_attempt"] == attempt
+            assert exhausted_followup.note == "review verdict clarification requested"
+            assert isinstance(stage.step(item, ctx), JobRequest)
+        else:
+            assert exhausted_followup.disposition is Disposition.FINISH_FAIL
+            assert exhausted_followup.note.startswith("reviewer_output_malformed: ")
+            assert expected_tail in caplog.text
+            assert secret not in caplog.text
+            # The terminal malformed reason keeps the bounded, redacted
+            # evidence tail.
+            assert expected_tail in exhausted_followup.note
+            assert secret not in exhausted_followup.note
+            assert len(expected_tail) <= 500
+    # Malformed reviewer output is its own terminal cause; it does not charge a
+    # reviewer-error retry and it never consumes a plan review iteration.
+    assert "review_error_retries" not in item.payload
     assert item.payload["review_round"] == 0
     assert item.attempts["plan_review_iter"] == 0
     assert github.mutation_log == []
@@ -2810,6 +2825,171 @@ def test_invalid_verdict_diagnostic_reaches_terminal_reason_for_every_type(
     assert item.payload["review_error_retries"] == REVIEW_ERROR_RETRY_CAP + 1
     assert item.attempts["plan_review_iter"] == 0
     assert github.mutation_log == []
+
+
+def _submit_reviewer_output(
+    stage: PlanReviewStage,
+    item: Any,
+    ctx: Any,
+    raw: str,
+    *,
+    verdict: str = "ERROR",
+) -> Any:
+    """Submit one reviewer response and run EVAL for it."""
+    assert item.state == "REVIEW_WAIT"
+    stage.on_job_done(
+        item,
+        JobResult(ok=True, value=ReviewVerdict(grade=None, verdict=verdict, raw=raw)),
+        ctx,
+    )
+    item.state = "EVAL"
+    return stage.step(item, ctx)
+
+
+def test_prose_review_requests_a_strict_format_clarification(
+    make_ctx: Any,
+    make_work_item: Any,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A prose review re-asks with the exact format and the invalid text (#3823)."""
+    github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+    _seed_canonical_plan(github, 3823, "Plan v1")
+    ctx = make_ctx(github=github, plan_review_sessions=PlanReviewSessionStore(lambda: tmp_path))
+    item = make_work_item(issue=3823, state="ENTER")
+    stage = PlanReviewStage()
+    assert stage.on_enter(item, ctx) is None
+    item.state = "REVIEW_WAIT"
+    assert isinstance(stage.step(item, ctx), JobRequest)
+    prose = "The plan is mostly sound and needs one more test section."
+
+    with caplog.at_level("DEBUG", logger=plan_review.__name__):
+        outcome = _submit_reviewer_output(stage, item, ctx, prose)
+
+    assert outcome == StageOutcome(Disposition.RETRY, "review verdict clarification requested")
+    assert item.payload["review_verdict_followup_attempt"] == 1
+    assert any(
+        record.levelno == logging.DEBUG and prose in record.getMessage()
+        for record in caplog.records
+    ), "the raw reviewer output is logged at DEBUG"
+    assert item.state == "REVIEW_WAIT"
+    followup = stage.step(item, ctx)
+    assert isinstance(followup, JobRequest)
+    assert isinstance(followup.job, AgentJob)
+    prompt = followup.job.prompt_builder(**followup.job.prompt_kwargs)
+    assert "state:plan-go" in prompt
+    assert "state:plan-no-go" in prompt
+    assert prose in prompt
+    assert _fence_present(prompt, "INVALID_REVIEW")  # untrusted text stays fenced
+    assert get_untrusted_notice() in prompt
+
+
+def test_three_prose_reviews_end_as_malformed_output(
+    make_ctx: Any, make_work_item: Any, tmp_path: Path
+) -> None:
+    """Three prose reviews exhaust clarification and never report plan_no_go (#3823)."""
+    github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+    _seed_canonical_plan(github, 3823, "Plan v1")
+    ctx = make_ctx(github=github, plan_review_sessions=PlanReviewSessionStore(lambda: tmp_path))
+    item = make_work_item(issue=3823, state="ENTER")
+    stage = PlanReviewStage()
+    assert stage.on_enter(item, ctx) is None
+    item.state = "REVIEW_WAIT"
+    assert isinstance(stage.step(item, ctx), JobRequest)
+
+    outcomes = []
+    for attempt in range(1, plan_review.REVIEW_VERDICT_CLARIFICATION_ATTEMPTS + 2):
+        outcome = _submit_reviewer_output(stage, item, ctx, f"prose review {attempt}")
+        outcomes.append(outcome)
+        if attempt <= plan_review.REVIEW_VERDICT_CLARIFICATION_ATTEMPTS:
+            assert outcome == StageOutcome(
+                Disposition.RETRY, "review verdict clarification requested"
+            )
+            assert item.payload["review_verdict_followup_attempt"] == attempt
+            assert isinstance(stage.step(item, ctx), JobRequest)
+
+    terminal = outcomes[-1]
+    assert isinstance(terminal, StageOutcome)
+    assert terminal.disposition in {Disposition.RETRY, Disposition.FINISH_FAIL}
+    assert terminal.note.startswith("reviewer_output_malformed:")
+    assert "plan_no_go" not in terminal.note
+    assert item.state != "AMEND_WAIT"
+    assert STATE_PLAN_NO_GO not in github.labels.get(3823, [])
+    assert all(operation != "edit_labels" for operation, _args in github.mutation_log)
+
+
+def test_real_nogo_verdict_still_ends_as_plan_no_go(make_ctx: Any, make_work_item: Any) -> None:
+    """A real NOGO verdict keeps the unchanged plan_no_go NOGO path (#3823)."""
+    github = FakeStageGitHub()
+    ctx = make_ctx(github=github)
+    item = _review_item(make_work_item, github, issue=3823, state="EVAL")
+    item.payload["review_verdict"] = _verdict("NOGO")
+
+    outcome = PlanReviewStage().step(item, ctx)
+
+    assert isinstance(outcome, Continue)
+    assert outcome.next_state == "AMEND_WAIT"
+    assert STATE_PLAN_NO_GO in github.labels[3823]
+    assert "review_verdict_followup_attempt" not in item.payload
+
+
+def test_no_verdict_at_all_is_not_malformed_output(make_ctx: Any, make_work_item: Any) -> None:
+    """A FAILED reviewer job is reviewer error, not malformed output or plan_no_go."""
+    github = FakeStageGitHub()
+    ctx = make_ctx(github=github)
+    item = _review_item(make_work_item, github, issue=3823, state="EVAL")
+
+    first = PlanReviewStage().step(item, ctx)
+    assert isinstance(first, StageOutcome)
+    assert "reviewer_output_malformed" not in first.note
+    assert first.disposition is Disposition.RETRY
+    item.state = "EVAL"
+    item.payload["review_error_retries"] = REVIEW_ERROR_RETRY_CAP
+
+    terminal = PlanReviewStage().step(item, ctx)
+
+    assert isinstance(terminal, StageOutcome)
+    assert terminal.disposition is Disposition.FINISH_FAIL
+    assert "reviewer error retries exhausted" in terminal.note
+    assert "reviewer_output_malformed" not in terminal.note
+    assert STATE_PLAN_NO_GO not in github.labels.get(3823, [])
+
+
+def test_clarification_reask_uses_the_clarification_timeout(
+    make_ctx: Any, make_work_item: Any, tmp_path: Path
+) -> None:
+    """Clarification re-asks use the small timeout; the primary review keeps its own (#3823)."""
+    from hephaestus.automation.agent_config import (
+        plan_review_clarification_timeout,
+        plan_reviewer_claude_timeout,
+    )
+
+    github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+    _seed_canonical_plan(github, 3823, "Plan v1")
+    ctx = make_ctx(
+        github=github,
+        plan_review_sessions=PlanReviewSessionStore(lambda: tmp_path),
+        config_overrides={"reviewer_timeout": 321},
+    )
+    item = make_work_item(issue=3823, state="ENTER")
+    stage = PlanReviewStage()
+    assert stage.on_enter(item, ctx) is None
+    item.state = "REVIEW_WAIT"
+    primary = stage.step(item, ctx)
+    assert isinstance(primary, JobRequest)
+    assert isinstance(primary.job, AgentJob)
+    assert primary.job.timeout_s == 321
+    assert plan_review_clarification_timeout() > 0
+    assert plan_review_clarification_timeout() < plan_reviewer_claude_timeout()
+
+    outcome = _submit_reviewer_output(stage, item, ctx, "prose review")
+    assert outcome == StageOutcome(Disposition.RETRY, "review verdict clarification requested")
+    followup = stage.step(item, ctx)
+
+    assert isinstance(followup, JobRequest)
+    assert isinstance(followup.job, AgentJob)
+    assert followup.job.timeout_s == plan_review_clarification_timeout()
+    assert followup.job.prompt_kwargs["verdict_followup"] is True
 
 
 def test_blank_invalid_verdict_has_safe_terminal_diagnostic(
