@@ -283,6 +283,11 @@ REVIEW_VERDICT_CLARIFICATION_ATTEMPTS = 3
 #: the current reviewer response. Reset on any real verdict or new plan cycle.
 _REVIEW_VERDICT_CLARIFICATION_KEY = "review_verdict_followup_attempt"
 
+#: Payload key: the first malformed reviewer response that carried prose.
+#: Later clarification responses are short classifications, so the accepted
+#: review keeps this body (#3823).
+_ORIGINAL_REVIEW_TEXT_KEY = "plan_review_original_text"
+
 #: Prefix for a terminal plan-review failure caused by reviewer output that
 #: never carried a final verdict field. Operators can tell it from ``plan_no_go``.
 MALFORMED_REVIEWER_OUTPUT_PREFIX = "reviewer_output_malformed"
@@ -1103,7 +1108,15 @@ def _record_review_value(item: WorkItem, value: object, ctx: StageContext) -> No
         # Operator forensics for a malformed verdict (#3823).
         logger.debug("plan_review:%s: raw reviewer output:\n%s", item.issue, raw_review)
     if getattr(value, "verdict", None) == "ERROR" and isinstance(raw_review, str):
-        item.payload["unclassified_review_text"] = raw_review.strip()
+        text = raw_review.strip()
+        # The latest response is the invalid example for the next
+        # clarification prompt.
+        item.payload["unclassified_review_text"] = text
+        if text:
+            # Only the first malformed response is a review body. A later
+            # clarification response classifies that body, so keep the
+            # first body for the accepted review (#3823).
+            item.payload.setdefault(_ORIGINAL_REVIEW_TEXT_KEY, text)
     cycle_id = str(item.payload.get("plan_review_cycle_id") or "")
     if ctx.plan_review_sessions is not None and cycle_id:
         ctx.plan_review_sessions.append_artifact(
@@ -1420,6 +1433,7 @@ class PlanReviewStage(Stage):
             item.payload.pop("review_pre_agent_failure_kind", None)
             item.payload.pop("review_pre_agent_failure_error", None)
             item.payload.pop("unclassified_review_text", None)
+            item.payload.pop(_ORIGINAL_REVIEW_TEXT_KEY, None)
             item.payload.pop("review_verdict_followup_pending", None)
             item.payload.pop(_REVIEW_VERDICT_CLARIFICATION_KEY, None)
         return None
@@ -1704,7 +1718,11 @@ class PlanReviewStage(Stage):
                     f"{MALFORMED_REVIEWER_OUTPUT_PREFIX}: {invalid_reason}",
                 )
             return _reviewer_failure(item, f"invalid review verdict: {invalid_reason}")
-        original_review = str(item.payload.get("unclassified_review_text") or "").strip()
+        original_review = str(
+            item.payload.get(_ORIGINAL_REVIEW_TEXT_KEY)
+            or item.payload.get("unclassified_review_text")
+            or ""
+        ).strip()
         clarification_attempt = int(item.payload.get(_REVIEW_VERDICT_CLARIFICATION_KEY, 0) or 0)
         if clarification_attempt and original_review:
             # A clarification response only classifies the earlier review.
@@ -1715,6 +1733,7 @@ class PlanReviewStage(Stage):
             if verdict.verdict == "NOGO":
                 item.payload["prior_review"] = merged_raw
         item.payload.pop("unclassified_review_text", None)
+        item.payload.pop(_ORIGINAL_REVIEW_TEXT_KEY, None)
         item.payload.pop(_REVIEW_VERDICT_CLARIFICATION_KEY, None)
         item.payload.pop("review_verdict_followup_pending", None)
         revision = int(item.payload.get("plan_revision") or 0)

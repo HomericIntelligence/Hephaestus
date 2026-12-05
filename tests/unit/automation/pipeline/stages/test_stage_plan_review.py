@@ -2949,6 +2949,55 @@ def test_clarification_keeps_the_original_review_body(
         assert item.payload["prior_review"] == accepted.verdict.raw
 
 
+@pytest.mark.parametrize(
+    ("verdict", "expected_state"),
+    [
+        ("GO", "FEEDBACK_WAIT"),
+        ("NOGO", "AMEND_WAIT"),
+    ],
+)
+def test_second_prose_clarification_keeps_the_first_review_body(
+    verdict: str,
+    expected_state: str,
+    make_ctx: Any,
+    make_work_item: Any,
+    tmp_path: Path,
+) -> None:
+    """Two prose responses then a verdict keep the first review body (#3823)."""
+    github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+    _seed_canonical_plan(github, 3823, "Plan v1")
+    ctx = make_ctx(github=github, plan_review_sessions=PlanReviewSessionStore(lambda: tmp_path))
+    item = make_work_item(issue=3823, state="ENTER")
+    stage = PlanReviewStage()
+    assert stage.on_enter(item, ctx) is None
+    item.state = "REVIEW_WAIT"
+    assert isinstance(stage.step(item, ctx), JobRequest)
+    first = "Review body.\n\n- major: Add a rollback test section."
+    second = "This review needs a GO decision."
+
+    for prose in (first, second):
+        assert _submit_reviewer_output(stage, item, ctx, prose) == StageOutcome(
+            Disposition.RETRY, "review verdict clarification requested"
+        )
+        assert isinstance(stage.step(item, ctx), JobRequest)
+    assert item.payload["review_verdict_followup_attempt"] == 2
+    clarification = f'```json\n{{"verdict": "{verdict}"}}\n```'
+
+    outcome = _submit_reviewer_output(stage, item, ctx, clarification, verdict=verdict)
+
+    assert isinstance(outcome, Continue)
+    assert outcome.next_state == expected_state
+    accepted = item.payload["accepted_plan_review"]
+    assert first in accepted.verdict.raw
+    # A later clarification response classifies the first review. It is not
+    # the review body, so it must not replace the findings.
+    assert second not in accepted.verdict.raw
+    if verdict == "GO":
+        assert item.payload[plan_review._PLAN_REVIEW_FINDINGS] == accepted.verdict.raw
+    else:
+        assert item.payload["prior_review"] == accepted.verdict.raw
+
+
 def test_three_prose_reviews_end_as_malformed_output(
     make_ctx: Any, make_work_item: Any, tmp_path: Path
 ) -> None:
