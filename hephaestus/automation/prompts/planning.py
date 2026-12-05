@@ -140,9 +140,11 @@ def get_plan_loop_review_prompt(
         reviewer_session_id=reviewer_session_id,
         plan_revision=plan_revision,
         plan_fingerprint=plan_fingerprint,
+        # A clarification fences the malformed text once, as the invalid
+        # response. Repeating it in Review history would duplicate it.
         review_transcript_block=(
             fenced.fence("REVIEW_TRANSCRIPT", review_transcript)
-            if review_transcript
+            if review_transcript and not verdict_followup
             else "_(no prior review transcript)_"
         ),
         full_sweep_suffix=full_sweep_suffix,
