@@ -1077,7 +1077,8 @@ def test_serialization_round_trips_active_and_terminal_phases() -> None:
 
 def test_stale_attempt_count_cannot_reset_a_slot_record() -> None:
     """Hand-forged regressions fail closed instead of resetting attempts."""
-    panel = _start()
+    policy = _policy(retry_max=2)
+    panel = _start(policy=policy)
     stale_attempts = (
         ReviewSlotAttempt(slot_key="slot-0", attempt_count=3),
         ReviewSlotAttempt(slot_key="slot-1", attempt_count=2),
@@ -1090,3 +1091,75 @@ def test_stale_attempt_count_cannot_reset_a_slot_record() -> None:
 
     with pytest.raises(ReviewPanelError):
         stale.accept_participant(_completed(stale, "slot-0"))
+
+
+def test_pull_request_source_completes_a_host_published_round() -> None:
+    """A pull-request source completes with a PR-stage canonical review."""
+    panel = _start(source=_pr_source())
+    panel = panel.accept_participant(_completed(panel, "slot-0"))
+    panel = panel.accept_participant(_completed(panel, "slot-1"))
+    canonical = CanonicalReview(
+        stage="pr_review",
+        round_id=panel.round_id,
+        source_digest=panel.source.content_digest,
+        aggregator_session_id=panel.aggregator_session_key(),
+        body="One aggregate pull-request review.",
+        pr_verdict="GO",
+        grade="A-",
+    )
+
+    complete = panel.accept_aggregate(canonical)
+
+    assert complete.progress.phase == "complete"
+    assert complete.completed_round == canonical
+    assert complete.completed_round.stage == "pr_review"
+
+
+def test_resume_a_complete_round_preserves_the_canonical_review() -> None:
+    """Restored completed rounds retain their canonical review state."""
+    panel = _start()
+    panel = panel.accept_participant(_completed(panel, "slot-0"))
+    panel = panel.accept_participant(_completed(panel, "slot-1"))
+    panel = panel.accept_aggregate(_canonical(panel))
+
+    restored = ReviewPanel.resume(panel.to_dict(), policy=panel.policy, source=panel.source)
+
+    assert restored == panel
+    assert restored.completed_round == panel.completed_round
+
+
+def test_reviewer_attempt_count_cannot_exceed_the_policy_bound() -> None:
+    """Hand-forged attempt records are rejected by the constructor."""
+    panel = _start()
+    over_bound_progress = replace(
+        panel.progress,
+        slot_attempts=(
+            ReviewSlotAttempt(slot_key="slot-0", attempt_count=3),
+            ReviewSlotAttempt(slot_key="slot-1", attempt_count=1),
+        ),
+    )
+    with pytest.raises(ReviewPanelError):
+        ReviewPanel(
+            round_id=panel.round_id,
+            policy=panel.policy,
+            source=panel.source,
+            context=panel.context,
+            progress=over_bound_progress,
+            participants=panel.participants,
+            canonical_review=panel.canonical_review,
+            schema_version=1,
+        )
+
+
+def test_record_reviewer_failure_rejects_a_non_current_slot() -> None:
+    """A failure cannot mark a slot that is not the panel's current slot."""
+    panel = _start()
+    panel = panel.accept_participant(_completed(panel, "slot-0"))
+
+    with pytest.raises(ReviewPanelError):
+        panel.record_reviewer_failure(
+            slot_key="slot-0",
+            failure_class="provider_auth",
+            retryable=False,
+            now_epoch_seconds=1_010,
+        )

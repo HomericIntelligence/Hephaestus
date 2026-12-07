@@ -168,11 +168,22 @@ class ReviewPanel:
         for result in self.participants:
             if result.session_id != self.reviewer_session_key(result.slot_key):
                 raise ReviewPanelError("A participant session does not match its slot.")
+        self._validate_attempt_records(slot_keys=slot_keys, completed_keys=completed_keys)
+
+    def _validate_attempt_records(
+        self, *, slot_keys: list[str], completed_keys: tuple[str, ...]
+    ) -> None:
+        """Validate attempt records against policy and completion state."""
         attempt_keys = [attempt.slot_key for attempt in self.progress.slot_attempts]
         if any(key not in slot_keys for key in attempt_keys):
             raise ReviewPanelError("A review attempt slot is not in the panel policy.")
         if any(key not in attempt_keys for key in completed_keys):
             raise ReviewPanelError("A completed review slot has no attempt record.")
+        max_review_attempts = self.policy.reviewer_retry_max + 1
+        if any(
+            attempt.attempt_count > max_review_attempts for attempt in self.progress.slot_attempts
+        ):
+            raise ReviewPanelError("A reviewer attempt count exceeds the policy bound.")
 
     def _validate_phase(self) -> None:
         """Dispatch the phase-specific progress checks."""
