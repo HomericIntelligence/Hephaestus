@@ -42,7 +42,6 @@ _STATE_FIELDS: Final[frozenset[str]] = frozenset(
         "context",
         "progress",
         "participants",
-        "aggregator_attempt_count",
         "canonical_review",
     }
 )
@@ -90,9 +89,13 @@ class ReviewPanel:
     context: str
     progress: ReviewPanelProgress
     participants: tuple[ParticipantReviewResult, ...]
-    aggregator_attempt_count: int
     canonical_review: CanonicalReview | None
     schema_version: int = REVIEW_PANEL_STATE_SCHEMA_VERSION
+
+    @property
+    def aggregator_attempt_count(self) -> int:
+        """Return the persisted aggregation attempt count."""
+        return self.progress.aggregator_attempt_count
 
     def __post_init__(self) -> None:
         """Validate all cross-field state invariants."""
@@ -115,8 +118,6 @@ class ReviewPanel:
             not isinstance(result, ParticipantReviewResult) for result in self.participants
         ):
             raise ReviewPanelError("The review panel participant results are invalid.")
-        if type(self.aggregator_attempt_count) is not int:
-            raise ReviewPanelError("The review panel aggregator attempt count is invalid.")
         if self.canonical_review is not None and not isinstance(
             self.canonical_review, CanonicalReview
         ):
@@ -124,12 +125,14 @@ class ReviewPanel:
         if self.progress.round_id != self.round_id:
             raise ReviewPanelError("The review panel progress round does not match.")
         try:
-            ParticipantReviewRequest(
-                round_id=self.round_id,
-                slot=self.policy.reviewers[0],
-                source=self.source,
-                context=self.context,
-            )
+            for slot in self.policy.reviewers:
+                ParticipantReviewRequest(
+                    round_id=self.round_id,
+                    slot=slot,
+                    source=self.source,
+                    session_id=self.reviewer_session_key(slot.slot_key),
+                    context=self.context,
+                )
         except ReviewContractError as exc:
             raise ReviewPanelError(str(exc)) from exc
 
@@ -152,6 +155,14 @@ class ReviewPanel:
             for result in self.participants
         ):
             raise ReviewPanelError("A completed participant result does not match the round.")
+        session_ids = [result.session_id for result in self.participants]
+        if len(session_ids) != len(set(session_ids)):
+            raise ReviewPanelError("The review panel participant sessions are not distinct.")
+        if self.aggregator_session_key() in session_ids:
+            raise ReviewPanelError("A participant session is the aggregator session.")
+        for result in self.participants:
+            if result.session_id != self.reviewer_session_key(result.slot_key):
+                raise ReviewPanelError("A participant session does not match its slot.")
         attempt_keys = [attempt.slot_key for attempt in self.progress.slot_attempts]
         if any(key not in slot_keys for key in attempt_keys):
             raise ReviewPanelError("A review attempt slot is not in the panel policy.")
@@ -216,8 +227,8 @@ class ReviewPanel:
 
     def _validate_complete(self) -> None:
         """Validate one completed review round."""
-        if self.progress.terminal_state is not None:
-            raise ReviewPanelError("A complete panel has a terminal state.")
+        if self.progress.terminal_state not in {None, "published"}:
+            raise ReviewPanelError("A complete panel has an invalid terminal state.")
         if self.progress.aggregate_state != "complete":
             raise ReviewPanelError("A complete panel has an invalid aggregate state.")
         if self.progress.next_slot_key is not None:
@@ -303,7 +314,6 @@ class ReviewPanel:
                 context=context,
                 progress=progress,
                 participants=(),
-                aggregator_attempt_count=0,
                 canonical_review=None,
             )
         except ReviewContractError as exc:
@@ -321,15 +331,17 @@ class ReviewPanel:
             if slot_key is None:
                 raise ReviewPanelError("A reviewing panel has no next slot.")
             slot = self._slot(slot_key)
+            session_key = self.reviewer_session_key(slot_key)
             participant_request = ParticipantReviewRequest(
                 round_id=self.round_id,
                 slot=slot,
                 source=self.source,
+                session_id=session_key,
                 context=self.context,
             )
             return ReviewPanelJob(
                 request=participant_request,
-                session_key=self.reviewer_session_key(slot_key),
+                session_key=session_key,
                 deadline_epoch_seconds=self.progress.deadline_epoch_seconds,
             )
         if self.progress.phase == "aggregating":
@@ -342,6 +354,7 @@ class ReviewPanel:
                 round_id=self.round_id,
                 source=self.source,
                 participants=self.participants,
+                aggregator_session_id=self.aggregator_session_key(),
                 context=self.context,
             )
             return ReviewPanelJob(
@@ -367,6 +380,8 @@ class ReviewPanel:
             raise ReviewPanelError("The participant review is too large for the panel policy.")
         if result.slot_key in self.progress.completed_slot_keys:
             raise ReviewPanelError("The participant review slot is already complete.")
+        if result.session_id != self.reviewer_session_key(result.slot_key):
+            raise ReviewPanelError("The participant result session does not match its slot.")
 
         participants = (*self.participants, result)
         completed_keys = (*self.progress.completed_slot_keys, result.slot_key)
@@ -381,10 +396,10 @@ class ReviewPanel:
                 completed_slot_keys=completed_keys,
                 slot_attempts=attempts,
                 aggregate_state="pending",
+                aggregator_attempt_count=0,
                 terminal_state=None,
                 failure_class=None,
             )
-            aggregator_attempt_count = 0
         else:
             progress = replace(
                 self.progress,
@@ -392,15 +407,14 @@ class ReviewPanel:
                 next_slot_key=None,
                 completed_slot_keys=completed_keys,
                 aggregate_state="running",
+                aggregator_attempt_count=1,
                 terminal_state=None,
                 failure_class=None,
             )
-            aggregator_attempt_count = 1
         return replace(
             self,
             progress=progress,
             participants=participants,
-            aggregator_attempt_count=aggregator_attempt_count,
             canonical_review=None,
         )
 
@@ -448,13 +462,14 @@ class ReviewPanel:
         now = _require_epoch(now_epoch_seconds)
         if now >= self.progress.deadline_epoch_seconds:
             return self._fail("deadline_exceeded", aggregate_state="failed")
-        if can_retry and self.aggregator_attempt_count <= self.policy.aggregator_retry_max:
-            progress = replace(self.progress, failure_class=failure)
-            return replace(
-                self,
-                progress=progress,
-                aggregator_attempt_count=self.aggregator_attempt_count + 1,
+        if can_retry and self.progress.aggregator_attempt_count <= self.policy.aggregator_retry_max:
+            progress = replace(
+                self.progress,
+                aggregate_state="running",
+                failure_class=failure,
+                aggregator_attempt_count=self.progress.aggregator_attempt_count + 1,
             )
+            return replace(self, progress=progress)
         return self._fail(failure, aggregate_state="failed")
 
     def cancel(self) -> ReviewPanel:
@@ -478,7 +493,11 @@ class ReviewPanel:
             raise ReviewPanelError("The review panel is not accepting an aggregate.")
         if not isinstance(review, CanonicalReview):
             raise ReviewPanelError("The canonical review is invalid.")
-        if review.round_id != self.round_id or review.source_digest != self.source.content_digest:
+        if (
+            review.round_id != self.round_id
+            or review.source_digest != self.source.content_digest
+            or review.aggregator_session_id != self.aggregator_session_key()
+        ):
             raise ReviewPanelError("The canonical review does not match the review round.")
         expected_stage = "plan_review" if self.source.source_kind == "plan" else "pr_review"
         if review.stage != expected_stage:
@@ -529,7 +548,6 @@ class ReviewPanel:
             "context": self.context,
             "progress": self.progress.to_dict(),
             "participants": [result.to_dict() for result in self.participants],
-            "aggregator_attempt_count": self.aggregator_attempt_count,
             "canonical_review": (
                 None if self.canonical_review is None else self.canonical_review.to_dict()
             ),
@@ -573,10 +591,6 @@ class ReviewPanel:
                         state["participants"],
                         "The review panel participant results are invalid.",
                     )
-                ),
-                aggregator_attempt_count=_integer(
-                    state["aggregator_attempt_count"],
-                    "The review panel aggregator attempt count is invalid.",
                 ),
                 canonical_review=(
                     None
