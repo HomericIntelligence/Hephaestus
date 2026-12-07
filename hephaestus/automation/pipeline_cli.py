@@ -59,7 +59,11 @@ from hephaestus.cli.utils import (
 )
 from hephaestus.config.child_environments import build_check_only_git_env
 from hephaestus.config.paths import resolve_projects_dir
-from hephaestus.constants import AGENT_REVIEW_TIMEOUT, IMPLEMENTER_CHECKPOINT_INTERVAL_S
+from hephaestus.constants import (
+    AGENT_REVIEW_TIMEOUT,
+    IMPLEMENTER_CHECKPOINT_INTERVAL_S,
+    planner_timeout_for_provider,
+)
 from hephaestus.utils.git import _is_full_commit_sha, run_git
 from hephaestus.utils.helpers import get_repo_root
 
@@ -752,7 +756,8 @@ def build_parser(*, profile: str = "full") -> argparse.ArgumentParser:
         help=text("Disable the GraphQL budget guard."),
     )
     for name, default in (
-        ("planner", 1800),
+        # None selects the provider-aware default in ``build_config``.
+        ("planner", None),
         ("reviewer", AGENT_REVIEW_TIMEOUT),
         ("implementer", 1800),
         ("address-review", 7200),
@@ -948,6 +953,11 @@ def build_config(
         "merge_wait_spec": _pick("merge_wait", "cicd_agent"),
         "drive_green_spec": _pick("drive_green", "cicd_agent"),
     }
+    if options["planner_timeout"] is None:
+        # An explicit --planner-timeout always wins. Otherwise the planner
+        # budget follows the provider that will run the PLANNING stage.
+        planner_provider = specs["planner_spec"].agent or agent
+        options["planner_timeout"] = planner_timeout_for_provider(planner_provider)
     breaker_snapshots = None
     if args.metrics_port:
         from hephaestus.resilience import all_circuit_breaker_snapshots

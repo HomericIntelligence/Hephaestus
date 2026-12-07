@@ -2685,6 +2685,13 @@ Omitted models use the selected tool's configured default. Model names are
 literal strings. Hephaestus has no model catalog, alias translation, or
 model-tier assignment. See [ADR-0044](adr/0044-independent-tool-model-selection.md).
 
+The planning budget follows the provider that runs the planning stage. An
+explicit `--planner-timeout` always wins. Without one, an OpenCode planner uses
+7200 s and every other provider uses 1800 s. OpenCode plans with its configured
+default model and a measured plan exceeded the 1800 s budget, including the
+1.5x adaptive retry. The shared default is `AGENT_PLAN_TIMEOUT` in
+[`constants.py`](../hephaestus/constants.py).
+
 When a Codex implementation adapter is selected, its private configuration
 supplies omitted model and effort defaults. It does not import ambient Codex
 configuration. Without an adapter, the native runner uses its configured
