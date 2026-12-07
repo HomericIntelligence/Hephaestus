@@ -67,8 +67,13 @@ class ReviewPanelJob:
         """Validate the job request, session key, and deadline."""
         if not isinstance(self.request, (ParticipantReviewRequest, AggregationRequest)):
             raise ReviewPanelError("The review panel job request is invalid.")
-        if not isinstance(self.session_key, str) or not self.session_key:
-            raise ReviewPanelError("The review panel job session key is invalid.")
+        expected_session_key = (
+            self.request.session_id
+            if isinstance(self.request, ParticipantReviewRequest)
+            else self.request.aggregator_session_id
+        )
+        if not isinstance(self.session_key, str) or self.session_key != expected_session_key:
+            raise ReviewPanelError("The review panel job session key does not match its request.")
         if type(self.deadline_epoch_seconds) is not int or self.deadline_epoch_seconds < 1:
             raise ReviewPanelError("The review panel job deadline is invalid.")
 
@@ -279,6 +284,7 @@ class ReviewPanel:
         if (
             self.canonical_review.round_id != self.round_id
             or self.canonical_review.source_digest != self.source.content_digest
+            or self.canonical_review.aggregator_session_id != self.aggregator_session_key()
         ):
             raise ReviewPanelError("The canonical review does not match the round.")
         if len(self.canonical_review.body) > self.policy.aggregate_output_max_chars:
@@ -476,7 +482,7 @@ class ReviewPanel:
         """Cancel this round without a canonical review."""
         if self.progress.phase in _TERMINAL_PHASES:
             raise ReviewPanelError("The review panel round is already terminal.")
-        aggregate_state = "failed" if self.progress.phase == "aggregating" else "pending"
+        aggregate_state = "pending"
         progress = replace(
             self.progress,
             phase="cancelled",
@@ -649,15 +655,19 @@ def _with_attempt(
     attempt_count: int,
 ) -> tuple[ReviewSlotAttempt, ...]:
     """Return the attempt tuple with one updated or added slot."""
-    updated = tuple(
-        ReviewSlotAttempt(slot_key=slot_key, attempt_count=attempt_count)
-        if attempt.slot_key == slot_key
-        else attempt
-        for attempt in attempts
-    )
-    if any(attempt.slot_key == slot_key for attempt in attempts):
-        return updated
-    return (*attempts, ReviewSlotAttempt(slot_key=slot_key, attempt_count=attempt_count))
+    updated = []
+    existing = None
+    for attempt in attempts:
+        if attempt.slot_key == slot_key:
+            existing = attempt
+            if attempt_count <= attempt.attempt_count:
+                raise ReviewPanelError("The review slot attempt count did not advance.")
+            updated.append(ReviewSlotAttempt(slot_key=slot_key, attempt_count=attempt_count))
+        else:
+            updated.append(attempt)
+    if existing is None:
+        updated.append(ReviewSlotAttempt(slot_key=slot_key, attempt_count=attempt_count))
+    return tuple(updated)
 
 
 def _mapping(value: object, message: str) -> Mapping[str, object]:

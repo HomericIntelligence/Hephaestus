@@ -482,8 +482,16 @@ def test_controller_module_has_no_github_git_or_coordinator_imports() -> None:
 
     forbidden = (
         "subprocess",
+        "socket",
+        "http",
+        "urllib",
+        "requests",
+        "aiohttp",
+        "asyncio",
+        "importlib",
         "hephaestus.git",
         "hephaestus.automation.pipeline",
+        "hephaestus.agents.runtime",
         "github",
     )
     for module_name in imported:
@@ -949,3 +957,136 @@ def test_reviewing_phase_rejects_aggregate_evidence() -> None:
     panel = _start()
     with pytest.raises(ReviewPanelError):
         replace(panel, canonical_review=_canonical(panel))
+
+
+def test_job_rejects_a_session_key_that_does_not_match_the_request() -> None:
+    """A hand-built job cannot claim an unrelated panel session."""
+    panel = _start()
+    job = _next_job(panel)
+    with pytest.raises(ReviewPanelError):
+        ReviewPanelJob(
+            request=job.request,
+            session_key=panel.reviewer_session_key("slot-1"),
+            deadline_epoch_seconds=job.deadline_epoch_seconds,
+        )
+
+    aggregating = panel.accept_participant(_completed(panel, "slot-0"))
+    aggregating = aggregating.accept_participant(_completed(aggregating, "slot-1"))
+    aggregate_job = _next_job(aggregating)
+    with pytest.raises(ReviewPanelError):
+        ReviewPanelJob(
+            request=aggregate_job.request,
+            session_key=panel.reviewer_session_key("slot-0"),
+            deadline_epoch_seconds=aggregate_job.deadline_epoch_seconds,
+        )
+
+
+def test_restore_rejects_a_canonical_review_with_a_different_aggregator_session() -> None:
+    """A tampered completed state cannot re-enter through from_dict or resume."""
+    panel = _start()
+    panel = panel.accept_participant(_completed(panel, "slot-0"))
+    panel = panel.accept_participant(_completed(panel, "slot-1"))
+    panel = panel.accept_aggregate(_canonical(panel))
+
+    payload = panel.to_dict()
+    canonical = dict(cast(dict[str, object], payload["canonical_review"]))
+    canonical["aggregator_session_id"] = "attacker-session"
+    payload["canonical_review"] = canonical
+
+    with pytest.raises(ReviewPanelError):
+        ReviewPanel.from_dict(payload)
+    with pytest.raises(ReviewPanelError):
+        ReviewPanel.resume(payload, policy=panel.policy, source=panel.source)
+
+
+def test_aggregator_deadline_blocks_retry_and_publishes_nothing() -> None:
+    """An expired round terminalizes the aggregate without publishing."""
+    panel = _start(policy=_policy(deadline_seconds=10), now=1_000)
+    panel = panel.accept_participant(_completed(panel, "slot-0"))
+    panel = panel.accept_participant(_completed(panel, "slot-1"))
+
+    with pytest.raises(ReviewPanelDeadlineError):
+        panel.next_job(now_epoch_seconds=1_010)
+
+    panel = panel.record_aggregator_failure(
+        failure_class="provider_transport_timeout",
+        retryable=True,
+        now_epoch_seconds=1_010,
+    )
+
+    assert panel.progress.phase == "failed"
+    assert panel.progress.aggregate_state == "failed"
+    assert panel.progress.failure_class == "deadline_exceeded"
+    assert panel.completed_round is None
+
+
+def test_cancel_from_aggregating_keeps_the_aggregate_state_pending() -> None:
+    """Cancellation is distinct from aggregation failure."""
+    panel = _start()
+    panel = panel.accept_participant(_completed(panel, "slot-0"))
+    panel = panel.accept_participant(_completed(panel, "slot-1"))
+
+    cancelled = panel.cancel()
+
+    assert cancelled.progress.phase == "cancelled"
+    assert cancelled.progress.aggregate_state == "pending"
+    assert cancelled.progress.terminal_state == "cancelled"
+    assert cancelled.completed_round is None
+
+
+def test_serialization_round_trips_active_and_terminal_phases() -> None:
+    """Restore keeps aggregating and terminal phases usable."""
+    reviewing = _start()
+    assert (
+        ReviewPanel.resume(reviewing.to_dict(), policy=reviewing.policy, source=reviewing.source)
+        == reviewing
+    )
+
+    aggregating = reviewing.accept_participant(_completed(reviewing, "slot-0"))
+    aggregating = aggregating.accept_participant(_completed(aggregating, "slot-1"))
+    restored_aggregating = ReviewPanel.resume(
+        aggregating.to_dict(),
+        policy=aggregating.policy,
+        source=aggregating.source,
+    )
+    assert restored_aggregating == aggregating
+    assert _next_job(restored_aggregating).request == _next_job(aggregating).request
+
+    failed = _start()
+    failed = failed.record_reviewer_failure(
+        slot_key="slot-0",
+        failure_class="provider_auth",
+        retryable=False,
+        now_epoch_seconds=1_010,
+    )
+    restored_failed = ReviewPanel.resume(
+        failed.to_dict(), policy=failed.policy, source=failed.source
+    )
+    assert restored_failed == failed
+
+    cancelled = _start()
+    cancelled = cancelled.accept_participant(_completed(cancelled, "slot-0"))
+    cancelled = cancelled.cancel()
+    restored_cancelled = ReviewPanel.resume(
+        cancelled.to_dict(),
+        policy=cancelled.policy,
+        source=cancelled.source,
+    )
+    assert restored_cancelled == cancelled
+
+
+def test_stale_attempt_count_cannot_reset_a_slot_record() -> None:
+    """Hand-forged regressions fail closed instead of resetting attempts."""
+    panel = _start()
+    stale_attempts = (
+        ReviewSlotAttempt(slot_key="slot-0", attempt_count=3),
+        ReviewSlotAttempt(slot_key="slot-1", attempt_count=2),
+    )
+    stale_progress = replace(
+        panel.progress,
+        slot_attempts=stale_attempts,
+    )
+    stale = replace(panel, progress=stale_progress)
+
+    with pytest.raises(ReviewPanelError):
+        stale.accept_participant(_completed(stale, "slot-0"))
