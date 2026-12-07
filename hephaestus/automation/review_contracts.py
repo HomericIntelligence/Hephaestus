@@ -130,7 +130,8 @@ def _canonical_mapping(value: Mapping[str, object]) -> dict[str, object]:
             separators=(",", ":"),
             sort_keys=True,
         )
-    except (TypeError, ValueError) as exc:
+        encoded.encode("utf-8")
+    except (RecursionError, TypeError, UnicodeEncodeError, ValueError) as exc:
         raise ReviewContractError("The review contract mapping is not JSON-compatible.") from exc
     if len(encoded) > _STAGE_PAYLOAD_MAX_CHARS:
         raise ReviewContractError("The review contract mapping is too large.")
@@ -140,17 +141,55 @@ def _canonical_mapping(value: Mapping[str, object]) -> dict[str, object]:
     return cast(dict[str, object], decoded)
 
 
-def _require_string_keys(value: object) -> None:
-    """Reject a mapping with a non-string key at any depth."""
+def _validate_mapping_text(value: str) -> None:
+    """Reject a string subclass or text that cannot encode as UTF-8."""
+    if type(value) is not str:
+        raise ReviewContractError("The review contract mapping value is not text.")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ReviewContractError(
+            "The review contract mapping value is not valid UTF-8 text."
+        ) from exc
+
+
+def _require_string_keys(
+    value: object,
+    *,
+    depth: int = 0,
+    active: set[int] | None = None,
+) -> None:
+    """Reject a non-string key, a cycle, or excessive nesting at any depth."""
+    if depth > 64:
+        raise ReviewContractError("The review contract mapping is too deep.")
+    if active is None:
+        active = set()
+    if isinstance(value, str):
+        _validate_mapping_text(value)
+        return
     if isinstance(value, Mapping):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise ReviewContractError("The review contract mapping key is not a string.")
-            _require_string_keys(item)
+        marker = id(value)
+        if marker in active:
+            raise ReviewContractError("The review contract mapping has a cycle.")
+        active.add(marker)
+        try:
+            for key, item in value.items():
+                if type(key) is not str:
+                    raise ReviewContractError("The review contract mapping key is not a string.")
+                _require_string_keys(item, depth=depth + 1, active=active)
+        finally:
+            active.discard(marker)
         return
     if isinstance(value, (tuple, list)):
-        for item in value:
-            _require_string_keys(item)
+        marker = id(value)
+        if marker in active:
+            raise ReviewContractError("The review contract mapping has a cycle.")
+        active.add(marker)
+        try:
+            for item in value:
+                _require_string_keys(item, depth=depth + 1, active=active)
+        finally:
+            active.discard(marker)
 
 
 def _bounded_text(
@@ -161,7 +200,7 @@ def _bounded_text(
     allow_empty: bool = False,
 ) -> str:
     """Return one bounded text value without a NUL character."""
-    if not isinstance(value, str):
+    if type(value) is not str:
         raise ReviewContractError(f"The review contract field '{field_name}' is not text.")
     if not value and not allow_empty:
         raise ReviewContractError(f"The review contract field '{field_name}' is empty.")
@@ -169,6 +208,12 @@ def _bounded_text(
         raise ReviewContractError(f"The review contract field '{field_name}' is too long.")
     if "\x00" in value:
         raise ReviewContractError(f"The review contract field '{field_name}' has a NUL character.")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ReviewContractError(
+            f"The review contract field '{field_name}' is not valid UTF-8 text."
+        ) from exc
     return value
 
 
@@ -463,16 +508,18 @@ class ParticipantReviewRequest(_ReviewContract):
     round_id: str
     slot: ReviewerSlot
     source: ReviewSourceSnapshot
+    session_id: str
     context: str
 
     def __post_init__(self) -> None:
-        """Validate the round, slot, source, and bounded context."""
+        """Validate the round, slot, source, session, and bounded context."""
         _ReviewContract.__post_init__(self)
         _identifier(self.round_id, field_name="round_id")
         if not isinstance(self.slot, ReviewerSlot):
             raise ReviewContractError("The participant review slot is invalid.")
         if not isinstance(self.source, ReviewSourceSnapshot):
             raise ReviewContractError("The participant review source is invalid.")
+        _identifier(self.session_id, field_name="session_id", max_chars=256)
         _bounded_text(
             self.context,
             field_name="context",
@@ -487,6 +534,7 @@ class ParticipantReviewRequest(_ReviewContract):
             round_id=cast(str, data["round_id"]),
             slot=ReviewerSlot.from_dict(data["slot"]),
             source=ReviewSourceSnapshot.from_dict(data["source"]),
+            session_id=cast(str, data["session_id"]),
             context=cast(str, data["context"]),
         )
 
@@ -551,6 +599,7 @@ class AggregationRequest(_ReviewContract):
     round_id: str
     source: ReviewSourceSnapshot
     participants: tuple[ParticipantReviewResult, ...]
+    aggregator_session_id: str
     context: str
 
     def __post_init__(self) -> None:
@@ -568,6 +617,12 @@ class AggregationRequest(_ReviewContract):
         slot_keys = [result.slot_key for result in self.participants]
         if len(slot_keys) != len(set(slot_keys)):
             raise ReviewContractError("The aggregation participant slots are not unique.")
+        _identifier(self.aggregator_session_id, field_name="aggregator_session_id", max_chars=256)
+        session_ids = [result.session_id for result in self.participants]
+        if len(session_ids) != len(set(session_ids)):
+            raise ReviewContractError("The aggregation participant sessions are not unique.")
+        if self.aggregator_session_id in session_ids:
+            raise ReviewContractError("The aggregation session matches a participant session.")
         if any(result.completion_state != "completed" for result in self.participants):
             raise ReviewContractError("The aggregation includes an incomplete participant.")
         if any(
@@ -593,6 +648,7 @@ class AggregationRequest(_ReviewContract):
             participants=tuple(
                 ParticipantReviewResult.from_dict(item) for item in participants_data
             ),
+            aggregator_session_id=cast(str, data["aggregator_session_id"]),
             context=cast(str, data["context"]),
         )
 
@@ -604,6 +660,7 @@ class CanonicalReview(_ReviewContract):
     stage: str
     round_id: str
     source_digest: str
+    aggregator_session_id: str
     body: str
     plan_verdict: str | None = None
     pr_verdict: str | None = None
@@ -617,6 +674,11 @@ class CanonicalReview(_ReviewContract):
             raise ReviewContractError("The canonical review stage is unsupported.")
         _identifier(self.round_id, field_name="round_id")
         _sha256(self.source_digest, field_name="source_digest")
+        _identifier(
+            self.aggregator_session_id,
+            field_name="aggregator_session_id",
+            max_chars=256,
+        )
         _bounded_text(
             self.body,
             field_name="body",
@@ -643,6 +705,7 @@ class CanonicalReview(_ReviewContract):
             stage=cast(str, data["stage"]),
             round_id=cast(str, data["round_id"]),
             source_digest=cast(str, data["source_digest"]),
+            aggregator_session_id=cast(str, data["aggregator_session_id"]),
             body=cast(str, data["body"]),
             plan_verdict=cast(str | None, data["plan_verdict"]),
             pr_verdict=cast(str | None, data["pr_verdict"]),
@@ -689,6 +752,7 @@ class ReviewPanelProgress(_ReviewContract):
     slot_attempts: tuple[ReviewSlotAttempt, ...]
     aggregate_state: str
     deadline_epoch_seconds: int
+    aggregator_attempt_count: int = 0
     terminal_state: str | None = None
     failure_class: str | None = None
 
@@ -699,6 +763,12 @@ class ReviewPanelProgress(_ReviewContract):
         _bounded_text(self.phase, field_name="phase", max_chars=32)
         if self.phase not in _PANEL_PHASES:
             raise ReviewContractError("The review panel phase is unsupported.")
+        self._validate_slots()
+        self._validate_state()
+        self._validate_phase()
+
+    def _validate_slots(self) -> None:
+        """Validate the completed and attempted slot records."""
         _optional_identifier(self.next_slot_key, field_name="next_slot_key", max_chars=64)
         if type(self.completed_slot_keys) is not tuple or any(
             not isinstance(key, str) for key in self.completed_slot_keys
@@ -717,6 +787,15 @@ class ReviewPanelProgress(_ReviewContract):
             raise ReviewContractError("The review panel attempt slots are not unique.")
         if not set(self.completed_slot_keys).issubset(attempt_keys):
             raise ReviewContractError("A completed review slot has no attempt record.")
+        if len(self.completed_slot_keys) > REVIEW_PANEL_MAX_REVIEWERS:
+            raise ReviewContractError("The review panel has too many completed slots.")
+        if len(self.slot_attempts) > REVIEW_PANEL_MAX_REVIEWERS:
+            raise ReviewContractError("The review panel has too many slot attempts.")
+        if self.next_slot_key is not None and self.next_slot_key in self.completed_slot_keys:
+            raise ReviewContractError("The next review slot is already complete.")
+
+    def _validate_state(self) -> None:
+        """Validate the aggregate, deadline, terminal, and failure fields."""
         _bounded_text(self.aggregate_state, field_name="aggregate_state", max_chars=32)
         if self.aggregate_state not in _AGGREGATE_STATES:
             raise ReviewContractError("The review panel aggregate state is unsupported.")
@@ -726,12 +805,84 @@ class ReviewPanelProgress(_ReviewContract):
             minimum=1,
             maximum=10_000_000_000,
         )
+        _bounded_int(
+            self.aggregator_attempt_count,
+            field_name="aggregator_attempt_count",
+            minimum=0,
+            maximum=_MAX_ATTEMPTS,
+        )
         if self.terminal_state is not None:
             _bounded_text(self.terminal_state, field_name="terminal_state", max_chars=32)
             if self.terminal_state not in _TERMINAL_STATES:
                 raise ReviewContractError("The review panel terminal state is unsupported.")
         if self.failure_class is not None:
             _identifier(self.failure_class, field_name="failure_class", max_chars=64)
+
+    def _validate_phase(self) -> None:
+        """Dispatch validation for one panel phase."""
+        if self.phase == "reviewing":
+            self._validate_reviewing()
+        elif self.phase == "aggregating":
+            self._validate_aggregating()
+        elif self.phase == "complete":
+            self._validate_complete()
+        elif self.phase == "failed":
+            self._validate_failed()
+        else:
+            self._validate_cancelled()
+
+    def _validate_reviewing(self) -> None:
+        """Validate a panel that still has reviewer work."""
+        if self.terminal_state is not None:
+            raise ReviewContractError("A reviewing panel has a terminal state.")
+        if self.aggregate_state != "pending":
+            raise ReviewContractError("A reviewing panel has an invalid aggregate state.")
+        if self.aggregator_attempt_count != 0:
+            raise ReviewContractError("A reviewing panel has an aggregator attempt.")
+        if self.next_slot_key is None:
+            raise ReviewContractError("A reviewing panel has no next slot.")
+
+    def _validate_aggregating(self) -> None:
+        """Validate a panel that is aggregating reviewer results."""
+        if self.terminal_state is not None:
+            raise ReviewContractError("An aggregating panel has a terminal state.")
+        if self.aggregate_state != "running":
+            raise ReviewContractError("An aggregating panel has an invalid aggregate state.")
+        if self.aggregator_attempt_count < 1:
+            raise ReviewContractError("An aggregating panel has no aggregator attempt.")
+        if self.next_slot_key is not None:
+            raise ReviewContractError("An aggregating panel has a next slot.")
+
+    def _validate_complete(self) -> None:
+        """Validate a complete panel and its publication state."""
+        if self.terminal_state not in {None, "published"}:
+            raise ReviewContractError("A complete panel has an invalid terminal state.")
+        if self.aggregate_state != "complete":
+            raise ReviewContractError("A complete panel has an invalid aggregate state.")
+        if self.aggregator_attempt_count < 1:
+            raise ReviewContractError("A complete panel has no aggregator attempt.")
+        if self.next_slot_key is not None:
+            raise ReviewContractError("A complete panel has a next slot.")
+
+    def _validate_failed(self) -> None:
+        """Validate a failed panel."""
+        if self.terminal_state != "failed":
+            raise ReviewContractError("A failed panel has an invalid terminal state.")
+        if self.aggregate_state not in {"pending", "failed"}:
+            raise ReviewContractError("A failed panel has an invalid aggregate state.")
+        if self.next_slot_key is not None:
+            raise ReviewContractError("A failed panel has a next slot.")
+        if self.failure_class is None:
+            raise ReviewContractError("A failed panel has no failure class.")
+
+    def _validate_cancelled(self) -> None:
+        """Validate a cancelled panel."""
+        if self.terminal_state != "cancelled":
+            raise ReviewContractError("A cancelled panel has an invalid terminal state.")
+        if self.aggregate_state not in {"pending", "failed"}:
+            raise ReviewContractError("A cancelled panel has an invalid aggregate state.")
+        if self.next_slot_key is not None:
+            raise ReviewContractError("A cancelled panel has a next slot.")
 
     @classmethod
     def from_dict(cls, payload: object) -> Self:
@@ -749,6 +900,7 @@ class ReviewPanelProgress(_ReviewContract):
             slot_attempts=tuple(ReviewSlotAttempt.from_dict(item) for item in attempts_data),
             aggregate_state=cast(str, data["aggregate_state"]),
             deadline_epoch_seconds=cast(int, data["deadline_epoch_seconds"]),
+            aggregator_attempt_count=cast(int, data["aggregator_attempt_count"]),
             terminal_state=cast(str | None, data["terminal_state"]),
             failure_class=cast(str | None, data["failure_class"]),
         )
@@ -779,6 +931,12 @@ class ReviewFileChange(_ReviewContract):
         _optional_mode(self.new_mode, field_name="new_mode")
         _optional_git_object_id(self.old_object_id, field_name="old_object_id")
         _optional_git_object_id(self.new_object_id, field_name="new_object_id")
+        if (
+            self.old_object_id is not None
+            and self.new_object_id is not None
+            and len(self.old_object_id) != len(self.new_object_id)
+        ):
+            raise ReviewContractError("The review file object IDs have different lengths.")
         _optional_path(self.previous_path, field_name="previous_path")
         _exact_bool(self.binary, field_name="binary")
         _exact_bool(self.submodule, field_name="submodule")
@@ -1028,6 +1186,18 @@ class ReviewJournal(Protocol):
 
     def delete_panel_progress(self, round_id: str) -> None:
         """Delete one panel progress record."""
+        ...
+
+    def load_participant_results(self, round_id: str) -> tuple[ParticipantReviewResult, ...]:
+        """Return the completed participant results for one round."""
+        ...
+
+    def save_participant_result(self, result: ParticipantReviewResult) -> None:
+        """Store one participant result for round recovery."""
+        ...
+
+    def delete_participant_results(self, round_id: str) -> None:
+        """Delete the participant results for one round."""
         ...
 
 

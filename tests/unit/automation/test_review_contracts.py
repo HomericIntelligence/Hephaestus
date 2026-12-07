@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from hephaestus.automation.review_contracts import (
     ReviewCoverageDecision,
     ReviewerSlot,
     ReviewFileChange,
+    ReviewJournal,
     ReviewPanelPolicy,
     ReviewPanelProgress,
     ReviewSlotAttempt,
@@ -107,6 +109,7 @@ def _aggregation_request() -> AggregationRequest:
             _completed_result("reviewer-1"),
             _completed_result("reviewer-2", text="A second finding."),
         ),
+        aggregator_session_id=f"pr-review:{_ROUND_ID}:aggregator",
         context="Review the pull request diff.",
     )
 
@@ -116,6 +119,7 @@ def _canonical_plan_review() -> CanonicalReview:
         stage="plan_review",
         round_id=_ROUND_ID,
         source_digest=_DIGEST,
+        aggregator_session_id=f"pr-review:{_ROUND_ID}:aggregator",
         body="The plan is ready.",
         plan_verdict="GO",
     )
@@ -126,6 +130,7 @@ def _canonical_pull_request_review() -> CanonicalReview:
         stage="pr_review",
         round_id=_ROUND_ID,
         source_digest=_DIGEST,
+        aggregator_session_id=f"pr-review:{_ROUND_ID}:aggregator",
         body="One finding needs a response.",
         pr_verdict="comment",
         grade="B",
@@ -162,6 +167,7 @@ ALL_CONTRACTS = [
         round_id=_ROUND_ID,
         slot=_slot("reviewer-1"),
         source=_plan_snapshot(),
+        session_id=f"plan-review:{_ROUND_ID}:reviewer-1",
         context="Review this plan.",
     ),
     _aggregation_request(),
@@ -366,6 +372,7 @@ def test_canonical_review_rejects_a_cross_stage_verdict() -> None:
             stage="pr_review",
             round_id=_ROUND_ID,
             source_digest=_DIGEST,
+            aggregator_session_id=f"pr-review:{_ROUND_ID}:aggregator",
             body="A review.",
             plan_verdict="GO",
         )
@@ -379,6 +386,7 @@ def test_plan_review_rejects_a_non_string_verdict(verdict: Any) -> None:
             stage="plan_review",
             round_id=_ROUND_ID,
             source_digest=_DIGEST,
+            aggregator_session_id=f"pr-review:{_ROUND_ID}:aggregator",
             body="The plan review result.",
             plan_verdict=verdict,
         )
@@ -396,6 +404,7 @@ def test_plan_verdict_tokens_are_supported(verdict: str) -> None:
         stage="plan_review",
         round_id=_ROUND_ID,
         source_digest=_DIGEST,
+        aggregator_session_id=f"pr-review:{_ROUND_ID}:aggregator",
         body="The plan review result.",
         plan_verdict=verdict,
     )
@@ -432,6 +441,7 @@ def test_aggregation_requires_two_completed_participants() -> None:
             round_id=_ROUND_ID,
             source=_pull_request_snapshot(),
             participants=(_completed_result("reviewer-1"),),
+            aggregator_session_id=f"pr-review:{_ROUND_ID}:aggregator",
             context="Review the pull request diff.",
         )
 
@@ -446,6 +456,7 @@ def test_aggregation_rejects_failed_and_duplicate_participants() -> None:
                 _completed_result("reviewer-1"),
                 _failed_result("reviewer-2"),
             ),
+            aggregator_session_id=f"pr-review:{_ROUND_ID}:aggregator",
             context="Review the pull request diff.",
         )
 
@@ -457,6 +468,7 @@ def test_aggregation_rejects_failed_and_duplicate_participants() -> None:
                 _completed_result("reviewer-1"),
                 _completed_result("reviewer-1"),
             ),
+            aggregator_session_id=f"pr-review:{_ROUND_ID}:aggregator",
             context="Review the pull request diff.",
         )
 
@@ -477,6 +489,7 @@ def test_aggregation_rejects_mixed_source_digests() -> None:
             round_id=_ROUND_ID,
             source=_pull_request_snapshot(),
             participants=(_completed_result("reviewer-1"), other),
+            aggregator_session_id=f"pr-review:{_ROUND_ID}:aggregator",
             context="Review the pull request diff.",
         )
 
@@ -549,6 +562,7 @@ def test_participant_request_rejects_an_oversized_context() -> None:
             round_id=_ROUND_ID,
             slot=_slot("reviewer-1"),
             source=_plan_snapshot(),
+            session_id=f"plan-review:{_ROUND_ID}:reviewer-1",
             context="x" * 200_001,
         )
 
@@ -564,10 +578,16 @@ def test_contract_module_does_not_import_coordinator_internals() -> None:
     module_path = Path(review_contracts.__file__)
     tree = ast.parse(module_path.read_text(encoding="utf-8"))
     imported = {
+        f"{node.module}.{alias.name}"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module is not None
+        for alias in node.names
+    }
+    imported.update(
         node.module
         for node in ast.walk(tree)
         if isinstance(node, ast.ImportFrom) and node.module is not None
-    }
+    )
     imported.update(
         alias.name
         for node in ast.walk(tree)
@@ -586,3 +606,334 @@ def test_contract_module_does_not_import_coordinator_internals() -> None:
         for name in imported
         for boundary in forbidden
     )
+
+
+def test_aggregation_rejects_duplicate_participant_sessions() -> None:
+    """Reject participant results that share one reviewer session."""
+    session_id = "review-session-1"
+    with pytest.raises(ReviewContractError):
+        AggregationRequest(
+            round_id=_ROUND_ID,
+            source=_pull_request_snapshot(),
+            participants=(
+                replace(_completed_result("reviewer-1"), session_id=session_id),
+                replace(_completed_result("reviewer-2"), session_id=session_id),
+            ),
+            aggregator_session_id="aggregate-session-1",
+            context="Review the pull request diff.",
+        )
+
+
+def test_aggregation_rejects_an_aggregator_session_collision() -> None:
+    """Reject an aggregator session that matches a participant session."""
+    participant = _completed_result("reviewer-1")
+    with pytest.raises(ReviewContractError):
+        AggregationRequest(
+            round_id=_ROUND_ID,
+            source=_pull_request_snapshot(),
+            participants=(participant, _completed_result("reviewer-2")),
+            aggregator_session_id=participant.session_id,
+            context="Review the pull request diff.",
+        )
+
+
+def test_progress_tracks_aggregator_attempts_and_phase_consistency() -> None:
+    """Require aggregation attempts and consistent terminal progress."""
+    aggregating = replace(
+        _progress(),
+        phase="aggregating",
+        next_slot_key=None,
+        completed_slot_keys=("reviewer-1", "reviewer-2"),
+        slot_attempts=(
+            ReviewSlotAttempt(slot_key="reviewer-1", attempt_count=1),
+            ReviewSlotAttempt(slot_key="reviewer-2", attempt_count=1),
+        ),
+        aggregate_state="running",
+        aggregator_attempt_count=1,
+    )
+
+    assert ReviewPanelProgress.from_dict(aggregating.to_dict()) == aggregating
+    with pytest.raises(ReviewContractError):
+        replace(aggregating, aggregator_attempt_count=0)
+    with pytest.raises(ReviewContractError):
+        replace(_progress(), terminal_state="published")
+    with pytest.raises(ReviewContractError):
+        replace(
+            _progress(),
+            phase="failed",
+            next_slot_key=None,
+            aggregate_state="failed",
+            terminal_state="failed",
+        )
+    with pytest.raises(ReviewContractError):
+        replace(
+            aggregating,
+            phase="complete",
+            aggregate_state="complete",
+            terminal_state="failed",
+        )
+
+
+@pytest.mark.parametrize(
+    ("phase", "terminal_state", "aggregate_state", "failure_class"),
+    [
+        ("complete", None, "complete", None),
+        ("complete", "published", "complete", None),
+        ("failed", "failed", "pending", "provider_timeout"),
+        ("cancelled", "cancelled", "failed", None),
+    ],
+)
+def test_progress_accepts_terminal_phases(
+    phase: str,
+    terminal_state: str | None,
+    aggregate_state: str,
+    failure_class: str | None,
+) -> None:
+    """Accept each consistent terminal progress state."""
+    progress = replace(
+        _progress(),
+        phase=phase,
+        next_slot_key=None,
+        completed_slot_keys=("reviewer-1", "reviewer-2"),
+        slot_attempts=(
+            ReviewSlotAttempt(slot_key="reviewer-1", attempt_count=1),
+            ReviewSlotAttempt(slot_key="reviewer-2", attempt_count=1),
+        ),
+        aggregate_state=aggregate_state,
+        aggregator_attempt_count=1,
+        terminal_state=terminal_state,
+        failure_class=failure_class,
+    )
+
+    assert ReviewPanelProgress.from_dict(progress.to_dict()) == progress
+
+
+def test_progress_rejects_excess_slots_and_a_completed_next_slot() -> None:
+    """Bound progress slots and keep the next slot unfinished."""
+    attempt = ReviewSlotAttempt(slot_key="reviewer-1", attempt_count=1)
+    with pytest.raises(ReviewContractError):
+        replace(
+            _progress(),
+            completed_slot_keys=("r1", "r2", "r3", "r4", "r5"),
+            slot_attempts=tuple(
+                ReviewSlotAttempt(slot_key=name, attempt_count=1)
+                for name in ("r1", "r2", "r3", "r4", "r5")
+            ),
+        )
+    with pytest.raises(ReviewContractError):
+        replace(_progress(), next_slot_key="reviewer-1")
+    assert attempt.attempt_count == 1
+
+
+def test_stage_payload_rejects_cycles_depth_surrogates_and_subclasses() -> None:
+    """Reject payload shapes that cannot become bounded canonical JSON."""
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
+    with pytest.raises(ReviewContractError):
+        StageRequest(request_id="request-1", stage="plan_review", payload=cyclic)
+
+    nested: object = "leaf"
+    for _ in range(70):
+        nested = {"next": nested}
+    with pytest.raises(ReviewContractError):
+        StageRequest(
+            request_id="request-1",
+            stage="plan_review",
+            payload={"nested": nested},
+        )
+
+    with pytest.raises(ReviewContractError):
+        StageRequest(
+            request_id="request-1",
+            stage="plan_review",
+            payload={"text": "\ud800"},
+        )
+
+    class Text(str):
+        """A string subclass with no added behavior."""
+
+    with pytest.raises(ReviewContractError):
+        StageRequest(
+            request_id="request-1",
+            stage="plan_review",
+            payload={"text": Text("value")},
+        )
+    with pytest.raises(ReviewContractError):
+        StageRequest(
+            request_id="request-1",
+            stage="plan_review",
+            payload={Text("key"): "value"},
+        )
+
+
+def test_file_change_rejects_unequal_object_id_lengths() -> None:
+    """Reject old and new object IDs with different Git hash lengths."""
+    with pytest.raises(ReviewContractError):
+        replace(
+            _file_change(),
+            status="modified",
+            old_mode="100644",
+            old_object_id="a" * 40,
+            new_object_id="b" * 64,
+        )
+
+
+def test_change_set_rejects_duplicate_paths() -> None:
+    """Reject a change set that describes one path two times."""
+    with pytest.raises(ReviewContractError):
+        ReviewChangeSet(changes=(_file_change(), _file_change()), patch_digest=_DIGEST)
+
+
+def test_review_journal_covers_participant_recovery() -> None:
+    """Expose participant-result recovery through the journal port."""
+    for method_name in (
+        "load_participant_results",
+        "save_participant_result",
+        "delete_participant_results",
+    ):
+        assert callable(getattr(ReviewJournal, method_name))
+
+
+@pytest.mark.parametrize(
+    "slot_key",
+    ["", "bad key", "x" * 129, "bad\x00key", "\ud800"],
+    ids=["empty", "identifier", "long", "nul", "surrogate"],
+)
+def test_slot_rejects_invalid_identifiers(slot_key: str) -> None:
+    """Reject empty, malformed, long, NUL, or surrogate slot identifiers."""
+    with pytest.raises(ReviewContractError):
+        _slot(slot_key)
+
+
+def test_panel_and_snapshot_reject_invalid_shapes() -> None:
+    """Reject invalid reviewer lists, source kinds, and snapshot identities."""
+    with pytest.raises(ReviewContractError):
+        _policy(reviewers=[_slot("reviewer-1"), _slot("reviewer-2")])  # type: ignore[arg-type]
+    with pytest.raises(ReviewContractError):
+        _policy(reviewers=(_slot("reviewer-1"), object()))  # type: ignore[arg-type]
+    with pytest.raises(ReviewContractError):
+        ReviewSourceSnapshot(
+            source_kind="unknown",
+            snapshot_id="snapshot-1",
+            content_digest=_DIGEST,
+        )
+    with pytest.raises(ReviewContractError):
+        ReviewSourceSnapshot(
+            source_kind="pull_request",
+            snapshot_id="pr-3832",
+            content_digest=_DIGEST,
+            plan_revision=1,
+            base_object_id="a" * 40,
+            head_object_id="b" * 40,
+        )
+    with pytest.raises(ReviewContractError):
+        ReviewSourceSnapshot(
+            source_kind="pull_request",
+            snapshot_id="pr-3832",
+            content_digest=_DIGEST,
+            base_object_id="a" * 40,
+            head_object_id="b" * 64,
+        )
+
+
+def test_requests_reject_invalid_slot_and_source_types() -> None:
+    """Reject a participant request with a non-slot or non-snapshot value."""
+    with pytest.raises(ReviewContractError):
+        ParticipantReviewRequest(
+            round_id=_ROUND_ID,
+            slot=object(),  # type: ignore[arg-type]
+            source=_plan_snapshot(),
+            session_id="review-session-1",
+            context="Review the plan.",
+        )
+    with pytest.raises(ReviewContractError):
+        ParticipantReviewRequest(
+            round_id=_ROUND_ID,
+            slot=_slot("reviewer-1"),
+            source=object(),  # type: ignore[arg-type]
+            session_id="review-session-1",
+            context="Review the plan.",
+        )
+
+
+def test_file_change_and_stage_contracts_reject_invalid_shapes() -> None:
+    """Reject invalid paths, statuses, change sets, and stage envelopes."""
+    with pytest.raises(ReviewContractError):
+        replace(_file_change(), path="../outside")
+    with pytest.raises(ReviewContractError):
+        replace(_file_change(), status="bogus")
+    with pytest.raises(ReviewContractError):
+        replace(_file_change(), status="renamed")
+    with pytest.raises(ReviewContractError):
+        replace(_file_change(), previous_path="old.py")
+    with pytest.raises(ReviewContractError):
+        ReviewChangeSet(changes=[_file_change()], patch_digest=_DIGEST)  # type: ignore[arg-type]
+    with pytest.raises(ReviewContractError):
+        ReviewChangeSet(changes=(object(),), patch_digest=_DIGEST)  # type: ignore[arg-type]
+    with pytest.raises(ReviewContractError):
+        ReviewCoverageDecision(
+            decision="unknown",
+            reason="A reason.",
+            covered_content_digest=_DIGEST,
+        )
+    with pytest.raises(ReviewContractError):
+        StageRequest(request_id="request-1", stage="bad stage", payload={})
+    with pytest.raises(ReviewContractError):
+        StageRequest(request_id="request-1", stage="plan_review", payload=[])  # type: ignore[arg-type]
+    with pytest.raises(ReviewContractError):
+        StageResult(
+            request_id="request-1",
+            stage="plan_review",
+            status="unknown",
+            payload={},
+        )
+    with pytest.raises(ReviewContractError):
+        StageResult(
+            request_id="request-1",
+            stage="plan_review",
+            status="completed",
+            payload=[],  # type: ignore[arg-type]
+        )
+    with pytest.raises(ReviewContractError):
+        StageResult(
+            request_id="request-1",
+            stage="plan_review",
+            status="failed",
+            payload={},
+            failure_class="bad failure",
+        )
+
+
+def test_progress_rejects_inconsistent_phase_fields() -> None:
+    """Reject invalid progress slot, aggregate, and terminal combinations."""
+    with pytest.raises(ReviewContractError):
+        replace(_progress(), phase="unknown")
+    with pytest.raises(ReviewContractError):
+        replace(
+            _progress(),
+            completed_slot_keys=["reviewer-1"],  # type: ignore[arg-type]
+        )
+    with pytest.raises(ReviewContractError):
+        replace(
+            _progress(),
+            completed_slot_keys=("reviewer-1", "reviewer-1"),
+            slot_attempts=(ReviewSlotAttempt(slot_key="reviewer-1", attempt_count=1),),
+        )
+    with pytest.raises(ReviewContractError):
+        replace(
+            _progress(),
+            slot_attempts=[ReviewSlotAttempt(slot_key="reviewer-1", attempt_count=1)],  # type: ignore[arg-type]
+        )
+    with pytest.raises(ReviewContractError):
+        replace(
+            _progress(),
+            aggregate_state="unknown",
+        )
+    with pytest.raises(ReviewContractError):
+        replace(_progress(), terminal_state="unknown")
+    with pytest.raises(ReviewContractError):
+        replace(_progress(), aggregate_state="running")
+    with pytest.raises(ReviewContractError):
+        replace(_progress(), aggregator_attempt_count=1)
+    with pytest.raises(ReviewContractError):
+        replace(_progress(), next_slot_key=None)
