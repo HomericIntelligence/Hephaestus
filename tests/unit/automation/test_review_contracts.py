@@ -935,5 +935,114 @@ def test_progress_rejects_inconsistent_phase_fields() -> None:
         replace(_progress(), aggregate_state="running")
     with pytest.raises(ReviewContractError):
         replace(_progress(), aggregator_attempt_count=1)
+    # A reviewing panel may have no next slot only when it is ready to aggregate.
     with pytest.raises(ReviewContractError):
         replace(_progress(), next_slot_key=None)
+    ready = replace(
+        _progress(),
+        next_slot_key=None,
+        completed_slot_keys=("reviewer-1", "reviewer-2"),
+        slot_attempts=(
+            ReviewSlotAttempt(slot_key="reviewer-1", attempt_count=1),
+            ReviewSlotAttempt(slot_key="reviewer-2", attempt_count=1),
+        ),
+    )
+    assert ready.next_slot_key is None
+
+
+def test_progress_requires_completed_slots_for_ready_aggregating_and_complete() -> None:
+    """Reject incomplete ready, aggregating, and complete progress."""
+    with pytest.raises(ReviewContractError):
+        ReviewPanelProgress(
+            round_id=_ROUND_ID,
+            phase="reviewing",
+            next_slot_key=None,
+            completed_slot_keys=("reviewer-1",),
+            slot_attempts=(ReviewSlotAttempt(slot_key="reviewer-1", attempt_count=1),),
+            aggregate_state="pending",
+            deadline_epoch_seconds=1_800_000_000,
+        )
+    with pytest.raises(ReviewContractError):
+        ReviewPanelProgress(
+            round_id=_ROUND_ID,
+            phase="aggregating",
+            next_slot_key=None,
+            completed_slot_keys=("reviewer-1",),
+            slot_attempts=(ReviewSlotAttempt(slot_key="reviewer-1", attempt_count=1),),
+            aggregate_state="running",
+            deadline_epoch_seconds=1_800_000_000,
+            aggregator_attempt_count=1,
+        )
+    with pytest.raises(ReviewContractError):
+        ReviewPanelProgress(
+            round_id=_ROUND_ID,
+            phase="complete",
+            next_slot_key=None,
+            completed_slot_keys=("reviewer-1",),
+            slot_attempts=(ReviewSlotAttempt(slot_key="reviewer-1", attempt_count=1),),
+            aggregate_state="complete",
+            deadline_epoch_seconds=1_800_000_000,
+            aggregator_attempt_count=1,
+        )
+
+
+def test_progress_rejects_failure_class_on_successful_terminal_states() -> None:
+    """Reject failure classes on complete and cancelled panels."""
+    with pytest.raises(ReviewContractError):
+        ReviewPanelProgress(
+            round_id=_ROUND_ID,
+            phase="complete",
+            next_slot_key=None,
+            completed_slot_keys=("reviewer-1", "reviewer-2"),
+            slot_attempts=(
+                ReviewSlotAttempt(slot_key="reviewer-1", attempt_count=1),
+                ReviewSlotAttempt(slot_key="reviewer-2", attempt_count=1),
+            ),
+            aggregate_state="complete",
+            deadline_epoch_seconds=1_800_000_000,
+            aggregator_attempt_count=1,
+            failure_class="provider_timeout",
+        )
+    with pytest.raises(ReviewContractError):
+        ReviewPanelProgress(
+            round_id=_ROUND_ID,
+            phase="cancelled",
+            next_slot_key=None,
+            completed_slot_keys=("reviewer-1", "reviewer-2"),
+            slot_attempts=(
+                ReviewSlotAttempt(slot_key="reviewer-1", attempt_count=1),
+                ReviewSlotAttempt(slot_key="reviewer-2", attempt_count=1),
+            ),
+            aggregate_state="pending",
+            deadline_epoch_seconds=1_800_000_000,
+            terminal_state="cancelled",
+            failure_class="provider_timeout",
+        )
+
+
+def test_text_like_validators_reject_string_subclasses() -> None:
+    """Reject exact-string-looking values with a subclass type."""
+
+    class Digest(str):
+        pass
+
+    class GitObjectID(str):
+        pass
+
+    class FileMode(str):
+        pass
+
+    with pytest.raises(ReviewContractError):
+        ReviewSourceSnapshot(
+            source_kind="pull_request",
+            snapshot_id="snapshot-1",
+            content_digest=Digest(_DIGEST),
+            base_object_id=GitObjectID("a" * 40),
+            head_object_id="b" * 40,
+        )
+    with pytest.raises(ReviewContractError):
+        ReviewFileChange(
+            path="path.py",
+            status="modified",
+            new_mode=FileMode("100644"),
+        )

@@ -234,14 +234,14 @@ def _optional_identifier(value: object, *, field_name: str, max_chars: int = 128
 
 def _sha256(value: object, *, field_name: str) -> str:
     """Return one lowercase SHA-256 digest."""
-    if not isinstance(value, str) or _DIGEST_RE.fullmatch(value) is None:
+    if type(value) is not str or _DIGEST_RE.fullmatch(value) is None:
         raise ReviewContractError(f"The review contract field '{field_name}' is not a digest.")
     return value
 
 
 def _git_object_id(value: object, *, field_name: str) -> str:
     """Return one full lowercase Git object ID."""
-    if not isinstance(value, str) or _GIT_OBJECT_ID_RE.fullmatch(value) is None:
+    if type(value) is not str or _GIT_OBJECT_ID_RE.fullmatch(value) is None:
         raise ReviewContractError(
             f"The review contract field '{field_name}' is not a Git object ID."
         )
@@ -318,7 +318,7 @@ def _optional_mode(value: object, *, field_name: str) -> str | None:
     """Return one optional Git file mode."""
     if value is None:
         return None
-    if not isinstance(value, str) or _MODE_RE.fullmatch(value) is None:
+    if type(value) is not str or _MODE_RE.fullmatch(value) is None:
         raise ReviewContractError(f"The review contract field '{field_name}' is not a file mode.")
     return value
 
@@ -832,7 +832,7 @@ class ReviewPanelProgress(_ReviewContract):
             self._validate_cancelled()
 
     def _validate_reviewing(self) -> None:
-        """Validate a panel that still has reviewer work."""
+        """Validate a panel that still has reviewer work or is ready to aggregate."""
         if self.terminal_state is not None:
             raise ReviewContractError("A reviewing panel has a terminal state.")
         if self.aggregate_state != "pending":
@@ -840,7 +840,11 @@ class ReviewPanelProgress(_ReviewContract):
         if self.aggregator_attempt_count != 0:
             raise ReviewContractError("A reviewing panel has an aggregator attempt.")
         if self.next_slot_key is None:
-            raise ReviewContractError("A reviewing panel has no next slot.")
+            if len(self.completed_slot_keys) < REVIEW_PANEL_MIN_REVIEWERS:
+                raise ReviewContractError("A ready reviewing panel is missing completed slots.")
+            return
+        if self.next_slot_key in self.completed_slot_keys:
+            raise ReviewContractError("The next review slot is already complete.")
 
     def _validate_aggregating(self) -> None:
         """Validate a panel that is aggregating reviewer results."""
@@ -848,6 +852,8 @@ class ReviewPanelProgress(_ReviewContract):
             raise ReviewContractError("An aggregating panel has a terminal state.")
         if self.aggregate_state != "running":
             raise ReviewContractError("An aggregating panel has an invalid aggregate state.")
+        if len(self.completed_slot_keys) < REVIEW_PANEL_MIN_REVIEWERS:
+            raise ReviewContractError("An aggregating panel is missing completed slots.")
         if self.aggregator_attempt_count < 1:
             raise ReviewContractError("An aggregating panel has no aggregator attempt.")
         if self.next_slot_key is not None:
@@ -859,6 +865,10 @@ class ReviewPanelProgress(_ReviewContract):
             raise ReviewContractError("A complete panel has an invalid terminal state.")
         if self.aggregate_state != "complete":
             raise ReviewContractError("A complete panel has an invalid aggregate state.")
+        if len(self.completed_slot_keys) < REVIEW_PANEL_MIN_REVIEWERS:
+            raise ReviewContractError("A complete panel is missing completed slots.")
+        if self.failure_class is not None:
+            raise ReviewContractError("A complete panel has a failure class.")
         if self.aggregator_attempt_count < 1:
             raise ReviewContractError("A complete panel has no aggregator attempt.")
         if self.next_slot_key is not None:
@@ -881,6 +891,8 @@ class ReviewPanelProgress(_ReviewContract):
             raise ReviewContractError("A cancelled panel has an invalid terminal state.")
         if self.aggregate_state not in {"pending", "failed"}:
             raise ReviewContractError("A cancelled panel has an invalid aggregate state.")
+        if self.failure_class is not None:
+            raise ReviewContractError("A cancelled panel has a failure class.")
         if self.next_slot_key is not None:
             raise ReviewContractError("A cancelled panel has a next slot.")
 

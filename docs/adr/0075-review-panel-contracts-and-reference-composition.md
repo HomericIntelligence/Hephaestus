@@ -59,8 +59,9 @@ become a second label authority or a merge proof.
    checks, and the current merge route remain the merge contract.
 8. **Preserve the public surface.** Existing public entry points,
    `PipelineConfig` construction, role-selection precedence, prompt fencing,
-   and transport size caps stay compatible. New panel configuration extends the
-   current scalar selection model.
+   and transport size caps stay compatible. This issue adds contracts only.
+   A later issue adds panel configuration, which extends the current scalar
+   selection model.
 
 The reference composition runs reviewer slots sequentially in the first
 version. The contract state machine does not require sequential execution. A
