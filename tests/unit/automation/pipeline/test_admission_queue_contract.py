@@ -7,12 +7,14 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
 from hephaestus.automation.pipeline import admission
 from hephaestus.automation.pipeline.coordinator import Coordinator
+from hephaestus.automation.pipeline.coordinator_dispatch import ImplementationDispatcher
 from hephaestus.automation.pipeline.coordinator_types import PipelineConfig
 from hephaestus.automation.pipeline.routing import StageName
 from hephaestus.automation.pipeline.work_item import ItemKind, WorkItem
@@ -233,3 +235,37 @@ def test_plan_admission_read_failures_stop_at_the_existing_implementation_budget
     assert "plan admission" in item.result.reason and "exhausted" in item.result.reason
     assert coordinator.live_work_count == 0
     assert "_implementation_file_claims" not in item.payload
+
+
+@pytest.mark.parametrize("use_alternate_journal", [False, True])
+def test_dispatch_plan_claims_use_available_journal_and_native_deadline(
+    monkeypatch: pytest.MonkeyPatch, use_alternate_journal: bool
+) -> None:
+    """Dispatch selects an injected journal and preserves structural-fake fallback."""
+    plan = PlanDiscoveryResult.found(render_current_plan("## Files to Modify\n- `src/selected.py`"))
+    github = FakeStageGitHub()
+    journal = FakeStageGitHub()
+    monkeypatch.setattr(
+        github,
+        "discover_plan",
+        lambda _issue: PlanDiscoveryResult.absent() if use_alternate_journal else plan,
+    )
+    monkeypatch.setattr(journal, "discover_plan", lambda _issue: plan)
+    ctx = SimpleNamespace(github=github)
+    if use_alternate_journal:
+        ctx.artifact_journal = journal
+    dispatcher = SimpleNamespace(
+        config=SimpleNamespace(org="org", gh_timeout=5.0),
+        _ctx_for=lambda _item: ctx,
+        _monotonic=lambda: 10.0,
+        shutdown=threading.Event(),
+    )
+    item = WorkItem(repo="repo", kind=ItemKind.ISSUE, issue=7, stage=StageName.IMPLEMENTATION)
+
+    claims = ImplementationDispatcher._read_implementation_file_claims(
+        cast(ImplementationDispatcher, dispatcher), item
+    )
+
+    assert claims == frozenset({(("org", "repo"), "src/selected.py")})
+    assert len(github.operation_deadlines) == 1
+    assert journal.operation_deadlines == []

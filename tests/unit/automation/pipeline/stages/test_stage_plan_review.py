@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -3382,3 +3383,47 @@ class TestStalePlanRecheck:
 
         assert outcome == StageOutcome(Disposition.ADVANCE, "plan approved")
         assert item.payload["stale_plan_recheck"] == marker
+
+
+class TestPlanReviewArtifactJournal:
+    """Review artifacts use the selected journal while verdict labels stay native."""
+
+    def test_admission_reads_selected_journal(self, make_ctx: Any, make_work_item: Any) -> None:
+        github = FakeStageGitHub(labels=[STATE_PLAN_GO])
+        journal = FakeStageGitHub()
+        _seed_canonical_plan(journal, 1, "Journal plan")
+        ctx = replace(make_ctx(github=github), artifact_store=journal)
+        item = make_work_item(issue=1, state="ENTER")
+
+        outcome = PlanReviewStage().on_enter(item, ctx)
+
+        assert outcome == StageOutcome(Disposition.ADVANCE, "plan already approved")
+        assert item.payload["plan_text"] == "Journal plan"
+        assert github.mutation_log == []
+        assert github.comments.get(1, []) == []
+
+    def test_review_write_uses_selected_journal_and_native_labels(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        journal = FakeStageGitHub()
+        item = _review_item(make_work_item, journal, issue=2, state="EVAL")
+        item.payload["review_verdict"] = _verdict("GO")
+        ctx = replace(
+            make_ctx(github=github, config_overrides={"enable_learn": False}),
+            artifact_store=journal,
+        )
+
+        outcome = PlanReviewStage().step(item, ctx)
+
+        assert outcome == StageOutcome(Disposition.ADVANCE, "plan approved")
+        assert github.mutation_log == [
+            (
+                "edit_labels",
+                (2, (STATE_PLAN_GO,), (STATE_PLAN_NO_GO, STATE_NEEDS_PLAN)),
+            )
+        ]
+        assert github.comments.get(2, []) == []
+        assert journal.mutation_log == [
+            ("gh_issue_upsert_comment", (2, PLAN_REVIEW_CANONICAL_MARKER))
+        ]

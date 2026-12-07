@@ -897,6 +897,51 @@ def test_public_async_route_uses_normal_coordinator_and_caller_owned_interfaces(
     exchange.assert_not_called()
 
 
+@pytest.mark.parametrize("use_alternate_journal", [False, True])
+def test_public_async_route_reads_the_available_artifact_journal(
+    tmp_path, monkeypatch, use_alternate_journal
+):
+    """Fleet plan reads select an injected journal and preserve structural fallback."""
+    github = SimpleNamespace(
+        gh_issue_json=lambda issue: {"number": issue, "state": "OPEN", "body": "Native"},
+        discover_plan=lambda _issue: PlanDiscoveryResult.found("Native plan"),
+    )
+    journal = SimpleNamespace(
+        gh_issue_json=lambda issue: {"number": issue, "state": "OPEN", "body": "Journal"},
+        discover_plan=lambda _issue: PlanDiscoveryResult.found("Journal plan"),
+    )
+    ctx = SimpleNamespace(github=github)
+    if use_alternate_journal:
+        ctx.artifact_journal = journal
+    attempt = SimpleNamespace(issue=265, repository="org/repo")
+    built = {}
+
+    def run():
+        return built["executor"].plan_reader().plan.plan_text
+
+    coordinator = SimpleNamespace(_ctx_for_repo=lambda repo: ctx, run=run)
+
+    def build(_config, *, fleet_executor, install_signals):
+        assert not install_signals
+        built["executor"] = fleet_executor
+        return coordinator
+
+    monkeypatch.setattr(fleet_pipeline_runner, "validate_fleet_config", lambda *_args: None)
+    monkeypatch.setattr(fleet_pipeline_runner, "_build_pipeline_coordinator", build)
+
+    result = asyncio.run(
+        fleet_pipeline_runner.run_fleet_pipeline(
+            SimpleNamespace(),
+            client=Mock(),
+            attempt=attempt,
+            private_spool=tmp_path / "unused-private-spool",
+            worker_exchange=Mock(),
+        )
+    )
+
+    assert result == ("Journal plan" if use_alternate_journal else "Native plan")
+
+
 def test_async_route_cancellation_waits_for_the_owned_coordinator_thread(tmp_path, monkeypatch):
     """Cancellation signals the finite worker lifecycle and waits for its exit."""
     from hephaestus.automation.pipeline.coordinator import Coordinator

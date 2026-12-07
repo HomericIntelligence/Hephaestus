@@ -6,7 +6,7 @@ import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from hephaestus.automation.current_plan import read_current_plan
+from hephaestus.automation.current_plan import CurrentPlanRead, read_current_plan
 
 from .coordinator import _build_pipeline_coordinator
 from .fleet_execution import (
@@ -30,16 +30,21 @@ async def run_fleet_pipeline(
     worker_exchange: PrivateWorkerExchange,
 ) -> int:
     """Run the normal coordinator with a caller-owned admitted Fleet connection."""
+
+    def read_attempt_plan() -> CurrentPlanRead:
+        ctx = coordinator._ctx_for_repo(attempt.repository.rsplit("/", 1)[-1])
+        return read_current_plan(
+            attempt.issue,
+            getattr(ctx, "artifact_journal", ctx.github),
+        )
+
     executor = FleetExecutor(
         attempt,
         client=client,
         loop=asyncio.get_running_loop(),
         private_spool=private_spool,
         worker_exchange=worker_exchange,
-        plan_reader=lambda: read_current_plan(
-            attempt.issue,
-            coordinator._ctx_for_repo(attempt.repository.rsplit("/", 1)[-1]).github,
-        ),
+        plan_reader=read_attempt_plan,
     )
     validate_fleet_config(config, executor)
     coordinator = _build_pipeline_coordinator(

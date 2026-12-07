@@ -2932,6 +2932,39 @@ class TestGitErrorRetryCap:
         assert "git_error_retries" not in item.payload
 
 
+class TestReviewDecisionHandoff:
+    """The implementation stage sends agent decisions through the host boundary."""
+
+    def test_remediation_agent_output_builds_one_host_apply_job(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Submit stable finding decisions before the normal test state."""
+        from hephaestus.automation.pipeline.github_jobs import ApplyPrReviewDecisionsRequest
+
+        stage = ImplementationStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=7, pr=70, state="REVIEW_DECISIONS_WAIT")
+        item.payload["remediation_threads"] = [
+            {"thread_id": "a" * 64, "path": "a.py", "line": 3, "body": "Fix this"}
+        ]
+        item.payload["_remediation_agent_response"] = (
+            '{"review_decisions":[{"finding_id":"'
+            + "a" * 64
+            + '","reply":"Fixed.","resolved":true}]}'
+        )
+
+        result = stage.step(item, ctx)
+
+        assert isinstance(result, JobRequest)
+        assert isinstance(result.job, GitHubJob)
+        assert result.job.descr == "apply_pr_review_decisions"
+        assert result.on_done_state == "TEST_WAIT"
+        assert isinstance(result.job.request, ApplyPrReviewDecisionsRequest)
+        assert result.job.request.pr_number == 70
+        assert result.job.request.remediation_threads.thaw() == item.payload["remediation_threads"]
+        assert item.payload[PENDING_GITHUB_REQUEST] == result.job.request
+
+
 class TestPlanScopeReadRetry:
     """A transient current-plan read retries before the stage holds."""
 

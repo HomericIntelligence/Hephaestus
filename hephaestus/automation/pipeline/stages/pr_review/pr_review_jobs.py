@@ -50,6 +50,7 @@ from .pr_review_threads import (
     _parse_review_response,
     _ParsedReviewResponse,
     _PrReviewHost,
+    _remediation_review_threads,
     _review_context_kind,
     _scope_retraction_paths,
     _thread_snapshots,
@@ -141,7 +142,10 @@ class PrReviewJobs(_PrReviewHost):
         if item.pr is None:
             return StageOutcome(Disposition.FINISH_FAIL, "no_pr")
         try:
-            live_threads = ctx.github.list_unresolved_review_threads(item.pr)
+            stored_review = ctx.reviews.read_open(item.pr)
+            live_threads = _remediation_review_threads(
+                list(stored_review.unresolved_threads), list(stored_review.body_only_findings)
+            )
         except Exception as error:
             retries = item.payload.get(_THREAD_READ_RETRIES, 0) + 1
             item.payload[_THREAD_READ_RETRIES] = retries

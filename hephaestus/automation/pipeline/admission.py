@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from threading import Event
 
+    from hephaestus.automation.artifact_journal import ArtifactJournal
+
     from .stages import StageGitHub
 
 LOG = logging.getLogger(__name__)
@@ -150,6 +152,7 @@ def _fetch_planned_files(
     issue: int,
     *,
     github: StageGitHub,
+    journal: ArtifactJournal | StageGitHub | None = None,
     deadline_s: float,
     shutdown: Event,
 ) -> set[str] | None:
@@ -160,7 +163,7 @@ def _fetch_planned_files(
     """
     try:
         with github.operation_deadline(deadline_s, shutdown=shutdown):
-            current = read_current_plan(issue, github)
+            current = read_current_plan(issue, journal if journal is not None else github)
     except CommentAliasConflictError:
         raise
     except (CancelledError, SubprocessError, OSError, RuntimeError) as error:

@@ -13,7 +13,7 @@ only issue-planning implementation:
 - Owned label: ``state:needs-plan`` (idempotent, on entry) [durable].
 - Plan comment: the PIPELINE posts it (doc section 2: "plan comment =
   durable artifact"). VERIFY upserts ``item.payload["plan_text"]`` via
-  ``ctx.github.upsert_plan_comment`` BEFORE the verify/ADVANCE decision
+  ``ctx.artifact_journal`` BEFORE the verify/ADVANCE decision
   (journal order: durable write precedes the queue push). The body is
   normalized with an opaque canonical marker by :func:`_normalize_plan_comment`.
   (The legacy content-missing banner and
@@ -253,7 +253,7 @@ def _refresh_requirements_recovery_context(
     finalized = has_finalized_plan_candidate(body)
     labels = _issue_snapshot_labels(snapshot)
     recovery_comment = select_recovery_comment(
-        ctx.github.issue_comments(item.issue),
+        ctx.artifact_journal.issue_comments(item.issue),
         body_of=lambda comment: comment.body,
         owned_of=lambda comment: comment.viewer_did_author,
     )
@@ -668,7 +668,7 @@ def _resume_wave_non_code_intent(
         )
     try:
         if intent.explanation:
-            ctx.github.upsert_issue_comment(
+            ctx.artifact_journal.upsert_issue_comment(
                 intent.issue_number,
                 OBSOLETE_EXPLANATION_MARKER,
                 render_obsolete_explanation(intent.explanation),
@@ -801,7 +801,7 @@ def _apply_confirmed_semantic_skip(
                 extra_labels=(),
                 explanation=review.reason,
             )
-            ctx.github.upsert_issue_comment(
+            ctx.artifact_journal.upsert_issue_comment(
                 item.issue,
                 OBSOLETE_EXPLANATION_MARKER,
                 render_obsolete_explanation(review.reason),
@@ -876,7 +876,9 @@ def _apply_confirmed_requirements(
         return _retry_requirements_recovery(item, ctx, "recovery plan-no-go was not confirmed")
     recovered_body = render_recovered_requirements(proposal.requirements)
     try:
-        ctx.github.upsert_issue_comment(item.issue, RECOVERED_REQUIREMENTS_MARKER, recovered_body)
+        ctx.artifact_journal.upsert_issue_comment(
+            item.issue, RECOVERED_REQUIREMENTS_MARKER, recovered_body
+        )
     except RuntimeError as exc:
         return _retry_requirements_recovery(
             item,
@@ -1216,7 +1218,7 @@ def _load_planning_journal(
 ) -> tuple[list[IssueComment], JournalSnapshot, bool, bool]:
     """Reconcile GitHub, hydrate the work item, and recover replan intent."""
     assert item.issue is not None  # noqa: S101 - on_enter validates the work item first
-    comments = reconcile_plan_journal(item.issue, ctx.github)
+    comments = reconcile_plan_journal(item.issue, ctx.artifact_journal)
     snapshot = journal_snapshot(comments)
     if snapshot.current_plan:
         item.payload["plan_text"] = snapshot.current_plan
@@ -1364,7 +1366,7 @@ def _mark_published_plan_pending_review(
     if was_revision:
         # A resumed follow-up may only write the label after a fresh shared
         # planning identity check. The preceding publication can be stale.
-        journal_snapshot(ctx.github.issue_comments(issue_number))
+        journal_snapshot(ctx.artifact_journal.issue_comments(issue_number))
         add, remove = enter_planning_transition()
         ctx.github.edit_labels(
             issue_number,
@@ -1407,7 +1409,7 @@ def _publish_candidate_plan(
         publication = publish_plan_revision(
             item.issue,
             str(item.payload["plan_text"]),
-            ctx.github,
+            ctx.artifact_journal,
             require_change=requires_revision,
             forced_planning_epoch=bool(item.payload.get("forced_planning_epoch_started")),
         )
@@ -1647,7 +1649,7 @@ def _verify_plan(item: WorkItem, ctx: StageContext) -> StageOutcome:
     if followup_outcome:
         return followup_outcome
 
-    lookup = ctx.github.discover_plan(item.issue)
+    lookup = ctx.artifact_journal.discover_plan(item.issue)
     if stop_outcome := _plan_discovery_stop_outcome(item, ctx, lookup):
         return stop_outcome
 
@@ -1670,7 +1672,7 @@ def _verify_plan(item: WorkItem, ctx: StageContext) -> StageOutcome:
     # The initial lookup only decides whether publication is necessary.  Do
     # not authorize the handoff from that stale snapshot: another actor can
     # create or delete the canonical comment while VERIFY is running.
-    verified_lookup = ctx.github.discover_plan(item.issue)
+    verified_lookup = ctx.artifact_journal.discover_plan(item.issue)
     if stop_outcome := _plan_discovery_stop_outcome(item, ctx, verified_lookup):
         return stop_outcome
 
@@ -1759,7 +1761,7 @@ class PlanningStage(Stage):
       ``state:needs-plan`` and removing both siblings, so the labels-first
       plan-discovery gate can pass once a fresh plan comment is posted
       and the mutually-exclusive-label invariant holds (#1857)
-    - plan comment already exists (``ctx.github.discover_plan`` returns FOUND) ->
+    - plan comment already exists (``ctx.artifact_journal.discover_plan`` returns FOUND) ->
       fast-forward ``item.state`` to VERIFY so a restart mid-stage never
       redoes advise + plan (the base-protocol idempotency promise); the
       ``is_plan_review_go`` label check above stays the primary gate.

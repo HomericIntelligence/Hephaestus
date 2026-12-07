@@ -494,3 +494,32 @@ def test_bounded_int_error_messages_are_unchanged() -> None:
         with pytest.raises(argparse.ArgumentTypeError) as exc_info:
             parser(value)
         assert str(exc_info.value) == message
+
+
+def test_artifact_backend_defaults_to_issue_comments() -> None:
+    """Verify that issue comments remain the default artifact backend."""
+    cli = _cli()
+    args = cli.parse_args([])
+    config = cli.build_config(args, "acme", ["widget"])
+    assert config.artifact_backend == "github-issue-comment"
+    assert config.artifact_discussion_category == ""
+
+
+def test_discussion_artifact_backend_requires_and_retains_category(tmp_path: Path) -> None:
+    """Verify Discussion configuration requires and retains its category."""
+    cli = _cli()
+    with pytest.raises(SystemExit):
+        cli.parse_args(["--artifact-backend", "github-discussion"])
+    args = cli.parse_args(
+        [
+            "--artifact-backend",
+            "github-discussion",
+            "--artifact-discussion-category",
+            "Automation",
+            "--projects-dir",
+            str(tmp_path),
+        ]
+    )
+    config = cli.build_config(args, "acme", ["widget"])
+    assert config.artifact_backend == "github-discussion"
+    assert config.artifact_discussion_category == "Automation"

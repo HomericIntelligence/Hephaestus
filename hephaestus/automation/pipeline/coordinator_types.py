@@ -400,6 +400,10 @@ class PipelineConfig:
     implementation_reviewer_spec: AgentSpec = field(default_factory=AgentSpec)
     merge_wait_spec: AgentSpec = field(default_factory=AgentSpec)
     drive_green_spec: AgentSpec = field(default_factory=AgentSpec)
+    # One backend owns plan and review content for a run. GitHub remains the
+    # authority for labels, checks, and merge state.
+    artifact_backend: str = "github-issue-comment"
+    artifact_discussion_category: str = ""
 
     @property
     def enable_advise(self) -> bool:

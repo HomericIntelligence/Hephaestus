@@ -183,9 +183,11 @@ class ImplementationDispatcher(_CoordinatorHost):
             return frozenset(frozen_claims)
         if item.issue is None:
             raise ValueError("plan admission requires an issue number")
+        ctx = self._ctx_for(item)
         planned = _admission._fetch_planned_files(
             item.issue,
-            github=self._ctx_for(item).github,
+            github=ctx.github,
+            journal=getattr(ctx, "artifact_journal", ctx.github),
             deadline_s=self._monotonic() + self.config.gh_timeout,
             shutdown=self.shutdown,
         )

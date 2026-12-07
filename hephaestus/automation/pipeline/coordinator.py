@@ -190,6 +190,9 @@ class Coordinator(
                     org=config.org,
                     dry_run=config.dry_run,
                     gh_timeout=config.gh_timeout,
+                    repo_state_roots=config.repo_state_roots,
+                    artifact_backend=config.artifact_backend,
+                    artifact_discussion_category=config.artifact_discussion_category,
                 ),
                 athena_skill_executor=athena_executor,
                 # Bind the configured organization before the shared worker

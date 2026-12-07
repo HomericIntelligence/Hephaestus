@@ -11,6 +11,7 @@ from .requirements_recovery import has_finalized_plan_candidate
 from .review_journal import PlanDiscoveryResult
 
 if TYPE_CHECKING:
+    from .artifact_journal import ArtifactJournal
     from .pipeline.stage_github import StageGitHub
 
 
@@ -22,10 +23,10 @@ class CurrentPlanRead:
     finalized_body: bool = False
 
 
-def read_current_plan(issue_number: int, github: StageGitHub) -> CurrentPlanRead:
-    """Read a finalized issue body or retain the comment-backed plan lookup."""
+def read_current_plan(issue_number: int, journal: ArtifactJournal | StageGitHub) -> CurrentPlanRead:
+    """Read finalized issue-body authority, then discover the selected journal plan."""
     try:
-        snapshot = github.gh_issue_json(issue_number)
+        snapshot = journal.gh_issue_json(issue_number)
         if not isinstance(snapshot, dict):
             return CurrentPlanRead(
                 PlanDiscoveryResult.read_error("current issue snapshot is unavailable")
@@ -36,7 +37,7 @@ def read_current_plan(issue_number: int, github: StageGitHub) -> CurrentPlanRead
                 PlanDiscoveryResult.read_error("current issue body is unavailable")
             )
         if not has_finalized_plan_candidate(body):
-            return CurrentPlanRead(github.discover_plan(issue_number))
+            return CurrentPlanRead(journal.discover_plan(issue_number))
         return CurrentPlanRead(PlanDiscoveryResult.found(body), True)
     except CommentAliasConflictError:
         raise

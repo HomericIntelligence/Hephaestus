@@ -814,3 +814,75 @@ def test_child_label_failure_is_reported_not_guessed() -> None:
 
     assert cast(list[dict[str, Any]], receipt.confirmed.thaw()) == []
     assert receipt.failures and "were not confirmed" in receipt.failures[0]
+
+
+def test_apply_pr_review_decisions_uses_stable_backend_neutral_ids(tmp_path: Path) -> None:
+    """Apply stable finding IDs without exposing backend thread references."""
+    from hephaestus.automation.artifact_store import FilesystemReviewStore, ReviewFinding
+    from hephaestus.automation.pipeline.github_jobs import (
+        ApplyPrReviewDecisionsRequest,
+        FrozenJson,
+    )
+    from hephaestus.automation.pipeline_github_jobs import PipelineGitHubJobRunner
+
+    store = FilesystemReviewStore(tmp_path)
+    finding = ReviewFinding.from_payload({"path": "a.py", "line": 3, "body": "Fix this"})
+    store.publish(7, [finding], [])
+    request = ApplyPrReviewDecisionsRequest(
+        pr_number=7,
+        response=(
+            '{"review_decisions":[{"finding_id":"'
+            + finding.finding_id.value
+            + '","reply":"Fixed and tested.","resolved":true}]}'
+        ),
+        remediation_threads=FrozenJson.snapshot(
+            [{"thread_id": finding.finding_id.value, "path": "a.py", "line": 3}]
+        ),
+        deadline_s=120.0,
+    )
+
+    receipt = PipelineGitHubJobRunner._apply_pr_review_decisions(
+        request, object(), review_store=store
+    )
+
+    assert receipt.unresolved_threads.thaw() == []
+    stored = store._read_finding(next((tmp_path / "prs" / "7" / "findings").glob("*.md")))
+    assert stored.replies[0].body == "[Response] Fixed and tested."
+    assert stored.resolved
+
+
+def test_apply_pr_review_decisions_replay_does_not_duplicate_replies(tmp_path: Path) -> None:
+    """Replay an accepted remediation without appending a second reply."""
+    from hephaestus.automation.artifact_store import FilesystemReviewStore, ReviewFinding
+    from hephaestus.automation.pipeline.github_jobs import (
+        ApplyPrReviewDecisionsRequest,
+        FrozenJson,
+    )
+    from hephaestus.automation.pipeline_github_jobs import PipelineGitHubJobRunner
+
+    store = FilesystemReviewStore(tmp_path)
+    finding = ReviewFinding.from_payload({"path": "a.py", "line": 3, "body": "Fix this"})
+    store.publish(7, [finding], [])
+    request = ApplyPrReviewDecisionsRequest(
+        pr_number=7,
+        response=(
+            '{"review_decisions":[{"finding_id":"'
+            + finding.finding_id.value
+            + '","reply":"Fixed and tested.","resolved":true}]}'
+        ),
+        remediation_threads=FrozenJson.snapshot(
+            [{"thread_id": finding.finding_id.value, "path": "a.py", "line": 3}]
+        ),
+        deadline_s=120.0,
+    )
+
+    PipelineGitHubJobRunner._apply_pr_review_decisions(request, object(), review_store=store)
+    receipt = PipelineGitHubJobRunner._apply_pr_review_decisions(
+        request, object(), review_store=store
+    )
+
+    assert receipt.unresolved_threads.thaw() == []
+    stored = store._read_finding(next((tmp_path / "prs" / "7" / "findings").glob("*.md")))
+    responses = [reply for reply in stored.replies if reply.body.startswith("[Response] ")]
+    assert len(responses) == 1
+    assert stored.resolved
