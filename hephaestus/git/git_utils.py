@@ -591,6 +591,73 @@ def push_branch_if_remote_matches(
         raise RuntimeError(f"Failed to publish direct-scope branch {branch_name}: {exc}") from exc
 
 
+def push_branch_if_observed_remote_matches(
+    branch_name: str,
+    reservation_base_sha: str,
+    observed_remote_sha: str,
+    worktree_path: Path,
+    *,
+    source_sha: str | None = None,
+    timeout: int | None = None,
+    env: dict[str, str] | None = None,
+    remote_config: tuple[str, ...] = (),
+) -> None:
+    """Push a direct-scope branch, leased against its observed remote head.
+
+    A direct writer may legitimately advance its branch past the reservation
+    base by committing or rebasing. The ancestry check anchors the branch at
+    the original reservation base so a rewritten history is rejected, while
+    the explicit lease leases against the remote head actually observed at
+    publication time instead of the stale reservation SHA.
+
+    Args:
+        branch_name: Branch name to publish.
+        reservation_base_sha: Original direct-scope reservation base.
+        observed_remote_sha: Exact remote value to lease against.
+        worktree_path: Worktree that contains the new commits.
+        source_sha: Optional immutable commit to publish to the branch.
+        timeout: Optional timeout in seconds for each command.
+        env: Optional controlled environment for remote authentication.
+        remote_config: Trusted command-scope Git transport configuration.
+
+    """
+    if not _is_full_commit_sha(reservation_base_sha):
+        raise RuntimeError("The direct-scope reservation base commit is invalid")
+    if not _is_full_commit_sha(observed_remote_sha):
+        raise RuntimeError("The direct-scope observed remote head is invalid")
+    if source_sha is not None and not _is_full_commit_sha(source_sha):
+        raise RuntimeError("The direct-scope Git push source commit is invalid")
+    source = source_sha if source_sha is not None else "HEAD"
+    ancestry = run(
+        ["git", "merge-base", "--is-ancestor", reservation_base_sha, source],
+        cwd=worktree_path,
+        check=False,
+        **_timeout_kw(timeout),
+    )
+    if ancestry.returncode != 0:
+        raise RuntimeError(
+            f"Direct-scope branch {branch_name} is not a fast-forward of its reservation"
+        )
+    try:
+        run_kwargs = _timeout_kw(timeout)
+        if env is not None:
+            run_kwargs["env"] = env
+        run(
+            [
+                "git",
+                *remote_config,
+                "push",
+                f"--force-with-lease=refs/heads/{branch_name}:{observed_remote_sha}",
+                "origin",
+                f"{source}:refs/heads/{branch_name}",
+            ],
+            cwd=worktree_path,
+            **run_kwargs,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"Failed to publish direct-scope branch {branch_name}: {exc}") from exc
+
+
 def delete_reserved_branch_if_unchanged(
     branch_name: str,
     expected_remote_sha: str,

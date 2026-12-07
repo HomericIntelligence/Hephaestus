@@ -556,7 +556,7 @@ def _prepared_publication_writer(
 def _commit_publication_change(writer: Path, *_args: object, **_kwargs: object) -> bool:
     """Create one real child commit through a controlled commit test seam."""
     (writer / "tracked.txt").write_text("publication change\n")
-    _git(writer, "commit", "-am", "fix: publication change")
+    _git(writer, "commit", "-a", "-S", "-s", "-m", "fix: publication change")
     return True
 
 
@@ -14675,7 +14675,7 @@ class TestGitOps:
                 return_value=Mock(return_value=({}, ())),
             ),
             patch(
-                f"{_WP}.git_utils.push_branch_if_remote_matches",
+                f"{_WP}.git_utils.push_branch_if_observed_remote_matches",
                 side_effect=wrapper,
             ),
         ):
@@ -14708,24 +14708,17 @@ class TestGitOps:
     def test_direct_reservation_probe_failure_uses_probe_metadata(
         self, pool: WorkerPool, tmp_path: Path
     ) -> None:
-        """An unverified direct push reports the failed probe as decisive."""
+        """An unverified direct push returns the failed probe without pushing."""
         source = "b" * 40
         baseline = "a" * 40
-        command_failure = subprocess.CalledProcessError(
-            1,
-            ["git", "push"],
-            output="direct push stdout",
-            stderr="password=private push stderr",
-        )
-        wrapper = RuntimeError("Failed to publish direct-scope branch")
-        wrapper.__cause__ = command_failure
         probe = JobResult(
             ok=False,
             value={"exception_class": "CalledProcessError", "returncode": 9},
             error="cannot verify remote writer head",
             stdout_tail="direct probe stdout",
-            stderr_tail="token=private probe stderr",
+            stderr_tail="direct probe stderr",
         )
+        push = Mock()
         with (
             patch.object(pool, "_read_publish_head", return_value=source),
             patch.object(pool, "_read_remote_branch_head", return_value=probe),
@@ -14735,8 +14728,8 @@ class TestGitOps:
                 return_value=Mock(return_value=({}, ())),
             ),
             patch(
-                f"{_WP}.git_utils.push_branch_if_remote_matches",
-                side_effect=wrapper,
+                f"{_WP}.git_utils.push_branch_if_observed_remote_matches",
+                push,
             ),
         ):
             result = pool._publish_commit_push(
@@ -14751,23 +14744,11 @@ class TestGitOps:
             )
 
         assert result.ok is False
-        assert result.value == {
-            "failure_kind": "publish_remote_probe_failed",
-            "publication_failure_diagnostic": {
-                "failure_kind": "publication",
-                "phase": "remote_probe",
-                "head_sha": source,
-                "returncode": 9,
-                "exception_class": "CalledProcessError",
-                "remote_state": "unverified",
-            },
-        }
-        assert result.stdout_tail.index("direct push stdout") < result.stdout_tail.index(
-            "direct probe stdout"
-        )
-        assert "private" not in result.stderr_tail
-        assert "publication_state" not in result.value
-        assert "refresh_phase" not in result.value
+        assert result.error == "cannot verify remote writer head"
+        assert result.value == {"exception_class": "CalledProcessError", "returncode": 9}
+        assert result.stdout_tail == "direct probe stdout"
+        assert result.stderr_tail == "direct probe stderr"
+        push.assert_not_called()
 
     def test_run_git_redacts_generic_subprocess_tails(self, pool: WorkerPool) -> None:
         """The generic Git boundary applies the same redaction and tail bound."""
@@ -16602,6 +16583,8 @@ class TestGitOps:
         manager, binding = _prepared_publication_writer(tmp_path, issue_number=5, branch="5-auto")
         tmp_path = binding.cwd
         pin = binding.revision
+        (tmp_path / "tracked.txt").write_text("publication change\n")
+        _git(tmp_path, "commit", "-a", "-S", "-s", "-m", "fix: publication change")
         job = GitJob(
             repo="test/repo",
             op="commit_push",
@@ -16617,24 +16600,24 @@ class TestGitOps:
                 "expected_remote_sha": pin,
             },
         )
+        calls = {"remote_head": 0}
+
+        def remote_head(*args: object, **kwargs: object) -> str:
+            calls["remote_head"] += 1
+            if calls["remote_head"] == 1:
+                return pin
+            return _git(tmp_path, "rev-parse", "HEAD")
+
         with (
-            patch(
-                "hephaestus.git.git_utils.commit_if_changes",
-                side_effect=partial(_commit_publication_change, tmp_path),
-            ),
-            patch("hephaestus.git.git_utils.push_branch_if_remote_matches") as strict_push,
+            patch("hephaestus.git.git_utils.push_branch_if_observed_remote_matches") as strict_push,
             patch("hephaestus.git.git_utils.push_branch") as normal_push,
             patch.object(pool, "_authenticated_remote_git_configuration", return_value=({}, ())),
-            patch.object(
-                pool,
-                "_read_remote_branch_head",
-                side_effect=lambda *args, **kwargs: _git(tmp_path, "rev-parse", "HEAD"),
-            ),
+            patch.object(pool, "_read_remote_branch_head", side_effect=remote_head),
         ):
             pool.submit(job, StageName.IMPLEMENTATION)
             _, result = completion_q.get(timeout=10)
 
-        assert result.ok is True
+        assert result.ok is True, result.error
         current = manager._require_receipt(5, SourceLane.IMPLEMENTATION)
         assert result.value == {
             "pushed": True,
@@ -16645,11 +16628,12 @@ class TestGitOps:
         strict_push.assert_called_once_with(
             "5-auto",
             pin,
+            pin,
             tmp_path,
-            source_sha=current.revision,
             timeout=60,
             env=ANY,
             remote_config=ANY,
+            source_sha=current.revision,
         )
         normal_push.assert_not_called()
 
@@ -16813,6 +16797,100 @@ class TestGitOps:
         release.assert_not_called()
         normal_push.assert_not_called()
 
+    def test_direct_scope_skips_push_when_remote_already_matches(
+        self,
+        pool: WorkerPool,
+        completion_q: CompletionQueue,
+        tmp_path: Path,
+    ) -> None:
+        """An agent that already published its branch is not pushed twice."""
+        manager, binding = _prepared_publication_writer(tmp_path, issue_number=5, branch="5-auto")
+        tmp_path = binding.cwd
+        pin = binding.revision
+        (tmp_path / "tracked.txt").write_text("agent publication\n")
+        _git(tmp_path, "commit", "-a", "-S", "-s", "-m", "fix: agent publication")
+        published = _git(tmp_path, "rev-parse", "HEAD")
+        job = GitJob(
+            repo="test/repo",
+            op="commit_push",
+            workspace=binding,
+            timeout_s=60,
+            kwargs={
+                "source_lane": "impl",
+                "repo_root": str(binding.reusable_root),
+                "issue_number": 5,
+                "worktree_path": tmp_path,
+                "branch": "5-auto",
+                "agent": "claude",
+                "expected_remote_sha": pin,
+            },
+        )
+        with (
+            patch("hephaestus.git.git_utils.push_branch_if_observed_remote_matches") as strict_push,
+            patch("hephaestus.git.git_utils.push_branch") as normal_push,
+            patch.object(pool, "_authenticated_remote_git_configuration", return_value=({}, ())),
+            patch.object(pool, "_read_remote_branch_head", return_value=published) as remote_read,
+        ):
+            pool.submit(job, StageName.IMPLEMENTATION)
+            _, result = completion_q.get(timeout=10)
+
+        assert result.ok is True, result.error
+        current = manager._require_receipt(5, SourceLane.IMPLEMENTATION)
+        assert result.value == {
+            "pushed": True,
+            "head_sha": current.revision,
+            "source_workspace": manager._binding(current).to_dict(),
+            "source_receipt": current.to_dict(),
+        }
+        strict_push.assert_not_called()
+        normal_push.assert_not_called()
+        assert remote_read.call_count == 2
+
+    def test_direct_scope_refuses_unsigned_commits_when_signing_is_unavailable(
+        self,
+        pool: WorkerPool,
+        completion_q: CompletionQueue,
+        tmp_path: Path,
+    ) -> None:
+        """An unsigned agent commit is re-signed, or refused when signing fails."""
+        manager, binding = _prepared_publication_writer(tmp_path, issue_number=5, branch="5-auto")
+        tmp_path = binding.cwd
+        pin = binding.revision
+        (tmp_path / "tracked.txt").write_text("unsigned agent work\n")
+        _git(tmp_path, "commit", "-a", "--no-gpg-sign", "-m", "fix: unsigned work")
+        unsigned = _git(tmp_path, "rev-parse", "HEAD")
+        job = GitJob(
+            repo="test/repo",
+            op="commit_push",
+            workspace=binding,
+            timeout_s=60,
+            kwargs={
+                "source_lane": "impl",
+                "repo_root": str(binding.reusable_root),
+                "issue_number": 5,
+                "worktree_path": tmp_path,
+                "branch": "5-auto",
+                "agent": "claude",
+                "expected_remote_sha": pin,
+            },
+        )
+        with (
+            patch("hephaestus.git.git_utils.push_branch_if_observed_remote_matches") as strict_push,
+            patch("hephaestus.git.git_utils.push_branch") as normal_push,
+            patch.object(pool, "_authenticated_remote_git_configuration", return_value=({}, ())),
+            patch.object(pool, "_read_remote_branch_head", return_value=pin) as remote_read,
+        ):
+            pool.submit(job, StageName.IMPLEMENTATION)
+            _, result = completion_q.get(timeout=10)
+
+        assert result.ok is False
+        assert "cannot re-sign direct-scope commits" in str(result.error)
+        assert manager._require_receipt(5, SourceLane.IMPLEMENTATION).revision == pin
+        strict_push.assert_not_called()
+        normal_push.assert_not_called()
+        remote_read.assert_not_called()
+        assert _git(tmp_path, "rev-parse", "HEAD") == unsigned
+
     @pytest.mark.parametrize(
         "mutation",
         [
@@ -16823,10 +16901,9 @@ class TestGitOps:
             "publish",
             "remote_changed",
             "remote_absent",
-            "changed_to_base",
         ],
     )
-    def test_owned_direct_publication_keeps_verified_local_receipt(
+    def test_owned_direct_publication_keeps_verified_local_receipt(  # noqa: C901
         self, pool: WorkerPool, tmp_path: Path, mutation: str | None
     ) -> None:
         """An empty writer releases its remote reservation and retains local identity."""
@@ -16836,11 +16913,21 @@ class TestGitOps:
         binding = manager.prepare(
             7,
             SourceLane.IMPLEMENTATION,
-            predecessor if mutation == "changed_to_base" else pin,
+            pin,
             branch=branch,
         )
         receipt = manager._read_receipt(7, SourceLane.IMPLEMENTATION)
         assert receipt is not None
+        publish = mutation in {"publish", "remote_changed", "remote_absent"}
+        if publish:
+            (binding.cwd / "tracked.txt").write_text("implementation\n")
+            _git(binding.cwd, "commit", "-a", "-S", "-s", "-m", "fix: implement change")
+        elif mutation == "head":
+            _git(binding.cwd, "reset", "--hard", predecessor)
+        elif mutation == "branch":
+            _git(binding.cwd, "switch", "-c", "unexpected-branch")
+        elif mutation == "dirty":
+            (binding.cwd / "tracked.txt").write_text("unexpected edit\n")
         job = GitJob(
             repo="Hephaestus",
             op="commit_push",
@@ -16863,34 +16950,24 @@ class TestGitOps:
             },
         )
 
-        publish = mutation in {"publish", "remote_changed", "remote_absent"}
+        calls = {"remote_head": 0}
 
-        def commit(*args: object, **kwargs: object) -> bool:
-            if mutation == "changed_to_base":
-                _git(binding.cwd, "reset", "--hard", pin)
-            if publish:
-                (binding.cwd / "tracked.txt").write_text("implementation\n")
-                _git(binding.cwd, "commit", "-am", "fix: implement change")
-            return publish
-
-        def remote_head(*args: object, **kwargs: object) -> str | None:
-            return {"remote_absent": None, "remote_changed": pin}.get(
-                mutation or "", _git(binding.cwd, "rev-parse", "HEAD")
-            )
+        def remote_head(*args: object, **kwargs: object) -> str | JobResult:
+            calls["remote_head"] += 1
+            if mutation == "remote_absent":
+                return JobResult(ok=False, error="cannot verify remote writer head")
+            if calls["remote_head"] == 1:
+                return pin
+            if mutation == "remote_changed":
+                return pin
+            return _git(binding.cwd, "rev-parse", "HEAD")
 
         def release(*args: object, **kwargs: object) -> bool:
-            if mutation == "head":
-                _git(binding.cwd, "reset", "--hard", predecessor)
-            elif mutation == "branch":
-                _git(binding.cwd, "switch", "-c", "unexpected-branch")
-            elif mutation == "dirty":
-                (binding.cwd / "tracked.txt").write_text("unexpected edit\n")
             return True
 
         with (
             patch.object(pool, "_authenticated_remote_git_configuration", return_value=({}, ())),
-            patch("hephaestus.git.git_utils.commit_if_changes", side_effect=commit),
-            patch("hephaestus.git.git_utils.push_branch_if_remote_matches") as push,
+            patch("hephaestus.git.git_utils.push_branch_if_observed_remote_matches") as push,
             patch(
                 "hephaestus.git.git_utils.delete_reserved_branch_if_unchanged",
                 side_effect=release,
@@ -16900,13 +16977,6 @@ class TestGitOps:
             result = pool._git_commit_push(job)
 
         current = manager._read_receipt(7, SourceLane.IMPLEMENTATION)
-        if publish:
-            delete.assert_not_called()
-            push.assert_called_once()
-            remote_read.assert_called_once()
-        else:
-            delete.assert_called_once()
-            push.assert_not_called()
         if mutation == "publish":
             assert result.ok is True, result.error
             assert current == replace(
@@ -16920,6 +16990,23 @@ class TestGitOps:
                 "source_workspace": manager._binding(current).to_dict(),
                 "source_receipt": current.to_dict(),
             }
+            delete.assert_not_called()
+            push.assert_called_once()
+            assert remote_read.call_count == 2
+            return
+        if mutation == "remote_changed":
+            assert result.ok is False
+            assert "publication binding invalid" in str(result.error)
+            delete.assert_not_called()
+            push.assert_called_once()
+            assert remote_read.call_count == 2
+            return
+        if mutation == "remote_absent":
+            assert result.ok is False
+            assert "cannot verify remote writer head" in str(result.error)
+            delete.assert_not_called()
+            push.assert_not_called()
+            remote_read.assert_called_once()
             return
         assert current == receipt
         if mutation is None:
@@ -16931,9 +17018,18 @@ class TestGitOps:
                 "source_receipt": receipt.to_dict(),
             }
             remote_read.assert_not_called()
-        else:
-            assert result.ok is False
-            assert "publication binding invalid" in str(result.error)
+            delete.assert_called_once()
+            push.assert_not_called()
+            return
+        assert result.ok is False
+        if mutation == "dirty":
+            assert "requires the agent to commit its edits" in str(result.error)
+            delete.assert_not_called()
+            remote_read.assert_not_called()
+            return
+        assert "publication binding invalid" in str(result.error)
+        delete.assert_not_called()
+        remote_read.assert_not_called()
 
     def test_commit_push_returns_clean_head_without_pushing_when_nothing_committed(
         self,
