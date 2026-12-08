@@ -143,6 +143,7 @@ def _run(args: list[str] | None) -> int:
                 session_id=request.session_id,
                 prompt=request.prompt,
                 cwd=request.cwd,
+                model=request.model,
                 timeout=request.timeout,
             )
         else:

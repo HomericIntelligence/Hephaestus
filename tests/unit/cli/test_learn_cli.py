@@ -94,6 +94,29 @@ def test_claude_resumes_given_session_with_learn_prompt(
     assert "learning_deferred:source_evidence_required" in captured.err
 
 
+def test_unified_claude_forwards_model_reference(tmp_path: Path) -> None:
+    """Claude resume receives the model reference from unified agent selection."""
+    with (
+        patch.object(learn, "resolve_agent", return_value="claude") as resolve,
+        patch.object(learn, "resume_claude_session", return_value="learn output") as resume,
+    ):
+        result = main(
+            [
+                "--session-id",
+                "s",
+                "--agent",
+                "claude:sonnet:high",
+                "--cwd",
+                str(tmp_path),
+            ]
+        )
+
+    assert result == int(ExitCode.OK)
+    assert resolve.call_args.args[0] == "claude"
+    assert resolve.call_args.kwargs["model_references"] == ("sonnet:high",)
+    assert resume.call_args.kwargs["model"] == "sonnet:high"
+
+
 def test_unresolved_agent_uses_catalog_auto_detection(tmp_path: Path) -> None:
     """An omitted harness is resolved once through the shared runtime."""
     with (
