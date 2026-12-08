@@ -81,6 +81,16 @@ RAW_PATCH_RE: Final[re.Pattern[str]] = re.compile(
 MAX_PRIOR_PLAN_FINGERPRINTS: Final[int] = 16
 PLAN_REVIEW_STATES: Final[frozenset[str]] = frozenset({"state:plan-go", "state:plan-no-go"})
 
+#: Schema-constrained final plan-review verdict field (#3823). The reviewer
+#: ends its response with one JSON object that names ``GO`` or ``NOGO``.
+PLAN_REVIEW_VERDICT_JSON_RE: Final[re.Pattern[str]] = re.compile(
+    r'\{\s*"verdict"\s*:\s*"(?P<verdict>GO|NOGO)"\s*\}'
+)
+_PLAN_REVIEW_VERDICT_STATES: Final[Mapping[str, str]] = {
+    "GO": "state:plan-go",
+    "NOGO": "state:plan-no-go",
+}
+
 #: Planning/review prompts receive the current plan and/or latest review in
 #: dedicated fields. Keep the restart-only current-revision context bounded
 #: so legacy superseded artifacts cannot compete with active feedback.
@@ -694,13 +704,40 @@ def is_pending_review(review: str, *, revision: int) -> bool:
     )
 
 
-def parse_plan_review_state(review: str) -> str | None:
-    """Parse the sole final state token from a newly produced plan review.
+def _parse_final_json_verdict(review: str) -> str | None:
+    """Parse the schema-constrained JSON verdict that must end the review.
 
-    This parser intentionally does not recognize the historical ``Verdict:``
-    vocabulary. Reviewer output selects a GitHub label only when exactly one
-    supported state token is present as the final non-empty line.
+    Exactly one verdict object can appear, and only whitespace or a closing
+    code fence can follow it. A prose mention of the format is not a verdict.
     """
+    matches = list(PLAN_REVIEW_VERDICT_JSON_RE.finditer(review))
+    if len(matches) != 1:
+        return None
+    trailing = review[matches[0].end() :].replace("```", "").strip()
+    if trailing:
+        return None
+    return _PLAN_REVIEW_VERDICT_STATES[matches[0].group("verdict")]
+
+
+def parse_plan_review_state(review: str) -> str | None:
+    """Parse the sole final plan-review decision from a newly produced review.
+
+    The primary contract is one schema-constrained JSON verdict object at the
+    end of the response. The historical final state-label line stays accepted
+    for reviews that are already on GitHub. This parser intentionally does not
+    recognize the older ``Verdict:`` vocabulary.
+
+    Args:
+        review: Reviewer response text.
+
+    Returns:
+        The matching ``state:plan-*`` token, or ``None`` when the response has
+        no unambiguous final decision.
+
+    """
+    json_state = _parse_final_json_verdict(review)
+    if json_state is not None:
+        return json_state
     lines = [line.strip() for line in review.splitlines() if line.strip()]
     matches = [line for line in lines if line in PLAN_REVIEW_STATES]
     if len(matches) != 1 or not lines or lines[-1] != matches[0]:

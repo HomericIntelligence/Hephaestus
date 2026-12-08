@@ -90,3 +90,4 @@ confirm all three.
 | [0074](0074-worker-pool-leaves-own-patch-seams.md) | Worker pool leaves own patch seams and one-way dependencies | Accepted |
 | [0075](0075-podman-codex-isolation-backend.md) | Podman codex isolation backend | Accepted |
 | [0076](0076-linux-podman-codex-adapter.md) | Linux x86_64 Podman Codex adapter | Accepted |
+| [0077](0077-review-exchange-carrier-reconciliation-retired.md) | Review-exchange carrier reconciliation is retired | Accepted |

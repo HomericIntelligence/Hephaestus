@@ -1,5 +1,5 @@
 {
-  "generated_by": "PR #3814",
+  "generated_by": "PR #3828",
   "severity": "LOW",
   "counts": {
     "B101": 57,
@@ -8,7 +8,7 @@
     "B112": 1,
     "B311": 1,
     "B403": 3,
-    "B404": 98,
+    "B404": 97,
     "B603": 62,
     "B607": 19
   },
@@ -95,7 +95,6 @@
     "hephaestus/automation/pipeline_github_transport.py::B404": 1,
     "hephaestus/automation/podman_machine_supervisor.py::B404": 1,
     "hephaestus/automation/podman_machine_supervisor.py::B603": 1,
-    "hephaestus/automation/reconcile_implementation_labels.py::B404": 1,
     "hephaestus/ci/check_only.py::B404": 1,
     "hephaestus/ci/check_only.py::B603": 1,
     "hephaestus/ci/check_only.py::B607": 1,

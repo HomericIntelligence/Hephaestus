@@ -27,7 +27,6 @@ __all__ = [
     "implement_issues_main",
     "learn_main",
     "plan_issues_main",
-    "reconcile_implementation_labels_main",
     "review_prs_main",
 ]
 
@@ -95,8 +94,3 @@ def learn_main(argv: list[str] | None = None) -> int:
 def ensure_state_labels_main(argv: list[str] | None = None) -> int:
     """Entry point for the ``hephaestus-ensure-state-labels`` console script."""
     return _run("hephaestus.automation.ensure_state_labels", argv)
-
-
-def reconcile_implementation_labels_main(argv: list[str] | None = None) -> int:
-    """Entry point for the ``hephaestus-reconcile-implementation-labels`` console script."""
-    return _run("hephaestus.automation.reconcile_implementation_labels", argv)

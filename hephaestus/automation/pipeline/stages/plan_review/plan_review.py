@@ -38,7 +38,7 @@ re-pointed at the pipeline (#1820):
   computed by the shared pure ``state_labels.apply_plan_verdict`` and applied
   through one fail-closed, mutually-exclusive label transition.
 - Verdict parsed IN-WORKER by :func:`parse_plan_review_verdict` from one exact
-  final state-label token
+  final JSON verdict field
   (carried as the review job's ``parse`` callable). REVIEW_WAIT clears any
   stale ``payload["review_verdict"]`` at submission so a failed later round
   can never replay an earlier round's verdict.
@@ -78,6 +78,7 @@ from hephaestus.agents.workspace import WorkspaceBinding
 from hephaestus.automation.agent_config import (
     AGENT_PLAN_REVIEWER,
     AGENT_PLANNER,
+    plan_review_clarification_timeout,
     plan_reviewer_claude_timeout,
     planner_claude_timeout,
     planner_model,
@@ -270,6 +271,26 @@ _PLAN_FEEDBACK_INTEGRATED = "plan_feedback_integrated"
 #: Bounds the in-stage ERROR retry loop without burning ``plan_review_iter``
 #: or stamping labels (#911). Reset whenever a real verdict arrives.
 REVIEW_ERROR_RETRY_CAP = 2
+
+#: Max bounded verdict-clarification re-asks for one reviewer response that
+#: carries review text but no final verdict field (#3823). Each re-ask
+#: states the exact required format and shows the invalid text as an example
+#: of what not to return. After the last re-ask the item fails as malformed
+#: reviewer output, never as ``plan_no_go``.
+REVIEW_VERDICT_CLARIFICATION_ATTEMPTS = 3
+
+#: Payload key: count of verdict-clarification re-asks already requested for
+#: the current reviewer response. Reset on any real verdict or new plan cycle.
+_REVIEW_VERDICT_CLARIFICATION_KEY = "review_verdict_followup_attempt"
+
+#: Payload key: the first malformed reviewer response that carried prose.
+#: Later clarification responses are short classifications, so the accepted
+#: review keeps this body (#3823).
+_ORIGINAL_REVIEW_TEXT_KEY = "plan_review_original_text"
+
+#: Prefix for a terminal plan-review failure caused by reviewer output that
+#: never carried a final verdict field. Operators can tell it from ``plan_no_go``.
+MALFORMED_REVIEWER_OUTPUT_PREFIX = "reviewer_output_malformed"
 
 #: Max CONSECUTIVE source-workspace preparation failures before an agent runs.
 #: These failures are infrastructure, so they use this budget instead of the
@@ -813,7 +834,7 @@ def _safe_agent_failure_reason(error: str | None) -> str:
 
 
 def parse_plan_review_verdict(text: str) -> ReviewVerdict:
-    """Parse the one exact state label that terminates a plan review."""
+    """Parse the one exact final verdict field that terminates a plan review."""
     state = parse_plan_review_state(text)
     if state is None:
         return ReviewVerdict(grade=None, verdict="ERROR", raw=text)
@@ -1083,8 +1104,19 @@ def _record_review_value(item: WorkItem, value: object, ctx: StageContext) -> No
     """Record a parsed review and its immutable transcript artifact."""
     item.payload["review_verdict"] = value
     raw_review = getattr(value, "raw", "")
+    if isinstance(raw_review, str) and raw_review.strip():
+        # Operator forensics for a malformed verdict (#3823).
+        logger.debug("plan_review:%s: raw reviewer output:\n%s", item.issue, raw_review)
     if getattr(value, "verdict", None) == "ERROR" and isinstance(raw_review, str):
-        item.payload["unclassified_review_text"] = raw_review.strip()
+        text = raw_review.strip()
+        # The latest response is the invalid example for the next
+        # clarification prompt.
+        item.payload["unclassified_review_text"] = text
+        if text:
+            # Only the first malformed response is a review body. A later
+            # clarification response classifies that body, so keep the
+            # first body for the accepted review (#3823).
+            item.payload.setdefault(_ORIGINAL_REVIEW_TEXT_KEY, text)
     cycle_id = str(item.payload.get("plan_review_cycle_id") or "")
     if ctx.plan_review_sessions is not None and cycle_id:
         ctx.plan_review_sessions.append_artifact(
@@ -1401,8 +1433,9 @@ class PlanReviewStage(Stage):
             item.payload.pop("review_pre_agent_failure_kind", None)
             item.payload.pop("review_pre_agent_failure_error", None)
             item.payload.pop("unclassified_review_text", None)
-            item.payload.pop("review_verdict_followup_attempted", None)
+            item.payload.pop(_ORIGINAL_REVIEW_TEXT_KEY, None)
             item.payload.pop("review_verdict_followup_pending", None)
+            item.payload.pop(_REVIEW_VERDICT_CLARIFICATION_KEY, None)
         return None
 
     def step(self, item: WorkItem, ctx: StageContext) -> StepResult:
@@ -1506,6 +1539,11 @@ class PlanReviewStage(Stage):
         )
         workspace = planning_source_workspace_binding(item, ctx)
         verdict_followup = bool(item.payload.pop("review_verdict_followup_pending", False))
+        clarification_attempt = (
+            int(item.payload.get(_REVIEW_VERDICT_CLARIFICATION_KEY, 0) or 0)
+            if verdict_followup
+            else 0
+        )
         assert item.issue is not None  # noqa: S101 - step() validates the issue
         job = AgentJob(
             repo=item.repo,
@@ -1526,7 +1564,13 @@ class PlanReviewStage(Stage):
             ),
             prompt_builder=get_plan_loop_review_prompt,
             cwd=_review_job_cwd(item, ctx, workspace),
-            timeout_s=stage_timeout(ctx, "reviewer", plan_reviewer_claude_timeout),
+            # A clarification classifies an existing review, so it gets a
+            # small bounded timeout instead of the primary reviewer budget.
+            timeout_s=(
+                stage_timeout(ctx, "clarification", plan_review_clarification_timeout)
+                if verdict_followup
+                else stage_timeout(ctx, "reviewer", plan_reviewer_claude_timeout)
+            ),
             workspace=workspace,
             sandbox="read-only",
             allowed_tools="Read,Glob,Grep",
@@ -1594,6 +1638,8 @@ class PlanReviewStage(Stage):
                     else transcript
                 ),
                 "verdict_followup": verdict_followup,
+                "verdict_followup_attempt": clarification_attempt,
+                "verdict_followup_attempts": REVIEW_VERDICT_CLARIFICATION_ATTEMPTS,
             },
             parse=parse_plan_review_verdict,  # verdict parsed in-worker
             descr="review",
@@ -1637,24 +1683,58 @@ class PlanReviewStage(Stage):
             diagnostic = bounded_pipeline_diagnostic(raw_output, limit=500).strip()
             invalid_reason = diagnostic or "empty reviewer output"
             raw_review = str(item.payload.get("unclassified_review_text") or "").strip()
-            if raw_review and not item.payload.get("review_verdict_followup_attempted"):
-                logger.warning(
-                    "plan_review:%s: invalid review verdict: %s",
-                    item.issue,
-                    invalid_reason,
-                )
-                item.payload["review_verdict_followup_attempted"] = True
+            clarification_attempt = int(item.payload.get(_REVIEW_VERDICT_CLARIFICATION_KEY, 0) or 0)
+            if raw_review and clarification_attempt < REVIEW_VERDICT_CLARIFICATION_ATTEMPTS:
+                # One reviewer response with prose but no final verdict field
+                # is not a NOGO. Re-ask with the exact required format and the
+                # invalid text as an example of what not to return (#3823).
+                clarification_attempt += 1
+                item.payload[_REVIEW_VERDICT_CLARIFICATION_KEY] = clarification_attempt
                 item.payload["review_verdict_followup_pending"] = True
                 item.state = REVIEW_WAIT
                 logger.warning(
-                    "plan_review:%s: review has no GO or NOGO; asking the reviewer "
-                    "to classify its own review once",
+                    "plan_review:%s: invalid review verdict: %s; clarification "
+                    "attempt %d/%d requested",
                     item.issue,
+                    invalid_reason,
+                    clarification_attempt,
+                    REVIEW_VERDICT_CLARIFICATION_ATTEMPTS,
                 )
                 return StageOutcome(Disposition.RETRY, "review verdict clarification requested")
+            if raw_review and clarification_attempt >= REVIEW_VERDICT_CLARIFICATION_ATTEMPTS:
+                # Clarification exhausted: the reviewer produced review text
+                # but never a final verdict field. This is malformed reviewer
+                # output, not a plan decision. Report the response that just
+                # failed, not an earlier attempt.
+                logger.error(
+                    "plan_review:%s: %s after %d clarification attempts: %s",
+                    item.issue,
+                    MALFORMED_REVIEWER_OUTPUT_PREFIX,
+                    REVIEW_VERDICT_CLARIFICATION_ATTEMPTS,
+                    invalid_reason,
+                )
+                return StageOutcome(
+                    Disposition.FINISH_FAIL,
+                    f"{MALFORMED_REVIEWER_OUTPUT_PREFIX}: {invalid_reason}",
+                )
             return _reviewer_failure(item, f"invalid review verdict: {invalid_reason}")
+        original_review = str(
+            item.payload.get(_ORIGINAL_REVIEW_TEXT_KEY)
+            or item.payload.get("unclassified_review_text")
+            or ""
+        ).strip()
+        clarification_attempt = int(item.payload.get(_REVIEW_VERDICT_CLARIFICATION_KEY, 0) or 0)
+        if clarification_attempt and original_review:
+            # A clarification response only classifies the earlier review.
+            # Keep the full review body as the accepted review, and append the
+            # resolved verdict field (#3823).
+            merged_raw = f"{original_review}\n\n{verdict.raw}".strip()
+            verdict = ReviewVerdict(grade=verdict.grade, verdict=verdict.verdict, raw=merged_raw)
+            if verdict.verdict == "NOGO":
+                item.payload["prior_review"] = merged_raw
         item.payload.pop("unclassified_review_text", None)
-        item.payload.pop("review_verdict_followup_attempted", None)
+        item.payload.pop(_ORIGINAL_REVIEW_TEXT_KEY, None)
+        item.payload.pop(_REVIEW_VERDICT_CLARIFICATION_KEY, None)
         item.payload.pop("review_verdict_followup_pending", None)
         revision = int(item.payload.get("plan_revision") or 0)
         plan_comment_body = item.payload.get(_REVIEWED_PLAN_COMMENT_BODY)

@@ -1027,9 +1027,11 @@ Architectural contract:
 
 Plan review decides whether the canonical plan is ready, can improve through a
 bounded revision. The GitHub issue label is the sole durable authority:
-`state:plan-go` or `state:plan-no-go`. Reviewer output proposes one of those labels, but routing
-occurs only after GitHub confirms the label write. The canonical review remains
-an audit record and context source, never an authorization fallback.
+`state:plan-go` or `state:plan-no-go`. The reviewer ends its response with one
+JSON verdict field (`GO` or `NOGO`). The host parses that field and proposes the
+matching label. Routing occurs only after GitHub confirms the label write. The
+canonical review remains an audit record and context source, never an
+authorization fallback.
 
 #### Boundary diagram
 
