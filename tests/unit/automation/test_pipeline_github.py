@@ -2913,7 +2913,6 @@ def _check_run(
     name: str,
     conclusion: str | None,
     started_at: str | None,
-    run_id: int,
     *,
     completed_at: str | None = None,
 ) -> dict[str, Any]:
@@ -2921,11 +2920,20 @@ def _check_run(
     return {
         "__typename": "CheckRun",
         "name": name,
+        "status": "COMPLETED" if conclusion is not None else "IN_PROGRESS",
         "conclusion": conclusion,
-        "state": conclusion or "PENDING",
         "startedAt": started_at,
         "completedAt": completed_at,
-        "databaseId": run_id,
+    }
+
+
+def _status_context(context: str, state: str, created_at: str) -> dict[str, Any]:
+    """Return one StatusContext entry shaped like the status rollup."""
+    return {
+        "__typename": "StatusContext",
+        "context": context,
+        "state": state,
+        "createdAt": created_at,
     }
 
 
@@ -2938,53 +2946,81 @@ class TestGhPrFailingCheckNames:
             (
                 "older_failure_superseded_by_newer_success",
                 [
-                    _check_run("lint", "FAILURE", "2026-01-01T00:00:00Z", 1),
-                    _check_run("lint", "SUCCESS", "2026-01-02T00:00:00Z", 2),
+                    _check_run("lint", "FAILURE", "2026-01-01T00:00:00Z"),
+                    _check_run("lint", "SUCCESS", "2026-01-02T00:00:00Z"),
                 ],
                 [],
             ),
             (
                 "older_success_then_newer_failure",
                 [
-                    _check_run("lint", "SUCCESS", "2026-01-01T00:00:00Z", 1),
-                    _check_run("lint", "FAILURE", "2026-01-02T00:00:00Z", 2),
+                    _check_run("lint", "SUCCESS", "2026-01-01T00:00:00Z"),
+                    _check_run("lint", "FAILURE", "2026-01-02T00:00:00Z"),
                 ],
                 ["lint"],
             ),
             (
                 "pending_newer_run_hides_older_failure",
                 [
-                    _check_run("lint", "FAILURE", "2026-01-01T00:00:00Z", 1),
-                    _check_run("lint", None, "2026-01-02T00:00:00Z", 2),
+                    _check_run("lint", "FAILURE", "2026-01-01T00:00:00Z"),
+                    _check_run("lint", None, "2026-01-02T00:00:00Z"),
                 ],
                 [],
             ),
             (
-                "tie_on_started_at_uses_newest_run_id",
+                "tie_on_started_at_uses_latest_completed_at",
                 [
-                    _check_run("lint", "SUCCESS", "2026-01-01T00:00:00Z", 7),
-                    _check_run("lint", "FAILURE", "2026-01-01T00:00:00Z", 9),
+                    _check_run(
+                        "lint",
+                        "SUCCESS",
+                        "2026-01-01T00:00:00Z",
+                        completed_at="2026-01-01T00:01:00Z",
+                    ),
+                    _check_run(
+                        "lint",
+                        "FAILURE",
+                        "2026-01-01T00:00:00Z",
+                        completed_at="2026-01-01T00:02:00Z",
+                    ),
                 ],
                 ["lint"],
             ),
             (
                 "mixed_names_keep_each_newest_conclusion",
                 [
-                    _check_run("lint", "FAILURE", "2026-01-01T00:00:00Z", 1),
-                    _check_run("test", "FAILURE", "2026-01-01T00:00:00Z", 2),
-                    _check_run("test", "SUCCESS", "2026-01-03T00:00:00Z", 3),
-                    _check_run("docs", "SKIPPED", "2026-01-02T00:00:00Z", 4),
-                    _check_run("lint", "FAILURE", "2026-01-04T00:00:00Z", 5),
+                    _check_run("lint", "FAILURE", "2026-01-01T00:00:00Z"),
+                    _check_run("test", "FAILURE", "2026-01-01T00:00:00Z"),
+                    _check_run("test", "SUCCESS", "2026-01-03T00:00:00Z"),
+                    _check_run("docs", "SKIPPED", "2026-01-02T00:00:00Z"),
+                    _check_run("lint", "FAILURE", "2026-01-04T00:00:00Z"),
                 ],
                 ["lint"],
             ),
             (
                 "legacy_status_context_failure",
                 [
-                    {"__typename": "StatusContext", "context": "ci/legacy", "state": "FAILURE"},
-                    {"__typename": "StatusContext", "context": "ci/ok", "state": "SUCCESS"},
+                    _status_context("ci/legacy", "FAILURE", "2026-01-01T00:00:00Z"),
+                    _status_context("ci/ok", "SUCCESS", "2026-01-01T00:00:00Z"),
                 ],
                 ["ci/legacy"],
+            ),
+            (
+                "legacy_status_context_uses_latest_created_at",
+                [
+                    _status_context("ci/legacy", "FAILURE", "2026-01-01T00:00:00Z"),
+                    _status_context("ci/legacy", "SUCCESS", "2026-01-02T00:00:00Z"),
+                ],
+                [],
+            ),
+            (
+                "legacy_status_context_pending",
+                [_status_context("ci/legacy", "PENDING", "2026-01-01T00:00:00Z")],
+                [],
+            ),
+            (
+                "legacy_status_context_in_progress",
+                [_status_context("ci/legacy", "IN_PROGRESS", "2026-01-01T00:00:00Z")],
+                [],
             ),
         ],
     )

@@ -34,6 +34,7 @@ from .review_journal import (
 _THREAD_PAGE_MAX = 100
 THREAD_SNAPSHOT_MAX_BYTES = 192 * 1024
 _PASSING_CHECK_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
+_PENDING_CHECK_STATES = frozenset({"PENDING", "IN_PROGRESS"})
 _EARLIEST_INSTANT = datetime.min.replace(tzinfo=UTC)
 
 
@@ -651,11 +652,12 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
         grant merge authority. GitHub keeps historical runs for the same check
         name, so the rollup can hold an old failure next to the current run. Only
         the newest run of each name decides the result. A ``SUCCESS``,
-        ``NEUTRAL``, or ``SKIPPED`` conclusion is not failing. A latest run with
-        no conclusion still runs and is not failing. A legacy status context
-        passes on ``SUCCESS``, ``NEUTRAL``, or ``SKIPPED`` state. An unreadable
-        response returns ``None`` so a failed read never reports a failing
-        check.
+        ``NEUTRAL``, or ``SKIPPED`` conclusion is not failing. A latest check
+        run with no conclusion still runs and is not failing. A legacy status
+        context passes on ``SUCCESS``, ``NEUTRAL``, or ``SKIPPED`` state, and
+        its ``PENDING`` and ``IN_PROGRESS`` states are not failing. An
+        unreadable response returns ``None`` so a failed read never reports a
+        failing check.
         """
         try:
             result = self._gh(["pr", "view", str(pr_number), "--json", "statusCheckRollup"])
@@ -667,15 +669,15 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
         if not isinstance(rollup, list):
             return None
         failing: set[str] = set()
-        for name, conclusion, completed_at in self._newest_check_runs(rollup).values():
+        for name, conclusion, status_timestamp in self._newest_check_runs(rollup).values():
             if conclusion is None:
                 continue
             logger.debug(
-                "PR #%s: check %r conclusion %s completed_at %s",
+                "PR #%s: check %r conclusion %s status_timestamp %s",
                 pr_number,
                 name,
                 conclusion,
-                completed_at,
+                status_timestamp,
             )
             if conclusion not in _PASSING_CHECK_CONCLUSIONS:
                 failing.add(name)
@@ -685,15 +687,16 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
     def _newest_check_runs(
         rollup: Sequence[object],
     ) -> dict[str, tuple[str, str | None, str | None]]:
-        """Reduce a status rollup to the newest run of each check name.
+        """Reduce a status rollup to the newest entry of each check name.
 
-        Returns ``name -> (name, conclusion, completedAt)``. The newest run is
-        the one with the latest ``startedAt``; the larger run ``databaseId`` or
-        ``id`` breaks a tie. A run with no parseable order value cannot be
-        ordered and therefore never replaces one that has.
+        Returns ``name -> (name, conclusion, status timestamp)``. Check runs
+        use ``completedAt`` as the status timestamp and order by ``startedAt``
+        then ``completedAt``. Legacy status contexts use and order by
+        ``createdAt``. An entry with no parseable order value cannot replace
+        one that has a later order.
         """
         newest: dict[str, tuple[str, str | None, str | None]] = {}
-        newest_order: dict[str, tuple[datetime, int]] = {}
+        newest_order: dict[str, tuple[datetime, datetime]] = {}
         for check in rollup:
             if not isinstance(check, dict):
                 continue
@@ -708,20 +711,21 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
             )
             if is_status_context:
                 conclusion_value = check.get("state")
-                completed_value = check.get("createdAt")
-                order = (_EARLIEST_INSTANT, 0)
+                timestamp_value = check.get("createdAt")
+                order = (_parse_instant(timestamp_value), _EARLIEST_INSTANT)
             else:
                 conclusion_value = check.get("conclusion")
-                completed_value = check.get("completedAt")
-                run_id = check.get("databaseId") or check.get("id")
+                timestamp_value = check.get("completedAt")
                 order = (
                     _parse_instant(check.get("startedAt")),
-                    run_id if isinstance(run_id, int) and not isinstance(run_id, bool) else 0,
+                    _parse_instant(timestamp_value),
                 )
             conclusion = None if conclusion_value is None else str(conclusion_value).upper()
-            completed_at = None if completed_value is None else str(completed_value)
+            if conclusion in _PENDING_CHECK_STATES:
+                conclusion = None
+            status_timestamp = None if timestamp_value is None else str(timestamp_value)
             if name in newest and order <= newest_order[name]:
                 continue
-            newest[name] = (name, conclusion, completed_at)
+            newest[name] = (name, conclusion, status_timestamp)
             newest_order[name] = order
         return newest
