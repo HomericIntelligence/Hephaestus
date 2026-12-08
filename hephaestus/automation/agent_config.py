@@ -58,6 +58,7 @@ from hephaestus.agents.model_selection import (
 from hephaestus.constants import (
     AGENT_IMPL_TIMEOUT,
     AGENT_LEARN_TIMEOUT,
+    AGENT_PLAN_REVIEW_CLARIFICATION_TIMEOUT,
     AGENT_PLAN_TIMEOUT,
     AGENT_REVIEW_TIMEOUT,
     IMPLEMENTER_CHECKPOINT_INTERVAL_S,
@@ -130,6 +131,15 @@ def plan_reviewer_claude_timeout() -> int:
     return AGENT_REVIEW_TIMEOUT
 
 
+def plan_review_clarification_timeout() -> int:
+    """Timeout for one plan-review verdict clarification re-ask (default 300s).
+
+    A clarification classifies a review that already exists. It is small,
+    so it does not get the full primary reviewer budget (#3823).
+    """
+    return AGENT_PLAN_REVIEW_CLARIFICATION_TIMEOUT
+
+
 def implementer_claude_timeout() -> int:
     """Timeout for the implementer's agent invocation (default 1800s)."""
     return AGENT_IMPL_TIMEOUT
@@ -188,6 +198,7 @@ __all__ = [
     "AGENT_LEARN_TIMEOUT",
     "AGENT_PLANNER",
     "AGENT_PLAN_REVIEWER",
+    "AGENT_PLAN_REVIEW_CLARIFICATION_TIMEOUT",
     "AGENT_PLAN_TIMEOUT",
     "AGENT_PR_REVIEWER",
     "AGENT_REVIEW_TIMEOUT",
@@ -211,6 +222,7 @@ __all__ = [
     "normalize_claude_model",
     "normalize_model_reference",
     "parse_model_selection",
+    "plan_review_clarification_timeout",
     "plan_reviewer_claude_timeout",
     "planner_claude_timeout",
     "planner_model",

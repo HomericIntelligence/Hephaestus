@@ -596,9 +596,27 @@ def test_public_executable_staging_does_not_accept_caller_identity(tmp_path: Pat
     stage.assert_called_once_with(
         source,
         job_root,
+        executable_target=iso.CODEX_LINUX_TARGET,
     )
     with pytest.raises(TypeError):
         iso.stage_linux_executable(source, job_root, expected_digest="0" * 64)
+
+
+def test_public_executable_staging_forwards_the_locked_target(tmp_path: Path) -> None:
+    """The public staging boundary forwards the locked executable target."""
+    iso = _module()
+    source = tmp_path / "source-codex"
+    job_root = tmp_path / "job"
+    expected = object()
+
+    with patch.object(iso, "_stage_linux_executable", return_value=expected) as stage:
+        iso.stage_linux_executable(
+            source,
+            job_root,
+            executable_target=iso.CODEX_LINUX_X86_64_TARGET,
+        )
+
+    assert stage.call_args.kwargs["executable_target"] == iso.CODEX_LINUX_X86_64_TARGET
 
 
 def test_executable_staging_rejects_a_source_path_swap(
@@ -915,3 +933,39 @@ def test_fleet_version_output_rejects_malformed_line() -> None:
 
     for version in ("codex-cli", "", "codex-cli 0.153", "codex-cli 0.153.4x"):
         assert not codex_isolation.is_supported_codex_version_output(version)
+
+
+def test_request_accepts_a_host_measured_version_and_staged_asset_name(tmp_path: Path) -> None:
+    """A host-installed Codex identity and its staged asset name pass validation."""
+    request = _request(
+        tmp_path,
+        executable_target="x86_64-unknown-linux-musl",
+        executable_release="codex-cli 0.172.0",
+        executable_asset_name="codex-x86_64-unknown-linux-musl",
+    )
+
+    assert request.executable_target == "x86_64-unknown-linux-musl"
+    assert request.executable_release == "codex-cli 0.172.0"
+    assert request.executable_asset_name == "codex-x86_64-unknown-linux-musl"
+
+
+def test_request_rejects_a_staged_asset_name_that_does_not_match_the_target(tmp_path: Path) -> None:
+    """A staged asset name that does not match the executable target is rejected."""
+    with pytest.raises(ValueError, match="executable_asset_name is not supported"):
+        _request(
+            tmp_path,
+            executable_target="x86_64-unknown-linux-musl",
+            executable_release="codex-cli 0.172.0",
+            executable_asset_name="codex-aarch64-unknown-linux-musl",
+        )
+
+
+def test_request_rejects_an_unsupported_release_identity(tmp_path: Path) -> None:
+    """A release identity that is neither a rust-v tag nor a codex-cli line is rejected."""
+    with pytest.raises(ValueError, match="executable_release is not supported"):
+        _request(
+            tmp_path,
+            executable_target="x86_64-unknown-linux-musl",
+            executable_release="rust-v0.172.0-extra-suffix",
+            executable_asset_name="codex-x86_64-unknown-linux-musl",
+        )

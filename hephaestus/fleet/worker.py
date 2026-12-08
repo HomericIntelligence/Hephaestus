@@ -184,7 +184,12 @@ class FleetWorker:
             if turn.get("status") not in {"completed", "failed"}:
                 raise ValueError("job_terminal_unconfirmed")
             self._confirm_job_disposal(session)
-            self.jobs.complete(job, session["containmentDisposal"], turn)
+            self.jobs.complete(
+                job,
+                session.get("containmentDisposal"),
+                turn,
+                retention=session.get("providerRetention"),
+            )
             current = self.journal.jobs[job["jobId"]]
             if current["result"] is not None:
                 session["outcome"] = turn["status"]
@@ -237,7 +242,7 @@ class FleetWorker:
                 or retained.get("disposal") is not None
             ):
                 raise ValueError("provider_container_not_retained")
-        session["containmentDisposal"] = {
+        session["providerRetention"] = {
             "leaseId": lease.lease_id,
             "digest": lease.binding_digest,
             "kind": "provider-container-retained",
@@ -425,7 +430,7 @@ class FleetWorker:
             tool_environment = {**tool_environment, "set": dict(TOOL_ENVIRONMENT)}
         profile = {
             "filesystem": filesystem,
-            "network": {"enabled": False},
+            "network": {"enabled": self.containment_supervisor is not None},
         }
         return {
             **selection,

@@ -20,6 +20,12 @@ from typing import Never, Protocol, cast
 CODEX_ISOLATION_ADAPTER_ENTRY_POINT_GROUP = "hephaestus.codex_isolation_adapters"
 CODEX_ISOLATION_API_VERSION = 1
 CODEX_LINUX_TARGET = "aarch64-unknown-linux-musl"
+CODEX_LINUX_X86_64_TARGET = "x86_64-unknown-linux-musl"
+# ELF e_machine values for the supported Linux targets.
+_ELF_E_MACHINE_BY_TARGET = {
+    CODEX_LINUX_TARGET: 183,
+    CODEX_LINUX_X86_64_TARGET: 62,
+}
 _EXECUTABLE_COPY_CHUNK_SIZE = 1024 * 1024
 
 STABLE_ERROR_CODES = frozenset(
@@ -403,11 +409,17 @@ class CodexIsolationRequestV1:
             raise ValueError("command_digest does not match command")
         if self.executable_platform != "linux":
             raise ValueError("executable_platform must be linux")
-        if self.executable_target != CODEX_LINUX_TARGET:
+        if self.executable_target not in _ELF_E_MACHINE_BY_TARGET:
             raise ValueError("executable_target is not supported")
-        if parse_release_tag(self.executable_release) is None:
+        if (
+            parse_release_tag(self.executable_release) is None
+            and parse_version_output(self.executable_release) is None
+        ):
             raise ValueError("executable_release is not supported")
-        if self.executable_asset_name != f"codex-{CODEX_LINUX_TARGET}.zst":
+        if self.executable_asset_name not in {
+            f"codex-{self.executable_target}.zst",
+            f"codex-{self.executable_target}",
+        }:
             raise ValueError("executable_asset_name is not supported")
         _require_absolute_path(self.executable_path, "executable_path")
         _require_file_identity(self.executable_file_identity, "executable_file_identity")
@@ -496,7 +508,7 @@ class CodexIsolationPreparedV1:
         _require_nonce(self.guest_boot_nonce, "guest_boot_nonce")
         for name in ("guest_image_digest", "adapter_package_digest", "executable_digest"):
             _require_digest(getattr(self, name), name)
-        if self.elf_platform != "linux" or self.elf_target != CODEX_LINUX_TARGET:
+        if self.elf_platform != "linux" or self.elf_target not in _ELF_E_MACHINE_BY_TARGET:
             raise ValueError("The prepared ELF identity is not supported")
         if parse_version_output(self.version_output) is None:
             raise ValueError("The prepared Codex version is not supported")
@@ -776,10 +788,10 @@ def _stream_descriptor(
     return digest.hexdigest()
 
 
-def _validate_linux_elf(data: bytes) -> None:
+def _validate_linux_elf(data: bytes, elf_e_machine: int) -> None:
     if len(data) < 64 or data[:4] != b"\x7fELF":
         _fail("codex_adapter_protocol_mismatch")
-    if data[4] != 2 or data[5] != 1 or int.from_bytes(data[18:20], "little") != 183:
+    if data[4] != 2 or data[5] != 1 or int.from_bytes(data[18:20], "little") != elf_e_machine:
         _fail("codex_adapter_protocol_mismatch")
 
 
@@ -865,8 +877,13 @@ def _staged_copy_matches(
 def _stage_linux_executable(
     source_path: Path,
     job_root: Path,
+    *,
+    executable_target: str = CODEX_LINUX_TARGET,
 ) -> StagedLinuxExecutable:
     """Stage the admitted Linux ELF through held descriptors."""
+    expected_e_machine = _ELF_E_MACHINE_BY_TARGET.get(executable_target)
+    if expected_e_machine is None:
+        _fail("codex_adapter_protocol_mismatch")
     source = Path(source_path)
     root = Path(job_root)
     root_status = root.lstat()
@@ -881,12 +898,12 @@ def _stage_linux_executable(
     directory_descriptor = -1
     verify_descriptor = -1
     destination_created = False
-    destination = root / "codex-aarch64-unknown-linux-musl"
+    destination = root / f"codex-{executable_target}"
     try:
         directory_descriptor = _open_staging_directory(root, root_status)
         source_descriptor, source_status = _open_locked_source(source)
         expected_size = source_status.st_size
-        _validate_linux_elf(os.pread(source_descriptor, 64, 0))
+        _validate_linux_elf(os.pread(source_descriptor, 64, 0), expected_e_machine)
         destination_descriptor = os.open(
             destination.name,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -968,7 +985,12 @@ def _stage_linux_executable(
                 os.close(descriptor)
 
 
-def stage_linux_executable(source_path: Path, job_root: Path) -> StagedLinuxExecutable:
+def stage_linux_executable(
+    source_path: Path,
+    job_root: Path,
+    *,
+    executable_target: str = CODEX_LINUX_TARGET,
+) -> StagedLinuxExecutable:
     """Stage the admitted Linux ELF through held descriptors.
 
     The stage authenticates structure (Linux ELF, no-follow, owner-only staging
@@ -978,6 +1000,7 @@ def stage_linux_executable(source_path: Path, job_root: Path) -> StagedLinuxExec
     return _stage_linux_executable(
         source_path,
         job_root,
+        executable_target=executable_target,
     )
 
 
@@ -992,6 +1015,8 @@ def close_staged_linux_executable(staged: StagedLinuxExecutable) -> None:
 __all__ = [
     "CODEX_ISOLATION_ADAPTER_ENTRY_POINT_GROUP",
     "CODEX_ISOLATION_API_VERSION",
+    "CODEX_LINUX_TARGET",
+    "CODEX_LINUX_X86_64_TARGET",
     "STABLE_ERROR_CODES",
     "CodexDescendantInventoryV1",
     "CodexExecutionPolicyV1",

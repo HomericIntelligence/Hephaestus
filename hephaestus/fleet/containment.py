@@ -38,6 +38,8 @@ PROVIDER_APP_SERVER_ARGS = [
     'cli_auth_credentials_store="file"',
 ]
 SELINUX_TOOL_TYPE = "container_userns_t"
+SINGLE_ID_CAPABILITIES = ("SYS_ADMIN", "SETUID", "SETGID", "SETFCAP")
+SINGLE_ID_SANDBOX_ARGS = ("--linux-sandbox-pid-namespace", "inherit")
 TOOL_ENVIRONMENT = {
     "HOME": "/workspace/.fleet-runtime/home",
     "XDG_CONFIG_HOME": "/workspace/.fleet-runtime/xdg/config",
@@ -162,7 +164,9 @@ def _expected_scratch(value: Any) -> bool:
     )
 
 
-def _expected_userns(host: dict[str, Any], config: dict[str, Any]) -> bool:
+def _expected_userns(host: dict[str, Any], config: dict[str, Any], profile: str) -> bool:
+    if profile.startswith("single-id-"):
+        return host.get("UsernsMode") == ""
     selected = "keep-id"
     if host.get("UsernsMode") == selected:
         return True
@@ -185,9 +189,32 @@ def _expected_userns(host: dict[str, Any], config: dict[str, Any]) -> bool:
     return True
 
 
-def _expected_capabilities(snapshot: dict[str, Any], host: dict[str, Any]) -> bool:
-    if snapshot.get("EffectiveCaps") == []:
-        return True
+def _expected_capabilities(snapshot: dict[str, Any], host: dict[str, Any], profile: str) -> bool:
+    """Accept no added capabilities normally and the measured nested-sandbox set in fallback."""
+    expected = (
+        {f"CAP_{name}" for name in SINGLE_ID_CAPABILITIES}
+        if profile.startswith("single-id-")
+        else set()
+    )
+    added = host.get("CapAdd")
+    normalized = (
+        {
+            value if value.startswith("CAP_") else f"CAP_{value}"
+            for value in added
+            if isinstance(value, str)
+        }
+        if isinstance(added, list)
+        else set()
+    )
+    if (
+        not isinstance(added, list)
+        or len(normalized) != len(added)
+        or not normalized.issubset(expected)
+    ):
+        return False
+    effective = snapshot.get("EffectiveCaps", [])
+    if isinstance(effective, list):
+        return not effective or set(effective) == expected
     # Podman can omit capability data even for running containers. This validates
     # the requested drop policy only; active attachment always needs kernel proof.
     dropped = host.get("CapDrop")
@@ -205,7 +232,7 @@ def _expected_capabilities(snapshot: dict[str, Any], host: dict[str, Any]) -> bo
         "CAP_SYS_CHROOT",
     }
     return (
-        snapshot.get("EffectiveCaps") is None
+        effective is None
         and isinstance(dropped, list)
         and all(isinstance(value, str) for value in dropped)
         and (dropped == ["ALL"] or set(dropped) == known_default_caps)
@@ -480,14 +507,17 @@ def _mounts_match(actual: Any, expected: list[dict[str, Any]]) -> bool:
 
 
 def _provider_configuration(
-    spec: dict[str, Any],
+    spec: dict[str, Any], profile: str = "keep-id-cgroups"
 ) -> tuple[list[str], list[str], dict[str, str], str]:
     """Return the entrypoint, arguments, environment, and hostname for one spec."""
     provider = spec.get("provider")
     if provider is None:
+        command = ["exec-server", "--listen", "stdio"]
+        if profile.startswith("single-id-"):
+            command.extend(SINGLE_ID_SANDBOX_ARGS)
         return (
             ["/opt/codex-bin/codex"],
-            ["exec-server", "--listen", "stdio"],
+            command,
             TOOL_ENVIRONMENT,
             TOOL_ENVIRONMENT["HOSTNAME"],
         )
@@ -505,6 +535,14 @@ def validate_container(snapshot: dict[str, Any], lease: dict[str, Any]) -> None:
     config = snapshot.get("Config", {})
     host = snapshot.get("HostConfig", {})
     selinux_type = lease["engine"].get("selinuxType")
+    profile = lease["engine"].get("executionProfile", "keep-id-cgroups")
+    if profile not in {
+        "keep-id-cgroups",
+        "keep-id-no-cgroups",
+        "single-id-cgroups",
+        "single-id-no-cgroups",
+    }:
+        raise ValueError("container_policy_mismatch")
     if selinux_type not in (None, SELINUX_TOOL_TYPE):
         raise ValueError("container_policy_mismatch")
     container_selinux_labels(snapshot, selinux_type is not None)
@@ -519,18 +557,24 @@ def validate_container(snapshot: dict[str, Any], lease: dict[str, Any]) -> None:
         "PidMode": "private",
         "IpcMode": "private",
         "CgroupMode": "private",
-        "Memory": spec["memoryBytes"],
-        "MemorySwap": spec["memoryBytes"],
-        "NanoCpus": spec["cpus"] * 10**9,
-        "PidsLimit": spec["pidsLimit"],
     }
-    entrypoint, command, environment, hostname = _provider_configuration(spec)
+    if profile in {"keep-id-cgroups", "single-id-cgroups"}:
+        expected.update(
+            Memory=spec["memoryBytes"],
+            MemorySwap=spec["memoryBytes"],
+            NanoCpus=spec["cpus"] * 10**9,
+            PidsLimit=spec["pidsLimit"],
+        )
+    else:
+        expected.update(Memory=0, MemorySwap=0, NanoCpus=0, PidsLimit=0)
+    entrypoint, command, environment, hostname = _provider_configuration(spec, profile)
     checks = [
         all(host.get(key) == value for key, value in expected.items()),
-        _expected_userns(host, config),
+        _expected_userns(host, config, profile),
         snapshot.get("Id") == lease["containerId"],
         snapshot.get("Image") in (spec["imageDigest"], spec["imageDigest"].removeprefix("sha256:")),
-        config.get("User") == f"{os.getuid()}:{os.getgid()}",
+        config.get("User")
+        == (f"{os.getuid()}:{os.getgid()}" if profile.startswith("keep-id-") else "0:0"),
         config.get("Hostname") == hostname,
         config.get("Entrypoint") in (entrypoint, entrypoint[0]),
         config.get("Cmd") == command,
@@ -539,8 +583,7 @@ def validate_container(snapshot: dict[str, Any], lease: dict[str, Any]) -> None:
         and len(security_options) == len(expected_security_options)
         and all(isinstance(value, str) for value in security_options)
         and set(security_options) == expected_security_options,
-        not host.get("CapAdd"),
-        _expected_capabilities(snapshot, host),
+        _expected_capabilities(snapshot, host, profile),
         not host.get("Devices"),
         not host.get("PortBindings"),
         host.get("PublishAllPorts") is not True,
@@ -628,19 +671,43 @@ class ContainedExecSupervisor:
         return [self.inspect(lease_id) for lease_id in self.leases]
 
     def _check_context(self, lease: dict[str, Any]) -> None:
-        if self.engine.identity() != lease["engine"]:
+        # Leases written before execution profiles existed used the original
+        # keep-id/cgroup boundary. Compare that meaning without changing the
+        # retained identity or any attachment binding derived from it.
+        retained_engine = {
+            **lease["engine"],
+            "executionProfile": lease["engine"].get("executionProfile", "keep-id-cgroups"),
+        }
+        current_identity = self.engine.identity()
+        current_engine = {
+            **current_identity,
+            "executionProfile": current_identity.get("executionProfile", "keep-id-cgroups"),
+        }
+        if current_engine != retained_engine:
             raise ValueError("engine_context_changed")
 
     def _capture(self, lease: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
         spec = ContainerSpec.from_document(lease["spec"])
-        value = self.kernel.capture(lease["containerId"], snapshot, spec)
+        value = self.kernel.capture(
+            lease["containerId"],
+            snapshot,
+            spec,
+            lease["engine"].get("executionProfile", "keep-id-cgroups"),
+        )
         if (
             not isinstance(value, dict)
             or value.get("containerId") != lease["containerId"]
             or not isinstance(value.get("bootId"), str)
             or not value["bootId"]
             or not isinstance(value.get("cgroupPath"), str)
-            or f"libpod-{lease['containerId']}.scope" not in Path(value["cgroupPath"]).parts
+            or (
+                value["cgroupPath"] == ""
+                and not lease["engine"].get("executionProfile", "").endswith("-no-cgroups")
+            )
+            or (
+                value["cgroupPath"] != ""
+                and f"libpod-{lease['containerId']}.scope" not in Path(value["cgroupPath"]).parts
+            )
             or not isinstance(value.get("processes"), list)
             or not 1 <= len(value["processes"]) <= 4096
         ):

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hephaestus-codex-podman-adapter"
+version = "1.0.0"
+description = "Self-contained Linux Podman Codex isolation adapter for Hephaestus."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.entry-points."hephaestus.codex_isolation_adapters"]
+codex-podman = "codex_podman_adapter.lifecycle:factory"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
