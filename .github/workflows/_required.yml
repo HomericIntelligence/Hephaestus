@@ -598,7 +598,12 @@ jobs:
 
             author=$(jq -r '.author.login // ""' "$source_metadata")
             body=$(jq -r '.body // ""' "$source_metadata")
-            if [ "$author" != "dependabot[bot]" ]; then
+            is_dependabot=0
+            if python3 policy-base/hephaestus/ci/bot_identity.py "$author" >/dev/null; then
+              is_dependabot=1
+              echo "OK: bot-authored PR ($author) - Closes and DCO checks not applicable"
+            fi
+            if [ "$is_dependabot" != 1 ]; then
               printf '%s\n' "$body" | grep -qE '^Closes #[0-9]+[[:space:]]*$'
             fi
 
@@ -610,7 +615,7 @@ jobs:
               '^(feat|fix|docs|refactor|test|chore|ci|build|perf|style|revert)(\([^()]+\))?!?: .+$'
             jq -r '.commit.message | split("\n")[0]' "$source_nodes" \
               | python3 policy-base/scripts/check_conventional_commit.py -
-            if [ "$author" != "dependabot[bot]" ]; then
+            if [ "$is_dependabot" != 1 ]; then
               jq -j '.commit.message + "\u0000"' "$source_nodes" \
                 | python3 policy-base/scripts/check_dco_signoff.py -
             fi
@@ -724,10 +729,10 @@ jobs:
         run: |
           set -euo pipefail
           # Dependabot PR bodies are auto-generated and structurally never carry
-          # a `Closes #N` line. Exempt ONLY this body check for dependabot[bot]
-          # (#1070) — the commit metadata checks still apply.
-          if [ "$PR_AUTHOR" = "dependabot[bot]" ]; then
-            echo "OK: Dependabot PR — 'Closes #N' body check is not applicable"
+          # a `Closes #N` line. Exempt ONLY this body check for bot-authored
+          # Dependabot PRs (#1070, #3875) — the commit metadata checks still apply.
+          if python3 policy-base/hephaestus/ci/bot_identity.py "$PR_AUTHOR" >/dev/null; then
+            echo "OK: bot-authored Dependabot PR — 'Closes #N' body check is not applicable"
             exit 0
           fi
           # jq -r reads the untrusted body into a shell variable; downstream
@@ -785,9 +790,9 @@ jobs:
         run: |
           set -euo pipefail
           # Dependabot commits are bot-authored, not human DCO attestations;
-          # exempt like Check 1 (#1070).
-          if [ "$PR_AUTHOR" = "dependabot[bot]" ]; then
-            echo "OK: Dependabot PR — DCO sign-off check is not applicable"
+          # exempt like Check 1 (#1070, #3875).
+          if python3 policy-base/hephaestus/ci/bot_identity.py "$PR_AUTHOR" >/dev/null; then
+            echo "OK: bot-authored Dependabot PR — DCO sign-off check is not applicable"
             exit 0
           fi
           # Full commit message per node, NUL-separated (the trailer lives in

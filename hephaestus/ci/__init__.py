@@ -4,6 +4,7 @@ from hephaestus.ci.bandit_baseline_check import (
     count_by_test_id,
     diff_against_baseline,
 )
+from hephaestus.ci.bot_identity import is_dependabot_bot_login
 from hephaestus.ci.docker_timing import (
     build_summary_table,
     compute_reduction,
@@ -39,6 +40,7 @@ __all__ = [
     "diff_against_baseline",
     "emit_warning",
     "format_summary_table",
+    "is_dependabot_bot_login",
     "parse_readme_table",
     "validate_workflow",
     "write_step_summary",
