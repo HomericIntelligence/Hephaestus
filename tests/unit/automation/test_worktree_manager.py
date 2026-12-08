@@ -2699,3 +2699,166 @@ class TestLocalBranchExists:
             manager._local_branch_exists("2143-auto")
 
         assert exc_info.value is error
+
+
+def _run_git(cwd: Path, *args: str) -> str:
+    """Run one git command in ``cwd`` and return its stripped stdout."""
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _fresh_clone_with_remote_pr_branch(tmp_path: Path, branch: str) -> tuple[Path, str]:
+    """Build a clone that has only ``origin/<branch>`` and no local branch.
+
+    The remote keeps the default branch, and a clone checks out only the
+    default branch. The remote PR branch stays remote-tracking only, which is
+    the state after a fresh intake clone of a repository with an open PR.
+    The PR branch has a commit beyond the base so PR-head adoption and base
+    fallback have distinct observable results.
+
+    Returns:
+        The clone path and the remote PR branch head commit.
+
+    """
+    seed = tmp_path / "seed"
+    remote = tmp_path / "remote.git"
+    seed.mkdir()
+    _run_git(seed, "init", "--initial-branch", "main")
+    _run_git(seed, "config", "user.name", "Test User")
+    _run_git(seed, "config", "user.email", "test@example.com")
+    (seed / "tracked.txt").write_text("base\n", encoding="utf-8")
+    _run_git(seed, "add", "tracked.txt")
+    _run_git(seed, "commit", "-m", "base")
+    _run_git(seed, "checkout", "-b", branch)
+    (seed / "tracked.txt").write_text("pr head\n", encoding="utf-8")
+    _run_git(seed, "add", "tracked.txt")
+    _run_git(seed, "commit", "-m", "advance PR head")
+    head = _run_git(seed, "rev-parse", branch)
+    _run_git(seed, "checkout", "main")
+    _run_git(tmp_path, "init", "--bare", str(remote))
+    _run_git(seed, "remote", "add", "origin", str(remote))
+    _run_git(seed, "push", "origin", "main", branch)
+    clone = tmp_path / "clone"
+    _run_git(tmp_path, "clone", "--branch", "main", str(remote), str(clone))
+    remotes = _run_git(clone, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/")
+    assert f"refs/remotes/origin/{branch}" in remotes.splitlines()
+    heads = _run_git(clone, "for-each-ref", "--format=%(refname)", "refs/heads/")
+    assert f"refs/heads/{branch}" not in heads.splitlines()
+    return clone, head
+
+
+class TestFreshCloneReviewAdoption:
+    """The read-only review lane adopts a PR branch from a fresh clone."""
+
+    def test_legacy_isolated_review_without_source_lane_uses_base_fallback(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Legacy isolated creation keeps its base fallback on a fresh clone."""
+        clone, remote_head = _fresh_clone_with_remote_pr_branch(tmp_path, "3822-auto-impl")
+        base_head = _run_git(clone, "rev-parse", "origin/main")
+        assert base_head != remote_head
+        monkeypatch.setattr(worktree_manager_module, "get_repo_root", lambda: clone)
+        manager = WorktreeManager(repo_root=clone)
+
+        created = manager.create_worktree(
+            3822,
+            "3822-auto-impl",
+            isolated=True,
+        )
+
+        assert created == manager.base_dir / "review-pr-3822"
+        assert _run_git(created, "rev-parse", "HEAD") == base_head
+
+    def test_review_adoption_uses_the_remote_tracking_ref(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A fresh clone without a local branch still gets a review checkout."""
+        clone, head = _fresh_clone_with_remote_pr_branch(tmp_path, "3822-auto-impl")
+        monkeypatch.setattr(worktree_manager_module, "get_repo_root", lambda: clone)
+        manager = WorktreeManager(repo_root=clone)
+
+        with caplog.at_level("INFO", logger="hephaestus.git.worktree_manager"):
+            created = manager.create_worktree(
+                3822,
+                "3822-auto-impl",
+                isolated=True,
+                source_lane="review",
+            )
+
+        assert created == manager.base_dir / "auto-3822-review"
+        assert _run_git(created, "rev-parse", "HEAD") == head
+        head_ref = subprocess.run(
+            ["git", "symbolic-ref", "-q", "HEAD"],
+            cwd=created,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert head_ref.returncode != 0, "the review checkout must stay detached"
+        assert f"Resolved review start ref origin/3822-auto-impl at {head}" in caplog.text
+        assert not [record for record in caplog.records if record.levelname == "ERROR"]
+
+    def test_review_adoption_fetches_a_missing_remote_tracking_ref(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A clone that lacks the remote-tracking ref fetches it before the add."""
+        clone, head = _fresh_clone_with_remote_pr_branch(tmp_path, "3822-auto-impl")
+        _run_git(clone, "update-ref", "-d", "refs/remotes/origin/3822-auto-impl")
+        monkeypatch.setattr(worktree_manager_module, "get_repo_root", lambda: clone)
+        manager = WorktreeManager(repo_root=clone)
+
+        with caplog.at_level("INFO", logger="hephaestus.git.worktree_manager"):
+            created = manager.create_worktree(
+                3822,
+                "3822-auto-impl",
+                isolated=True,
+                source_lane="review",
+            )
+
+        assert _run_git(created, "rev-parse", "HEAD") == head
+        assert f"Resolved review start ref origin/3822-auto-impl at {head}" in caplog.text
+        assert not [record for record in caplog.records if record.levelname == "ERROR"]
+
+    def test_review_adoption_fetch_failure_uses_base_without_error_log(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A failed best-effort fetch falls back to the base without an ERROR."""
+        clone, _ = _fresh_clone_with_remote_pr_branch(tmp_path, "3822-auto-impl")
+        base_head = _run_git(clone, "rev-parse", "origin/main")
+        _run_git(clone, "update-ref", "-d", "refs/remotes/origin/3822-auto-impl")
+        _run_git(clone, "remote", "set-url", "origin", str(tmp_path / "missing-remote.git"))
+        monkeypatch.setattr(worktree_manager_module, "get_repo_root", lambda: clone)
+        manager = WorktreeManager(repo_root=clone)
+
+        with caplog.at_level("INFO"):
+            created = manager.create_worktree(
+                3822,
+                "3822-auto-impl",
+                isolated=True,
+                source_lane="review",
+            )
+
+        assert _run_git(created, "rev-parse", "HEAD") == base_head
+        assert any(
+            record.levelname == "WARNING"
+            and "Could not fetch origin/3822-auto-impl for the review checkout"
+            in record.getMessage()
+            for record in caplog.records
+        )
+        assert not [record for record in caplog.records if record.levelname == "ERROR"]
