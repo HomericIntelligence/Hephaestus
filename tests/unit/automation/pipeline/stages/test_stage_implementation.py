@@ -6958,6 +6958,7 @@ class TestWriterPublicationRefresh:
         )
         item.state = "PR_CREATE"
         outcome = stage.step(item, ctx)
+        assert isinstance(outcome, StageOutcome)
         assert outcome.disposition is Disposition.ADVANCE
         assert item.pr == 1001
 
