@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -294,3 +295,80 @@ def test_a_reconciliation_failure_at_the_cap_marks_failed(
     stage.on_job_done(item, JobResult(ok=False, error="boom"), make_ctx())
 
     assert item.payload["_pr_review_reconciliation_error"] == "failed"
+
+
+def test_gate_does_not_approve_when_the_review_store_is_unreadable(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """Malformed owned content fails to the retry path, never to GO."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+
+    class _UnreadableStore:
+        def read_open(self, pr_number: int) -> Any:
+            raise ValueError("malformed finding note metadata")
+
+        def publish(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("unused")
+
+        def apply_decisions(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("unused")
+
+    ctx = replace(ctx, review_backend=_UnreadableStore())
+    item.state = "EVAL"
+    item.payload["review_audit"] = ReviewAudit(
+        grade=None, summary="ok", findings=(), raw_feedback="", valid=True, verdict="GO"
+    )
+
+    result = PrReviewStage().step(item, ctx)
+
+    assert isinstance(result, StageOutcome)
+    assert result.disposition is Disposition.RETRY
+    assert "mark_pr_implementation_go" not in _names(github)
+    assert "mark_pr_implementation_no_go" not in _names(github)
+
+
+def test_all_answered_body_only_finding_takes_the_validation_path(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """Body-only replies count when the route decides validation vs remediation."""
+    from hephaestus.automation.artifact_store import (
+        FindingHandle,
+        ReviewFinding,
+        ReviewReply,
+        StoredFinding,
+        StoredReview,
+    )
+
+    github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    finding = ReviewFinding.from_payload({"body": "General finding"})
+    stored = StoredReview(
+        body_only=(
+            StoredFinding(
+                finding,
+                FindingHandle(finding.finding_id, "body-handle", "filesystem"),
+                replies=(ReviewReply("[Response] Working on it", "automation"),),
+            ),
+        )
+    )
+
+    class _Store:
+        def read_open(self, pr_number: int) -> StoredReview:
+            return stored
+
+        def publish(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("unused")
+
+        def apply_decisions(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("unused")
+
+    ctx = replace(ctx, review_backend=_Store())
+
+    result = PrReviewStage().step(item, ctx)
+
+    # The route is validation-only. The stage does not hand the finding back
+    # to implementation (no remediation handoff, no no-go label).
+    assert isinstance(result, JobRequest)
+    assert item.payload[_COMMENT_VALIDATION_ONLY] is True
+    assert item.payload["existing_pr"] is True
+    assert "remediation_threads" not in item.payload
+    assert "mark_pr_implementation_no_go" not in _names(github)

@@ -72,7 +72,11 @@ class PrReviewPost(_PrReviewHost):
         if item.pr is None:
             return StageOutcome(Disposition.FINISH_FAIL, "no_pr")
         try:
-            live_threads = list(ctx.reviews.read_open(item.pr).unresolved_threads)
+            stored_review = ctx.reviews.read_open(item.pr)
+            live_threads = [
+                *stored_review.unresolved_threads,
+                *stored_review.body_only_findings,
+            ]
             pr_context = ctx.github.pr_review_context(item.pr)
         except Exception as error:
             logger.warning(

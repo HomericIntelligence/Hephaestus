@@ -533,7 +533,7 @@ def _stale_plan_recheck_outcome(
     if item.payload.get("stale_plan_recheck"):
         return None
     try:
-        comments = ctx.github.issue_comments(item.issue)
+        comments = ctx.artifact_journal.issue_comments(item.issue)
     except CommentJournalReadError:
         return None
     identity = newest_plan_comment_identity(comments)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -13,9 +14,9 @@ from hephaestus.automation.artifact_store import (
     FindingId,
     ReviewFinding,
     collapse_findings,
+    exact_resolution_record,
     parse_review_decisions,
     resolution_marker,
-    resolution_marker_ids,
 )
 
 
@@ -62,27 +63,30 @@ def test_duplicate_findings_collapse_inside_each_placement_bucket() -> None:
 
 
 @pytest.mark.parametrize(
-    ("reply", "expected"),
+    ("reply", "finding_id", "expected"),
     [
-        (resolution_marker("a" * 64), {"a" * 64}),
-        ("Before\n" + resolution_marker("b" * 64) + "\nAfter", {"b" * 64}),
-        (f"```\n{resolution_marker('c' * 64)}\n```", set()),
-        (f"> {resolution_marker('d' * 64)}", set()),
-        (f"prefix {resolution_marker('e' * 64)}", set()),
-        ("<!-- HomericIntelligence:resolve:not-an-id -->", set()),
-        ("<!-- HomericIntelligence:resolve:" + "f" * 64 + " --> trailing", set()),
+        (resolution_marker("a" * 64), "a" * 64, True),
+        ("Before\n" + resolution_marker("b" * 64) + "\nAfter", "b" * 64, False),
+        (f"```\n{resolution_marker('c' * 64)}\n```", "c" * 64, False),
+        (f"> {resolution_marker('d' * 64)}", "d" * 64, False),
+        (f"prefix {resolution_marker('e' * 64)}", "e" * 64, False),
+        ("<!-- HomericIntelligence:resolve:not-an-id -->", "a" * 64, False),
+        ("<!-- HomericIntelligence:resolve:" + "f" * 64 + " --> trailing", "f" * 64, False),
+        (resolution_marker("a" * 64), "b" * 64, False),
     ],
 )
-def test_resolution_markers_require_an_exact_top_level_line(reply: str, expected: set[str]) -> None:
-    """Verify resolution markers require an exact top level line."""
-    assert resolution_marker_ids(reply) == expected
+def test_exact_resolution_record_requires_the_whole_reply(
+    reply: str, finding_id: str, expected: bool
+) -> None:
+    """Verify only the whole-reply exact marker closes a finding."""
+    assert exact_resolution_record(reply, finding_id) == expected
 
 
-def test_resolution_markers_reject_oversized_replies() -> None:
-    """Verify resolution markers reject oversized replies."""
+def test_exact_resolution_record_rejects_oversized_replies() -> None:
+    """Verify exact resolution records reject oversized replies."""
     reply = "x" * 70_000 + "\n" + resolution_marker("a" * 64)
 
-    assert resolution_marker_ids(reply) == set()
+    assert not exact_resolution_record(reply, "a" * 64)
 
 
 def test_remediation_parser_returns_bounded_backend_neutral_decisions() -> None:
@@ -190,7 +194,8 @@ def test_filesystem_append_is_idempotent_and_rejects_marker_conflicts(tmp_path: 
     body = marker + "\n\nUpdate"
 
     first = store.append(42, body, marker=marker)
-    assert store.append(42, body, marker=marker).ref == first.ref
+    second = store.append(42, body, marker=marker)
+    assert second.ref == first.ref
     with pytest.raises(RuntimeError, match="conflict"):
         store.append(42, marker + "\n\nDifferent", marker=marker)
     with pytest.raises(ValueError, match="leading marker"):
@@ -263,7 +268,13 @@ def test_filesystem_review_store_rejects_unknown_decisions_and_wrong_markers(
         store.apply_decisions(7, [FindingDecision(thread_id="0" * 64, resolved=True)])
 
     path = next((tmp_path / "prs" / "7" / "findings").glob("*.md"))
-    path.write_text(path.read_text() + "\n---\n\n" + resolution_marker("0" * 64))
+    body = path.read_text()
+    payload = json.dumps(
+        [{"body": resolution_marker("0" * 64), "author": "automation"}],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    path.write_text(body.rstrip("\n") + f"\n\n<!-- HomericIntelligence:replies:{payload} -->\n")
     assert len(store.read_open(7).unresolved_threads) == 1
 
 
@@ -292,3 +303,71 @@ def test_filesystem_review_store_does_not_reopen_a_resolved_finding(tmp_path: Pa
     store.publish(7, [finding], [])
 
     assert store.read_open(7).unresolved_threads == ()
+
+
+def test_filesystem_review_store_round_trips_bodies_and_replies_with_horizontal_rules(
+    tmp_path: Path,
+) -> None:
+    """Findings and replies may contain Markdown horizontal rules."""
+    store = FilesystemReviewStore(tmp_path)
+    finding = ReviewFinding.from_payload(
+        {"path": "a.py", "line": 4, "body": "First\n\n---\n\nSecond"}
+    )
+    store.publish(7, [finding], [])
+
+    stored = store.read_open(7)
+    assert stored.unresolved_threads[0]["body"] == "First\n\n---\n\nSecond"
+
+    stored_after = store.apply_decisions(
+        7,
+        [
+            FindingDecision(
+                thread_id=finding.finding_id.value,
+                response="Done\n\n---\n\nverified",
+                resolved=True,
+            )
+        ],
+    )
+
+    path = next((tmp_path / "prs" / "7" / "findings").glob("*.md"))
+    reply_line = next(
+        line
+        for line in path.read_text().splitlines()
+        if line.startswith("<!-- HomericIntelligence:replies:")
+    )
+    replies = json.loads(reply_line[len("<!-- HomericIntelligence:replies:") : -4])
+    assert [item["body"] for item in replies] == [
+        "[Response] Done\n\n---\n\nverified",
+        resolution_marker(finding.finding_id.value),
+    ]
+    assert stored_after.unresolved_threads == ()
+
+
+def test_body_only_findings_carry_their_conversation_for_routing(tmp_path: Path) -> None:
+    """Body-only findings include replies with the same shape as inline threads."""
+    store = FilesystemReviewStore(tmp_path)
+    finding = ReviewFinding.from_payload({"body": "General finding"})
+    store.publish(7, [], [finding])
+
+    store.apply_decisions(
+        7,
+        [
+            FindingDecision(
+                thread_id=finding.finding_id.value,
+                response="Working on it",
+            )
+        ],
+    )
+
+    body_only = store.read_open(7).body_only_findings
+    assert len(body_only) == 1
+    assert body_only[0]["finding_id"] == finding.finding_id.value
+    assert body_only[0]["thread_id"] == finding.finding_id.value
+    assert body_only[0]["isResolved"] is False
+    comments = body_only[0]["comments"]
+    assert isinstance(comments, list)
+    assert [comment["body"] for comment in comments] == [
+        "General finding",
+        "[Response] Working on it",
+    ]
+    assert [comment["author"] for comment in comments] == ["reviewer", "automation"]

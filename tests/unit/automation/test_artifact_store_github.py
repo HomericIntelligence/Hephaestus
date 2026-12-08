@@ -388,10 +388,18 @@ def test_publish_preserves_raw_payloads_duplicates_and_native_snapshots() -> Non
     assert github.posted == [(9, [inline, inline], [body_only, body_only], "Summary")]
     expected_body_id = FindingId.from_finding("src/other.py", "General finding").value
     expected_body_payload = ReviewFinding.from_payload(body_only).to_payload()
-    assert published.body_only_findings == (
-        {**expected_body_payload, "finding_id": expected_body_id, "thread_id": expected_body_id},
-        {**expected_body_payload, "finding_id": expected_body_id, "thread_id": expected_body_id},
-    )
+    expected_body_shape = {
+        **expected_body_payload,
+        "id": expected_body_id,
+        "finding_id": expected_body_id,
+        "thread_id": expected_body_id,
+        "path": "src/other.py",
+        "line": None,
+        "body": "General finding",
+        "comments": [{"body": "General finding", "author": "reviewer"}],
+        "isResolved": False,
+    }
+    assert published.body_only_findings == (expected_body_shape, expected_body_shape)
     assert published.raw_threads is not None
     assert len(published.findings) == 2
     assert published.findings[0].finding.finding_id == published.findings[1].finding.finding_id
@@ -441,12 +449,12 @@ def test_read_open_preserves_raw_legacy_fields_replies_and_stable_identity() -> 
     ]
 
 
-def test_read_open_combines_native_and_exact_marker_resolution() -> None:
-    """Native resolution and exact top-level reply markers both close findings."""
+def test_read_open_native_resolution_is_authoritative() -> None:
+    """Only the native resolver state closes a native thread."""
     native_resolved = _thread("native-resolved", "Native", resolved=True)
-    marker_resolved = _thread("marker-resolved", "Marker")
+    marker_replies = _thread("marker-replies", "Marker")
     marker_id = FindingId.from_finding("src/module.py", "Marker").value
-    marker_resolved["comments"].append(
+    marker_replies["comments"].append(
         {"id": "resolve", "author": "automation", "body": resolution_marker(marker_id)}
     )
     fenced = _thread("fenced", "Fenced")
@@ -462,13 +470,27 @@ def test_read_open_combines_native_and_exact_marker_resolution() -> None:
     wrong["comments"].append(
         {"id": "wrong-reply", "author": "automation", "body": resolution_marker("0" * 64)}
     )
+    marker_body_reply = _thread("marker-body", "Nested marker")
+    marker_id_body = FindingId.from_finding("src/module.py", "Nested marker").value
+    marker_body_reply["comments"].append(
+        {
+            "id": "nested-reply",
+            "author": "automation",
+            "body": f"Work done.\n{resolution_marker(marker_id_body)}",
+        }
+    )
     store = GitHubIssueReviewStore(
-        _FakeReviewGitHub([native_resolved, marker_resolved, fenced, wrong])
+        _FakeReviewGitHub([native_resolved, marker_replies, fenced, wrong, marker_body_reply])
     )
 
     stored = store.read_open(9)
 
-    assert [thread["id"] for thread in stored.unresolved_threads] == ["fenced", "wrong"]
+    assert [thread["id"] for thread in stored.unresolved_threads] == [
+        "marker-replies",
+        "fenced",
+        "wrong",
+        "marker-body",
+    ]
 
 
 def test_apply_decisions_maps_stable_ids_posts_responses_and_applies_native_feedback() -> None:
@@ -497,8 +519,8 @@ def test_apply_decisions_maps_stable_ids_posts_responses_and_applies_native_feed
     assert comments[-1]["body"] == "[Review] Still unresolved: Still incorrect"
 
 
-def test_apply_decisions_fails_closed_for_unknown_or_ambiguous_stable_ids() -> None:
-    """Unknown and duplicate stable identities cannot select a native thread."""
+def test_apply_decisions_fans_out_duplicate_stable_ids_and_rejects_unknown() -> None:
+    """Duplicate findings both receive the decision; unknown IDs still fail closed."""
     github = _FakeReviewGitHub(
         [
             _thread("native-one", "Same body"),
@@ -508,12 +530,21 @@ def test_apply_decisions_fails_closed_for_unknown_or_ambiguous_stable_ids() -> N
     store = GitHubIssueReviewStore(github)
     duplicate_id = FindingId.from_finding("src/module.py", "Same body").value
 
-    with pytest.raises(ValueError, match="ambiguous"):
-        store.apply_decisions(9, [FindingDecision(thread_id=duplicate_id, resolved=True)])
+    store.apply_decisions(
+        9,
+        [FindingDecision(thread_id=duplicate_id, response="Fixed", resolved=True)],
+    )
+
+    assert github.graphql_calls == [
+        (github.graphql_calls[0][0], {"id": "native-one", "body": "[Response] Fixed"}),
+        (github.graphql_calls[1][0], {"id": "native-two", "body": "[Response] Fixed"}),
+    ]
+    assert github.apply_calls == [(9, ("native-one", "native-two"), {})]
+    assert github.threads[0]["isResolved"] is True
+    assert github.threads[1]["isResolved"] is True
+
     with pytest.raises(ValueError, match="unknown"):
         store.apply_decisions(9, [FindingDecision(thread_id="0" * 64, resolved=True)])
-    assert github.apply_calls == []
-    assert github.graphql_calls == []
 
 
 def test_response_replies_require_the_existing_graphql_seam_before_mutation() -> None:

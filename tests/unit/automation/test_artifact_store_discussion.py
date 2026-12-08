@@ -469,3 +469,73 @@ def test_non_top_level_resolution_marker_does_not_close_finding() -> None:
     assert len(store.read_open(7).body_only) == 1
     store.apply_decisions(7, [FindingDecision(thread_id=handle.thread_ref, resolved=True)])
     assert store.read_open(7).body_only == ()
+
+
+def test_malformed_owned_discussion_finding_fails_closed() -> None:
+    """A prefixed owned comment that does not parse must fail the read."""
+    graphql = FakeGraphQL()
+    store = _review_store(graphql)
+    finding = ReviewFinding.from_payload({"path": "a.py", "line": 4, "body": "Fix"})
+    store.publish(7, [finding], [])
+
+    comment = next(
+        comment
+        for discussion in graphql.discussions
+        for comment in discussion["comments"]
+        if comment["body"].startswith("<!-- HomericIntelligence:finding:")
+    )
+    comment["body"] = "<!-- HomericIntelligence:finding:not-json -->\nLocation: `a.py:4`\n\nFix"
+
+    with pytest.raises(ValueError, match="malformed finding"):
+        store.read_open(7)
+
+
+def test_malformed_header_fails_closed_against_an_invalid_finding() -> None:
+    """A well-formed finding whose header no longer matches must fail closed."""
+    graphql = FakeGraphQL()
+    store = _review_store(graphql)
+    finding = ReviewFinding.from_payload({"path": "a.py", "line": 4, "body": "Fix"})
+    store.publish(7, [finding], [])
+
+    comment = next(
+        comment
+        for discussion in graphql.discussions
+        for comment in discussion["comments"]
+        if comment["body"].startswith("<!-- HomericIntelligence:finding:")
+    )
+    first_line, rest = comment["body"].split("\n", 1)
+    other_location = rest.replace("Location: `a.py:4`", "Location: `other.py:9`")
+    comment["body"] = f"{first_line}\n{other_location}"
+
+    with pytest.raises(ValueError, match="malformed finding"):
+        store.read_open(7)
+
+
+def test_decisions_fan_out_to_inline_and_body_findings_with_the_same_stable_id() -> None:
+    """A decision for one stable ID applies to every matching occurrence."""
+    graphql = FakeGraphQL()
+    store = _review_store(graphql)
+    finding = ReviewFinding.from_payload({"path": "a.py", "line": 4, "body": "Same finding"})
+    store.publish(7, [finding], [finding])
+
+    findings = [
+        comment
+        for discussion in graphql.discussions
+        for comment in discussion["comments"]
+        if comment["body"].startswith("<!-- HomericIntelligence:finding:")
+    ]
+
+    store.apply_decisions(
+        7,
+        [FindingDecision(thread_id=finding.finding_id.value, response="Fixed", resolved=True)],
+    )
+
+    assert len(findings) == 2
+    for comment in findings:
+        bodies = [reply["body"] for reply in comment["replies"]]
+        assert bodies == [
+            "[Response] Fixed",
+            resolution_marker(finding.finding_id.value),
+        ]
+    assert store.read_open(7).unresolved_threads == ()
+    assert store.read_open(7).body_only_findings == ()

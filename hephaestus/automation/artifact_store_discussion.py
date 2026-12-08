@@ -20,8 +20,8 @@ from hephaestus.automation.artifact_store import (
     StoredFinding,
     StoredReview,
     collapse_findings,
+    exact_resolution_record,
     resolution_marker,
-    resolution_marker_ids,
 )
 from hephaestus.automation.markdown_markers import has_exact_top_level_marker
 from hephaestus.automation.review_journal import has_exact_leading_marker
@@ -140,7 +140,6 @@ class GraphQLTransport(Protocol):
 
     def __call__(self, query: str, variables: GraphQLVariables) -> GraphQLResponse:
         """Return the GraphQL envelope for one query and its variables."""
-        ...
 
 
 @dataclass(frozen=True)
@@ -591,14 +590,16 @@ class DiscussionReviewStore(_DiscussionStore):
         if not comment.owned:
             return None
         first_line = _first_line(comment.body)
-        if not first_line.startswith(_FINDING_PREFIX) or not first_line.endswith(" -->"):
+        if not first_line.startswith(_FINDING_PREFIX):
             return None
+        if not first_line.endswith(" -->"):
+            raise ValueError("malformed finding note metadata")
         try:
             metadata = json.loads(first_line[len(_FINDING_PREFIX) : -4])
-        except (json.JSONDecodeError, ValueError):
-            return None
+        except (json.JSONDecodeError, ValueError) as error:
+            raise ValueError("malformed finding note metadata") from error
         if not isinstance(metadata, dict):
-            return None
+            raise ValueError("malformed finding note metadata")
         location = metadata.get("location")
         finding_id = metadata.get("id")
         bucket = metadata.get("bucket")
@@ -607,10 +608,10 @@ class DiscussionReviewStore(_DiscussionStore):
             or not isinstance(finding_id, str)
             or bucket not in {"inline", "body"}
         ):
-            return None
+            raise ValueError("malformed finding note identity")
         header, separator, finding_body = comment.body.partition("\n\n")
         if not separator:
-            return None
+            raise ValueError("malformed finding note body")
         raw_line = location.get("line")
         line = (
             raw_line
@@ -634,14 +635,14 @@ class DiscussionReviewStore(_DiscussionStore):
         )
         expected_header = f"{first_line}\nLocation: `{cls._location(finding)}`"
         if header != expected_header or finding.finding_id.value != finding_id:
-            return None
+            raise ValueError("malformed finding note header or identity")
         stored = StoredFinding(
             finding,
             FindingHandle(finding.finding_id, comment.id, _BACKEND),
             tuple(ReviewReply(reply.body, reply.author) for reply in comment.replies),
         )
         resolved = any(
-            reply.owned and finding_id in resolution_marker_ids(reply.body)
+            reply.owned and exact_resolution_record(reply.body, finding_id)
             for reply in comment.replies
         )
         return _StoredRecord(bucket, stored, resolved)
@@ -723,51 +724,60 @@ class DiscussionReviewStore(_DiscussionStore):
                 raise ValueError("unknown stable finding ID")
             return StoredReview()
         records = self._records(discussion)
+        selected = self._select_records(records, decisions)
+
+        for decision in decisions:
+            _bounded_body(f"[Response] {decision.response.strip()}")
+            _bounded_body(f"[Review] Still unresolved: {decision.feedback.strip()}")
+        for stored_record, decision in selected:
+            self._append_decision(discussion, stored_record.stored, decision)
+        return self.read_open(pr_number)
+
+    @staticmethod
+    def _select_records(
+        records: Sequence[_StoredRecord], decisions: Sequence[FindingDecision]
+    ) -> list[tuple[_StoredRecord, FindingDecision]]:
         by_thread = {record.stored.handle.thread_ref: record for record in records}
         by_stable_id: dict[str, list[_StoredRecord]] = {}
         for record in records:
-            stable_id = record.stored.handle.finding_id.value
-            by_stable_id.setdefault(stable_id, []).append(record)
+            by_stable_id.setdefault(record.stored.handle.finding_id.value, []).append(record)
 
-        selected: dict[str, tuple[_StoredRecord, FindingDecision]] = {}
+        selected: list[tuple[_StoredRecord, FindingDecision]] = []
         for decision in decisions:
             candidates = (
                 [by_thread[decision.thread_id]]
                 if decision.thread_id in by_thread
                 else by_stable_id.get(decision.thread_id, [])
             )
-            if len(candidates) != 1:
-                raise ValueError(f"unknown or ambiguous stable finding ID {decision.thread_id!r}")
-            record = candidates[0]
-            selected[record.stored.handle.thread_ref] = (record, decision)
+            if not candidates:
+                raise ValueError(f"unknown stable finding ID: {decision.thread_id!r}")
+            for record in candidates:
+                selected.append((record, decision))
+        return selected
 
-        for decision in decisions:
-            _bounded_body(f"[Response] {decision.response.strip()}")
-            _bounded_body(f"[Review] Still unresolved: {decision.feedback.strip()}")
-        for stored_record, decision in selected.values():
-            stored = stored_record.stored
-            if decision.response.strip():
-                response = decision.response.strip()
-                if not response.startswith("[Response] "):
-                    response = f"[Response] {response}"
-                self._add_comment(
-                    discussion.id,
-                    response,
-                    stored.handle.thread_ref,
-                )
-            if decision.feedback.strip():
-                self._add_comment(
-                    discussion.id,
-                    f"[Review] Still unresolved: {decision.feedback.strip()}",
-                    stored.handle.thread_ref,
-                )
-            if decision.resolved:
-                self._add_comment(
-                    discussion.id,
-                    resolution_marker(stored.handle.finding_id.value),
-                    stored.handle.thread_ref,
-                )
-        return self.read_open(pr_number)
+    def _append_decision(
+        self,
+        discussion: _Discussion,
+        stored: StoredFinding,
+        decision: FindingDecision,
+    ) -> None:
+        if decision.response.strip():
+            response = decision.response.strip()
+            if not response.startswith("[Response] "):
+                response = f"[Response] {response}"
+            self._add_comment(discussion.id, response, stored.handle.thread_ref)
+        if decision.feedback.strip():
+            self._add_comment(
+                discussion.id,
+                f"[Review] Still unresolved: {decision.feedback.strip()}",
+                stored.handle.thread_ref,
+            )
+        if decision.resolved:
+            self._add_comment(
+                discussion.id,
+                resolution_marker(stored.handle.finding_id.value),
+                stored.handle.thread_ref,
+            )
 
 
 __all__ = [

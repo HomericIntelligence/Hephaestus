@@ -18,13 +18,13 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
-from hephaestus.automation.markdown_markers import top_level_marker_occurrences
 from hephaestus.automation.review_audit import _redact_control
 from hephaestus.automation.review_journal import has_exact_leading_marker
 
 MAX_REPLY_CHARS = 65_536
 _MAX_NOTE_BYTES = 1_048_576
 _FINDING_METADATA_PREFIX = "<!-- HomericIntelligence:finding:"
+_REPLIES_LINE_PREFIX = "<!-- HomericIntelligence:replies:"
 _RESOLUTION_RE = re.compile(r"<!-- HomericIntelligence:resolve:([0-9a-f]{64}) -->")
 
 
@@ -63,17 +63,14 @@ class ArtifactStore(Protocol):
 
     def read_current(self, issue_number: int, kind: ArtifactKind) -> StoredArtifact | None:
         """Return the current artifact of *kind*, when one exists."""
-        ...
 
     def read_all(
         self, issue_number: int, kind: ArtifactKind | None = None
     ) -> tuple[StoredArtifact, ...]:
         """Read artifacts in durable journal order."""
-        ...
 
     def write_current(self, issue_number: int, kind: ArtifactKind, body: str) -> StoredArtifact:
         """Create or replace the current artifact of *kind*."""
-        ...
 
     def append(
         self,
@@ -84,11 +81,9 @@ class ArtifactStore(Protocol):
         marker: str | None = None,
     ) -> StoredArtifact:
         """Append immutable history, optionally keyed by an exact marker."""
-        ...
 
     def write_history(self, issue_number: int, marker: str, body: str) -> StoredArtifact:
         """Create or replace the history record identified by *marker."""
-        ...
 
 
 @dataclass(frozen=True)
@@ -242,15 +237,32 @@ class StoredReview:
 
     @property
     def body_only_findings(self) -> tuple[dict[str, object], ...]:
-        """Return body-only findings with stable remediation identities."""
-        return tuple(
-            {
-                **finding.finding.to_payload(),
-                "finding_id": finding.handle.finding_id.value,
-                "thread_id": finding.handle.thread_ref,
+        """Return body-only findings with the same shape as open inline threads."""
+        threads: list[dict[str, object]] = []
+        for stored in self.body_only:
+            payload = stored.finding.to_payload()
+            first = {
+                "body": stored.finding.body,
+                "author": "reviewer",
             }
-            for finding in self.body_only
-        )
+            comments = [first]
+            comments.extend(
+                {"body": reply.body, "author": reply.author} for reply in stored.replies
+            )
+            threads.append(
+                {
+                    **payload,
+                    "id": stored.handle.thread_ref,
+                    "thread_id": stored.handle.thread_ref,
+                    "finding_id": stored.handle.finding_id.value,
+                    "path": stored.finding.location.path,
+                    "line": stored.finding.location.line,
+                    "body": stored.finding.body,
+                    "comments": comments,
+                    "isResolved": False,
+                }
+            )
+        return tuple(threads)
 
 
 @dataclass(frozen=True)
@@ -268,11 +280,9 @@ class ReviewDecisionStore(Protocol):
 
     def read_open(self, pr_number: int) -> StoredReview:
         """Read unresolved findings across all stored review rounds."""
-        ...
 
     def apply_decisions(self, pr_number: int, decisions: Sequence[FindingDecision]) -> StoredReview:
         """Apply host-mediated replies and resolution decisions."""
-        ...
 
 
 class ReviewStore(ReviewDecisionStore, Protocol):
@@ -287,7 +297,6 @@ class ReviewStore(ReviewDecisionStore, Protocol):
         summary: str = "",
     ) -> StoredReview:
         """Publish one review round and return every unresolved finding."""
-        ...
 
 
 def collapse_findings(
@@ -317,22 +326,11 @@ def resolution_marker(finding_id: str) -> str:
     return f"<!-- HomericIntelligence:resolve:{finding_id} -->"
 
 
-def resolution_marker_ids(body: str) -> set[str]:
-    """Read exact top-level resolution markers from a bounded reply."""
-    if len(body) > MAX_REPLY_CHARS:
-        return set()
-    candidates = {
-        match.group(0)
-        for line in body.splitlines()
-        if (match := _RESOLUTION_RE.fullmatch(line)) is not None
-    }
-    if not candidates:
-        return set()
-    return {
-        match.group(1)
-        for marker in top_level_marker_occurrences(body, tuple(candidates))
-        if (match := _RESOLUTION_RE.fullmatch(marker)) is not None
-    }
+def exact_resolution_record(reply_body: str, finding_id: str) -> bool:
+    """Return True only when the whole reply is the host-owned exact marker."""
+    if len(reply_body) > MAX_REPLY_CHARS:
+        return False
+    return reply_body == resolution_marker(finding_id)
 
 
 def parse_review_decisions(
@@ -612,7 +610,12 @@ class FilesystemReviewStore:
     def _finding_path(root: Path, finding: ReviewFinding, bucket: str) -> Path:
         return root / "findings" / f"{bucket}-{finding.finding_id.value}.md"
 
-    def _render_finding(self, finding: ReviewFinding, bucket: str, replies: str = "") -> str:
+    def _render_finding(
+        self,
+        finding: ReviewFinding,
+        bucket: str,
+        replies: tuple[ReviewReply, ...] = (),
+    ) -> str:
         location = finding.location.path or "(body only)"
         if finding.location.line is not None:
             location = f"{location}:{finding.location.line}"
@@ -623,8 +626,42 @@ class FilesystemReviewStore:
             f"{finding.body.rstrip()}\n"
         )
         if replies:
-            document += replies
+            document += f"\n{self._replies_line(replies)}\n"
         return document
+
+    @staticmethod
+    def _replies_line(replies: tuple[ReviewReply, ...]) -> str:
+        """Encode replies as one unbreakable structured record line.
+
+        Review bodies and replies may contain Markdown horizontal rules. A JSON
+        record keeps the body and replies unambiguous.
+        """
+        payload = json.dumps(
+            [{"body": reply.body, "author": reply.author} for reply in replies],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return f"{_REPLIES_LINE_PREFIX}{payload} -->"
+
+    @staticmethod
+    def _parse_replies_line(path: Path, line: str) -> tuple[ReviewReply, ...]:
+        raw = line[len(_REPLIES_LINE_PREFIX) : -4]
+        try:
+            decoded = json.loads(raw)
+        except (json.JSONDecodeError, ValueError) as error:
+            raise ValueError(f"invalid finding note replies: {path}") from error
+        if not isinstance(decoded, list):
+            raise ValueError(f"invalid finding note replies: {path}")
+        replies: list[ReviewReply] = []
+        for item in decoded:
+            if not isinstance(item, dict):
+                raise ValueError(f"invalid finding note replies: {path}")
+            body = item.get("body")
+            author = item.get("author")
+            if not isinstance(body, str) or not isinstance(author, str) or not body:
+                raise ValueError(f"invalid finding note replies: {path}")
+            replies.append(ReviewReply(body, author))
+        return tuple(replies)
 
     def publish(
         self,
@@ -641,7 +678,7 @@ class FilesystemReviewStore:
             for finding in values:
                 path = self._finding_path(root, finding, bucket)
                 previous = self._read_finding(path) if path.exists() else None
-                replies = self._reply_section(previous.replies) if previous is not None else ""
+                replies = previous.replies if previous is not None else ()
                 _atomic_write(path, self._render_finding(finding, bucket, replies))
                 round_records.append({"bucket": bucket, "id": finding.finding_id.value})
         round_body = summary.rstrip() + "\n"
@@ -676,9 +713,12 @@ class FilesystemReviewStore:
         # remains authoritative for identity; the note stays human editable.
         visible = body.split("\n\n", 3)
         text = visible[3].strip() if len(visible) == 4 else ""
-        reply_parts = text.split("\n\n---\n\n")
-        finding_text = reply_parts[0].strip()
-        replies = tuple(ReviewReply(part.strip()) for part in reply_parts[1:] if part.strip())
+        replies: tuple[ReviewReply, ...] = ()
+        lines = text.splitlines()
+        if lines and lines[-1].startswith(_REPLIES_LINE_PREFIX) and lines[-1].endswith(" -->"):
+            replies = self._parse_replies_line(path, lines[-1])
+            text = "\n".join(lines[:-1]).strip()
+        finding_text = text
         finding = ReviewFinding(
             body=finding_text,
             location=Location(
@@ -697,12 +737,8 @@ class FilesystemReviewStore:
         if finding.finding_id.value != finding_id:
             # Metadata and visible content must describe the same finding.
             raise ValueError(f"finding note identity does not match its body: {path}")
-        resolved = any(finding_id in resolution_marker_ids(reply.body) for reply in replies)
+        resolved = any(exact_resolution_record(reply.body, finding_id) for reply in replies)
         return _FilesystemFinding(path, finding, replies, resolved)
-
-    @staticmethod
-    def _reply_section(replies: tuple[ReviewReply, ...]) -> str:
-        return "".join(f"\n---\n\n{reply.body.rstrip()}\n" for reply in replies)
 
     def _all_findings(self, pr_number: int) -> tuple[_FilesystemFinding, ...]:
         findings: list[_FilesystemFinding] = []
@@ -757,6 +793,6 @@ class FilesystemReviewStore:
             bucket = "inline" if stored.path.name.startswith("inline-") else "body"
             _atomic_write(
                 stored.path,
-                self._render_finding(stored.finding, bucket, self._reply_section(tuple(replies))),
+                self._render_finding(stored.finding, bucket, tuple(replies)),
             )
         return self.read_open(pr_number)

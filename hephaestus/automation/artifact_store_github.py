@@ -16,7 +16,6 @@ from hephaestus.automation.artifact_store import (
     StoredArtifact,
     StoredFinding,
     StoredReview,
-    resolution_marker_ids,
 )
 from hephaestus.automation.comment_identity import CommentAliasConflictError
 from hephaestus.automation.protocol import PLAN_REVIEW_CANONICAL_MARKER
@@ -290,9 +289,7 @@ class GitHubIssueReviewStore:
         finding_id = finding.finding_id
         thread_ref = _native_thread_id(thread) or finding_id.value
         replies = tuple(GitHubIssueReviewStore._reply(comment) for comment in comments[1:])
-        resolved = thread.get("isResolved") is True or any(
-            finding_id.value in resolution_marker_ids(reply.body) for reply in replies
-        )
+        resolved = thread.get("isResolved") is True
         stored = StoredFinding(
             finding,
             FindingHandle(finding_id, thread_ref, GitHubIssueReviewStore.backend),
@@ -332,46 +329,47 @@ class GitHubIssueReviewStore:
             raw_threads=current.raw_threads,
         )
 
-    def _native_decision_ids(
+    def _native_destinations(
         self,
         current: StoredReview,
         decisions: Sequence[FindingDecision],
-    ) -> list[str]:
+    ) -> list[tuple[str, FindingDecision]]:
+        """Fan every decision out to every matching native thread.
+
+        Duplicate findings share a stable identity. A decision for that stable
+        identity applies to every open thread that carries it.
+        """
         native_ids = {
             thread_id
             for thread in current.unresolved_threads
             if (thread_id := _native_thread_id(thread)) is not None
         }
-        stable_ids: dict[str, str | None] = {}
+        stable_to_natives: dict[str, list[str]] = {}
         for stored, raw in zip(current.findings, current.unresolved_threads, strict=True):
             native_id = _native_thread_id(raw)
             if native_id is None:
                 continue
             stable_id = stored.handle.finding_id.value
-            if stable_id in stable_ids:
-                stable_ids[stable_id] = None
-            else:
-                stable_ids[stable_id] = native_id
-        translated: list[str] = []
+            stable_to_natives.setdefault(stable_id, []).append(native_id)
+        destinations: list[tuple[str, FindingDecision]] = []
         for decision in decisions:
             if decision.thread_id in native_ids:
-                translated.append(decision.thread_id)
+                destinations.append((decision.thread_id, decision))
                 continue
-            if decision.thread_id not in stable_ids:
+            natives = stable_to_natives.get(decision.thread_id)
+            if not natives:
                 raise ValueError(f"unknown stable finding ID: {decision.thread_id}")
-            native_id = stable_ids[decision.thread_id]
-            if native_id is None:
-                raise ValueError(f"ambiguous stable finding ID: {decision.thread_id}")
-            translated.append(native_id)
-        return translated
+            for native_id in natives:
+                destinations.append((native_id, decision))
+        return destinations
 
     def apply_decisions(self, pr_number: int, decisions: Sequence[FindingDecision]) -> StoredReview:
         """Reply, resolve, and give feedback only after all IDs validate."""
         current = self.read_open(pr_number)
-        native_ids = self._native_decision_ids(current, decisions)
+        destinations = self._native_destinations(current, decisions)
         replies = [
             (native_id, decision.response.strip())
-            for native_id, decision in zip(native_ids, decisions, strict=True)
+            for native_id, decision in destinations
             if decision.response.strip()
         ]
         skip = getattr(self.github, "_skip", None)
@@ -388,14 +386,10 @@ class GitHubIssueReviewStore:
                     id=native_id,
                     body=body,
                 )
-        resolved = tuple(
-            native_id
-            for native_id, decision in zip(native_ids, decisions, strict=True)
-            if decision.resolved
-        )
+        resolved = tuple(native_id for native_id, decision in destinations if decision.resolved)
         feedback = {
             native_id: decision.feedback.strip()
-            for native_id, decision in zip(native_ids, decisions, strict=True)
+            for native_id, decision in destinations
             if not decision.resolved and decision.feedback.strip()
         }
         self.github.apply_review_thread_decisions(

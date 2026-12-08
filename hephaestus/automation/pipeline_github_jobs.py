@@ -245,6 +245,8 @@ class PipelineGitHubJobRunner:
                 )
             case DecompositionChildLabelsRequest():
                 return _apply_decomposition_child_labels(job.request, github)
+        # The match is closed: every closed request case returns above.
+        raise AssertionError(f"unhandled request: {job.request!r}")
 
     @staticmethod
     def _read_current_plan_scope(

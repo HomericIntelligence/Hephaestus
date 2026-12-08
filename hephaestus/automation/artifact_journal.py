@@ -20,7 +20,6 @@ class _IssueAuthority(Protocol):
 
     def gh_issue_json(self, issue_number: int) -> dict[str, object]:
         """Return the current issue body and labels."""
-        ...
 
 
 def _comment_id(artifact: StoredArtifact) -> int:

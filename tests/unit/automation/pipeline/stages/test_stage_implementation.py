@@ -38,6 +38,7 @@ from hephaestus.automation.pipeline.jobs import (
     JobResult,
 )
 from hephaestus.automation.pipeline.routing import Disposition, StageName
+from hephaestus.automation.pipeline.stage_base import StageContext
 from hephaestus.automation.pipeline.stages import (
     Continue,
     JobRequest,
@@ -54,7 +55,7 @@ from hephaestus.automation.pipeline.stages.implementation import (
     build_implementation_prompt,
     build_test_fix_prompt,
 )
-from hephaestus.automation.pipeline.work_item import ItemResult
+from hephaestus.automation.pipeline.work_item import ItemKind, ItemResult, WorkItem
 from hephaestus.automation.pipeline.worker_pool import (
     WorkerPool,
     _codex_implementation_grants,
@@ -62,7 +63,10 @@ from hephaestus.automation.pipeline.worker_pool import (
 )
 from hephaestus.automation.pipeline_github_jobs import PipelineGitHubJobRunner
 from hephaestus.automation.prompts.implementation import get_rebase_conflict_prompt
-from hephaestus.automation.review_journal import PlanDiscoveryResult
+from hephaestus.automation.review_journal import (
+    IssueComment,
+    PlanDiscoveryResult,
+)
 from hephaestus.automation.state_labels import (
     STATE_BLOCKED,
     STATE_NEEDS_PLAN,
@@ -8246,3 +8250,45 @@ class TestRemediationTestingRefresh:
         assert "## Testing\n`bash scripts/run_ci_local.sh all` — passed\n\n## Closes\n" in body
         assert "no_commits" not in item.payload
         assert "implementation_remediation" not in item.payload
+
+
+def test_stale_plan_recheck_reads_through_the_selected_artifact_journal() -> None:
+    """A stale accepted plan rechecks through the artifact journal, not native GitHub."""
+
+    class _Journal:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def issue_comments(self, issue_number: int) -> list[IssueComment]:
+            self.calls += 1
+            return [
+                IssueComment(
+                    body="<!-- HomericIntelligence:plan-issue -->\nStale plan body",
+                    created_at="2026-01-01T00:00:00Z",
+                    updated_at="2026-01-02T00:00:00Z",
+                )
+            ]
+
+    class _GitHub:
+        def issue_comments(self, issue_number: int) -> list[IssueComment]:
+            raise AssertionError("native github must not be read")
+
+    class _Ctx:
+        artifact_journal: _Journal
+        github: _GitHub
+
+        def __init__(self) -> None:
+            self.artifact_journal = _Journal()
+            self.github = _GitHub()
+
+    ctx = _Ctx()
+    item = WorkItem(repo="test-repo", kind=ItemKind.ISSUE, issue=1)
+
+    outcome = implementation_module._stale_plan_recheck_outcome(item, cast(StageContext, ctx))
+
+    assert outcome is not None
+    assert outcome.disposition is Disposition.FAIL_BACK
+    assert outcome.note == "stale_plan_recheck"
+    assert item.payload["stale_plan_recheck"]["updated_at"] == "2026-01-02T00:00:00Z"
+    assert item.payload["stale_plan_recheck"]["age_days"] >= 7
+    assert ctx.artifact_journal.calls == 1
