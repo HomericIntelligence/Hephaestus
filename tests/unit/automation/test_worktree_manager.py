@@ -2718,6 +2718,8 @@ def _fresh_clone_with_remote_pr_branch(tmp_path: Path, branch: str) -> tuple[Pat
     The remote keeps the default branch, and a clone checks out only the
     default branch. The remote PR branch stays remote-tracking only, which is
     the state after a fresh intake clone of a repository with an open PR.
+    The PR branch has a commit beyond the base so PR-head adoption and base
+    fallback have distinct observable results.
 
     Returns:
         The clone path and the remote PR branch head commit.
@@ -2732,8 +2734,12 @@ def _fresh_clone_with_remote_pr_branch(tmp_path: Path, branch: str) -> tuple[Pat
     (seed / "tracked.txt").write_text("base\n", encoding="utf-8")
     _run_git(seed, "add", "tracked.txt")
     _run_git(seed, "commit", "-m", "base")
-    _run_git(seed, "branch", branch)
+    _run_git(seed, "checkout", "-b", branch)
+    (seed / "tracked.txt").write_text("pr head\n", encoding="utf-8")
+    _run_git(seed, "add", "tracked.txt")
+    _run_git(seed, "commit", "-m", "advance PR head")
     head = _run_git(seed, "rev-parse", branch)
+    _run_git(seed, "checkout", "main")
     _run_git(tmp_path, "init", "--bare", str(remote))
     _run_git(seed, "remote", "add", "origin", str(remote))
     _run_git(seed, "push", "origin", "main", branch)
@@ -2748,6 +2754,27 @@ def _fresh_clone_with_remote_pr_branch(tmp_path: Path, branch: str) -> tuple[Pat
 
 class TestFreshCloneReviewAdoption:
     """The read-only review lane adopts a PR branch from a fresh clone."""
+
+    def test_legacy_isolated_review_without_source_lane_uses_base_fallback(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Legacy isolated creation keeps its base fallback on a fresh clone."""
+        clone, remote_head = _fresh_clone_with_remote_pr_branch(tmp_path, "3822-auto-impl")
+        base_head = _run_git(clone, "rev-parse", "origin/main")
+        assert base_head != remote_head
+        monkeypatch.setattr(worktree_manager_module, "get_repo_root", lambda: clone)
+        manager = WorktreeManager(repo_root=clone)
+
+        created = manager.create_worktree(
+            3822,
+            "3822-auto-impl",
+            isolated=True,
+        )
+
+        assert created == manager.base_dir / "review-pr-3822"
+        assert _run_git(created, "rev-parse", "HEAD") == base_head
 
     def test_review_adoption_uses_the_remote_tracking_ref(
         self,

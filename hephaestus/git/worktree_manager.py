@@ -1095,6 +1095,7 @@ class WorktreeManager:
                     worktree_path,
                     branch_name,
                     timeout=timeout,
+                    eventual_ref=True,
                 )
             self.worktrees[worktree_key] = worktree_path
             logger.info(
