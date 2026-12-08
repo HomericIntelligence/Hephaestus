@@ -977,10 +977,11 @@ class TestPlanReviewStageStep:
         assert len(calls) == 1
         assert calls[0][:3] == (2998, SourceLane.REVIEW, "a" * 40)
         options = calls[0][3]
-        assert set(options) == {"branch", "deadline"}
+        assert set(options) == {"branch", "deadline", "git_lock_timeout_s"}
         assert options["branch"] is None
         assert options["deadline"].expires_at == 145.0
         assert options["deadline"].shutdown is ctx.cancellation
+        assert options["git_lock_timeout_s"] == 7200.0
 
     def test_review_wait_threads_prior_review(self, make_ctx: Any, make_work_item: Any) -> None:
         """A later review round passes the prior review text to the prompt."""
@@ -1529,10 +1530,11 @@ class TestPlanReviewStageStep:
         assert len(calls) == 1
         assert calls[0][:3] == (2998, SourceLane.REVIEW, "a" * 40)
         options = calls[0][3]
-        assert set(options) == {"branch", "deadline"}
+        assert set(options) == {"branch", "deadline", "git_lock_timeout_s"}
         assert options["branch"] is None
         assert options["deadline"].expires_at == 145.0
         assert options["deadline"].shutdown is ctx.cancellation
+        assert options["git_lock_timeout_s"] == 7200.0
 
     def test_plan_review_never_submits_learning_job(
         self, make_ctx: Any, make_work_item: Any

@@ -75,6 +75,47 @@ _NAMED_WORK_CAUSES = frozenset(
 
 logger = logging.getLogger(__name__)
 
+#: Upper bound for one /proc/locks read or one process-name read. These
+#: reads are best-effort and must never fail the wait.
+_PROC_LIMIT_BYTES = 64 * 1024
+
+
+def _metadata_lock_holder_identity(lock_path: Path) -> str:
+    """Return the best-effort identity of the process holding a locked file.
+
+    An exclusive ``flock`` carries no holder identity, so identity is read
+    from ``/proc/locks`` when the platform exposes it. A missing entry or a
+    read failure returns ``"unknown"``; the lookup never fails the wait.
+    """
+    try:
+        stat = lock_path.stat()
+        entries = Path("/proc/locks").read_text(encoding="utf-8", errors="replace")[
+            :_PROC_LIMIT_BYTES
+        ]
+    except OSError:
+        return "unknown"
+    for line in entries.splitlines():
+        tokens = line.split()
+        # The dev:inode composite carries at least two colons; it is the
+        # field whose last segment is the lock file's inode.
+        dev_inode_idx = next(
+            (index for index, token in enumerate(tokens) if token.count(":") >= 2), None
+        )
+        if dev_inode_idx is None:
+            continue
+        if tokens[dev_inode_idx].split(":")[-1] != str(stat.st_ino):
+            continue
+        pid = tokens[dev_inode_idx - 1] if dev_inode_idx >= 1 else ""
+        if not pid.isdigit():
+            continue
+        try:
+            name = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            name = ""
+        name = name[:_PROC_LIMIT_BYTES].strip()
+        return f"pid {pid} ({name})" if name else f"pid {pid}"
+    return "unknown"
+
 
 class SourceWorkspaceRecoveryKind(StrEnum):
     """Classify a source-workspace condition that needs operator recovery."""
@@ -967,10 +1008,6 @@ class SourceWorkspaceManager:
         self.base_dir = (base_dir or default_base).resolve()
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir = self.common_dir / "hephaestus-source-workspaces"
-        # The bounded Git metadata lock wait uses the deadline's lock budget.
-        # A manager that is called without one falls back to the operation
-        # budget; it never waits without a limit.
-        self._fallback_lock_deadline = self._new_preparation_deadline()
 
     @staticmethod
     def _new_preparation_deadline() -> _PreparationDeadline:
@@ -990,14 +1027,17 @@ class SourceWorkspaceManager:
     def _adopt_fallback_lock_deadline(
         self, deadline: _PreparationDeadline, git_lock_timeout_s: float | None
     ) -> _PreparationDeadline:
-        """Return the deadline with its lock budget and the manager fallback."""
+        """Return the deadline with its lock budget and the manager fallback.
+
+        The fallback is built from the caller's current clock on every call,
+        so a reused manager never borrows a stale budget that has already
+        expired on the caller's clock.
+        """
         if deadline.lock_deadline is not None:
             return deadline
         if git_lock_timeout_s is not None:
             return deadline.with_git_lock_timeout(git_lock_timeout_s)
-        # Keep the caller's clock. Only borrow the fallback lock time, measured
-        # from the caller's clock, so an adopted budget stays the same length.
-        fallback = self._fallback_lock_deadline
+        fallback = self._new_preparation_deadline()
         lock_timeout_s = fallback.expires_at - fallback.monotonic()
         return replace(deadline, lock_deadline=deadline.monotonic() + lock_timeout_s)
 
@@ -1204,13 +1244,52 @@ class SourceWorkspaceManager:
                 and not old.detached
                 and old.branch == branch
             )
-            self._replace_worktree(
+            # The lock wait can consume most of the operation budget. Restart
+            # the budget for the phase after the lock is released, so the
+            # post-lock checks do not inherit an expired window.
+            window = self._replace_worktree(
                 path,
                 target,
                 branch=None if desired_detached else branch,
                 owns_branch=owns_branch,
                 deadline=deadline,
             )
+            return self._finalize_prepare_locked(
+                item_number,
+                lane,
+                path,
+                target,
+                branch,
+                desired_detached,
+                old,
+                generation,
+                window,
+            )
+        return self._finalize_prepare_locked(
+            item_number,
+            lane,
+            path,
+            target,
+            branch,
+            desired_detached,
+            old,
+            generation,
+            deadline,
+        )
+
+    def _finalize_prepare_locked(
+        self,
+        item_number: int,
+        lane: SourceLane,
+        path: Path,
+        target: str,
+        branch: str | None,
+        desired_detached: bool,
+        old: SourceWorkspaceReceipt | None,
+        generation: int,
+        deadline: _PreparationDeadline | None,
+    ) -> WorkspaceBinding:
+        """Verify the checkout, record the receipt, and return its binding."""
         verified_revision = self._head_revision(path, deadline=deadline)
         verified_branch = self._head_branch(path, deadline=deadline)
         verified_checkout_matches = (
@@ -2393,16 +2472,24 @@ class SourceWorkspaceManager:
                 return
 
     @contextmanager
-    def _bounded_metadata_lock(self, deadline: _PreparationDeadline) -> Iterator[None]:
+    def _bounded_metadata_lock(
+        self, deadline: _PreparationDeadline
+    ) -> Iterator[_PreparationDeadline]:
         """Wait for the shared Git metadata lock within the lock budget.
 
         Contention is transient: another worker holds the lock for a short
         time. The wait stops at ``deadline.lock_remaining``, which raises a
         stable timeout, and at a shutdown request, which raises
         ``InterruptedError``.
+
+        The yielded deadline is the caller's deadline unless the wait lasted
+        at least one retry interval. In the contended case the yield is a
+        fresh 45-second operation budget anchored at the caller's clock,
+        re-anchored through ``operation_deadline``, so the locked-section
+        Git calls are not bounded by a window the wait already consumed.
         """
         lock_path = WorktreeManager.git_metadata_lock_path(self.repo_root)
-        started = time.monotonic()
+        started = deadline.monotonic()
         with ExitStack() as stack:
             while True:
                 deadline.lock_remaining()
@@ -2418,15 +2505,25 @@ class SourceWorkspaceManager:
                         deadline.shutdown.wait(wait_s)
                     continue
                 break
-            waited_s = time.monotonic() - started
-            if waited_s >= _GIT_LOCK_RETRY_INTERVAL_S:
-                logger.info(
-                    "waited %.1fs for the Git metadata lock at %s",
-                    waited_s,
-                    lock_path,
-                )
+            waited_s = deadline.monotonic() - started
+            if waited_s < _GIT_LOCK_RETRY_INTERVAL_S:
+                yield deadline
+                return
+            logger.info(
+                "waited %.1fs for the Git metadata lock at %s (holder %s)",
+                waited_s,
+                lock_path,
+                _metadata_lock_holder_identity(lock_path),
+            )
             deadline.lock_remaining()
-            yield
+            fresh_now = deadline.monotonic()
+            fresh = _PreparationDeadline(
+                fresh_now + 45.0,
+                deadline.monotonic,
+                deadline.shutdown,
+            )
+            with operation_deadline(fresh.expires_at, shutdown=deadline.shutdown):
+                yield fresh
 
     def add_obligation(self, item_number: int, lane: SourceLane, name: str) -> None:
         """Record a durable source-reading obligation that blocks cleanup."""
@@ -2520,15 +2617,15 @@ class SourceWorkspaceManager:
             if physical_cleanup is not None:
                 physical_cleanup()
             else:
-                with self._bounded_metadata_lock(deadline):
-                    deadline.remaining()
+                with self._bounded_metadata_lock(deadline) as window:
+                    window.remaining()
                     result = _git(
                         self.repo_root,
                         "worktree",
                         "remove",
                         str(receipt.path),
                         check=False,
-                        deadline=deadline,
+                        deadline=window,
                     )
                     if result.returncode and receipt.path.exists():
                         raise SourceWorkspaceError(
@@ -2563,20 +2660,27 @@ class SourceWorkspaceManager:
         *,
         owns_branch: bool,
         deadline: _PreparationDeadline | None = None,
-    ) -> None:
+    ) -> _PreparationDeadline | None:
+        """Replace one worktree under the Git metadata lock.
+
+        Returns the deadline that the locked section ran with: the caller's
+        deadline, or the fresh 45-second window when the lock was contended.
+        """
         metadata_lock = (
             self._bounded_metadata_lock(self._bound_lock_budget(deadline))
             if deadline is not None
             else operation_file_lock(WorktreeManager.git_metadata_lock_path(self.repo_root))
         )
-        with metadata_lock:
+
+        with metadata_lock as window:
             self._replace_worktree_locked(
                 path,
                 revision,
                 branch,
                 owns_branch=owns_branch,
-                deadline=deadline,
+                deadline=window if deadline is not None else None,
             )
+            return window
 
     def _replace_worktree_locked(
         self,

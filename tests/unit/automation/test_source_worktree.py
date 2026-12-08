@@ -4797,3 +4797,126 @@ def test_acquire_propagates_failed_inventory(tmp_path: Path) -> None:
                 pytest.fail("an unavailable inventory must not provide a source lease")
 
     assert captured.value is error
+
+
+def test_bounded_prepare_refreshes_the_fallback_budget_after_the_manager_ages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reused manager builds a fresh fallback lock budget per call.
+
+    The budget is borrowed from the caller's current clock, not from the
+    manager's creation time, so a manager that has already turned 45 seconds
+    old still waits for a held lock instead of failing on a stale budget.
+    """
+    repo, _, second = _repository(tmp_path)
+    real_monotonic = time.monotonic()
+    fake = {"now": real_monotonic}
+
+    def fake_monotonic() -> float:
+        return fake["now"]
+
+    monkeypatch.setattr("hephaestus.git.source_worktree.time.monotonic", fake_monotonic)
+    manager = SourceWorkspaceManager(repo, repository="example/project")
+    # Age the manager past its 45-second operation budget.
+    fake["now"] = real_monotonic + 46.0
+    metadata_lock = WorktreeManager.git_metadata_lock_path(repo)
+    release = threading.Event()
+    started = threading.Event()
+    holder = _hold_metadata_lock(metadata_lock, release, started)
+
+    def advance_and_release() -> None:
+        fake["now"] = real_monotonic + 46.2
+        release.set()
+
+    release_timer = threading.Timer(0.2, advance_and_release)
+    release_timer.start()
+    try:
+        binding = manager.prepare_bounded(42, SourceLane.REVIEW, second)
+    finally:
+        release_timer.cancel()
+        release.set()
+        holder.join(timeout=5.0)
+
+    assert not holder.is_alive()
+    assert binding.revision == second
+    assert manager._receipt_path(42, SourceLane.REVIEW).is_file()
+
+
+def test_bounded_prepare_recovers_when_the_hold_outlasts_the_operation_budget(
+    tmp_path: Path,
+) -> None:
+    """A hold that outlasts the 45 s operation budget cannot end the operation.
+
+    The lock wait is bounded by the configured ``git_lock_timeout_s`` budget
+    — here 30 s — so a hold longer than the operation budget but shorter than
+    the lock budget must still reach the Git step: the locked section and the
+    post-lock phase each start a fresh 45 s Git-operation window.
+    """
+    repo, _, second = _repository(tmp_path)
+    manager = SourceWorkspaceManager(repo, repository="example/project")
+    metadata_lock = WorktreeManager.git_metadata_lock_path(repo)
+    deadline = _PreparationDeadline(time.monotonic() + 1.0, time.monotonic)
+    release = threading.Event()
+    started = threading.Event()
+    holder = _hold_metadata_lock(metadata_lock, release, started)
+    release_timer = threading.Timer(1.5, release.set)
+    release_timer.start()
+    try:
+        binding = manager.prepare_bounded(
+            42,
+            SourceLane.REVIEW,
+            second,
+            deadline=deadline,
+            git_lock_timeout_s=30.0,
+        )
+    finally:
+        release_timer.cancel()
+        release.set()
+        holder.join(timeout=5.0)
+
+    assert not holder.is_alive()
+    assert binding.revision == second
+    assert manager._receipt_path(42, SourceLane.REVIEW).is_file()
+
+
+def test_bounded_prepare_logs_the_metadata_lock_holder_identity(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Contention is logged with the wait duration and the holder identity.
+
+    In this environment no lock of ours is exposed by ``/proc/locks``, so the
+    honest identity is ``unknown``; the log line must still carry the holder
+    identity field as required by issue #3818.
+    """
+    repo, _, second = _repository(tmp_path)
+    manager = SourceWorkspaceManager(repo, repository="example/project")
+    metadata_lock = WorktreeManager.git_metadata_lock_path(repo)
+    release = threading.Event()
+    started = threading.Event()
+    holder = _hold_metadata_lock(metadata_lock, release, started)
+    release_timer = threading.Timer(0.2, release.set)
+    release_timer.start()
+    try:
+        with caplog.at_level(logging.INFO, logger=source_worktree.__name__):
+            binding = manager.prepare_bounded(
+                42,
+                SourceLane.REVIEW,
+                second,
+                git_lock_timeout_s=30.0,
+            )
+    finally:
+        release_timer.cancel()
+        release.set()
+        holder.join(timeout=5.0)
+
+    assert not holder.is_alive()
+    assert binding.revision == second
+    waited = [
+        record.message
+        for record in caplog.records
+        if "waited" in record.message and "metadata lock" in record.message
+    ]
+    assert waited, "the metadata-lock wait must be logged"
+    assert "holder" in waited[0]
