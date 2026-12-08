@@ -254,7 +254,7 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
                 alert_tracker=lambda: self._alert_tracker,
                 observed_inflight_repos=self._observed_inflight_repos,
                 observed_circuit_breaker_states=self._observed_circuit_breaker_states,
-                clock=lambda: self._monotonic(),
+                clock=self._monotonic,
             )
             self._gauge_emitter_instance = emitter
         return emitter
