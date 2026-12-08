@@ -151,6 +151,7 @@ def test_command_and_result_round_trip(
         ("baseRevision", "a" * 39, "invalid stage revision"),
         ("workspaceKey", "Workspace-3852", "invalid stage workspace key"),
         ("workspaceKey", "3852/build", "invalid stage workspace key"),
+        ("workspaceKey", "w" * 129, "invalid stage workspace key"),
         ("promptRef", "0123456789abcdef0123456789abcde", "invalid stage reference"),
         ("promptRef", "0123456789ABCDEF0123456789ABCDEF", "invalid stage reference"),
         ("promptRef", "/tmp/prompt.json", "invalid stage reference"),
@@ -161,6 +162,11 @@ def test_command_and_result_round_trip(
         ("branch", "a@{b", "invalid stage branch"),
         ("branch", "a\\b", "invalid stage branch"),
         ("branch", "feature.lock", "invalid stage branch"),
+        ("branch", "/foo", "invalid stage branch"),
+        ("branch", "a/./b", "invalid stage branch"),
+        ("branch", "/./a", "invalid stage branch"),
+        ("branch", "a/.b/c", "invalid stage branch"),
+        ("branch", "a/b.lock/c", "invalid stage branch"),
     ],
     ids=[
         "empty-command-id",
@@ -176,6 +182,7 @@ def test_command_and_result_round_trip(
         "short-revision",
         "uppercase-workspace",
         "path-workspace",
+        "workspace-key-over-bound",
         "short-reference",
         "uppercase-reference",
         "path-reference",
@@ -186,6 +193,11 @@ def test_command_and_result_round_trip(
         "branch-at-brace",
         "branch-backslash",
         "branch-lock-suffix",
+        "branch-leading-slash",
+        "branch-dot-component",
+        "branch-dot-component-with-slash",
+        "branch-leading-dot-component",
+        "branch-lock-component-mid-path",
     ],
 )
 def test_command_rejects_bad_field(field: str, value: object, match: str) -> None:
@@ -390,6 +402,7 @@ def test_result_rejects_missing_field() -> None:
             "invalid stage integer",
         ),
         ({"message": "x" * (64 * 1024 + 1)}, "invalid stage text"),
+        ({"message": "first\nsecond\x01third"}, "invalid stage text"),
         ({"resultRef": "not-a-ref"}, "invalid stage reference"),
         ({"reasonCode": "has space"}, "invalid stage identifier"),
     ],
@@ -408,6 +421,7 @@ def test_result_rejects_missing_field() -> None:
         "tests-missing-field",
         "tests-exit-code-out-of-range",
         "oversize-message",
+        "control-char-message",
         "bad-result-reference",
         "bad-reason-code",
     ],
@@ -467,3 +481,38 @@ def test_json_encoding_has_no_whitespace_or_newline() -> None:
     assert b" " not in data
     assert not data.endswith(b"\n")
     assert json.loads(data) == command()
+
+
+def test_result_message_permits_newlines() -> None:
+    """A multi-line message round-trips, matching the issue contract."""
+    value = result(command(), message="line one\nline two\twith tab\r\n")
+    admitted = validate_result(value)
+    assert admitted["message"] == "line one\nline two\twith tab\r\n"
+
+
+def test_command_workspace_key_at_bound_is_accepted() -> None:
+    """The workspace key bound admits exactly 128 characters."""
+    assert validate_command(command(workspaceKey="w" * 128))["workspaceKey"] == "w" * 128
+
+
+def test_worst_case_command_is_bounded_and_valid() -> None:
+    """Every field at its maximum width validates within the published bound."""
+    value = command(
+        commandId="C" * 128,
+        idempotencyKey="I" * 128,
+        generation=2**63 - 1,
+        repository="O" * 100 + "/" + "N" * 100,
+        issue=2**63 - 1,
+        branch="b" * 200,
+        workspaceKey="w" * 128,
+        budgets={"deadlineSeconds": 86_400, "testTimeoutSeconds": 86_400, "maxTurns": 1024},
+        assignment={
+            "workerId": "W" * 128,
+            "poolId": "P" * 128,
+            "host": "h" * 1024,
+            "allocationId": "A" * 128,
+            "generation": 2**63 - 1,
+        },
+    )
+    assert validate_command(value) == value
+    assert len(encoded(value)) == 2838

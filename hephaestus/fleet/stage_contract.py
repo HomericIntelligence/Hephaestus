@@ -31,11 +31,11 @@ _TESTS = "commandDigest exitCode durationSeconds summaryDigest"
 _REFERENCE = re.compile(r"[a-f0-9]{32}")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 _REVISION = re.compile(r"[a-f0-9]{40}")
-_WORKSPACE_KEY = re.compile(r"[a-z0-9][a-z0-9-]*")
+_WORKSPACE_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,127}")
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 # Git accepts these refname rules; the contract keeps one narrow shared form.
-_BRANCH = re.compile(r"(?![-.])[A-Za-z0-9_.\-/]{1,200}(?<![-./])" r"(?<!\.lock)")
+_BRANCH = re.compile(r"(?![-.])[A-Za-z0-9_.\-/]{1,200}(?<![-./])")
 _URL = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]{0,9}")
 
 
@@ -49,11 +49,6 @@ def encoded(value: Any) -> bytes:
 def digest(value: Any) -> str:
     """Hash actual canonical stage bytes."""
     return hashlib.sha256(encoded(value)).hexdigest()
-
-
-def equal(left: Any, right: Any) -> bool:
-    """Compare JSON identity without Python's bool/float integer coercion."""
-    return encoded(left) == encoded(right)
 
 
 def fields(value: Any, names: str) -> Json:
@@ -98,12 +93,20 @@ def revision(value: Any) -> str:
     return value
 
 
-def text(value: Any, *, maximum: int = 1024) -> str:
-    """Validate bounded text without using it as a path."""
+def text(value: Any, *, maximum: int = 1024, multiline: bool = False) -> str:
+    """Validate bounded text without using it as a path.
+
+    Multiline text permits only the line-ending and tab characters; every other
+    control character and DEL stays rejected.
+    """
+    allowed = {"\n", "\t", "\r"} if multiline else set()
     if (
         not isinstance(value, str)
         or not 1 <= len(value.encode()) <= maximum
-        or any(ord(character) < 32 or ord(character) == 127 for character in value)
+        or any(
+            (ord(character) < 32 and character not in allowed) or ord(character) == 127
+            for character in value
+        )
     ):
         raise ValueError("invalid stage text")
     return value
@@ -125,10 +128,14 @@ def _branch(value: Any) -> str:
     if (
         not isinstance(value, str)
         or _BRANCH.fullmatch(value) is None
+        or value.startswith("/")
         or ".." in value
-        or "//" in value
         or "@{" in value
         or "\\" in value
+        or any(
+            not component or component.startswith(".") or component.endswith(".lock")
+            for component in value.split("/")
+        )
     ):
         raise ValueError("invalid stage branch")
     return value
@@ -202,7 +209,7 @@ def validate_command(value: Any) -> Json:
         raise ValueError("stage assignment generation differs from the command")
     if command["stage"] == "implementation" and command["branch"] is None:
         raise ValueError("stage implementation requires a branch")
-    # Every field is bounded, so the largest command stays near 3 KiB.
+    # Every field is bounded, so the largest command stays near 3 KiB (~2.8 KiB).
     return cast(Json, json.loads(encoded(command)))
 
 
@@ -236,7 +243,7 @@ def validate_result(value: Any) -> Json:
     _validate_paths(result["changedPaths"])
     _validate_tests(result["tests"])
     _nullable(identifier, result["reasonCode"])
-    _nullable(lambda item: text(item, maximum=MAX_MESSAGE_BYTES), result["message"])
+    _nullable(lambda item: text(item, maximum=MAX_MESSAGE_BYTES, multiline=True), result["message"])
     _nullable(reference, result["resultRef"])
     if outcome == "completed" and (
         result["headRevision"] is None or result["branch"] is None or result["pullRequest"] is None
