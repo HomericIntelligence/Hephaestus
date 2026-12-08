@@ -40,6 +40,36 @@ def supported() -> bool:
     return _HAVE_KILLPG
 
 
+def process_alive(pid: int) -> bool:
+    """Return whether a positive process ID can receive a signal.
+
+    A permission error means that the process exists. Only a missing process
+    returns false. The probe cannot distinguish a zombie from a live process,
+    and a process ID can be reused after its original process exits.
+
+    Args:
+        pid: Positive process ID to probe.
+
+    Returns:
+        True when the process exists, including when access is denied.
+
+    Raises:
+        ValueError: If ``pid`` is not positive.
+        OSError: If the operating system reports another probe failure.
+
+    """
+    if pid <= 0:
+        msg = "pid must be positive"
+        raise ValueError(msg)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def begin_shutdown() -> None:
     """Mark the start of teardown and report every later registration.
 

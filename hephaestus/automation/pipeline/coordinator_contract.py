@@ -20,6 +20,7 @@ if TYPE_CHECKING:
         stages as stages_mod,
         work_item as work_item_mod,
     )
+    from .agent_heartbeat import AgentHeartbeatRegistry
     from .coordinator_types import (
         ItemResult,
         PipelineConfig,
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
         _worker_shutdown: Event
         _force_shutdown: Event
         _monotonic: Callable[[], float]
+        _agent_heartbeats: AgentHeartbeatRegistry
         _wall_time: Callable[[], float]
         shutdown_event: Event
         worker_shutdown_event: Event
@@ -223,6 +225,8 @@ if TYPE_CHECKING:
         ) -> None: ...
 
         def _record_event(self, event: str, *fields: ct.Any) -> None: ...
+
+        def _observe_agent_heartbeats(self) -> None: ...
 
         def _hold_fleet_item(self, item: WorkItem, hold: str, *, reason: str = "") -> None:
             """End this run and keep the item's external admission and lease."""

@@ -199,6 +199,20 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
             emit=self._record_event,
         )
 
+    def _observe_agent_heartbeats(self) -> None:
+        """Write each due agent heartbeat independently of implementer checkpoints."""
+        for heartbeat in self._agent_heartbeats.due():
+            self._record_event(
+                "agent_heartbeat",
+                heartbeat.item_key,
+                {
+                    "stage": heartbeat.stage,
+                    "provider": heartbeat.provider,
+                    "elapsed_s": heartbeat.elapsed_s,
+                    "pid": heartbeat.pid,
+                },
+            )
+
     _gauge_emitter_instance: _observability.CoordinatorGaugeEmitter | None
 
     @property
@@ -273,6 +287,7 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
                 self._emit_observability_tick()
                 self._record_gh_read_cache_stats()
                 self._observe_implementer_progress()
+                self._observe_agent_heartbeats()
                 if self.shutdown.is_set():
                     # Graceful: stop admitting; drain in-flight to RESUMABLE.
                     if not self.in_flight and not self.auxiliary_in_flight:
