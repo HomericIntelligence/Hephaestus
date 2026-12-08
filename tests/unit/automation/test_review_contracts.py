@@ -6,7 +6,7 @@ import ast
 import json
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -675,18 +675,21 @@ def test_progress_tracks_aggregator_attempts_and_phase_consistency() -> None:
 
 
 @pytest.mark.parametrize(
-    ("phase", "terminal_state", "aggregate_state", "failure_class"),
+    ("phase", "terminal_state", "aggregate_state", "aggregator_attempt_count", "failure_class"),
     [
-        ("complete", None, "complete", None),
-        ("complete", "published", "complete", None),
-        ("failed", "failed", "pending", "provider_timeout"),
-        ("cancelled", "cancelled", "failed", None),
+        ("complete", None, "complete", 1, None),
+        ("complete", "published", "complete", 1, None),
+        ("failed", "failed", "pending", 0, "provider_timeout"),
+        ("failed", "failed", "failed", 1, "provider_timeout"),
+        ("cancelled", "cancelled", "pending", 0, None),
+        ("cancelled", "cancelled", "failed", 1, None),
     ],
 )
 def test_progress_accepts_terminal_phases(
     phase: str,
     terminal_state: str | None,
     aggregate_state: str,
+    aggregator_attempt_count: int,
     failure_class: str | None,
 ) -> None:
     """Accept each consistent terminal progress state."""
@@ -700,7 +703,7 @@ def test_progress_accepts_terminal_phases(
             ReviewSlotAttempt(slot_key="reviewer-2", attempt_count=1),
         ),
         aggregate_state=aggregate_state,
-        aggregator_attempt_count=1,
+        aggregator_attempt_count=aggregator_attempt_count,
         terminal_state=terminal_state,
         failure_class=failure_class,
     )
@@ -710,7 +713,6 @@ def test_progress_accepts_terminal_phases(
 
 def test_progress_rejects_excess_slots_and_a_completed_next_slot() -> None:
     """Bound progress slots and keep the next slot unfinished."""
-    attempt = ReviewSlotAttempt(slot_key="reviewer-1", attempt_count=1)
     with pytest.raises(ReviewContractError):
         replace(
             _progress(),
@@ -722,7 +724,6 @@ def test_progress_rejects_excess_slots_and_a_completed_next_slot() -> None:
         )
     with pytest.raises(ReviewContractError):
         replace(_progress(), next_slot_key="reviewer-1")
-    assert attempt.attempt_count == 1
 
 
 def test_stage_payload_rejects_cycles_depth_surrogates_and_subclasses() -> None:
@@ -1046,3 +1047,227 @@ def test_text_like_validators_reject_string_subclasses() -> None:
             status="modified",
             new_mode=FileMode("100644"),
         )
+
+
+def test_panel_policy_rejects_a_panel_below_its_declared_minimum() -> None:
+    """Enforce a policy's declared minimum at the policy boundary."""
+    with pytest.raises(ReviewContractError):
+        _policy(
+            reviewers=(_slot("reviewer-1"), _slot("reviewer-2")),
+            min_reviewers=3,
+            max_reviewers=4,
+        )
+    policy = _policy(
+        reviewers=(_slot("reviewer-1"), _slot("reviewer-2"), _slot("reviewer-3")),
+        min_reviewers=3,
+        max_reviewers=4,
+    )
+
+    assert len(policy.reviewers) == 3
+
+
+def test_reviewer_slot_rejects_an_unset_selection() -> None:
+    """Require an agent-configured identity for a reviewer slot."""
+    with pytest.raises(ReviewContractError):
+        ReviewerSlot(slot_key="reviewer-1", selection=AgentSpec())
+
+
+def test_panel_policy_rejects_an_unset_aggregator() -> None:
+    """Require an agent-configured identity for the aggregator."""
+    with pytest.raises(ReviewContractError):
+        _policy(aggregator=AgentSpec())
+
+
+def test_pull_request_snapshot_rejects_equal_base_and_head() -> None:
+    """Reject a pull-request snapshot whose base and head are the same."""
+    with pytest.raises(ReviewContractError):
+        ReviewSourceSnapshot(
+            source_kind="pull_request",
+            snapshot_id="pr-3832",
+            content_digest=_DIGEST,
+            base_object_id=_BASE_OBJECT_ID,
+            head_object_id=_BASE_OBJECT_ID,
+        )
+
+
+def test_file_change_rejects_an_all_zero_mode() -> None:
+    """Reject an all-zero Git file mode."""
+    with pytest.raises(ReviewContractError):
+        replace(_file_change(), old_mode="000000")
+    with pytest.raises(ReviewContractError):
+        replace(_file_change(), new_mode="000000")
+
+
+def test_change_set_paths_are_case_sensitive() -> None:
+    """Keep distinct POSIX paths distinct even when they differ only in case."""
+    changes = (
+        replace(_file_change(), path="A/b.py"),
+        replace(_file_change(), path="a/b.py"),
+    )
+
+    change_set = ReviewChangeSet(changes=changes, patch_digest=_DIGEST)
+
+    assert len({change.path for change in change_set.changes}) == 2
+
+
+def test_renamed_and_copied_files_require_paired_object_ids() -> None:
+    """Require old and new object IDs for renamed and copied entries."""
+    renamed = ReviewFileChange(
+        path="new.py",
+        status="renamed",
+        previous_path="old.py",
+        old_object_id="a" * 40,
+        new_object_id="b" * 40,
+    )
+    assert renamed.status == "renamed"
+
+    copied = ReviewFileChange(
+        path="copy.py",
+        status="copied",
+        previous_path="source.py",
+        old_object_id="a" * 40,
+        new_object_id="c" * 40,
+    )
+    assert copied.status == "copied"
+
+    with pytest.raises(ReviewContractError):
+        replace(renamed, new_object_id=None)
+    with pytest.raises(ReviewContractError):
+        replace(renamed, old_object_id=None)
+    with pytest.raises(ReviewContractError):
+        replace(copied, new_object_id=None)
+    with pytest.raises(ReviewContractError):
+        replace(copied, old_object_id=None)
+
+
+def test_stage_payload_is_immutable_and_round_trips() -> None:
+    """Freeze the payload while keeping to_dict/from_dict compatible."""
+    request = StageRequest(
+        request_id="request-1",
+        stage="plan_review",
+        payload={"z": 1, "nested": {"b": 2, "a": [1, 2]}},
+    )
+
+    stored = cast(dict[str, Any], request.payload)
+    with pytest.raises(TypeError):
+        stored["z"] = 42
+    nested = cast(dict[str, Any], request.payload["nested"])
+    with pytest.raises(TypeError):
+        nested["b"] = 3
+
+    raw = cast(dict[str, Any], request.to_dict()["payload"])
+    assert raw == {"nested": {"a": [1, 2], "b": 2}, "z": 1}
+
+    round_tripped = StageRequest.from_dict(request.to_dict())
+    assert round_tripped == request
+
+    # A fresh to_dict result is not shared state: mutating it cannot leak in.
+    raw["z"] = 99
+    raw["nested"]["a"] = [99]
+    fresh = cast(dict[str, Any], request.to_dict()["payload"])
+    assert fresh == {"nested": {"a": [1, 2], "b": 2}, "z": 1}
+
+
+def test_progress_rejects_inconsistent_aggregate_attempts() -> None:
+    """Reject aggregate and attempt combinations that cannot occur."""
+    failed_pending = replace(
+        _progress(),
+        phase="failed",
+        next_slot_key=None,
+        completed_slot_keys=("reviewer-1",),
+        slot_attempts=(ReviewSlotAttempt(slot_key="reviewer-1", attempt_count=1),),
+        aggregate_state="pending",
+        terminal_state="failed",
+        failure_class="provider_timeout",
+    )
+    # The reviewer-failure-only path is legitimate: no aggregate attempt.
+    assert ReviewPanelProgress.from_dict(failed_pending.to_dict()) == failed_pending
+
+    # A pending aggregate cannot have an attempt.
+    with pytest.raises(ReviewContractError):
+        replace(failed_pending, aggregator_attempt_count=1)
+
+    # A failed aggregate cannot have zero attempts.
+    with pytest.raises(ReviewContractError):
+        replace(failed_pending, aggregate_state="failed")
+
+    # A failed aggregate without completed slots below the panel minimum is
+    # inconsistent: aggregation only dispatches after enough slots complete.
+    with pytest.raises(ReviewContractError):
+        replace(failed_pending, aggregate_state="failed", aggregator_attempt_count=1)
+
+    # A cancelled panel can preserve an attempt on a pending aggregate.
+    cancelled = replace(
+        _progress(),
+        phase="cancelled",
+        next_slot_key=None,
+        completed_slot_keys=("reviewer-1", "reviewer-2"),
+        slot_attempts=(
+            ReviewSlotAttempt(slot_key="reviewer-1", attempt_count=1),
+            ReviewSlotAttempt(slot_key="reviewer-2", attempt_count=1),
+        ),
+        aggregate_state="pending",
+        aggregator_attempt_count=1,
+        terminal_state="cancelled",
+    )
+    assert ReviewPanelProgress.from_dict(cancelled.to_dict()) == cancelled
+
+    # A complete panel cannot have zero aggregate attempts.
+    complete = replace(
+        _progress(),
+        phase="complete",
+        next_slot_key=None,
+        completed_slot_keys=("reviewer-1", "reviewer-2"),
+        slot_attempts=(
+            ReviewSlotAttempt(slot_key="reviewer-1", attempt_count=1),
+            ReviewSlotAttempt(slot_key="reviewer-2", attempt_count=1),
+        ),
+        aggregate_state="complete",
+        aggregator_attempt_count=1,
+        terminal_state="published",
+    )
+    assert ReviewPanelProgress.from_dict(complete.to_dict()) == complete
+    with pytest.raises(ReviewContractError):
+        replace(complete, aggregator_attempt_count=0)
+
+
+def test_progress_rejects_a_failure_class_on_a_successful_phase() -> None:
+    """Reject a retry failure class on complete and cancelled panels."""
+    ready = replace(
+        _progress(),
+        next_slot_key=None,
+        completed_slot_keys=("reviewer-1", "reviewer-2"),
+        slot_attempts=(
+            ReviewSlotAttempt(slot_key="reviewer-1", attempt_count=1),
+            ReviewSlotAttempt(slot_key="reviewer-2", attempt_count=1),
+        ),
+    )
+    running = replace(
+        ready,
+        phase="aggregating",
+        aggregate_state="running",
+        aggregator_attempt_count=1,
+    )
+
+    for progression in (ready, running):
+        with_failure = replace(progression, failure_class="provider_timeout")
+        assert ReviewPanelProgress.from_dict(with_failure.to_dict()) == with_failure
+
+    cancelled = replace(
+        running,
+        phase="cancelled",
+        aggregate_state="pending",
+        terminal_state="cancelled",
+    )
+    assert ReviewPanelProgress.from_dict(cancelled.to_dict()) == cancelled
+
+    with pytest.raises(ReviewContractError):
+        replace(
+            ready,
+            phase="complete",
+            aggregate_state="complete",
+            aggregator_attempt_count=1,
+            failure_class="provider_timeout",
+        )
+    with pytest.raises(ReviewContractError):
+        replace(cancelled, failure_class="provider_timeout")

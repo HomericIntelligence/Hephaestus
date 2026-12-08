@@ -13,11 +13,17 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
+from types import MappingProxyType
 from typing import Final, Protocol, Self, cast
 
 from hephaestus.agents.selection import AgentSpec
 
 REVIEW_CONTRACT_SCHEMA_VERSION: Final[int] = 1
+# Absolute bounds for the declared policy limits. Contract-level checks (panel
+# progress and aggregation requests) use these constants because those value
+# contracts carry no policy reference; replacing them with declared policy
+# limits would require changing the frozen contract shape. The declared
+# limits are enforced at the ReviewPanelPolicy boundary.
 REVIEW_PANEL_MIN_REVIEWERS: Final[int] = 2
 REVIEW_PANEL_MAX_REVIEWERS: Final[int] = 4
 
@@ -112,11 +118,30 @@ def _json_value(value: object) -> object:
         if not math.isfinite(value):
             raise ReviewContractError("The review contract number is not finite.")
         return value
-    if isinstance(value, (tuple, list)):
+    value = _thaw_value(value)
+    if isinstance(value, list):
         return [_json_value(item) for item in value]
     if isinstance(value, Mapping):
         return _canonical_mapping(value)
     raise ReviewContractError("The review contract value is not JSON-compatible.")
+
+
+def _thaw_value(value: object) -> object:
+    """Return one value as plain JSON-compatible containers."""
+    if isinstance(value, Mapping):
+        return {key: _thaw_value(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_thaw_value(item) for item in value]
+    return value
+
+
+def _freeze_value(value: object) -> object:
+    """Return one value in an immutable container."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze_value(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    return value
 
 
 def _canonical_mapping(value: Mapping[str, object]) -> dict[str, object]:
@@ -281,6 +306,13 @@ def _validate_agent_spec(value: AgentSpec) -> None:
         )
 
 
+def _validate_configured_agent_spec(value: AgentSpec) -> None:
+    """Require an agent-configured identity where a participant is expected."""
+    _validate_agent_spec(value)
+    if value.is_unset:
+        raise ReviewContractError("The review contract agent selection is unset.")
+
+
 def _agent_spec_from_dict(value: object) -> AgentSpec:
     """Decode one exact agent selection mapping."""
     if not isinstance(value, Mapping) or set(value) != {"agent", "model", "thinking"}:
@@ -318,7 +350,7 @@ def _optional_mode(value: object, *, field_name: str) -> str | None:
     """Return one optional Git file mode."""
     if value is None:
         return None
-    if type(value) is not str or _MODE_RE.fullmatch(value) is None:
+    if type(value) is not str or _MODE_RE.fullmatch(value) is None or value == "000000":
         raise ReviewContractError(f"The review contract field '{field_name}' is not a file mode.")
     return value
 
@@ -341,7 +373,7 @@ class ReviewerSlot(_ReviewContract):
         """Validate the slot identity and selection."""
         _ReviewContract.__post_init__(self)
         _identifier(self.slot_key, field_name="slot_key", max_chars=64)
-        _validate_agent_spec(self.selection)
+        _validate_configured_agent_spec(self.selection)
 
     @classmethod
     def from_dict(cls, payload: object) -> Self:
@@ -392,7 +424,7 @@ class ReviewPanelPolicy(_ReviewContract):
         slot_keys = [slot.slot_key for slot in self.reviewers]
         if len(slot_keys) != len(set(slot_keys)):
             raise ReviewContractError("The review panel slot keys are not unique.")
-        _validate_agent_spec(self.aggregator)
+        _validate_configured_agent_spec(self.aggregator)
         _bounded_int(
             self.participant_output_max_chars,
             field_name="participant_output_max_chars",
@@ -486,6 +518,8 @@ class ReviewSourceSnapshot(_ReviewContract):
         head = _git_object_id(self.head_object_id, field_name="head_object_id")
         if len(base) != len(head):
             raise ReviewContractError("The pull-request snapshot object IDs do not match.")
+        if base == head:
+            raise ReviewContractError("The pull-request snapshot object IDs are equal.")
 
     @classmethod
     def from_dict(cls, payload: object) -> Self:
@@ -791,8 +825,6 @@ class ReviewPanelProgress(_ReviewContract):
             raise ReviewContractError("The review panel has too many completed slots.")
         if len(self.slot_attempts) > REVIEW_PANEL_MAX_REVIEWERS:
             raise ReviewContractError("The review panel has too many slot attempts.")
-        if self.next_slot_key is not None and self.next_slot_key in self.completed_slot_keys:
-            raise ReviewContractError("The next review slot is already complete.")
 
     def _validate_state(self) -> None:
         """Validate the aggregate, deadline, terminal, and failure fields."""
@@ -817,6 +849,19 @@ class ReviewPanelProgress(_ReviewContract):
                 raise ReviewContractError("The review panel terminal state is unsupported.")
         if self.failure_class is not None:
             _identifier(self.failure_class, field_name="failure_class", max_chars=64)
+        if (
+            self.aggregate_state == "pending"
+            and self.aggregator_attempt_count != 0
+            and self.phase != "cancelled"
+        ):
+            raise ReviewContractError("A pending aggregate has an aggregator attempt.")
+        if self.aggregate_state != "pending" and self.aggregator_attempt_count < 1:
+            raise ReviewContractError("A non-pending aggregate has no aggregator attempt.")
+        if (
+            self.aggregate_state in {"running", "complete", "failed"}
+            and len(self.completed_slot_keys) < REVIEW_PANEL_MIN_REVIEWERS
+        ):
+            raise ReviewContractError("An aggregate is missing completed slots.")
 
     def _validate_phase(self) -> None:
         """Dispatch validation for one panel phase."""
@@ -952,9 +997,12 @@ class ReviewFileChange(_ReviewContract):
         _optional_path(self.previous_path, field_name="previous_path")
         _exact_bool(self.binary, field_name="binary")
         _exact_bool(self.submodule, field_name="submodule")
-        if self.status in {"renamed", "copied"} and self.previous_path is None:
-            raise ReviewContractError("A renamed or copied file has no previous path.")
-        if self.status not in {"renamed", "copied"} and self.previous_path is not None:
+        if self.status in {"renamed", "copied"}:
+            if self.previous_path is None:
+                raise ReviewContractError("A renamed or copied file has no previous path.")
+            if self.old_object_id is None or self.new_object_id is None:
+                raise ReviewContractError("A renamed or copied file has no paired object IDs.")
+        elif self.previous_path is not None:
             raise ReviewContractError("A file change has an unexpected previous path.")
 
     @classmethod
@@ -976,7 +1024,11 @@ class ReviewFileChange(_ReviewContract):
 
 @dataclass(frozen=True, slots=True)
 class ReviewChangeSet(_ReviewContract):
-    """Describe a bounded pull-request change set for coverage decisions."""
+    """Describe a bounded pull-request change set for coverage decisions.
+
+    Path uniqueness is byte-for-byte and case-sensitive. The contract keeps
+    distinct POSIX paths distinct even when they differ only in case.
+    """
 
     changes: tuple[ReviewFileChange, ...]
     patch_digest: str
@@ -1040,11 +1092,15 @@ class ReviewCoverageDecision(_ReviewContract):
 
 @dataclass(frozen=True, slots=True)
 class StageRequest(_ReviewContract):
-    """Carry one transport-neutral stage request."""
+    """Carry one transport-neutral stage request.
+
+    The payload is stored deep-frozen so the frozen value cannot be mutated
+    after construction. ``to_dict`` still returns plain JSON-compatible data.
+    """
 
     request_id: str
     stage: str
-    payload: dict[str, object]
+    payload: Mapping[str, object]
 
     def __post_init__(self) -> None:
         """Validate and canonicalize the request envelope."""
@@ -1055,7 +1111,7 @@ class StageRequest(_ReviewContract):
             raise ReviewContractError("The stage request name is invalid.")
         if not isinstance(self.payload, Mapping):
             raise ReviewContractError("The stage request payload is not a mapping.")
-        object.__setattr__(self, "payload", _canonical_mapping(self.payload))
+        object.__setattr__(self, "payload", _freeze_value(_canonical_mapping(self.payload)))
 
     @classmethod
     def from_dict(cls, payload: object) -> Self:
@@ -1064,18 +1120,22 @@ class StageRequest(_ReviewContract):
         return cls(
             request_id=cast(str, data["request_id"]),
             stage=cast(str, data["stage"]),
-            payload=cast(dict[str, object], data["payload"]),
+            payload=cast(Mapping[str, object], data["payload"]),
         )
 
 
 @dataclass(frozen=True, slots=True)
 class StageResult(_ReviewContract):
-    """Carry one transport-neutral stage result."""
+    """Carry one transport-neutral stage result.
+
+    The payload is stored deep-frozen so the frozen value cannot be mutated
+    after construction. ``to_dict`` still returns plain JSON-compatible data.
+    """
 
     request_id: str
     stage: str
     status: str
-    payload: dict[str, object]
+    payload: Mapping[str, object]
     failure_class: str | None = None
 
     def __post_init__(self) -> None:
@@ -1090,7 +1150,7 @@ class StageResult(_ReviewContract):
             raise ReviewContractError("The stage result status is unsupported.")
         if not isinstance(self.payload, Mapping):
             raise ReviewContractError("The stage result payload is not a mapping.")
-        object.__setattr__(self, "payload", _canonical_mapping(self.payload))
+        object.__setattr__(self, "payload", _freeze_value(_canonical_mapping(self.payload)))
         if self.status == "failed":
             if self.failure_class is None:
                 raise ReviewContractError("A failed stage result has no failure class.")
@@ -1106,7 +1166,7 @@ class StageResult(_ReviewContract):
             request_id=cast(str, data["request_id"]),
             stage=cast(str, data["stage"]),
             status=cast(str, data["status"]),
-            payload=cast(dict[str, object], data["payload"]),
+            payload=cast(Mapping[str, object], data["payload"]),
             failure_class=cast(str | None, data["failure_class"]),
         )
 
