@@ -2804,7 +2804,7 @@ class ImplementationStage(Stage):
                 kind="advise",
                 repo=item.repo,
                 issue=issue,
-                agent=agent_provider(ctx, "implementer"),
+                agent=agent_provider(ctx),
                 model=stage_model(ctx, "advise", advise_model),
                 cwd=workspace.cwd,
                 timeout_s=stage_timeout(ctx, "advise", advise_claude_timeout),

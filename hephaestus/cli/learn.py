@@ -23,6 +23,7 @@ from hephaestus.agents.runtime import (
     resolve_agent,
     resume_agent_session,
 )
+from hephaestus.agents.selection import parse_agent_spec
 from hephaestus.agents.session_errors import AgentSessionLostError
 from hephaestus.cli.localization import text
 from hephaestus.cli.utils import (
@@ -63,19 +64,13 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="ID",
         help=text("Opaque identifier of the session to resume"),
     )
-    add_agent_argument(parser)
+    add_agent_argument(parser, unified=True)
     parser.add_argument(
         "--cwd",
         type=Path,
         default=Path.cwd(),
         metavar="PATH",
         help=text("Project directory that holds the session transcript"),
-    )
-    parser.add_argument(
-        "--model",
-        default="",
-        metavar="MODEL[:EFFORT]",
-        help=text("Model reference used by direct-runner providers"),
     )
     parser.add_argument(
         "--timeout",
@@ -91,7 +86,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _run(args: list[str] | None) -> int:
     """Parse arguments, run the learn turn, and report the delivery decision."""
-    parsed = _build_parser().parse_args(args)
+    parser = _build_parser()
+    parsed = parser.parse_args(args)
+    try:
+        selection = parse_agent_spec(parsed.agent)
+    except ValueError as exc:
+        parser.error(str(exc))
+    model_reference = selection.model_reference()
     session_id = parsed.session_id.strip()
     if not session_id or "\x00" in session_id:
         raise InvalidInputError(text("The session id must be a nonempty string without NUL bytes."))
@@ -99,7 +100,7 @@ def _run(args: list[str] | None) -> int:
     if not cwd.is_dir():
         raise InvalidInputError(text("The --cwd path is not a directory: %(path)s", path=str(cwd)))
 
-    if requires_pi_session_isolation(parsed.agent or ""):
+    if requires_pi_session_isolation(selection.agent):
         raise ConfigurationError(
             "Pi session resume needs an external OS-isolation adapter and a "
             "queue-owned execution request; a bare session id cannot supply them",
@@ -111,8 +112,9 @@ def _run(args: list[str] | None) -> int:
 
     try:
         agent = resolve_agent(
-            parsed.agent,
+            selection.agent or None,
             cwd=cwd,
+            model_references=(model_reference,) if model_reference else None,
             auth_status_timeout=parsed.auth_status_timeout,
             disable_pi_automation=parsed.disable_pi_automation,
             pi_isolation_adapter=parsed.pi_isolation_adapter,
@@ -132,7 +134,7 @@ def _run(args: list[str] | None) -> int:
         agent=agent,
         cwd=cwd,
         prompt=LEARN_PROMPT,
-        model=parsed.model,
+        model=model_reference,
         timeout=parsed.timeout,
     )
     try:

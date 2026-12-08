@@ -4336,6 +4336,28 @@ class TestWorktreeAndAdvise:
         assert item.payload["advise_findings"] == "prior learnings"
         assert item.payload["athena_advise_receipt"] == {"binding": "ok"}
 
+    def test_advise_uses_global_agent_selection(self, make_ctx: Any, make_work_item: Any) -> None:
+        """Advise keeps the global provider and model when implementer differs."""
+        stage = ImplementationStage()
+        ctx = make_ctx(
+            config_overrides={
+                "agent": "opencode",
+                "global_spec": AgentSpec(agent="opencode", model="Global", thinking="max"),
+                "implementer_spec": AgentSpec(
+                    agent="codex", model="Implementer", thinking="medium"
+                ),
+            }
+        )
+        item = make_work_item(issue=1, state="ADVISE_WAIT")
+        _prepared_writer(item)
+
+        result = stage.step(item, ctx)
+
+        assert isinstance(result, JobRequest)
+        assert isinstance(result.job, AthenaSkillJob)
+        assert result.job.request.agent == "opencode"
+        assert result.job.request.model == "Global:max"
+
 
 def test_implementation_summary_retains_safe_athena_failure_class(
     make_ctx: Any, make_work_item: Any

@@ -36,13 +36,15 @@ def test_parser_requires_session_id() -> None:
     assert caught.value.code == int(ExitCode.INVALID_INPUT)
 
 
-def test_parser_accepts_catalog_agents_and_rejects_other_names() -> None:
+def test_parser_accepts_catalog_agents_and_rejects_other_names(tmp_path: Path) -> None:
     """The harness selector comes from the catalog, not a role namespace."""
     parser = _build_parser()
     for agent in ("claude", "codex", "pi", "opencode", "opencode2"):
         assert parser.parse_args(["--session-id", "s", "--agent", agent]).agent == agent
-    with pytest.raises(SystemExit):
-        parser.parse_args(["--session-id", "s", "--agent", "planner"])
+    with patch.object(learn, "resolve_agent") as resolve:
+        result = main(["--session-id", "s", "--agent", "planner", "--cwd", str(tmp_path)])
+    assert result == int(ExitCode.INVALID_INPUT)
+    resolve.assert_not_called()
 
 
 def test_parser_has_no_role_flag() -> None:
@@ -57,6 +59,20 @@ def test_parser_advertises_standard_flags() -> None:
     assert "--json" in help_text
     assert "--version" in help_text
     assert "--session-id" in help_text
+
+
+def test_parser_uses_unified_agent_selection_without_legacy_model() -> None:
+    """Learn accepts agent, model, and thinking in --agent and removes --model."""
+    parser = _build_parser()
+    parsed = parser.parse_args(["--session-id", "s", "--agent", "codex:gpt-6-astra:high"])
+
+    assert parsed.agent == "codex:gpt-6-astra:high"
+    help_text = parser.format_help()
+    assert "AGENT[:MODEL[:THINKING]]" in help_text
+    assert "--model" not in help_text
+    with pytest.raises(SystemExit) as caught:
+        parser.parse_args(["--session-id", "s", "--model", "gpt-6-astra"])
+    assert caught.value.code == int(ExitCode.INVALID_INPUT)
 
 
 def test_claude_resumes_given_session_with_learn_prompt(
@@ -130,6 +146,34 @@ def test_non_claude_dispatch_passes_only_provider_arguments(tmp_path: Path) -> N
     assert kwargs["cwd"] == tmp_path
     assert "role" not in kwargs
     assert "session_agent" not in kwargs
+
+
+def test_unified_agent_forwards_bare_provider_and_model_reference(tmp_path: Path) -> None:
+    """Learn resolves the bare provider and forwards MODEL:THINKING unchanged."""
+    with (
+        patch.object(learn, "resolve_agent", return_value="codex") as resolve,
+        patch.object(
+            learn,
+            "resume_agent_session",
+            return_value=SimpleNamespace(stdout="codex output"),
+        ) as resume,
+    ):
+        result = main(
+            [
+                "--session-id",
+                "s",
+                "--agent",
+                "codex:gpt-6-astra:high",
+                "--cwd",
+                str(tmp_path),
+            ]
+        )
+
+    assert result == int(ExitCode.OK)
+    assert resolve.call_args.args[0] == "codex"
+    assert resolve.call_args.kwargs["model_references"] == ("gpt-6-astra:high",)
+    assert resume.call_args.args[0] == "codex"
+    assert resume.call_args.kwargs["model"] == "gpt-6-astra:high"
 
 
 def test_lost_session_returns_not_found(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
