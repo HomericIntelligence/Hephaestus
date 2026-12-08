@@ -488,6 +488,7 @@ _run_in_container() {
     local candidate_mount=()
     local codex_fixture_mount=()
     local workspace_mount="${PROJECT_ROOT}:/workspace:Z"
+    local git_flags=()
 
     if [ "${CONTAINER_ENGINE}" = "podman" ]; then
         engine_flags+=("--userns=keep-id:uid=1000,gid=1000")
@@ -524,9 +525,26 @@ _run_in_container() {
         )
     fi
 
+    # Submodule checkouts store `.git` as a *file* holding a relative gitdir
+    # ("gitdir: ../../.git/modules/<name>"). Mounting only the work tree at
+    # /workspace leaves that path dangling outside the mount, so every git
+    # invocation inside the container dies with "fatal: not a git repository"
+    # (exit 128) — which breaks steps that enumerate tracked files.
+    # Mount the resolved gitdir and point git at it explicitly.
+    if [ -f "${PROJECT_ROOT}/.git" ]; then
+        local real_gitdir
+        real_gitdir="$(cd "${PROJECT_ROOT}" && cd "$(git rev-parse --git-dir)" && pwd)"
+        git_flags+=(
+            --volume "${real_gitdir}:/gitdir:Z"
+            --env GIT_DIR=/gitdir
+            --env GIT_WORK_TREE=/workspace
+        )
+    fi
+
     # Bash 3.2 needs the presence test to expand an empty array under nounset.
     "${CONTAINER_ENGINE}" run --rm \
         ${engine_flags[@]+"${engine_flags[@]}"} \
+        ${git_flags[@]+"${git_flags[@]}"} \
         ${GIT_METADATA_MOUNT[@]+"${GIT_METADATA_MOUNT[@]}"} \
         ${candidate_mount[@]+"${candidate_mount[@]}"} \
         --tmpfs /tmp:rw,size=4g,mode=1777 \
