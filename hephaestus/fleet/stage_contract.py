@@ -128,6 +128,7 @@ def _branch(value: Any) -> str:
     if (
         not isinstance(value, str)
         or _BRANCH.fullmatch(value) is None
+        or value == "HEAD"
         or value.startswith("/")
         or ".." in value
         or "@{" in value
