@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import queue
+import re
 import shutil
 import signal
 import stat
@@ -4920,3 +4921,89 @@ def test_bounded_prepare_logs_the_metadata_lock_holder_identity(
     ]
     assert waited, "the metadata-lock wait must be logged"
     assert "holder" in waited[0]
+
+
+def test_bounded_prepare_log_never_self_attributes_the_waiter_pid(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lock holder in another process is never logged as the waiter.
+
+    The contender identity is sampled during the failed acquisition, before
+    the waiter holds the file; the wait message must name the contender.
+    This regression holds the lock in a real child process and simulates a
+    visible-lock /proc/locks table: the waiter's latched acquisition makes
+    the table report the waiter once it holds the file. The broken,
+    post-acquisition sampling implementation would log the waiter's PID.
+    """
+    repo, _, second = _repository(tmp_path)
+    manager = SourceWorkspaceManager(repo, repository="example/project")
+    metadata_lock = WorktreeManager.git_metadata_lock_path(repo)
+
+    child_script = (
+        "import fcntl, os, sys, time\n"
+        "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o644)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "print(os.getpid(), flush=True)\n"
+        "time.sleep(0.6)\n"
+        "os.close(fd)\n"
+    )
+    contender = subprocess.Popen(
+        [sys.executable, "-c", child_script, str(metadata_lock)],
+        stdout=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+    )
+    waiter_holds = threading.Event()
+    try:
+        assert contender.stdout is not None
+        contender_pid = int(contender.stdout.readline().strip())
+        # The child holds the file from the point it prints; it has been
+        # created in the child already, so the inode is readable now.
+        ino = metadata_lock.stat().st_ino
+
+        def fake_read_proc_locks() -> str:
+            # The visible-lock table: the holder shown is whoever holds the
+            # file now — the contender until the waiter acquires it.
+            pid = os.getpid() if waiter_holds.is_set() else contender_pid
+            return f"1: FLOCK ADVISORY WRITE {pid} 00:19:{ino} 0 EOF"
+
+        def latching_file_lock(path, *args, **kwargs):
+            @contextmanager
+            def hold():
+                with file_lock(path, *args, **kwargs):
+                    # Only latch the waiter when the METADATA lock is the
+                    # one acquired; other latches (e.g. the lane lock) must
+                    # not report the waiter as the metadata holder.
+                    if Path(path).name == ".hephaestus-git-metadata.lock":
+                        waiter_holds.set()
+                    yield
+
+            return hold()
+
+        monkeypatch.setattr("hephaestus.git.source_worktree._read_proc_locks", fake_read_proc_locks)
+        monkeypatch.setattr("hephaestus.git.source_worktree.file_lock", latching_file_lock)
+        with caplog.at_level(logging.INFO, logger=source_worktree.__name__):
+            binding = manager.prepare_bounded(
+                42,
+                SourceLane.REVIEW,
+                second,
+                git_lock_timeout_s=30.0,
+            )
+    finally:
+        contender.wait(timeout=10.0)
+
+    assert binding.revision == second
+    assert waiter_holds.is_set(), "the waiter must hold the file after the wait"
+    waited = [
+        record.message
+        for record in caplog.records
+        if "waited" in record.message and "metadata lock" in record.message
+    ]
+    assert waited, "the bounded metadata-lock wait must be logged"
+    waiter_pid = os.getpid()
+    for message in waited:
+        named_pids = [int(match) for match in re.findall(r"pid (\d+)", message)]
+        assert waiter_pid not in named_pids, "the wait message must not name the waiter"
+        for pid in named_pids:
+            assert pid == contender_pid

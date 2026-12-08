@@ -80,18 +80,28 @@ logger = logging.getLogger(__name__)
 _PROC_LIMIT_BYTES = 64 * 1024
 
 
+def _read_proc_locks() -> str:
+    """Read the kernel lock table; a missing or unreadable table is empty."""
+    try:
+        return Path("/proc/locks").read_text(encoding="utf-8", errors="replace")[:_PROC_LIMIT_BYTES]
+    except OSError:
+        return ""
+
+
 def _metadata_lock_holder_identity(lock_path: Path) -> str:
     """Return the best-effort identity of the process holding a locked file.
 
     An exclusive ``flock`` carries no holder identity, so identity is read
     from ``/proc/locks`` when the platform exposes it. A missing entry or a
     read failure returns ``"unknown"``; the lookup never fails the wait.
+
+    This must be sampled while the waiter does not hold the file. After the
+    waiter acquires the lock, ``/proc/locks`` would show the waiter itself;
+    callers must sample during a failed acquisition.
     """
     try:
         stat = lock_path.stat()
-        entries = Path("/proc/locks").read_text(encoding="utf-8", errors="replace")[
-            :_PROC_LIMIT_BYTES
-        ]
+        entries = _read_proc_locks()
     except OSError:
         return "unknown"
     for line in entries.splitlines():
@@ -2490,6 +2500,7 @@ class SourceWorkspaceManager:
         """
         lock_path = WorktreeManager.git_metadata_lock_path(self.repo_root)
         started = deadline.monotonic()
+        holder_identity: str | None = None
         with ExitStack() as stack:
             while True:
                 deadline.lock_remaining()
@@ -2498,6 +2509,12 @@ class SourceWorkspaceManager:
                         file_lock(lock_path, blocking=False, require_exclusive=True)
                     )
                 except LockUnavailableError:
+                    # Sample the contender while the lock is still held by
+                    # another process. After acquisition the sample would
+                    # report the waiter itself.
+                    candidate = _metadata_lock_holder_identity(lock_path)
+                    if candidate != "unknown":
+                        holder_identity = candidate
                     wait_s = min(_GIT_LOCK_RETRY_INTERVAL_S, deadline.lock_remaining())
                     if deadline.shutdown is None:
                         time.sleep(wait_s)
@@ -2513,7 +2530,7 @@ class SourceWorkspaceManager:
                 "waited %.1fs for the Git metadata lock at %s (holder %s)",
                 waited_s,
                 lock_path,
-                _metadata_lock_holder_identity(lock_path),
+                holder_identity or "unknown",
             )
             deadline.lock_remaining()
             fresh_now = deadline.monotonic()
