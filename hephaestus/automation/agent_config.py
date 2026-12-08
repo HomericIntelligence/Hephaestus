@@ -31,7 +31,9 @@ from __future__ import annotations
 
 from hephaestus.agents.invocation_config import (
     AGENT_COMMIT_MESSAGE,
+    AGENT_DRIVE_GREEN,
     AGENT_IMPLEMENTER,
+    AGENT_MERGE_WAIT,
     AGENT_PLAN_REVIEWER,
     AGENT_PLANNER,
     AGENT_PR_REVIEWER,
@@ -182,10 +184,12 @@ def issue_auto_impl_branch_name(issue_number: int | str) -> str:
 __all__ = [
     # Session naming
     "AGENT_COMMIT_MESSAGE",
+    "AGENT_DRIVE_GREEN",
     "AGENT_IMPLEMENTER",
     # Timeouts
     "AGENT_IMPL_TIMEOUT",
     "AGENT_LEARN_TIMEOUT",
+    "AGENT_MERGE_WAIT",
     "AGENT_PLANNER",
     "AGENT_PLAN_REVIEWER",
     "AGENT_PLAN_TIMEOUT",

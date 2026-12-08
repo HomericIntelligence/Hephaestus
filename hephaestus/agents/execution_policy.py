@@ -189,7 +189,7 @@ _POLICIES: Final[dict[tuple[AgentRole, AgentOperation], ExecutionPolicy]] = {
     (AgentRole.IMPLEMENTER, AgentOperation.TEST_FIX): ExecutionPolicy(
         AgentRole.IMPLEMENTER,
         AgentOperation.TEST_FIX,
-        frozenset({SessionLifecycle.RESUME_REQUIRED}),
+        frozenset({SessionLifecycle.START_NEW, SessionLifecycle.RESUME_REQUIRED}),
         FilesystemMode.WORKTREE_RW,
         _WRITE,
         frozenset(),

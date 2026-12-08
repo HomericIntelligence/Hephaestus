@@ -505,14 +505,14 @@ def _provider_failure_outcome(item: WorkItem, ctx: StageContext) -> StageOutcome
                 remaining.append(candidate)
     if not remaining:
         logger.error(
-            "plan_review:%s: reviewer provider unavailable after the fallback chain; "
+            "plan_review:%s: reviewer provider unavailable after the provider default; "
             "holding for operator recovery: %s",
             item.issue,
             cause,
         )
         return StageOutcome(
             Disposition.BLOCKED,
-            f"review provider unavailable after configured fallback and provider default: {cause}",
+            f"review provider unavailable after provider default: {cause}",
         )
 
     selected = remaining.pop(0)

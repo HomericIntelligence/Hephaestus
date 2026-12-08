@@ -140,12 +140,37 @@ def test_codex_implementation_role_retains_isolation_and_publication_scope(
     )
     item = make_work_item()
     plan = "## Files to Modify\n- `src/writer.py`\n"
-    assert _codex_isolation_job_kwargs(ctx) == isolation
+    assert _codex_isolation_job_kwargs(ctx, "implementer") == isolation
     _complete_publication_scope(item, ctx, plan)
     assert _codex_publication_kwargs(item, ctx, "b" * 40) == {
         "allowed_paths": ("src/writer.py",),
         "scope_history_base_sha": "b" * 40,
     }
+
+
+@pytest.mark.parametrize(
+    ("slot", "spec_field"),
+    [("merge-wait", "merge_wait_spec"), ("drive-green", "drive_green_spec")],
+)
+def test_codex_repair_slot_retains_isolation_with_claude_implementer(
+    make_ctx: Callable[..., Any], slot: str, spec_field: str
+) -> None:
+    """Codex repair jobs use their own slot instead of the implementer provider."""
+    isolation = {
+        "codex_isolation_adapter": "test-adapter",
+        "codex_isolation_deployment_lock": Path("/deployment/lock.json"),
+        "codex_isolation_deployment_lock_sha256": "a" * 64,
+    }
+    ctx = make_ctx(
+        config_overrides={
+            "agent": "claude",
+            "implementer_spec": AgentSpec(agent="claude"),
+            spec_field: AgentSpec(agent="codex"),
+            **isolation,
+        }
+    )
+
+    assert _codex_isolation_job_kwargs(ctx, slot) == isolation
 
 
 def test_claude_implementation_role_does_not_require_global_codex_isolation(
@@ -156,7 +181,7 @@ def test_claude_implementation_role_does_not_require_global_codex_isolation(
         config_overrides={"agent": "codex", "implementer_spec": AgentSpec(agent="claude")}
     )
     item = make_work_item()
-    assert _codex_isolation_job_kwargs(ctx) == {
+    assert _codex_isolation_job_kwargs(ctx, "implementer") == {
         "codex_isolation_adapter": None,
         "codex_isolation_deployment_lock": None,
         "codex_isolation_deployment_lock_sha256": None,
