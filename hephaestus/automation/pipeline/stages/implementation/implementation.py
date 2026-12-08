@@ -777,6 +777,60 @@ def _valid_writer_publication_receipt(
     )
 
 
+def _ownership_probe_landed_head(probe: object) -> str | None:
+    """Return the shared full-40-hex head a probe reports, or None."""
+    if not isinstance(probe, dict):
+        return None
+    local_head = probe.get("local_head_sha")
+    remote_head = probe.get("remote_head_sha")
+    if (
+        isinstance(local_head, str)
+        and isinstance(remote_head, str)
+        and is_full_commit_sha(local_head)
+        and remote_head == local_head
+    ):
+        return local_head
+    return None
+
+
+def _landed_push_receipt(
+    item: WorkItem, receipt: dict[str, Any], error_text: str, refresh: Any
+) -> dict[str, Any] | None:
+    """Synthesize a published receipt when the ownership failure was a landed push."""
+    ownership_prefix = "source_workspace_ownership_unavailable:"
+    if refresh is not None or not error_text.startswith(ownership_prefix):
+        return None
+    landed_head = _ownership_probe_landed_head(receipt.get("ownership_probe"))
+    if landed_head is None:
+        return None
+    logger.info(
+        "implementation:%s: push landed after ownership failure; treated as published (head=%s)",
+        item.issue,
+        landed_head,
+    )
+    return {
+        "publication_state": "remote_at_source",
+        "head_sha": landed_head,
+        "baseline_remote_sha": None,
+        "observed_remote_sha": landed_head,
+        "pushed": True,
+        "refresh_phase": None,
+    }
+
+
+def _stay_terminal_for_ownership_failure(item: WorkItem, error_text: str, refresh: Any) -> None:
+    """Record the terminal cause when an ownership failure did not land."""
+    ownership_prefix = "source_workspace_ownership_unavailable:"
+    if refresh is not None or error_text.startswith(ownership_prefix):
+        item.payload[_COMMIT_PUSH_TERMINAL] = "commit_push_refresh_invalid"
+        if error_text.startswith(ownership_prefix):
+            logger.warning(
+                "implementation:%s: ownership failure did not land; "
+                "staying terminal at commit_push_refresh_invalid",
+                item.issue,
+            )
+
+
 def _consume_writer_publication(item: WorkItem, result: JobResult) -> JobResult:
     """Validate ordinary publication facts before selecting a retry."""
     receipt = result.value if isinstance(result.value, dict) else {}
@@ -794,11 +848,14 @@ def _consume_writer_publication(item: WorkItem, result: JobResult) -> JobResult:
         item.payload[_COMMIT_PUSH_TERMINAL] = cause
         return result
     if "publication_state" not in receipt:
-        if refresh is not None or (result.error or "").startswith(
-            "source_workspace_ownership_unavailable:"
-        ):
-            item.payload[_COMMIT_PUSH_TERMINAL] = "commit_push_refresh_invalid"
-        return result
+        error_text = result.error or ""
+        synthesized = _landed_push_receipt(item, receipt, error_text, refresh)
+        if synthesized is not None:
+            receipt = synthesized
+            result = replace(result, ok=True, value=receipt)
+        if "publication_state" not in receipt:
+            _stay_terminal_for_ownership_failure(item, error_text, refresh)
+            return result
     state = receipt.get("publication_state")
     head = receipt.get("head_sha")
     observed = receipt.get("observed_remote_sha")
