@@ -1655,14 +1655,16 @@ class WorktreeManager:
             branch_name: Branch or ref to check out.
             timeout: Optional timeout in seconds for each git command.
             eventual_ref: When True, the later synchronization replaces this
-                checkout content, so a base fallback is acceptable. When False,
-                a failed add is a hard failure.
+                checkout content, so a base fallback is acceptable. The expected
+                missing-ref attempt does not log an ERROR before this fallback.
+                When False, a failed add is a hard failure.
 
         """
         try:
             run(
                 ["git", "worktree", "add", "--detach", str(worktree_path), branch_name],
                 cwd=self.repo_root,
+                log_errors=not eventual_ref,
                 **_timeout_kw(timeout),
             )
         except subprocess.CalledProcessError:
@@ -1692,6 +1694,12 @@ class WorktreeManager:
         ``fatal: invalid reference`` when that ref is absent, even though the
         clone has ``origin/<branch>``. Use the remote-tracking ref, and fetch
         it once when this clone has not fetched it yet.
+
+        The fetch uses the supplied operation timeout while the caller holds
+        the shared metadata lock. It is a best-effort optimization: the review
+        lane can have only the default unauthenticated transport. A failure
+        returns the branch name for the base fallback, and the later
+        authenticated review synchronization supplies the pull-request head.
 
         Args:
             branch_name: Pull-request head branch.

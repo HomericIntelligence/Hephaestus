@@ -2804,3 +2804,34 @@ class TestFreshCloneReviewAdoption:
         assert _run_git(created, "rev-parse", "HEAD") == head
         assert f"Resolved review start ref origin/3822-auto-impl at {head}" in caplog.text
         assert not [record for record in caplog.records if record.levelname == "ERROR"]
+
+    def test_review_adoption_fetch_failure_uses_base_without_error_log(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A failed best-effort fetch falls back to the base without an ERROR."""
+        clone, _ = _fresh_clone_with_remote_pr_branch(tmp_path, "3822-auto-impl")
+        base_head = _run_git(clone, "rev-parse", "origin/main")
+        _run_git(clone, "update-ref", "-d", "refs/remotes/origin/3822-auto-impl")
+        _run_git(clone, "remote", "set-url", "origin", str(tmp_path / "missing-remote.git"))
+        monkeypatch.setattr(worktree_manager_module, "get_repo_root", lambda: clone)
+        manager = WorktreeManager(repo_root=clone)
+
+        with caplog.at_level("INFO"):
+            created = manager.create_worktree(
+                3822,
+                "3822-auto-impl",
+                isolated=True,
+                source_lane="review",
+            )
+
+        assert _run_git(created, "rev-parse", "HEAD") == base_head
+        assert any(
+            record.levelname == "WARNING"
+            and "Could not fetch origin/3822-auto-impl for the review checkout"
+            in record.getMessage()
+            for record in caplog.records
+        )
+        assert not [record for record in caplog.records if record.levelname == "ERROR"]
