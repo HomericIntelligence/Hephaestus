@@ -118,3 +118,15 @@ def test_timeout_environment_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None
 def test_read_timeout_env_api_is_removed() -> None:
     """The arbitrary environment-variable reader is no longer public code."""
     assert not hasattr(constants, "read_timeout_env")
+
+
+@pytest.mark.parametrize("agent", ["opencode", "opencode2"])
+def test_opencode_planners_get_a_longer_budget(agent: str) -> None:
+    """OpenCode plans with its configured default model and needs 7200 s."""
+    assert constants.planner_timeout_for_provider(agent) == 7200
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex", "pi", ""])
+def test_other_providers_keep_the_shared_planner_budget(agent: str) -> None:
+    """An unknown or unchanged provider falls back to the 1800 s default."""
+    assert constants.planner_timeout_for_provider(agent) == constants.AGENT_PLAN_TIMEOUT

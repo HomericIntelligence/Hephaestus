@@ -68,6 +68,14 @@ TRANSIENT_ERROR_CORE: frozenset[str] = frozenset(
 AGENT_IMPL_TIMEOUT: int = 1800
 AGENT_REVIEW_TIMEOUT: int = 3600
 AGENT_PLAN_TIMEOUT: int = 1800
+# Provider-specific planner budget. OpenCode agents plan with their configured
+# default model and need a longer read-only exploration budget than Claude or
+# Codex. A measured run finished one plan in about 46 minutes, which exceeds
+# the default 1800 s budget and its 1.5x adaptive retry.
+AGENT_PLAN_TIMEOUT_BY_PROVIDER: dict[str, int] = {
+    "opencode": 7200,
+    "opencode2": 7200,
+}
 # One plan-review verdict clarification re-ask. A clarification classifies
 # a review that already exists, so it does not need the primary budget.
 AGENT_PLAN_REVIEW_CLARIFICATION_TIMEOUT: int = 300
@@ -97,6 +105,20 @@ def agent_impl_timeout() -> int:
 def agent_review_timeout() -> int:
     """Return the review-agent timeout in seconds."""
     return AGENT_REVIEW_TIMEOUT
+
+
+def planner_timeout_for_provider(agent: str) -> int:
+    """Return the default planner budget for one provider.
+
+    Args:
+        agent: Provider name such as ``claude`` or ``opencode2``.
+
+    Returns:
+        The provider-specific planner timeout in seconds, or
+        :data:`AGENT_PLAN_TIMEOUT` when the provider has no override.
+
+    """
+    return AGENT_PLAN_TIMEOUT_BY_PROVIDER.get(agent, AGENT_PLAN_TIMEOUT)
 
 
 def agent_plan_timeout() -> int:

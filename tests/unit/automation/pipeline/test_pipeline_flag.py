@@ -154,6 +154,31 @@ def test_build_pipeline_config_maps_cli_fields(
     )
 
 
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["--agent", "opencode2"], 7200),
+        (["--plan-agent", "opencode2"], 7200),
+        (["--planner", "opencode2"], 7200),
+        (["--agent", "opencode"], 7200),
+        (["--agent", "claude"], 1800),
+        ([], 1800),
+        # A non-planner stage using opencode2 does not move the planner budget.
+        (["--implementer", "opencode2"], 1800),
+        # A planner override decides the budget even under an opencode2 global.
+        (["--agent", "opencode2", "--planner", "claude"], 1800),
+        # An explicit flag always wins over the provider default.
+        (["--agent", "opencode2", "--planner-timeout", "900"], 900),
+    ],
+)
+def test_planner_timeout_follows_the_configured_planner_provider(
+    argv: list[str], expected: int
+) -> None:
+    """The planner budget defaults per provider unless the operator sets it."""
+    config = loop_runner.build_config(loop_runner.parse_args(argv), "acme", ["widget"])
+    assert config.planner_timeout == expected
+
+
 def test_build_pipeline_config_maps_pyxis_image_path(
     dispatch: dict[str, MagicMock], tmp_path: Path
 ) -> None:
