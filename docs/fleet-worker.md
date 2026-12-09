@@ -130,17 +130,21 @@ The optional top-level `toolchain` object exposes a host Python toolchain in
 both `v1` and `v2` containers. `root` is an absolute directory outside the host
 home and all protected roots. The worker user must own this directory, and
 group and other users must not have write access. `interpreter` is a path
-relative to the root and names an executable CPython 3.13. Put an executable
-`uv` beside the interpreter. The same ownership and write-access restrictions
-apply to both files. Do not put session, history, cache, or home content in the
-toolchain root.
+relative to the root and names an executable final CPython 3.13 release. Put an
+executable `uv` beside the interpreter. The same ownership and write-access
+restrictions apply to both files. Do not use a colon, comma, or newline in the
+root or interpreter path. Every descendant must resolve inside the root. Do not
+put `.cache`, sessions, history, confidential, or home content in the toolchain
+root.
 
-At startup, the runtime measures `uv --version` and `python3.13 --version` with
-private environments and 10-second limits. It mounts the root read-only at
-`/opt/toolchain` and prefixes the container `PATH` with the interpreter's
-mapped bin directory. For this example, the prefix is `/opt/toolchain/bin`.
-The container environment does not contain the host toolchain path. Omit the
-`toolchain` key to keep the original mounts and environment.
+At startup, the runtime measures `uv --version` and queries the interpreter for
+structured implementation and version information with private environments and
+10-second limits. It mounts the root read-only at `/opt/toolchain` and prefixes
+the container `PATH` with the interpreter's mapped bin directory. For this
+example, the prefix is `/opt/toolchain/bin`. Provider mounts cannot overlap or
+shadow `/opt/toolchain`. The container environment does not contain the host
+toolchain path. Omit the `toolchain` key to keep the original mounts and
+environment.
 
 The `provider.command` entry can be the installed launcher or a native Codex
 executable. The runtime resolves the launcher on the host, finds its native

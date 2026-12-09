@@ -245,9 +245,48 @@ def test_runtime_without_toolchain_retains_the_original_spec_documents(runtime_s
     configuration = load_runtime_configuration(root, path)
 
     assert configuration.toolchain is None
-    assert [spec.document() for _identity, spec in configuration.environments] == [
-        entry["spec"] for entry in value["environments"]
+
+    def canonical(document: dict) -> str:
+        return json.dumps(document, sort_keys=True, separators=(",", ":"))
+
+    assert [canonical(spec.document()) for _identity, spec in configuration.environments] == [
+        canonical(entry["spec"]) for entry in value["environments"]
     ]
+
+
+def test_restart_rejects_toolchain_for_retained_toolchain_free_leases(
+    runtime_setup,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    trusted_toolchain_home: Path,
+) -> None:
+    """Reconcile immutable retained mounts before exposing a newly declared toolchain."""
+    root, value, path, arguments, engine, providers = runtime_setup
+    monkeypatch.setattr(worker_cli, "serve", lambda *_args, **_kwargs: None)
+    started_providers = []
+    start_provider = CodexAppServer.start
+
+    def record_start(provider: CodexAppServer) -> None:
+        started_providers.append(provider)
+        start_provider(provider)
+
+    monkeypatch.setattr(CodexAppServer, "start", record_start)
+
+    assert worker_cli.main(arguments) == 0
+    retained_children = dict(engine.children)
+    assert started_providers == providers
+    retained_provider_starts = list(started_providers)
+
+    toolchain = make_toolchain(root / "toolchain")
+    value["toolchain"] = {"root": str(toolchain.root), "interpreter": "bin/python3.13"}
+    path.write_text(json.dumps(value))
+    monkeypatch.setattr(runtime, "_measure_toolchain", lambda *_args: None)
+
+    assert worker_cli.main(arguments) == int(ExitCode.ERROR)
+    assert "contained_runtime_restart_requires_reconciliation" in capsys.readouterr().err
+    assert engine.children == retained_children
+    assert started_providers == retained_provider_starts
+    assert all(provider.process is None for provider in providers)
 
 
 def test_toolchain_measurement_uses_adjacent_uv_and_private_bounded_processes(
@@ -262,16 +301,21 @@ def test_toolchain_measurement_uses_adjacent_uv_and_private_bounded_processes(
 
     def measure(argv, *, env, timeout):
         calls.append((argv, env, timeout))
-        output = "3.13.12\n" if argv[0] == str(toolchain.uv) else "Python 3.13.12\n"
+        output = (
+            "uv 0.12.7\n"
+            if argv[0] == str(toolchain.uv)
+            else json.dumps({"implementation": "CPython", "versionInfo": [3, 13, 12, "final", 0]})
+        )
         return ProcessResult(0, output, "")
 
     monkeypatch.setattr(runtime, "run_bounded_command", measure, raising=False)
     runtime._measure_toolchain(toolchain, codex_home)
 
-    assert [call[0] for call in calls] == [
-        (str(toolchain.uv), "--version"),
-        (str(toolchain.interpreter), "--version"),
-    ]
+    assert calls[0][0] == (str(toolchain.uv), "--version")
+    interpreter_argv = calls[1][0]
+    assert interpreter_argv[:3] == (str(toolchain.interpreter), "-I", "-c")
+    assert "platform.python_implementation()" in interpreter_argv[3]
+    assert "sys.version_info" in interpreter_argv[3]
     assert all(call[2] == 10 for call in calls)
     for _argv, environment, _timeout in calls:
         assert environment["HOME"] == str(codex_home / "fleet-runtime" / "home")
@@ -290,6 +334,9 @@ def test_toolchain_measurement_uses_adjacent_uv_and_private_bounded_processes(
         ("interpreter-overflow", "toolchain_interpreter_unavailable"),
         ("interpreter-os-error", "toolchain_interpreter_unavailable"),
         ("wrong-version", "toolchain_interpreter_version_mismatch"),
+        ("prerelease", "toolchain_interpreter_version_mismatch"),
+        ("non-cpython", "toolchain_interpreter_version_mismatch"),
+        ("invalid-version-shape", "toolchain_interpreter_version_mismatch"),
         ("malformed-version", "toolchain_interpreter_version_mismatch"),
     ],
 )
@@ -319,10 +366,17 @@ def test_toolchain_measurement_failures(
                 timed_out=failure == "uv-timeout",
                 output_overflow=failure == "uv-overflow",
             )
-        output = {
-            "wrong-version": "Python 3.12.9\n",
-            "malformed-version": "not a Python version\n",
-        }.get(failure, "Python 3.13.12\n")
+        version = {
+            "wrong-version": [3, 12, 9, "final", 0],
+            "prerelease": [3, 13, 0, "candidate", 1],
+            "invalid-version-shape": [3, 13, "final", 0],
+        }.get(failure, [3, 13, 12, "final", 0])
+        implementation = "PyPy" if failure == "non-cpython" else "CPython"
+        output = (
+            "not a Python version\n"
+            if failure == "malformed-version"
+            else json.dumps({"implementation": implementation, "versionInfo": version})
+        )
         return ProcessResult(
             int(failure == "interpreter-exit"),
             output,

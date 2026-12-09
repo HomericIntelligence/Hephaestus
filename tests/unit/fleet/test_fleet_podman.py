@@ -136,6 +136,21 @@ def test_toolchain_container_mounts_root_read_only_and_prefixes_path(
     }
 
 
+@pytest.mark.parametrize(
+    "source,destination",
+    [
+        ("/trusted/toolchain,ro", "/opt/toolchain"),
+        ("/trusted/toolchain\n--privileged", "/opt/toolchain"),
+        ("/trusted/toolchain", "/opt/toolchain,rw"),
+        ("/trusted/toolchain", "/opt/toolchain\r--privileged"),
+    ],
+)
+def test_bind_mount_rejects_podman_grammar_delimiters(source: str, destination: str) -> None:
+    """Validate every mount field before interpolating the Podman argument."""
+    with pytest.raises(ValueError, match="unsupported_container_mount"):
+        podman._bind_mount(source, destination)
+
+
 def test_single_id_no_cgroup_profile_is_explicit_and_disables_budget_flags(
     engine_process, tmp_path: Path, monkeypatch
 ):

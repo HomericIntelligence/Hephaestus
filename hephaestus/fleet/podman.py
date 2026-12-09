@@ -96,6 +96,8 @@ def _bind_mount(
     source: str, destination: str, *, writable: bool = False, relabel: bool = False
 ) -> str:
     """Return one explicit bind mount; provider configuration stays read-only."""
+    if any(character in source + destination for character in (",", "\n", "\r")):
+        raise ValueError("unsupported_container_mount")
     options = ["rw" if writable else "ro", "bind-propagation=rprivate"]
     if relabel:
         options.append("relabel=private")

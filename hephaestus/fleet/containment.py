@@ -80,6 +80,8 @@ _HISTORY_NAMES = frozenset(
     }
 )
 _HISTORY_PREFIXES = ("state_", "logs_", "thread_history_", "goals_", "memories_", "queue_")
+_TOOLCHAIN_EXCLUDED_NAMES = _HISTORY_NAMES | {".cache", "history", "confidential"}
+_TOOLCHAIN_PATH_DELIMITERS = (":", ",", "\n", "\r")
 
 
 def _reject_history_path(path: Path) -> None:
@@ -88,6 +90,41 @@ def _reject_history_path(path: Path) -> None:
         raise ValueError("provider_history_mount_rejected")
     if any(name.startswith(_HISTORY_PREFIXES) for name in (path.name,)):
         raise ValueError("provider_history_mount_rejected")
+
+
+def _reject_toolchain_delimiters(path: Path, error: str) -> None:
+    """Keep a toolchain path out of PATH and Podman mount grammar."""
+    if any(character in str(path) for character in _TOOLCHAIN_PATH_DELIMITERS):
+        raise ValueError(error)
+
+
+def _reject_toolchain_private_path(path: Path, error: str = "invalid_toolchain_root") -> None:
+    """Reject agent state or confidential content below a toolchain root."""
+    for name in path.parts:
+        lowered = name.lower()
+        if lowered in _TOOLCHAIN_EXCLUDED_NAMES or lowered.startswith(_HISTORY_PREFIXES):
+            raise ValueError(error)
+
+
+def _validate_toolchain_descendants(root: Path) -> None:
+    """Validate every real descendant and every link target below the root."""
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    try:
+        for current, directories, files in os.walk(
+            root, topdown=True, onerror=raise_walk_error, followlinks=False
+        ):
+            for name in (*directories, *files):
+                descendant = Path(current) / name
+                resolved = descendant.resolve(strict=True)
+                if not resolved.is_relative_to(root):
+                    raise ValueError("invalid_toolchain_root")
+                _reject_toolchain_private_path(descendant.relative_to(root))
+                _reject_toolchain_private_path(resolved.relative_to(root))
+    except OSError as error:
+        raise ValueError("invalid_toolchain_root") from error
 
 
 def provider_file_is_trusted(info: os.stat_result) -> bool:
@@ -102,6 +139,8 @@ def provider_file_is_trusted(info: os.stat_result) -> bool:
 def _container_destination(value: str) -> str:
     """Return a canonical absolute container path without traversal."""
     if not isinstance(value, str) or not value.startswith("/"):
+        raise ValueError("invalid_container_destination")
+    if any(character in value for character in (",", "\n", "\r")):
         raise ValueError("invalid_container_destination")
     parts = PurePosixPath(value).parts
     if any(part in {"..", "."} for part in parts) or "//" in value:
@@ -322,9 +361,16 @@ class ContainerProvider:
             destinations.add(mount.destination)
             if (
                 mount.destination
-                in {CONTAINER_CODEX_HOME, CONTAINER_CODEX_BIN, CONTAINER_WORKSPACE}
+                in {
+                    CONTAINER_CODEX_HOME,
+                    CONTAINER_CODEX_BIN,
+                    CONTAINER_WORKSPACE,
+                    CONTAINER_TOOLCHAIN_ROOT,
+                }
                 or mount.destination.startswith(CONTAINER_CODEX_BIN + "/")
                 or mount.destination.startswith(CONTAINER_WORKSPACE + "/")
+                or mount.destination.startswith(CONTAINER_TOOLCHAIN_ROOT + "/")
+                or CONTAINER_TOOLCHAIN_ROOT.startswith(mount.destination + "/")
                 or mount.source.is_relative_to(state)
                 or state.is_relative_to(mount.source)
             ):
@@ -365,7 +411,13 @@ class ContainerProvider:
 
 def _container_toolchain_bin(root: Path, interpreter: Path) -> str:
     """Map the resolved interpreter directory into the fixed toolchain mount."""
-    return str(PurePosixPath(CONTAINER_TOOLCHAIN_ROOT) / interpreter.relative_to(root).parent)
+    _reject_toolchain_delimiters(root, "invalid_toolchain_root")
+    _reject_toolchain_delimiters(interpreter, "invalid_toolchain_interpreter")
+    container_bin = str(
+        PurePosixPath(CONTAINER_TOOLCHAIN_ROOT) / interpreter.relative_to(root).parent
+    )
+    _reject_toolchain_delimiters(Path(container_bin), "invalid_toolchain_interpreter")
+    return container_bin
 
 
 @dataclass(frozen=True)
@@ -377,6 +429,8 @@ class ContainerToolchain:
 
     def __post_init__(self) -> None:
         """Resolve and validate every executable below a non-home root."""
+        _reject_toolchain_delimiters(self.root, "invalid_toolchain_root")
+        _reject_toolchain_delimiters(self.interpreter, "invalid_toolchain_interpreter")
         if not self.root.is_absolute() or self.root.is_symlink():
             raise ValueError("invalid_toolchain_root")
         try:
@@ -393,10 +447,8 @@ class ContainerToolchain:
             or home.is_relative_to(root)
         ):
             raise ValueError("invalid_toolchain_root")
-        try:
-            _reject_history_path(root)
-        except ValueError as error:
-            raise ValueError("invalid_toolchain_root") from error
+        _reject_toolchain_delimiters(root, "invalid_toolchain_root")
+        _reject_toolchain_private_path(root)
         object.__setattr__(self, "root", root)
 
         candidate = self.interpreter if self.interpreter.is_absolute() else root / self.interpreter
@@ -414,10 +466,8 @@ class ContainerToolchain:
             or not os.access(interpreter, os.X_OK)
         ):
             raise ValueError("invalid_toolchain_interpreter")
-        try:
-            _reject_history_path(interpreter)
-        except ValueError as error:
-            raise ValueError("invalid_toolchain_interpreter") from error
+        _reject_toolchain_delimiters(interpreter, "invalid_toolchain_interpreter")
+        _reject_toolchain_private_path(interpreter, "invalid_toolchain_interpreter")
         object.__setattr__(self, "interpreter", interpreter)
 
         try:
@@ -433,10 +483,10 @@ class ContainerToolchain:
             or not os.access(uv, os.X_OK)
         ):
             raise ValueError("invalid_toolchain_uv")
-        try:
-            _reject_history_path(uv)
-        except ValueError as error:
-            raise ValueError("invalid_toolchain_uv") from error
+        _reject_toolchain_delimiters(uv, "invalid_toolchain_uv")
+        _reject_toolchain_private_path(uv, "invalid_toolchain_uv")
+        _validate_toolchain_descendants(root)
+        _container_toolchain_bin(root, interpreter)
 
     @property
     def uv(self) -> Path:

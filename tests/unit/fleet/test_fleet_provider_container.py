@@ -143,6 +143,41 @@ def test_provider_spec_rejects_cross_agent_state_and_global_history(tmp_path: Pa
         ProviderMount(writable, f"{CONTAINER_CODEX_HOME}/config.toml")
 
 
+@pytest.mark.parametrize(
+    ("destination", "error"),
+    [
+        ("/", "invalid_container_destination"),
+        ("/opt", "invalid_provider_mount_destination"),
+        ("/opt/toolchain", "invalid_provider_mount_destination"),
+        ("/opt/toolchain/bin/uv", "invalid_provider_mount_destination"),
+    ],
+)
+def test_provider_mount_destinations_cannot_shadow_the_toolchain(
+    tmp_path: Path, destination: str, error: str
+) -> None:
+    """Reserve the complete toolchain destination against later provider mounts."""
+    source = tmp_path / "provider-file"
+    source.write_text("read only\n")
+    source.chmod(0o600)
+    spec = _provider_spec(tmp_path, "agent-1")
+    assert spec.provider is not None
+    with pytest.raises(ValueError, match=error):
+        replace(
+            spec.provider,
+            mounts=(*spec.provider.mounts, ProviderMount(source, destination)),
+        )
+
+
+@pytest.mark.parametrize("delimiter", [",", "\n", "\r"])
+def test_provider_mount_destination_rejects_mount_grammar(tmp_path: Path, delimiter: str) -> None:
+    """Keep provider destinations out of Podman mount grammar."""
+    source = tmp_path / "provider-file"
+    source.write_text("read only\n")
+    source.chmod(0o600)
+    with pytest.raises(ValueError, match="invalid_container_destination"):
+        ProviderMount(source, f"{CONTAINER_CODEX_HOME}/config.toml{delimiter}rw")
+
+
 def _provider_snapshot(
     spec: ContainerSpec, *, container_id: str = "b" * 64, lease_id: str = "c" * 32
 ) -> dict[str, Any]:

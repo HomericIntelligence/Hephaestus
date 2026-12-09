@@ -42,6 +42,11 @@ from hephaestus.fleet.worker import FleetWorker
 _IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _READY_TIMEOUT = 5.0
 _JOIN_TIMEOUT = 45.0
+_TOOLCHAIN_INTERPRETER_PROBE = (
+    "import json,platform,sys;"
+    "print(json.dumps({'implementation':platform.python_implementation(),"
+    "'versionInfo':list(sys.version_info)}))"
+)
 
 
 def _path(value: Any) -> Path:
@@ -326,14 +331,29 @@ def _measure_toolchain(toolchain: ContainerToolchain, codex_home: Path) -> None:
         raise ValueError("toolchain_uv_unavailable")
     try:
         interpreter = run_bounded_command(
-            (str(toolchain.interpreter), "--version"), env=env, timeout=10
+            (str(toolchain.interpreter), "-I", "-c", _TOOLCHAIN_INTERPRETER_PROBE),
+            env=env,
+            timeout=10,
         )
     except OSError as error:
         raise ValueError("toolchain_interpreter_unavailable") from error
     if interpreter.returncode or interpreter.timed_out or interpreter.output_overflow:
         raise ValueError("toolchain_interpreter_unavailable")
-    match = re.fullmatch(r"Python (\d+)\.(\d+)\.\d+[A-Za-z0-9.+~-]*", interpreter.stdout.strip())
-    if match is None or match.groups() != ("3", "13"):
+    try:
+        measured = json.loads(interpreter.stdout)
+        version = measured["versionInfo"]
+    except (json.JSONDecodeError, KeyError, TypeError) as error:
+        raise ValueError("toolchain_interpreter_version_mismatch") from error
+    if (
+        not isinstance(measured, dict)
+        or set(measured) != {"implementation", "versionInfo"}
+        or measured["implementation"] != "CPython"
+        or not isinstance(version, list)
+        or len(version) != 5
+        or any(type(value) is not int or value < 0 for value in version[:3] + version[4:])
+        or version[:2] != [3, 13]
+        or version[3] != "final"
+    ):
         raise ValueError("toolchain_interpreter_version_mismatch")
 
 
