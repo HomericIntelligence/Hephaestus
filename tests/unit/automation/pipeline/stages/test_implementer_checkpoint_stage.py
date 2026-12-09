@@ -27,6 +27,7 @@ from hephaestus.automation.pipeline.stages.implementation import (
     ImplementationStage,
     build_implementation_prompt,
 )
+from hephaestus.git.snapshot import _BoundedGitOutput
 from tests.unit.automation.pipeline.conftest import (
     FakeWorkerPool,
     claim_test_item,
@@ -49,7 +50,7 @@ def _bounded_diff(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         implementer_checkpoint,
         "_run_bounded_git_output",
-        lambda *args, **kwargs: implementer_checkpoint._BoundedGitOutput(
+        lambda *args, **kwargs: _BoundedGitOutput(
             text=PATCH_TEXT,
             sha256=hashlib.sha256(encoded).hexdigest(),
             byte_count=len(encoded),

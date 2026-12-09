@@ -18,6 +18,7 @@ import pytest
 
 from hephaestus.automation.agent_config import AGENT_IMPLEMENTER
 from hephaestus.automation.pipeline import implementer_checkpoint
+from hephaestus.automation.pipeline.git_jobs import IMPLEMENTATION_INSPECTION_DIFF_MAX_BYTES
 from hephaestus.automation.pipeline.implementer_checkpoint import (
     ImplementerCheckpoint,
     LaneSnapshot,
@@ -39,7 +40,8 @@ from hephaestus.automation.pipeline.jobs import AgentJob, JobHandle, JobResult
 from hephaestus.automation.pipeline.routing import StageName
 from hephaestus.automation.pipeline.work_item import ItemKind, WorkItem
 from hephaestus.constants import IMPLEMENTER_CHECKPOINT_INTERVAL_S
-from hephaestus.git.snapshot import _BoundedGitOutput
+from hephaestus.git.snapshot import _BoundedGitOutput, _GitInspectionResourceLimitError
+from hephaestus.io.utils import write_secure
 
 HEAD = "a" * 40
 OTHER_HEAD = "b" * 40
@@ -286,15 +288,17 @@ class TestCheckpointRoundTrip:
         path = checkpoint_path(lane.git_dir)
 
         assert checkpoint.patch_filename is not None
+        patch = lane.patch
+        assert patch is not None
         sidecar = lane.git_dir / checkpoint.patch_filename
-        assert sidecar.read_text(encoding="utf-8") == lane.patch.text
+        assert sidecar.read_text(encoding="utf-8") == patch.text
         assert sidecar.stat().st_mode & 0o777 == 0o600
-        assert checkpoint.patch_byte_count == lane.patch.byte_count
-        assert checkpoint.patch_sha256 == lane.patch.sha256
+        assert checkpoint.patch_byte_count == patch.byte_count
+        assert checkpoint.patch_sha256 == patch.sha256
         assert checkpoint.untracked_files == ("notes.txt",)
         raw_text = path.read_text(encoding="utf-8")
         assert "BINARY-PATCH" not in raw_text
-        assert lane.patch.text not in raw_text
+        assert patch.text not in raw_text
 
     def test_successful_capture_removes_previous_sidecar(self, tmp_path: Path) -> None:
         first_lane = self._patched_lane(tmp_path, "first patch\n")
@@ -329,14 +333,16 @@ class TestCheckpointRoundTrip:
         before = path.read_bytes()
         assert first.patch_filename is not None
         first_sidecar = first_lane.git_dir / first.patch_filename
-        real_write_secure = implementer_checkpoint.write_secure
+        real_write_secure = write_secure
 
         def fail_json(filepath: Path, content: str, **kwargs: Any) -> None:
             if filepath == path:
                 raise OSError("injected JSON failure")
             real_write_secure(filepath, content, **kwargs)
 
-        monkeypatch.setattr(implementer_checkpoint, "write_secure", fail_json)
+        monkeypatch.setattr(
+            "hephaestus.automation.pipeline.implementer_checkpoint.write_secure", fail_json
+        )
         with pytest.raises(OSError, match="injected JSON failure"):
             _write_test_checkpoint(
                 self._patched_lane(tmp_path, "second patch\n"),
@@ -363,7 +369,7 @@ class TestCheckpointRoundTrip:
         )
 
         def oversized(*args: Any, **kwargs: Any) -> _BoundedGitOutput:
-            raise implementer_checkpoint._GitInspectionResourceLimitError("too large")
+            raise _GitInspectionResourceLimitError("too large")
 
         monkeypatch.setattr(implementer_checkpoint, "_run_bounded_git_output", oversized)
         lane = collect_lane(tmp_path / "lane", timeout_s=10)
@@ -380,14 +386,16 @@ class TestCheckpointRoundTrip:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         lane = self._patched_lane(tmp_path)
-        real_write_secure = implementer_checkpoint.write_secure
+        real_write_secure = write_secure
 
         def fail_patch(filepath: Path, content: str, **kwargs: Any) -> None:
             if filepath.suffix == ".patch":
                 raise OSError("injected sidecar failure")
             real_write_secure(filepath, content, **kwargs)
 
-        monkeypatch.setattr(implementer_checkpoint, "write_secure", fail_patch)
+        monkeypatch.setattr(
+            "hephaestus.automation.pipeline.implementer_checkpoint.write_secure", fail_patch
+        )
         checkpoint = _write_test_checkpoint(lane, worktree=str(tmp_path / "lane"))
 
         assert checkpoint.patch_filename is None
@@ -455,7 +463,7 @@ class TestCollectLane:
                 "argv": ("diff", "--binary", "--no-ext-diff", "HEAD", "--"),
                 "cwd": tmp_path / "lane",
                 "timeout": 10,
-                "max_bytes": implementer_checkpoint.IMPLEMENTATION_INSPECTION_DIFF_MAX_BYTES,
+                "max_bytes": IMPLEMENTATION_INSPECTION_DIFF_MAX_BYTES,
                 "retain_text": True,
             }
         ]
@@ -586,7 +594,50 @@ class TestResumeContextFor:
         assert "Do not apply the patch blindly" in result
         assert "SECRET-PATCH-CONTENT" not in result
 
-    @pytest.mark.parametrize("damage", ["missing", "tampered"])
+    def test_sidecar_verification_bounds_the_file_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        worktree, checkpoint = self._prepared_patch(tmp_path, monkeypatch)
+        assert checkpoint.patch_filename is not None
+        sidecar = worktree / ".git" / checkpoint.patch_filename
+        real_open = Path.open
+        read_sizes: list[int] = []
+
+        class ReadTracker:
+            def __init__(self, stream: Any) -> None:
+                self.stream = stream
+
+            def __enter__(self) -> ReadTracker:
+                self.stream.__enter__()
+                return self
+
+            def __exit__(self, *args: Any) -> Any:
+                return self.stream.__exit__(*args)
+
+            def read(self, size: int = -1) -> bytes:
+                read_sizes.append(size)
+                return self.stream.read(size)
+
+        def tracked_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+            stream = real_open(path, *args, **kwargs)
+            mode = kwargs.get("mode", args[0] if args else "r")
+            if path == sidecar and mode == "rb":
+                return ReadTracker(stream)
+            return stream
+
+        monkeypatch.setattr(Path, "open", tracked_open)
+        result = resume_context_for(
+            config=_config(implementer_checkpoint_interval=0),
+            worktree=worktree,
+            issue=1,
+            branch="1-auto-impl",
+            timeout_s=10,
+        )
+
+        assert str(sidecar) in result
+        assert read_sizes == [IMPLEMENTATION_INSPECTION_DIFF_MAX_BYTES + 1]
+
+    @pytest.mark.parametrize("damage", ["missing", "tampered", "oversized"])
     def test_missing_or_tampered_sidecar_keeps_legacy_resume_context(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
     ) -> None:
@@ -595,6 +646,8 @@ class TestResumeContextFor:
         sidecar = worktree / ".git" / checkpoint.patch_filename
         if damage == "missing":
             sidecar.unlink()
+        elif damage == "oversized":
+            sidecar.write_bytes(b"x" * (IMPLEMENTATION_INSPECTION_DIFF_MAX_BYTES + 1))
         else:
             sidecar.write_text("tampered", encoding="utf-8")
 
@@ -784,17 +837,22 @@ class TestObserveInFlight:
         in_flight, worktree = self._walk(tmp_path, monkeypatch, status=" M a.py\n")
         events: list[tuple[Any, ...]] = []
         ticks: dict[str, tuple[float, float]] = {}
-        kwargs = {
-            "ticks": ticks,
-            "interval_s": 0,
-            "item_key": lambda item: "key-1",
-            "metadata_timeout_s": 10,
-            "emit": lambda *fields: events.append(fields),
-        }
-        observe_in_flight(in_flight, now=110.0, **kwargs)
+
+        def observe(now: float) -> None:
+            observe_in_flight(
+                in_flight,
+                ticks=ticks,
+                now=now,
+                interval_s=0,
+                item_key=lambda item: "key-1",
+                metadata_timeout_s=10,
+                emit=lambda *fields: events.append(fields),
+            )
+
+        observe(110.0)
         path = checkpoint_path(worktree / ".git")
         dispatch = path.read_bytes()
-        observe_in_flight(in_flight, now=999.0, **kwargs)
+        observe(999.0)
 
         assert path.read_bytes() == dispatch
         raw = read_checkpoint(path)

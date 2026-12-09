@@ -584,7 +584,8 @@ def _verified_patch_path(checkpoint: ImplementerCheckpoint, git_dir: Path) -> Pa
         return None
     path = git_dir / checkpoint.patch_filename
     try:
-        content = path.read_bytes()
+        with path.open("rb") as stream:
+            content = stream.read(IMPLEMENTATION_INSPECTION_DIFF_MAX_BYTES + 1)
     except OSError as exc:
         logger.warning(
             "implementer checkpoint: patch sidecar unavailable (%s); "
