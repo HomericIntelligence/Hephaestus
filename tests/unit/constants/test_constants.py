@@ -92,7 +92,7 @@ def test_scripts_dir_matches_repo_root() -> None:
 @pytest.mark.parametrize(
     ("constant_name", "value"),
     [
-        ("AGENT_IMPL_TIMEOUT", 1800),
+        ("AGENT_IMPL_TIMEOUT", 7200),
         ("AGENT_REVIEW_TIMEOUT", 3600),
         ("AGENT_PLAN_TIMEOUT", 1800),
         ("AGENT_LEARN_TIMEOUT", 1800),

@@ -155,7 +155,7 @@ def test_loop_parser_exposes_typed_environment_replacements_with_exact_defaults(
     assert args.planner_timeout is None
     assert (args.reviewer_timeout, args.implementer_timeout) == (
         3600,
-        1800,
+        7200,
     )
     import hephaestus.constants
 

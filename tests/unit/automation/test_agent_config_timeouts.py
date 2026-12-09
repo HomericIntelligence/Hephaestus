@@ -64,7 +64,7 @@ def test_agent_default_timeout_ignores_removed_env(monkeypatch: pytest.MonkeyPat
             "HEPH_AGENT_IMPL_TIMEOUT",
             "HEPH_IMPLEMENTER_CLAUDE_TIMEOUT",
             agent_config.implementer_claude_timeout,
-            1800,
+            TWO_HOURS_S,
         ),
         (
             "HEPH_ADVISE_AGENT_TIMEOUT",
@@ -124,7 +124,7 @@ def test_agent_timeout_envs_are_ignored(
     """New generic agent timeout env vars are read on every function call."""
     monkeypatch.setenv(primary_env, "333")
     expected = (
-        1800
+        TWO_HOURS_S
         if primary_env == "HEPH_AGENT_IMPL_TIMEOUT"
         else DEFAULT_REVIEW_TIMEOUT_S
         if primary_env == "HEPH_AGENT_REVIEW_TIMEOUT"
@@ -155,7 +155,7 @@ def test_agent_timeout_envs_are_ignored(
             "HEPH_AGENT_IMPL_TIMEOUT",
             "HEPH_IMPLEMENTER_AGENT_TIMEOUT",
             agent_config.implementer_claude_timeout,
-            1800,
+            TWO_HOURS_S,
         ),
         (
             "HEPH_AGENT_REVIEW_TIMEOUT",

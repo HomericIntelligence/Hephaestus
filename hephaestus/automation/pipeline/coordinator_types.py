@@ -113,6 +113,7 @@ from hephaestus.automation.pipeline.work_item import (
 )
 from hephaestus.cli.localization import text
 from hephaestus.constants import (
+    AGENT_IMPL_TIMEOUT,
     AGENT_PLAN_REVIEW_CLARIFICATION_TIMEOUT,
     AGENT_REVIEW_TIMEOUT,
     IMPLEMENTER_CHECKPOINT_INTERVAL_S,
@@ -299,9 +300,9 @@ class PipelineConfig:
     # Small bounded budget for one plan-review verdict clarification re-ask.
     # It never inherits the primary reviewer timeout (#3823).
     clarification_timeout: int = AGENT_PLAN_REVIEW_CLARIFICATION_TIMEOUT
-    implementer_timeout: int = 1800
-    # Periodic implementer progress/checkpoint interval in seconds; zero
-    # disables the implementer checkpoint feature (kill switch, issue #3435).
+    implementer_timeout: int = AGENT_IMPL_TIMEOUT
+    # Zero disables periodic snapshots and events. Dispatch and timeout
+    # checkpoints still apply (issue #3435).
     implementer_checkpoint_interval: int = IMPLEMENTER_CHECKPOINT_INTERVAL_S
     address_review_timeout: int = 7200
     git_message_timeout: int = 1200
