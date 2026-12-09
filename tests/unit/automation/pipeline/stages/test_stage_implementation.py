@@ -7062,6 +7062,182 @@ class TestWriterPublicationRefresh:
         assert "git_error" not in item.payload
         assert item.payload["_worktree_cleanup_head_sha"] == "b" * 40
 
+    def test_push_landed_after_ownership_failure_routes_onward(
+        self, make_ctx: Any, make_work_item: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A push that landed after an ownership failure is treated as published."""
+        stage = ImplementationStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=9, state="COMMIT_PUSH_WAIT")
+        item.branch = "9-auto-impl"
+        item.worktree = "/tmp/wt"
+        _prepared_writer(item)
+        with caplog.at_level("INFO", logger=implementation_module.__name__):
+            stage.on_job_done(
+                item,
+                JobResult(
+                    ok=False,
+                    error="source_workspace_ownership_unavailable: publication binding invalid",
+                    value={
+                        "ownership_probe": {
+                            "local_head_sha": "b" * 40,
+                            "remote_head_sha": "b" * 40,
+                        }
+                    },
+                ),
+                ctx,
+            )
+        assert "_commit_push_terminal" not in item.payload
+        assert "_commit_push_refresh" not in item.payload
+        assert item.payload["_worktree_cleanup_head_sha"] == "b" * 40
+        assert any(
+            "push landed after ownership failure" in message
+            and "implementation:9:" in message
+            and "b" * 40 in message
+            for message in caplog.messages
+        )
+        item.state = "PR_CREATE"
+        outcome = stage.step(item, ctx)
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition is Disposition.ADVANCE
+        assert item.pr == 1001
+
+    def test_push_absent_after_ownership_failure_stays_terminal(
+        self, make_ctx: Any, make_work_item: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A confirmed absent remote stays terminal at commit_push_refresh_invalid."""
+        stage = ImplementationStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=9, state="COMMIT_PUSH_WAIT")
+        item.branch = "9-auto-impl"
+        item.worktree = "/tmp/wt"
+        _prepared_writer(item)
+        with caplog.at_level("WARNING", logger=implementation_module.__name__):
+            stage.on_job_done(
+                item,
+                JobResult(
+                    ok=False,
+                    error="source_workspace_ownership_unavailable: publication binding invalid",
+                    value={
+                        "ownership_probe": {
+                            "local_head_sha": "b" * 40,
+                            "remote_head_sha": None,
+                        }
+                    },
+                ),
+                ctx,
+            )
+        assert item.payload["_commit_push_terminal"] == "commit_push_refresh_invalid"
+        assert "_worktree_cleanup_head_sha" not in item.payload
+        assert any("ownership failure did not land" in message for message in caplog.messages)
+        item.state = "PR_CREATE"
+        assert stage.step(item, ctx) == StageOutcome(
+            Disposition.FINISH_FAIL, "commit_push_refresh_invalid"
+        )
+        assert ctx.github.mutation_log == []
+
+    def test_push_mismatch_after_ownership_failure_stays_terminal(
+        self, make_ctx: Any, make_work_item: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A confirmed different remote head stays terminal."""
+        stage = ImplementationStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=9, state="COMMIT_PUSH_WAIT")
+        item.branch = "9-auto-impl"
+        item.worktree = "/tmp/wt"
+        _prepared_writer(item)
+        with caplog.at_level("WARNING", logger=implementation_module.__name__):
+            stage.on_job_done(
+                item,
+                JobResult(
+                    ok=False,
+                    error="source_workspace_ownership_unavailable: publication binding invalid",
+                    value={
+                        "ownership_probe": {
+                            "local_head_sha": "b" * 40,
+                            "remote_head_sha": "c" * 40,
+                        }
+                    },
+                ),
+                ctx,
+            )
+        assert item.payload["_commit_push_terminal"] == "commit_push_refresh_invalid"
+        assert "_worktree_cleanup_head_sha" not in item.payload
+        assert any("ownership failure did not land" in message for message in caplog.messages)
+        item.state = "PR_CREATE"
+        assert stage.step(item, ctx) == StageOutcome(
+            Disposition.FINISH_FAIL, "commit_push_refresh_invalid"
+        )
+        assert ctx.github.mutation_log == []
+
+    def test_push_probe_unavailable_after_ownership_failure_stays_terminal(
+        self, make_ctx: Any, make_work_item: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An unavailable probe stays terminal."""
+        stage = ImplementationStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=9, state="COMMIT_PUSH_WAIT")
+        item.branch = "9-auto-impl"
+        item.worktree = "/tmp/wt"
+        _prepared_writer(item)
+        with caplog.at_level("WARNING", logger=implementation_module.__name__):
+            stage.on_job_done(
+                item,
+                JobResult(
+                    ok=False,
+                    error="source_workspace_ownership_unavailable: publication binding invalid",
+                    value={"ownership_probe": None},
+                ),
+                ctx,
+            )
+        assert item.payload["_commit_push_terminal"] == "commit_push_refresh_invalid"
+        assert "_worktree_cleanup_head_sha" not in item.payload
+        assert any("ownership failure did not land" in message for message in caplog.messages)
+        item.state = "PR_CREATE"
+        assert stage.step(item, ctx) == StageOutcome(
+            Disposition.FINISH_FAIL, "commit_push_refresh_invalid"
+        )
+        assert ctx.github.mutation_log == []
+
+    def test_landed_probe_with_pending_refresh_stays_terminal(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A pending refresh is never synthesized into a published receipt."""
+        stage = ImplementationStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=9, state="COMMIT_PUSH_WAIT")
+        item.branch = "9-auto-impl"
+        item.worktree = "/tmp/wt"
+        _prepared_writer(item)
+        item.payload["_commit_push_refresh"] = {
+            "phase": "rebase",
+            "source_sha": "b" * 40,
+            "expected_remote_sha": "a" * 40,
+        }
+        stage.on_job_done(
+            item,
+            JobResult(
+                ok=False,
+                error="source_workspace_ownership_unavailable: publication binding invalid",
+                value={
+                    "ownership_probe": {
+                        "local_head_sha": "b" * 40,
+                        "remote_head_sha": "b" * 40,
+                    }
+                },
+            ),
+            ctx,
+        )
+        assert item.payload["_commit_push_terminal"] == "commit_push_refresh_invalid"
+        assert "_worktree_cleanup_head_sha" not in item.payload
+        assert "_commit_push_refresh" in item.payload
+        item.state = "PR_CREATE"
+        assert stage.step(item, ctx) == StageOutcome(
+            Disposition.FINISH_FAIL, "commit_push_refresh_invalid"
+        )
+        assert "_commit_push_refresh" not in item.payload
+        assert ctx.github.mutation_log == []
+
     def test_second_remote_advance_is_terminal_before_pr_creation(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
