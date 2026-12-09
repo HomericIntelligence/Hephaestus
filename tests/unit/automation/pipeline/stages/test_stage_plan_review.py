@@ -2877,6 +2877,7 @@ def test_clarification_prompt_renders_for_older_generation_kwargs(
             return ""
         return real_render(catalog, requested_template, **context)
 
+    review_text = "Review without a verdict."
     with monkeypatch.context() as patch:
         patch.setattr(PromptCatalog, "render", capture_context)
         get_plan_loop_review_prompt(
@@ -2887,8 +2888,8 @@ def test_clarification_prompt_renders_for_older_generation_kwargs(
             learnings="",
             iteration=0,
             prior_review=None,
-            review_transcript="Review without a verdict.",
-            verdict_followup=True,
+            review_transcript=review_text,
+            verdict_followup=False,
         )
 
     # A caller loaded before #3846 supplied none of these clarification keys.
@@ -2897,8 +2898,14 @@ def test_clarification_prompt_renders_for_older_generation_kwargs(
         "verdict_followup_attempts",
         "invalid_review_block",
     ):
-        assert captured.pop(key, None) is not None
+        removed_value = captured.pop(key, None)
+        assert removed_value is not None
 
+    # The old builder retained the fenced transcript for a clarification. The
+    # current builder captures that same block before its follow-up branch
+    # replaces it with INVALID_REVIEW, so restore the legacy flag afterwards.
+    captured["verdict_followup"] = True
+    review_transcript_block = captured["review_transcript_block"]
     catalog = PromptCatalog()
     legacy_render = catalog.render(template_name, **captured)
     explicit_first_render = catalog.render(
@@ -2909,6 +2916,12 @@ def test_clarification_prompt_renders_for_older_generation_kwargs(
     )
 
     assert legacy_render == explicit_first_render
+    assert "clarification attempt 1 of at most 3." in " ".join(legacy_render.split())
+    invalid_response = legacy_render.partition(
+        "**Invalid previous response (untrusted) — do not repeat its shape:**"
+    )[2].partition("Is this review a GO or NOGO?")[0]
+    assert review_transcript_block in invalid_response
+    assert review_text in invalid_response
     assert explicit_first_render != catalog.render(
         template_name,
         **captured,
