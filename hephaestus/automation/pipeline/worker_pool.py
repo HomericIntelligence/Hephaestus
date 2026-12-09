@@ -331,6 +331,11 @@ from hephaestus.git.worktree_manager import (
     WorktreeCreationReceiptError,
     WorktreeManager,
 )
+from hephaestus.git.worktree_receipt import (
+    WorktreeReceiptDiagnostic,
+    WorktreeReceiptDisposition,
+    normalize_worktree_receipt_metadata,
+)
 from hephaestus.git.writer import ImplementationWriterHandoff
 from hephaestus.io.utils import write_secure
 from hephaestus.resilience import (
@@ -505,6 +510,69 @@ def _make_operation_deadline(
         return bounded
 
     return remaining_timeout
+
+
+def _exception_receipt_metadata(
+    exc: BaseException,
+) -> tuple[WorktreeReceiptDisposition, WorktreeReceiptDiagnostic | None]:
+    """Return only validated receipt metadata from an exception."""
+    return normalize_worktree_receipt_metadata(
+        getattr(exc, "disposition", WorktreeReceiptDisposition.OPERATIONAL),
+        getattr(exc, "diagnostic", None),
+    )
+
+
+def _result_receipt_metadata(
+    value: dict[str, Any],
+) -> tuple[WorktreeReceiptDisposition, WorktreeReceiptDiagnostic | None]:
+    """Return only validated receipt metadata from a worker result."""
+    try:
+        disposition = WorktreeReceiptDisposition(
+            value.get("receipt_disposition", WorktreeReceiptDisposition.OPERATIONAL)
+        )
+    except (TypeError, ValueError):
+        disposition = WorktreeReceiptDisposition.OPERATIONAL
+    raw_diagnostic = value.get("receipt_diagnostic")
+    diagnostic: WorktreeReceiptDiagnostic | None = None
+    if isinstance(raw_diagnostic, dict):
+        field = raw_diagnostic.get("field")
+        expected = raw_diagnostic.get("expected")
+        actual = raw_diagnostic.get("actual")
+        if isinstance(field, str) and isinstance(expected, str) and isinstance(actual, str):
+            diagnostic = WorktreeReceiptDiagnostic(field, expected, actual)
+    return normalize_worktree_receipt_metadata(disposition, diagnostic)
+
+
+def _post_create_failure_category(exc: Exception) -> SourceWorkspaceCreationFailure:
+    """Keep receipt failures separate from legacy ownership failures."""
+    disposition, _ = _exception_receipt_metadata(exc)
+    if isinstance(exc, WorktreeCreationReceiptError) or (
+        isinstance(exc, SourceWorkspaceError)
+        and disposition is WorktreeReceiptDisposition.DETERMINISTIC
+    ):
+        return SourceWorkspaceCreationFailure.WRITER_RECEIPT
+    if isinstance(exc, SourceWorkspaceError):
+        return SourceWorkspaceCreationFailure.WRITER_OWNERSHIP
+    return SourceWorkspaceCreationFailure.POST_CREATE_PREPARATION
+
+
+def _receipt_result_fields(
+    disposition: WorktreeReceiptDisposition,
+    diagnostic: WorktreeReceiptDiagnostic | None,
+) -> dict[str, Any]:
+    """Serialize safe receipt classification for the stage boundary."""
+    return {
+        "receipt_disposition": disposition.value,
+        "receipt_diagnostic": (
+            None
+            if diagnostic is None
+            else {
+                "field": diagnostic.field,
+                "expected": diagnostic.expected,
+                "actual": diagnostic.actual,
+            }
+        ),
+    }
 
 
 class WorkerPool:
@@ -7595,8 +7663,14 @@ class WorkerPool:
         result: JobResult,
         message: str,
         category: SourceWorkspaceCreationFailure,
+        exc: BaseException | None = None,
     ) -> SourceWorkspaceCreationError:
         """Keep safe request and path evidence for a rejected success result."""
+        disposition, diagnostic = (
+            _exception_receipt_metadata(exc)
+            if exc is not None and category is SourceWorkspaceCreationFailure.WRITER_RECEIPT
+            else (WorktreeReceiptDisposition.OPERATIONAL, None)
+        )
         value = result.value if isinstance(result.value, dict) else {}
         reservation = value.get("direct_scope_reservation")
         branch = (
@@ -7617,6 +7691,8 @@ class WorkerPool:
             requested_reservation_created=(
                 isinstance(reservation, dict) and reservation.get("created_by_this_attempt") is True
             ),
+            disposition=disposition,
+            diagnostic=diagnostic,
         )
         failure.path = source_manager.path_for(item_number, SourceLane.IMPLEMENTATION)
         return failure
@@ -7639,6 +7715,7 @@ class WorkerPool:
                 result,
                 "implementation writer receipt validation failed",
                 SourceWorkspaceCreationFailure.WRITER_RECEIPT,
+                exc,
             ) from exc
         try:
             source_manager._reject_foreign_owner(receipt, item_number, SourceLane.IMPLEMENTATION)
@@ -7669,6 +7746,79 @@ class WorkerPool:
                 "source_receipt": receipt.to_dict(),
             },
         )
+
+    @staticmethod
+    def _source_workspace_creation_error_result(
+        exc: SourceWorkspaceCreationError,
+        source_manager: SourceWorkspaceManager,
+        item_number: int,
+    ) -> JobResult:
+        """Serialize safe creation failure metadata for the stage boundary."""
+        creation_failure = normalize_source_workspace_creation_failure(exc.creation_failure)
+        if exc.path is None:
+            exc.path = source_manager.path_for(item_number, SourceLane.IMPLEMENTATION)
+        disposition, diagnostic = _exception_receipt_metadata(exc)
+        value = {
+            "source_workspace_creation_failure": creation_failure.value,
+            "path": str(exc.path) if exc.path is not None else "",
+            **_receipt_result_fields(disposition, diagnostic),
+        }
+        recovery = exc.recovery
+        if isinstance(recovery, (SourceWorkspaceRecovery, dict)):
+            if exc.legacy_migration or diagnostic is not None:
+                value["failure_kind"] = "source_workspace_ownership"
+            value["source_workspace_recovery"] = (
+                recovery.to_dict() if isinstance(recovery, SourceWorkspaceRecovery) else recovery
+            )
+        if exc.requested_branch is not None and exc.requested_base_sha is not None:
+            value["direct_scope_reservation"] = {
+                "branch": exc.requested_branch,
+                "base_sha": exc.requested_base_sha,
+                "created_by_this_attempt": exc.requested_reservation_created,
+            }
+        return JobResult(
+            ok=False,
+            error=f"worktree creation failed: {creation_failure.value}",
+            value=value,
+        )
+
+    @staticmethod
+    def _source_workspace_error_result(exc: SourceWorkspaceError) -> JobResult:
+        """Serialize safe source evidence metadata for the stage boundary."""
+        disposition, diagnostic = _exception_receipt_metadata(exc)
+        recovery = exc.recovery
+        path = getattr(exc, "path", None)
+        if diagnostic is None and path is None and recovery is None:
+            return JobResult(
+                ok=False,
+                error=(
+                    "worktree creation failed: "
+                    f"{SourceWorkspaceCreationFailure.WRITER_TRANSITION.value}"
+                ),
+                value={
+                    "source_workspace_creation_failure": (
+                        SourceWorkspaceCreationFailure.WRITER_TRANSITION.value
+                    ),
+                    **_receipt_result_fields(disposition, None),
+                },
+            )
+        value: dict[str, Any] = _receipt_result_fields(disposition, diagnostic)
+        if diagnostic is not None:
+            value["source_workspace_creation_failure"] = (
+                SourceWorkspaceCreationFailure.WRITER_RECEIPT.value
+            )
+        if path is not None:
+            value["path"] = str(path)
+        if isinstance(recovery, SourceWorkspaceRecovery):
+            value["source_workspace_recovery"] = recovery.to_dict()
+        elif isinstance(recovery, dict):
+            value["source_workspace_recovery"] = recovery
+        error = f"source_workspace_ownership_unavailable: {exc}"
+        if diagnostic is not None:
+            error = (
+                f"worktree creation failed: {SourceWorkspaceCreationFailure.WRITER_RECEIPT.value}"
+            )
+        return JobResult(ok=False, error=error, value=value)
 
     def _git_create_worktree(self, job: GitJob) -> JobResult:
         """Create a worktree, holding one implementation-writer handoff."""
@@ -7708,18 +7858,30 @@ class WorkerPool:
                     )
                 value = result.value if isinstance(result.value, dict) else {}
                 reservation = value.get("direct_scope_reservation")
+                creation_failure = normalize_source_workspace_creation_failure(
+                    value.get("source_workspace_creation_failure")
+                )
                 if (
                     not result.ok
                     and not (result.error or "").startswith("direct_scope_stale_state:")
                     and (
                         isinstance(reservation, dict)
+                        or creation_failure
+                        in {
+                            SourceWorkspaceCreationFailure.WRITER_RECEIPT,
+                            SourceWorkspaceCreationFailure.WRITER_TRANSITION,
+                        }
                         or (result.error or "").startswith(
                             "source_workspace_ownership_unavailable:"
                         )
                     )
                 ):
+                    disposition, diagnostic = _result_receipt_metadata(value)
                     raise SourceWorkspaceCreationError(
                         f"writer creation failed: {result.error or 'unknown failure'}",
+                        recovery=value.get("source_workspace_recovery"),
+                        disposition=disposition,
+                        diagnostic=diagnostic,
                         requested_branch=reservation.get("branch")
                         if isinstance(reservation, dict)
                         else None,
@@ -7736,38 +7898,13 @@ class WorkerPool:
                     )
                 return result
         except SourceWorkspaceCreationError as exc:
-            creation_failure = normalize_source_workspace_creation_failure(exc.creation_failure)
-            if exc.path is None:
-                exc.path = source_manager.path_for(item_number, SourceLane.IMPLEMENTATION)
-            value = {
-                "source_workspace_creation_failure": creation_failure.value,
-                "path": str(exc.path) if exc.path is not None else "",
-            }
-            recovery = exc.recovery
-            if exc.legacy_migration and isinstance(recovery, SourceWorkspaceRecovery):
-                value["failure_kind"] = "source_workspace_ownership"
-                value["source_workspace_recovery"] = recovery.to_dict()
-            elif exc.legacy_migration and isinstance(recovery, dict):
-                value["failure_kind"] = "source_workspace_ownership"
-                value["source_workspace_recovery"] = recovery
-            if exc.requested_branch is not None and exc.requested_base_sha is not None:
-                value["direct_scope_reservation"] = {
-                    "branch": exc.requested_branch,
-                    "base_sha": exc.requested_base_sha,
-                    "created_by_this_attempt": exc.requested_reservation_created,
-                }
-            return JobResult(
-                ok=False,
-                error=f"worktree creation failed: {creation_failure.value}",
-                value=value,
+            return WorkerPool._source_workspace_creation_error_result(
+                exc, source_manager, item_number
             )
         except SourceWorkspacePreparationError:
             return JobResult(ok=False, error="timeout")
         except SourceWorkspaceError as exc:
-            return JobResult(
-                ok=False,
-                error=f"source_workspace_ownership_unavailable: {exc}",
-            )
+            return WorkerPool._source_workspace_error_result(exc)
 
     def _git_create_worktree_with_handoff(  # noqa: C901
         self,
@@ -7898,8 +8035,11 @@ class WorkerPool:
             except SourceWorkspaceCreationError:
                 raise
             except (subprocess.CalledProcessError, OSError, SourceWorkspaceError) as exc:
+                disposition, diagnostic = _exception_receipt_metadata(exc)
                 failure = SourceWorkspaceCreationError(
                     "implementation writer transition authorization failed",
+                    disposition=disposition,
+                    diagnostic=diagnostic,
                     requested_branch=branch_name,
                     requested_base_sha=base_sha,
                     recovery=exc.recovery if isinstance(exc, SourceWorkspaceError) else None,
@@ -7966,14 +8106,17 @@ class WorkerPool:
             reservation_created=reservation_created,
         )
         if not result.ok and base_sha is not None and implementation_writer_handoff is not None:
+            result_value = result.value if isinstance(result.value, dict) else {}
+            disposition, diagnostic = _result_receipt_metadata(result_value)
             raise SourceWorkspaceCreationError(
                 f"writer preparation failed: {result.error or 'unknown failure'}",
+                recovery=result_value.get("source_workspace_recovery"),
+                disposition=disposition,
+                diagnostic=diagnostic,
                 requested_branch=branch_name,
                 requested_base_sha=base_sha,
                 creation_failure=normalize_source_workspace_creation_failure(
-                    result.value.get("source_workspace_creation_failure")
-                    if isinstance(result.value, dict)
-                    else None
+                    result_value.get("source_workspace_creation_failure")
                 ),
                 requested_reservation_created=reservation_created,
             )
@@ -8157,21 +8300,34 @@ class WorkerPool:
         reservation_created: bool = False,
     ) -> JobResult:
         """Preserve a materialized writer when its ownership proof fails."""
-        error = f"source_workspace_ownership_unavailable: {exc}"
+        disposition, diagnostic = _exception_receipt_metadata(exc)
+        category = creation_failure
+        if category is None and disposition is WorktreeReceiptDisposition.DETERMINISTIC:
+            category = SourceWorkspaceCreationFailure.WRITER_RECEIPT
+        error = (
+            f"worktree creation failed: {category.value}"
+            if category is not None
+            else f"source_workspace_ownership_unavailable: {exc}"
+        )
+        receipt_fields = (
+            _receipt_result_fields(disposition, diagnostic) if category is not None else {}
+        )
         if isinstance(item_number, bool) or not isinstance(item_number, int):
-            return JobResult(ok=False, error=error)
+            return JobResult(ok=False, error=error, value=receipt_fields or None)
         worktree_path = base_dir / source_worktree_name(item_number, "impl")
         value: dict[str, object] = {
             "path": str(worktree_path),
             WORKTREE_MATERIALIZED_KEY: worktree_path.exists(),
+            **receipt_fields,
         }
-        if creation_failure is not None:
-            value["source_workspace_creation_failure"] = creation_failure.value
+        if category is not None:
+            value["source_workspace_creation_failure"] = category.value
         recovery = getattr(exc, "recovery", None)
         if isinstance(exc, (SourceWorkspaceError, WorktreeCreationReceiptError)) and isinstance(
             recovery, (dict, SourceWorkspaceRecovery)
         ):
-            value["failure_kind"] = "source_workspace_ownership"
+            if diagnostic is not None or getattr(exc, "legacy_migration", False):
+                value["failure_kind"] = "source_workspace_ownership"
             value["source_workspace_recovery"] = (
                 recovery.to_dict() if isinstance(recovery, SourceWorkspaceRecovery) else recovery
             )
@@ -8448,17 +8604,18 @@ class WorkerPool:
             raise
         except Exception as exc:
             if base_sha is not None and implementation_writer_handoff is not None:
+                disposition, diagnostic = _exception_receipt_metadata(exc)
                 raise SourceWorkspaceCreationError(
                     "worktree post-create preparation failed",
+                    recovery=exc.recovery if isinstance(exc, SourceWorkspaceError) else None,
+                    legacy_migration=(
+                        exc.legacy_migration if isinstance(exc, SourceWorkspaceError) else False
+                    ),
+                    disposition=disposition,
+                    diagnostic=diagnostic,
                     requested_branch=branch_name,
                     requested_base_sha=base_sha,
-                    creation_failure=(
-                        SourceWorkspaceCreationFailure.WRITER_RECEIPT
-                        if isinstance(exc, WorktreeCreationReceiptError)
-                        else SourceWorkspaceCreationFailure.WRITER_OWNERSHIP
-                        if isinstance(exc, SourceWorkspaceError)
-                        else SourceWorkspaceCreationFailure.POST_CREATE_PREPARATION
-                    ),
+                    creation_failure=_post_create_failure_category(exc),
                     requested_reservation_created=reservation_created,
                 ) from exc
             if isinstance(exc, (SourceWorkspaceError, WorktreeCreationReceiptError)):
@@ -8469,12 +8626,10 @@ class WorkerPool:
                     branch_name=branch_name,
                     base_sha=base_sha,
                     creation_failure=(
-                        SourceWorkspaceCreationFailure.WRITER_RECEIPT
-                        if isinstance(exc, WorktreeCreationReceiptError)
-                        else SourceWorkspaceCreationFailure.WRITER_OWNERSHIP
-                    )
-                    if implementation_writer_handoff is not None
-                    else None,
+                        _post_create_failure_category(exc)
+                        if implementation_writer_handoff is not None
+                        else None
+                    ),
                     reservation_created=reservation_created,
                 )
             return JobResult(

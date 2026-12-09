@@ -479,6 +479,39 @@ class TestCleanup:
         assert isinstance(result, Continue) and result.next_state == "DONE"
         assert preserved == [("repo-a", 42, "/wt/issue-42")]
 
+    def test_failed_writer_receipt_preserves_worktree_and_terminal_reason(
+        self,
+        stage: FinishedStage,
+        ledger: list[ItemResult],
+        preserved: list[tuple[str, int, str]],
+        make_ctx: Any,
+    ) -> None:
+        """A deterministic receipt reason survives recording and failed-item cleanup."""
+        reason = "writer_receipt: receipt.content; expected utf8_json_object; actual invalid"
+        item = _item(
+            passed=False,
+            reason=reason,
+            worktree="/wt/issue-42",
+            state="RECORD",
+        )
+        item.payload["receipt_disposition"] = "deterministic"
+        item.payload["receipt_diagnostic"] = {
+            "field": "receipt.content",
+            "expected": "utf8_json_object",
+            "actual": "invalid",
+        }
+        ctx = make_ctx()
+
+        recorded = stage.step(item, ctx)
+        item.state = "CLEANUP"
+        cleaned = stage.step(item, ctx)
+
+        assert recorded == Continue(next_state="CLEANUP")
+        assert cleaned == Continue(next_state="DONE")
+        assert ledger == [ItemResult(passed=False, reason=reason, final_stage=StageName.MERGE_WAIT)]
+        assert item.result is not None and item.result.reason == reason
+        assert preserved == [("repo-a", 42, "/wt/issue-42")]
+
     def test_partial_dirty_recovery_failure_preserves_commit_or_stash_evidence(
         self,
         stage: FinishedStage,
@@ -1165,3 +1198,15 @@ def test_opencode_archive_runs_once_per_item() -> None:
         FinishedStage._archive_agent_sessions(item)
 
     assert archive.call_count == 1
+
+
+def test_failed_writer_receipt_preserves_worktree_and_terminal_reason(
+    stage: FinishedStage,
+    ledger: list[ItemResult],
+    preserved: list[tuple[str, int, str]],
+    make_ctx: Any,
+) -> None:
+    """Run the accepted failed-writer recording and cleanup contract."""
+    TestCleanup().test_failed_writer_receipt_preserves_worktree_and_terminal_reason(
+        stage, ledger, preserved, make_ctx
+    )

@@ -9,6 +9,11 @@ from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Protocol, cast
 
+from hephaestus.git.worktree_receipt import (
+    WorktreeCreationReceiptError,
+    WorktreeReceiptDiagnostic,
+    WorktreeReceiptDisposition,
+)
 from hephaestus.utils.file_lock import LockUnavailableError, file_lock
 
 if TYPE_CHECKING:
@@ -150,6 +155,15 @@ if TYPE_CHECKING:
             raise NotImplementedError
 
 
+def _deterministic_receipt_error(message: str) -> WorktreeCreationReceiptError:
+    """Build a terminal writer-capability validation failure."""
+    return WorktreeCreationReceiptError(
+        message,
+        disposition=WorktreeReceiptDisposition.DETERMINISTIC,
+        diagnostic=WorktreeReceiptDiagnostic("writer.transition", "valid", "invalid"),
+    )
+
+
 def _build_implementation_writer_api() -> tuple[  # noqa: C901
     type[ImplementationWriterHandoff],
     _HandoffIssuer,
@@ -239,7 +253,9 @@ def _build_implementation_writer_api() -> tuple[  # noqa: C901
                 or self._item_number != item_number
                 or self._lock_path != lock_path.resolve()
             ):
-                raise RuntimeError("implementation writer handoff is missing or inactive")
+                raise _deterministic_receipt_error(
+                    "implementation writer handoff is missing or inactive"
+                )
 
         def _arm_direct_transition(
             self,
@@ -289,7 +305,9 @@ def _build_implementation_writer_api() -> tuple[  # noqa: C901
             commit_writer: Callable[[str], None],
         ) -> None:
             if not self._active or self._direct_transition is not None:
-                raise RuntimeError("implementation writer direct transition is unavailable")
+                raise _deterministic_receipt_error(
+                    "implementation writer direct transition is unavailable"
+                )
             object.__setattr__(
                 self,
                 "_direct_transition",
@@ -365,10 +383,12 @@ def _build_implementation_writer_api() -> tuple[  # noqa: C901
                     if transition == "direct"
                     else "implementation writer transition is invalid"
                 )
-                raise RuntimeError(message)
+                raise _deterministic_receipt_error(message)
             journal_validator = self._journal_validator
             if journal_validator is None:
-                raise RuntimeError("implementation writer transition journal is unavailable")
+                raise _deterministic_receipt_error(
+                    "implementation writer transition journal is unavailable"
+                )
             journal_validator(evidence.journal_digest)
 
         def _consume_direct_transition(
@@ -420,10 +440,12 @@ def _build_implementation_writer_api() -> tuple[  # noqa: C901
             )
             phase_writer = self._phase_writer
             if phase_writer is None:
-                raise RuntimeError("implementation writer transition journal is unavailable")
+                raise _deterministic_receipt_error(
+                    "implementation writer transition journal is unavailable"
+                )
             evidence = self._direct_transition
             if evidence is None:  # pragma: no cover - guarded above
-                raise RuntimeError("implementation writer transition is invalid")
+                raise _deterministic_receipt_error("implementation writer transition is invalid")
             phase_writer(evidence.journal_digest, "predecessor_removing")
             object.__setattr__(self, "_direct_transition", None)
             object.__setattr__(self, "_consumed_direct_transition", evidence)
@@ -433,24 +455,36 @@ def _build_implementation_writer_api() -> tuple[  # noqa: C901
             if not self._active or (
                 self._direct_transition is None and self._consumed_direct_transition is None
             ):
-                raise RuntimeError("implementation writer transition is unavailable")
+                raise _deterministic_receipt_error(
+                    "implementation writer transition is unavailable"
+                )
             phase_writer = self._phase_writer
             if phase_writer is None:
-                raise RuntimeError("implementation writer transition journal is unavailable")
+                raise _deterministic_receipt_error(
+                    "implementation writer transition journal is unavailable"
+                )
             evidence = self._direct_transition or self._consumed_direct_transition
             if evidence is None:  # pragma: no cover - guarded above
-                raise RuntimeError("implementation writer transition is unavailable")
+                raise _deterministic_receipt_error(
+                    "implementation writer transition is unavailable"
+                )
             phase_writer(evidence.journal_digest, phase)
 
         def _complete_writer_transition(self) -> None:
             if not self._active:
-                raise RuntimeError("implementation writer transition is unavailable")
+                raise _deterministic_receipt_error(
+                    "implementation writer transition is unavailable"
+                )
             commit_writer = self._commit_writer
             if commit_writer is None:
-                raise RuntimeError("implementation writer transition journal is unavailable")
+                raise _deterministic_receipt_error(
+                    "implementation writer transition journal is unavailable"
+                )
             evidence = self._direct_transition or self._consumed_direct_transition
             if evidence is None:
-                raise RuntimeError("implementation writer transition is unavailable")
+                raise _deterministic_receipt_error(
+                    "implementation writer transition is unavailable"
+                )
             commit_writer(evidence.journal_digest)
             object.__setattr__(self, "_direct_transition", None)
             object.__setattr__(self, "_consumed_direct_transition", None)
@@ -518,10 +552,12 @@ def _build_implementation_writer_api() -> tuple[  # noqa: C901
                     if transition == "direct"
                     else "implementation writer transition evidence is invalid"
                 )
-                raise RuntimeError(message)
+                raise _deterministic_receipt_error(message)
             journal_validator = self._journal_validator
             if journal_validator is None:
-                raise RuntimeError("implementation writer transition journal is unavailable")
+                raise _deterministic_receipt_error(
+                    "implementation writer transition journal is unavailable"
+                )
             journal_validator(expected.journal_digest)
 
     @contextmanager

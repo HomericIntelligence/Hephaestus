@@ -27,6 +27,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import ANY, DEFAULT, MagicMock, Mock, call, patch
 
@@ -154,6 +155,10 @@ from hephaestus.git.worktree_manager import (
     WorktreeCreationReceiptError,
     WorktreeManager,
     consume_implementation_writer_authority,
+)
+from hephaestus.git.worktree_receipt import (
+    WorktreeReceiptDiagnostic,
+    WorktreeReceiptDisposition,
 )
 from hephaestus.git.writer import ImplementationWriterHandoff
 from hephaestus.prompts import PromptCatalog
@@ -11142,6 +11147,95 @@ class TestGitOps:
         assert isinstance(result.value, dict)
         assert "source_workspace_preserve" not in result.value
 
+    def _create_with_receipt_error(
+        self,
+        pool: WorkerPool,
+        tmp_path: Path,
+        error: WorktreeCreationReceiptError,
+    ) -> JobResult:
+        """Run one writer-receipt failure through every creation boundary."""
+        writer_path = tmp_path / "build" / ".worktrees" / "auto-7-impl"
+        writer_path.mkdir(parents=True)
+        job = GitJob(
+            repo="test/repo",
+            op="create_worktree",
+            timeout_s=60,
+            kwargs={
+                "issue_number": 7,
+                "branch_name": "7-auto",
+                "repo_root": str(tmp_path),
+                "source_lane": "impl",
+            },
+        )
+        worktree_manager = MagicMock()
+        worktree_manager.create_worktree.side_effect = error
+        with (
+            patch(f"{_WP}.WorktreeManager", return_value=worktree_manager),
+            patch(f"{_WP}.SourceWorkspaceManager", return_value=MagicMock()),
+        ):
+            return pool._git_create_worktree(job)
+
+    def test_receipt_metadata_survives_creation_boundaries(
+        self, pool: WorkerPool, tmp_path: Path
+    ) -> None:
+        """Validated deterministic metadata survives creation and serialization."""
+        diagnostic = WorktreeReceiptDiagnostic("receipt.content", "utf8_json_object", "invalid")
+        result = self._create_with_receipt_error(
+            pool,
+            tmp_path,
+            WorktreeCreationReceiptError(
+                "private parser detail",
+                disposition=WorktreeReceiptDisposition.DETERMINISTIC,
+                diagnostic=diagnostic,
+            ),
+        )
+
+        assert result.ok is False
+        assert result.error == "worktree creation failed: writer_receipt"
+        assert isinstance(result.value, dict)
+        assert result.value["receipt_disposition"] == "deterministic"
+        assert result.value["receipt_diagnostic"] == {
+            "field": "receipt.content",
+            "expected": "utf8_json_object",
+            "actual": "invalid",
+        }
+        assert "private parser detail" not in result.error
+
+    def test_legacy_receipt_error_defaults_to_operational(
+        self, pool: WorkerPool, tmp_path: Path
+    ) -> None:
+        """An unclassified receipt error keeps the bounded retry disposition."""
+        result = self._create_with_receipt_error(
+            pool, tmp_path, WorktreeCreationReceiptError("disk full")
+        )
+
+        assert result.ok is False
+        assert result.error == "worktree creation failed: writer_receipt"
+        assert "disk full" not in result.error
+        assert isinstance(result.value, dict)
+        assert result.value["receipt_disposition"] == "operational"
+        assert result.value["receipt_diagnostic"] is None
+        assert "failure_kind" not in result.value
+
+    def test_receipt_diagnostic_rejects_unsafe_values(
+        self, pool: WorkerPool, tmp_path: Path
+    ) -> None:
+        """Unsafe foreign metadata degrades to an operational retry."""
+        result = self._create_with_receipt_error(
+            pool,
+            tmp_path,
+            WorktreeCreationReceiptError(
+                "private path",
+                disposition=WorktreeReceiptDisposition.DETERMINISTIC,
+                diagnostic=WorktreeReceiptDiagnostic("receipt.content", "../../secret", "invalid"),
+            ),
+        )
+
+        assert result.ok is False
+        assert isinstance(result.value, dict)
+        assert result.value["receipt_disposition"] == "operational"
+        assert result.value["receipt_diagnostic"] is None
+
     def test_create_isolated_worktree_syncs_only_detached_checkout(
         self,
         pool: WorkerPool,
@@ -21531,7 +21625,7 @@ def test_direct_writer_creation_failure_does_not_rollback_reservation(pool: Work
         ("typed_transition", "writer_receipt"),
     ],
 )
-def test_writer_creation_category_crosses_worker_boundary(
+def test_creation_failure_result_maps_each_terminal_category(
     pool: WorkerPool, tmp_path: Path, caplog: pytest.LogCaptureFixture, boundary: str, expected: str
 ) -> None:
     """The terminal result carries a safe category from the failing boundary."""
@@ -21614,6 +21708,682 @@ def test_writer_creation_category_crosses_worker_boundary(
         ImplementationStage._on_worktree_done(item, result, repository="test/repo")
         assert "source_workspace_preserve" not in item.payload
         assert not item.payload.get("git_error_retries")
+
+
+def _real_receipt_route(pool: WorkerPool, tmp_path: Path) -> SimpleNamespace:
+    """Build one real on-disk source writer and its worker/stage route."""
+    from hephaestus.automation.pipeline.coordinator_types import PipelineConfig
+    from hephaestus.automation.pipeline.stages import StageContext
+    from hephaestus.automation.pipeline.stages.implementation import ImplementationStage
+
+    repo, predecessor_sha, base_sha = _worker_repository(tmp_path)
+    source = SourceWorkspaceManager(repo, repository="example/project")
+    predecessor = source.prepare(
+        9,
+        SourceLane.IMPLEMENTATION,
+        predecessor_sha,
+        branch="old-writer-branch",
+    )
+    job = GitJob(
+        repo="example/project",
+        op="create_worktree",
+        timeout_s=60,
+        kwargs={
+            "issue_number": 9,
+            "branch_name": "writer-branch",
+            "repo_root": str(repo),
+            "source_lane": SourceLane.IMPLEMENTATION.value,
+            "base_sha": base_sha,
+        },
+    )
+    item = WorkItem(
+        repo="example/project",
+        kind=ItemKind.ISSUE,
+        issue=9,
+        stage=StageName.IMPLEMENTATION,
+        state="WORKTREE_WAIT",
+        branch="writer-branch",
+    )
+    item.payload["_direct_scope_base_sha"] = base_sha
+    context = StageContext(
+        config=PipelineConfig(org="example", repos=["project"]),
+        org="example",
+        dry_run=False,
+        github=cast(Any, MagicMock()),
+        paths=SimpleNamespace(repo_root=repo),
+    )
+    return SimpleNamespace(
+        repo=repo,
+        source=source,
+        predecessor=predecessor,
+        base_sha=base_sha,
+        job=job,
+        item=item,
+        context=context,
+        stage=ImplementationStage(),
+        receipt_path=source._receipt_path(9, SourceLane.IMPLEMENTATION),
+        transition_path=source._transition_path(9),
+    )
+
+
+def _submit_real_receipt_attempt(route: SimpleNamespace, creation: Any) -> JobResult:
+    """Submit through the worker deadline boundary and await its real result."""
+    route.pool.submit(route.job, StageName.REPO)
+    _, result = route.pool._completion_q.get(timeout=10)
+    return result
+
+
+@contextmanager
+def _real_receipt_attempts(
+    route: SimpleNamespace, producer: str
+) -> Iterator[tuple[Callable[[], JobResult], Any, Any]]:
+    """Keep the real producer and worker boundaries active for every retry."""
+    success = JobResult(
+        ok=True,
+        value={
+            "path": str(route.predecessor.cwd),
+            "direct_scope_reservation": {
+                "branch": "writer-branch",
+                "base_sha": route.base_sha,
+                "created_by_this_attempt": False,
+            },
+        },
+    )
+    creation_patch = (
+        patch.object(route.pool, "_create_or_recover_implementation_writer", return_value=success)
+        if producer == "receipt"
+        else nullcontext()
+    )
+    with (
+        patch.object(
+            route.pool,
+            "_prepare_direct_scope_worktree",
+            return_value=(route.base_sha, "writer-branch"),
+        ),
+        patch.object(
+            route.pool,
+            "_authenticated_remote_git_configuration",
+            return_value=({}, ()),
+        ),
+        patch.object(
+            route.pool,
+            "_validate_created_implementation_writer",
+            wraps=route.pool._validate_created_implementation_writer,
+        ) as validation,
+        creation_patch,
+        patch.object(
+            route.pool,
+            "_git_create_worktree",
+            wraps=route.pool._git_create_worktree,
+        ) as creation,
+    ):
+        yield lambda: _submit_real_receipt_attempt(route, creation), creation, validation
+
+
+def _run_real_receipt_route(route: SimpleNamespace, producer: str) -> tuple[JobResult, Any, Any]:
+    """Run the real producer, worker validation, and serialization boundary once."""
+    with _real_receipt_attempts(route, producer) as (attempt, creation, validation):
+        result = attempt()
+    return result, creation, validation
+
+
+def _route_real_receipt_result(route: SimpleNamespace, result: JobResult) -> Any:
+    """Route one real worker result through the real implementation stage."""
+    route.stage.on_job_done(route.item, result, route.context)
+    route.item.state = "DIRTY_DECISION_WAIT"
+    return route.stage.step(route.item, route.context)
+
+
+def _assert_real_deterministic_receipt(
+    route: SimpleNamespace,
+    result: JobResult,
+    creation: Any,
+    validation: Any,
+    producer: str,
+    diagnostic: tuple[str, str, str],
+    *,
+    evidence_present: bool = True,
+) -> None:
+    """Assert one safe terminal route with intact source evidence."""
+    from hephaestus.automation.pipeline.routing import Disposition
+
+    field, expected, actual = diagnostic
+    assert result.value["receipt_disposition"] == "deterministic", (
+        result.value,
+        validation.call_count,
+    )
+    assert result.value["receipt_diagnostic"] == {
+        "field": field,
+        "expected": expected,
+        "actual": actual,
+    }, result.value
+    outcome = _route_real_receipt_result(route, result)
+    assert outcome.disposition is Disposition.FINISH_FAIL
+    assert outcome.note is not None
+    assert outcome.note.endswith(f"writer_receipt: {field}; expected {expected}; actual {actual}")
+    error = result.error
+    assert error is not None
+    assert "private-payload" not in error
+    assert "private-payload" not in outcome.note
+    assert creation.call_count == 1
+    assert validation.call_count == (1 if producer == "receipt" else 0)
+    assert "git_error" not in route.item.payload
+    assert "git_error_retries" not in route.item.payload
+    assert route.predecessor.cwd.exists()
+    target = route.receipt_path if producer == "receipt" else route.transition_path
+    assert target.exists() is evidence_present
+
+
+def _assert_real_operational_retries(
+    route: SimpleNamespace,
+    attempt: Callable[[], JobResult],
+    creation: Any,
+    validation: Any,
+    producer: str,
+    *,
+    preserve_predecessor: bool = True,
+) -> None:
+    """Assert the initial failure and two retries remain operational."""
+    from hephaestus.automation.pipeline.routing import Disposition
+
+    for attempt_number in range(3):
+        result = attempt()
+        assert result.ok is False
+        error = result.error
+        assert error is not None
+        assert error.startswith("worktree creation failed: writer_")
+        assert "private-payload" not in error
+        assert result.value["receipt_disposition"] == "operational"
+        assert result.value["receipt_diagnostic"] is None
+        outcome = _route_real_receipt_result(route, result)
+        assert "source_workspace_ownership_unavailable" not in route.item.payload
+        if attempt_number < 2:
+            assert outcome.disposition is Disposition.RETRY
+            assert route.item.state == "WORKTREE_WAIT"
+            assert route.item.payload["git_error_retries"] == attempt_number + 1
+        else:
+            assert outcome.disposition is Disposition.FINISH_FAIL
+            assert outcome.note == "git_error"
+            assert route.item.payload["git_error_retries"] == 3
+    assert creation.call_count == 3
+    assert validation.call_count == (3 if producer == "receipt" else 0)
+    if preserve_predecessor:
+        assert route.predecessor.cwd.exists()
+        assert route.receipt_path.exists()
+
+
+def _mutate_real_evidence(
+    route: SimpleNamespace,
+    producer: str,
+    mutation: Callable[[Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mutate a receipt now or a transition immediately after its real write."""
+    if producer == "receipt":
+        mutation(route.receipt_path)
+        return
+    original = SourceWorkspaceManager._write_writer_transition
+
+    def write_then_mutate(manager: SourceWorkspaceManager, journal: Any) -> None:
+        original(manager, journal)
+        if journal.item_number == route.item.issue:
+            mutation(route.transition_path)
+
+    monkeypatch.setattr(SourceWorkspaceManager, "_write_writer_transition", write_then_mutate)
+
+
+def _install_deterministic_secure_read_case(  # noqa: C901
+    route: SimpleNamespace,
+    producer: str,
+    case: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Install one real secure-evidence validation state at the OS boundary."""
+    from hephaestus.git import source_worktree as source_module
+
+    target = route.receipt_path if producer == "receipt" else route.transition_path
+    if case == "parent_symlink":
+        if producer == "transition":
+            evidence_parent = route.source.state_dir / "transition-evidence"
+            evidence_parent.mkdir()
+            linked_parent = route.source.state_dir / "transition-link"
+            linked_parent.symlink_to(evidence_parent, target_is_directory=True)
+            route.transition_path = linked_parent / route.transition_path.name
+            original_transition_path = SourceWorkspaceManager._transition_path
+
+            def transition_path(manager: SourceWorkspaceManager, item_number: int) -> Path:
+                if item_number == route.item.issue:
+                    return route.transition_path
+                return original_transition_path(manager, item_number)
+
+            monkeypatch.setattr(SourceWorkspaceManager, "_transition_path", transition_path)
+            return
+
+        def symlink_parent(path: Path) -> None:
+            parent = path.parent
+            relocated = parent.with_name(f"{parent.name}-evidence")
+            parent.rename(relocated)
+            parent.symlink_to(relocated, target_is_directory=True)
+
+        _mutate_real_evidence(route, producer, symlink_parent, monkeypatch)
+        return
+    if case == "initial_oversize":
+
+        def write_oversize(path: Path) -> None:
+            path.write_bytes(b"x" * 65537 + b"private-payload")
+
+        _mutate_real_evidence(route, producer, write_oversize, monkeypatch)
+        return
+
+    real_read_bytes = source_module._terminal_read_bytes
+    if case == "noncanonical_parent":
+
+        def read_noncanonical(path: Path) -> bytes:
+            if path == target:
+                child = path.parent / "child"
+                child.mkdir(exist_ok=True)
+                path = child / ".." / path.name
+            return real_read_bytes(path)
+
+        monkeypatch.setattr(source_module, "_terminal_read_bytes", read_noncanonical)
+        return
+    if case == "nonregular":
+
+        def read_nonregular(path: Path) -> bytes:
+            if path == target and path.is_file():
+                path.unlink()
+                path.mkdir()
+            return real_read_bytes(path)
+
+        monkeypatch.setattr(source_module, "_terminal_read_bytes", read_nonregular)
+        return
+    assert case == "accumulated_oversize"
+
+    def read_accumulated_growth(path: Path) -> bytes:
+        if path != target:
+            return real_read_bytes(path)
+        real_read = os.read
+
+        def read_growth(_descriptor: int, size: int) -> bytes:
+            return b"x" * size
+
+        monkeypatch.setattr(os, "read", read_growth)
+        try:
+            return real_read_bytes(path)
+        finally:
+            monkeypatch.setattr(os, "read", real_read)
+
+    monkeypatch.setattr(source_module, "_terminal_read_bytes", read_accumulated_growth)
+
+
+def _install_operational_secure_read_case(  # noqa: C901
+    route: SimpleNamespace,
+    producer: str,
+    case: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inject one unavailable or unstable OS read without replacing the producer."""
+    from hephaestus.git import source_worktree as source_module
+
+    target = route.receipt_path if producer == "receipt" else route.transition_path
+    real_terminal_read = source_module._terminal_read_bytes
+    real_open = os.open
+    real_read = os.read
+    real_fstat = os.fstat
+    real_close = os.close
+    target_descriptors: set[int] = set()
+    stat_reads = 0
+
+    def open_target(path: Any, flags: int, *args: Any) -> int:
+        if Path(path) == target and case == "open":
+            raise OSError("private-payload open")
+        descriptor = real_open(path, flags, *args)
+        if Path(path) == target:
+            target_descriptors.add(descriptor)
+        return descriptor
+
+    def read_failure(descriptor: int, size: int) -> bytes:
+        if descriptor in target_descriptors and case == "read":
+            raise OSError("private-payload read")
+        return real_read(descriptor, size)
+
+    def inspect_target(descriptor: int) -> os.stat_result:
+        nonlocal stat_reads
+        info = real_fstat(descriptor)
+        if descriptor not in target_descriptors:
+            return info
+        stat_reads += 1
+        if case == "inspection":
+            raise OSError("private-payload inspection")
+        if case == "identity" and stat_reads % 2 == 0:
+            changed = list(info)
+            changed[8] += 1
+            return os.stat_result(changed)
+        return info
+
+    def close_target(descriptor: int) -> None:
+        try:
+            real_close(descriptor)
+        finally:
+            target_descriptors.discard(descriptor)
+
+    def controlled_read(path: Path) -> bytes:
+        if path != target:
+            return real_terminal_read(path)
+        if case in {"nofollow_unavailable", "nonblock_unavailable"}:
+            flag = "O_NOFOLLOW" if case == "nofollow_unavailable" else "O_NONBLOCK"
+            with patch.object(os, flag, 0):
+                return real_terminal_read(path)
+        if case == "parent_resolution":
+            real_resolve = Path.resolve
+
+            def failed_resolve(candidate: Path, *args: Any, **kwargs: Any) -> Path:
+                if candidate == target.parent:
+                    raise OSError("private-payload parent resolution")
+                return real_resolve(candidate, *args, **kwargs)
+
+            with patch.object(Path, "resolve", failed_resolve):
+                return real_terminal_read(path)
+        with (
+            patch.object(os, "open", open_target),
+            patch.object(os, "read", read_failure),
+            patch.object(os, "fstat", inspect_target),
+            patch.object(os, "close", close_target),
+        ):
+            return real_terminal_read(path)
+
+    monkeypatch.setattr(source_module, "_terminal_read_bytes", controlled_read)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "diagnostic"),
+    [
+        ("schema", ("receipt.schema", "closed_schema", "mismatch")),
+        ("field", ("receipt.generation", "positive_integer", "invalid")),
+    ],
+)
+def test_real_stale_receipt_reaches_terminal_diagnostic_once(
+    pool: WorkerPool,
+    tmp_path: Path,
+    mutation: str,
+    diagnostic: tuple[str, str, str],
+) -> None:
+    """A real stale receipt schema or field stops one creation attempt."""
+    route = _real_receipt_route(pool, tmp_path)
+    route.pool = pool
+    payload = json.loads(route.receipt_path.read_text(encoding="utf-8"))
+    payload["schema_version" if mutation == "schema" else "generation"] = (
+        3 if mutation == "schema" else 0
+    )
+    route.receipt_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    result, creation, validation = _run_real_receipt_route(route, "receipt")
+
+    _assert_real_deterministic_receipt(route, result, creation, validation, "receipt", diagnostic)
+
+
+def test_real_missing_receipt_reaches_terminal_diagnostic_once(
+    pool: WorkerPool, tmp_path: Path
+) -> None:
+    """A real missing post-creation receipt is deterministic and preserved as absent."""
+    route = _real_receipt_route(pool, tmp_path)
+    route.pool = pool
+    route.receipt_path.unlink()
+
+    result, creation, validation = _run_real_receipt_route(route, "receipt")
+
+    _assert_real_deterministic_receipt(
+        route,
+        result,
+        creation,
+        validation,
+        "receipt",
+        ("receipt", "present", "missing"),
+        evidence_present=False,
+    )
+
+
+@pytest.mark.parametrize("encoding", ["utf8", "json"])
+def test_real_malformed_receipt_reaches_terminal_diagnostic_once(
+    pool: WorkerPool, tmp_path: Path, encoding: str
+) -> None:
+    """Real malformed receipt bytes cannot leak their payload into the terminal route."""
+    route = _real_receipt_route(pool, tmp_path)
+    route.pool = pool
+    content = b"\xffprivate-payload" if encoding == "utf8" else b'{"private-payload":'
+    route.receipt_path.write_bytes(content)
+
+    result, creation, validation = _run_real_receipt_route(route, "receipt")
+
+    _assert_real_deterministic_receipt(
+        route,
+        result,
+        creation,
+        validation,
+        "receipt",
+        ("receipt.content", "utf8_json_object", "invalid"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("mutation", "diagnostic"),
+    [
+        ("malformed", ("transition.content", "utf8_json_object", "invalid")),
+        ("digest", ("transition.journal_digest", "content_digest", "mismatch")),
+        ("identity", ("transition.repository", "match", "mismatch")),
+    ],
+)
+def test_real_invalid_transition_reaches_terminal_diagnostic_once(
+    pool: WorkerPool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+    diagnostic: tuple[str, str, str],
+) -> None:
+    """A real malformed or mismatched transition journal terminates without retry."""
+    route = _real_receipt_route(pool, tmp_path)
+    route.pool = pool
+
+    def mutate(path: Path) -> None:
+        if mutation == "malformed":
+            path.write_bytes(b'{"private-payload":')
+            return
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if mutation == "digest":
+            payload["journal_digest"] = "0" * 64
+        else:
+            payload["repository"] = "example/private-payload"
+            digest_payload = {
+                key: value
+                for key, value in payload.items()
+                if key not in {"phase", "journal_digest"}
+            }
+            payload["journal_digest"] = hashlib.sha256(
+                json.dumps(digest_payload, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    _mutate_real_evidence(route, "transition", mutate, monkeypatch)
+
+    result, creation, validation = _run_real_receipt_route(route, "transition")
+
+    _assert_real_deterministic_receipt(
+        route, result, creation, validation, "transition", diagnostic
+    )
+
+
+@pytest.mark.parametrize("producer", ["receipt", "transition"])
+@pytest.mark.parametrize(
+    ("case", "diagnostic"),
+    [
+        ("parent_symlink", ("evidence.parent_type", "directory", "symlink")),
+        ("noncanonical_parent", ("evidence.parent_path", "canonical", "mismatch")),
+        ("nonregular", ("evidence.file_type", "regular_file", "non_regular")),
+        ("initial_oversize", ("evidence.size", "within_limit", "exceeds_limit")),
+        ("accumulated_oversize", ("evidence.size", "within_limit", "exceeds_limit")),
+    ],
+)
+def test_real_secure_read_validation_reaches_terminal_diagnostic_once(
+    pool: WorkerPool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    producer: str,
+    case: str,
+    diagnostic: tuple[str, str, str],
+) -> None:
+    """Real receipt and transition secure-read defects preserve evidence and stop once."""
+    route = _real_receipt_route(pool, tmp_path)
+    route.pool = pool
+    _install_deterministic_secure_read_case(route, producer, case, monkeypatch)
+
+    result, creation, validation = _run_real_receipt_route(route, producer)
+
+    _assert_real_deterministic_receipt(route, result, creation, validation, producer, diagnostic)
+
+
+def test_real_transient_ls_remote_receipt_uses_bounded_git_retry(
+    pool: WorkerPool, tmp_path: Path
+) -> None:
+    """A real failing Git ls-remote keeps the initial attempt and two retries."""
+    from hephaestus.git.git_utils import run as worktree_run
+
+    route = _real_receipt_route(pool, tmp_path)
+    route.pool = pool
+    _git(route.repo, "worktree", "remove", str(route.predecessor.cwd))
+    real_run = worktree_run
+    remote_reads = 0
+
+    def transient_remote(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal remote_reads
+        if "ls-remote" in args:
+            remote_reads += 1
+            return subprocess.CompletedProcess(args, 128, "", "private-payload ls-remote")
+        return real_run(args, **kwargs)
+
+    with (
+        patch.object(
+            pool,
+            "_prepare_direct_scope_worktree",
+            return_value=(route.base_sha, "writer-branch"),
+        ),
+        patch.object(
+            pool,
+            "_authenticated_remote_git_configuration",
+            return_value=({}, ("-c", "credential.helper=")),
+        ),
+        patch("hephaestus.git.worktree_manager.run", side_effect=transient_remote),
+        patch.object(pool, "_git_create_worktree", wraps=pool._git_create_worktree) as creation,
+        patch.object(
+            pool,
+            "_validate_created_implementation_writer",
+            wraps=pool._validate_created_implementation_writer,
+        ) as validation,
+    ):
+        _assert_real_operational_retries(
+            route,
+            lambda: _submit_real_receipt_attempt(route, creation),
+            creation,
+            validation,
+            "transition",
+            preserve_predecessor=False,
+        )
+    assert remote_reads == 3
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "nofollow_unavailable",
+        "nonblock_unavailable",
+        "parent_resolution",
+        "open",
+        "read",
+        "inspection",
+        "identity",
+    ],
+)
+def test_real_receipt_read_failure_uses_bounded_git_retry(
+    pool: WorkerPool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Real receipt OS failures remain operational through three worker results."""
+    route = _real_receipt_route(pool, tmp_path)
+    route.pool = pool
+    _install_operational_secure_read_case(route, "receipt", case, monkeypatch)
+    with _real_receipt_attempts(route, "receipt") as (attempt, creation, validation):
+        _assert_real_operational_retries(route, attempt, creation, validation, "receipt")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "nofollow_unavailable",
+        "nonblock_unavailable",
+        "parent_resolution",
+        "open",
+        "read",
+        "inspection",
+        "identity",
+    ],
+)
+def test_real_transition_read_failure_uses_bounded_git_retry(
+    pool: WorkerPool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Real transition OS failures remain operational through three worker results."""
+    route = _real_receipt_route(pool, tmp_path)
+    route.pool = pool
+    _install_operational_secure_read_case(route, "transition", case, monkeypatch)
+    with _real_receipt_attempts(route, "transition") as (attempt, creation, validation):
+        _assert_real_operational_retries(route, attempt, creation, validation, "transition")
+
+
+@pytest.mark.parametrize("producer", ["receipt", "transition"])
+@pytest.mark.parametrize("case", ["open", "read", "inspection", "identity"])
+def test_real_secure_read_failure_uses_bounded_git_retry(
+    pool: WorkerPool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    producer: str,
+    case: str,
+) -> None:
+    """Real OS read and identity failures retain bounded retry for both producers."""
+    route = _real_receipt_route(pool, tmp_path)
+    route.pool = pool
+    _install_operational_secure_read_case(route, producer, case, monkeypatch)
+    with _real_receipt_attempts(route, producer) as (attempt, creation, validation):
+        _assert_real_operational_retries(route, attempt, creation, validation, producer)
+
+
+def test_receipt_metadata_survives_creation_boundaries(pool: WorkerPool, tmp_path: Path) -> None:
+    """Run the accepted metadata boundary case through the real worker serializer."""
+    TestGitOps().test_receipt_metadata_survives_creation_boundaries(pool, tmp_path)
+
+
+def test_legacy_receipt_error_defaults_to_operational(pool: WorkerPool, tmp_path: Path) -> None:
+    """Run the legacy error through the real worker retry classification."""
+    TestGitOps().test_legacy_receipt_error_defaults_to_operational(pool, tmp_path)
+
+
+def test_receipt_diagnostic_rejects_unsafe_values(pool: WorkerPool, tmp_path: Path) -> None:
+    """Run unsafe foreign metadata through the real worker normalization boundary."""
+    TestGitOps().test_receipt_diagnostic_rejects_unsafe_values(pool, tmp_path)
+
+
+def test_base_sha_handoff_rejects_foreign_source_workspace_owner(
+    pool: WorkerPool, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A foreign owner keeps its existing safe ownership category."""
+    test_post_success_writer_validation_failure_is_terminal(
+        pool, tmp_path, caplog, "foreign_owner", "writer_ownership"
+    )
+
+
+def test_base_sha_handoff_rejects_mismatched_source_result_path(
+    pool: WorkerPool, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A mismatched writer result path keeps its safe ownership category."""
+    test_post_success_writer_validation_failure_is_terminal(
+        pool, tmp_path, caplog, "result_path", "writer_ownership"
+    )
 
 
 @pytest.mark.parametrize(

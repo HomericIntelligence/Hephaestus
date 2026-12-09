@@ -133,6 +133,11 @@ from hephaestus.git.verification import (
     publish_host_verification_failure as publish_host_verification_failure,
 )
 from hephaestus.git.worktree_manager import ADOPTED_HEAD_FAILURES, BRANCH_WORKTREE_OWNED
+from hephaestus.git.worktree_receipt import (
+    WorktreeReceiptDiagnostic,
+    WorktreeReceiptDisposition,
+    normalize_worktree_receipt_metadata,
+)
 from hephaestus.prompts import PromptCatalog
 from hephaestus.prompts.fencing import fence_content
 from hephaestus.utils.git import _is_full_digest
@@ -613,6 +618,30 @@ def _validated_source_workspace_recovery(
         "receipt_path": redact_diagnostic_text(receipt_path),
         "manual_action": redact_diagnostic_text(manual_action),
     }
+
+
+def _validated_receipt_metadata(
+    value: dict[str, object],
+) -> tuple[WorktreeReceiptDisposition, WorktreeReceiptDiagnostic | None]:
+    """Return a safe receipt classification from a worker result or payload."""
+    raw_disposition = value.get("receipt_disposition", WorktreeReceiptDisposition.OPERATIONAL)
+    try:
+        disposition = (
+            WorktreeReceiptDisposition(raw_disposition)
+            if isinstance(raw_disposition, str)
+            else WorktreeReceiptDisposition.OPERATIONAL
+        )
+    except ValueError:
+        disposition = WorktreeReceiptDisposition.OPERATIONAL
+    raw = value.get("receipt_diagnostic")
+    diagnostic: WorktreeReceiptDiagnostic | None = None
+    if isinstance(raw, dict):
+        field = raw.get("field")
+        expected = raw.get("expected")
+        actual = raw.get("actual")
+        if isinstance(field, str) and isinstance(expected, str) and isinstance(actual, str):
+            diagnostic = WorktreeReceiptDiagnostic(field, expected, actual)
+    return normalize_worktree_receipt_metadata(disposition, diagnostic)
 
 
 def _commit_issue_metadata(item: WorkItem) -> tuple[str, str] | None:
@@ -1751,16 +1780,27 @@ class ImplementationStage(Stage):
             )
         issue = _issue_number(item)
         if item.payload.pop("source_workspace_ownership_unavailable", None):
+            _, diagnostic = _validated_receipt_metadata(item.payload)
+            receipt_reason = None
+            if diagnostic is not None:
+                receipt_reason = (
+                    f"writer_receipt: {diagnostic.field}; expected {diagnostic.expected}; "
+                    f"actual {diagnostic.actual}"
+                )
             recovery = _validated_source_workspace_recovery(
                 item.payload.pop("source_workspace_recovery", None),
                 item_number=issue,
             )
             if recovery is not None:
                 item.payload["source_workspace_recovery"] = recovery
-                return StageOutcome(
-                    Disposition.FINISH_FAIL,
-                    f"source_workspace_ownership:{recovery['kind']}: {recovery['manual_action']}",
+                reason = (
+                    f"source_workspace_ownership:{recovery['kind']}: {recovery['manual_action']}"
                 )
+                if receipt_reason is not None:
+                    reason = f"{reason}; {receipt_reason}"
+                return StageOutcome(Disposition.FINISH_FAIL, reason)
+            if receipt_reason is not None:
+                return StageOutcome(Disposition.FINISH_FAIL, receipt_reason)
             return StageOutcome(Disposition.FINISH_FAIL, "source_workspace_ownership_unavailable")
         if (ownership := item.payload.get("branch_worktree_owner")) is not None:
             branch = ownership.get("branch") if isinstance(ownership, dict) else None
@@ -2900,6 +2940,9 @@ class ImplementationStage(Stage):
         item.payload.pop("implement_error", None)
         item.payload.pop("implement_summary", None)
         item.payload.pop("_remediation_agent_response", None)
+        item.payload.pop("implement_agent_ok", None)
+        item.payload.pop("implement_agent_returncode", None)
+        item.payload.pop("implement_summary_available", None)
         if item.payload.get("implementation_remediation"):
             remediation_threads = item.payload.get("remediation_threads")
             if (
@@ -3770,6 +3813,15 @@ class ImplementationStage(Stage):
 
         """
         item.attempts["implement"] = item.attempts.get("implement", 0) + 1
+        item.payload.pop("implement_summary", None)
+        item.payload["implement_agent_ok"] = result.ok if isinstance(result.ok, bool) else None
+        returncode = (
+            result.process_failure.returncode if result.process_failure is not None else None
+        )
+        item.payload["implement_agent_returncode"] = (
+            returncode if isinstance(returncode, int) and not isinstance(returncode, bool) else None
+        )
+        item.payload["implement_summary_available"] = result.value is not None
         if not result.ok:
             logger.warning("implementation:%s: implement job failed: %s", item.issue, result.error)
             item.payload["implement_error"] = True
@@ -3778,8 +3830,6 @@ class ImplementationStage(Stage):
             return
         item.payload.pop("post_review_rebase_required", None)
         item.payload.pop("rebase_conflict", None)
-        if result.value and not item.payload.get("implementation_remediation"):
-            item.payload["implement_summary"] = str(result.value)
         if item.payload.get("implementation_remediation"):
             item.payload["_remediation_agent_response"] = (
                 str(result.value) if result.value else str(result.stdout_tail or "")
@@ -3994,9 +4044,38 @@ class ImplementationStage(Stage):
                 ):
                     item.payload[DIRECT_SCOPE_RESERVATION_KEY] = dict(reservation)
                 return
-            if (result.error or "").startswith(
+            _, receipt_diagnostic = _validated_receipt_metadata(result_value)
+            receipt_failure = result_value.get("source_workspace_creation_failure") in {
+                "writer_receipt",
+                "writer_transition",
+            } or result_value.get("failure_kind") in {"writer_receipt", "writer_transition"}
+            deterministic_receipt = receipt_diagnostic is not None and receipt_failure
+            if deterministic_receipt and receipt_diagnostic is not None:
+                item.payload["source_workspace_ownership_unavailable"] = True
+                item.payload["source_workspace_creation_failure"] = result_value.get(
+                    "source_workspace_creation_failure"
+                )
+                item.payload["receipt_disposition"] = WorktreeReceiptDisposition.DETERMINISTIC.value
+                item.payload["receipt_diagnostic"] = {
+                    "field": receipt_diagnostic.field,
+                    "expected": receipt_diagnostic.expected,
+                    "actual": receipt_diagnostic.actual,
+                }
+                item.payload["source_workspace_ownership_error"] = redact_diagnostic_text(
+                    result.error or "source workspace receipt validation failed"
+                )[:500]
+                recovery = _validated_source_workspace_recovery(
+                    result_value.get("source_workspace_recovery"),
+                    item_number=_issue_number(item),
+                )
+                if recovery is not None:
+                    item.payload["source_workspace_recovery"] = recovery
+                item.payload.pop("git_error", None)
+                item.payload.pop("git_error_retries", None)
+            legacy_ownership_result = (result.error or "").startswith(
                 "source_workspace_ownership_unavailable:"
-            ) or result_value.get("failure_kind") == "source_workspace_ownership":
+            ) or result_value.get("failure_kind") == "source_workspace_ownership"
+            if deterministic_receipt or (legacy_ownership_result and not receipt_failure):
                 item.payload["source_workspace_ownership_unavailable"] = True
                 item.payload["source_workspace_ownership_error"] = redact_diagnostic_text(
                     result.error or "source workspace ownership unavailable"
@@ -4626,19 +4705,6 @@ class ImplementationStage(Stage):
         item.payload.pop(DIRECT_SCOPE_RESERVATION_KEY, None)
         return StageOutcome(Disposition.ADVANCE, f"PR #{item.pr} ready for review")
 
-    @staticmethod
-    def _retry_no_commit(item: WorkItem) -> StageOutcome:
-        """Warn about a run that produced no commit and retry within the budget."""
-        issue = _issue_number(item)
-        logger.warning(
-            "implementation:%d: run ended without a commit: the worktree was clean "
-            "and its HEAD had not advanced; retrying within the implement budget",
-            issue,
-        )
-        item.payload.pop("no_commits", None)
-        item.state = GATE
-        return StageOutcome(Disposition.RETRY, "no commits; retrying implementation")
-
     def _create_dirty_direct_pr(self, item: WorkItem, ctx: StageContext) -> StepResult:
         """Create one PR without adopting a concurrent PR or clearing failed work."""
         result = item.payload.get("dirty_direct_publication_result")
@@ -4735,7 +4801,7 @@ class ImplementationStage(Stage):
             _clear_dependency_retry(item)
             # The agent can commit, push, and open its PR before the host
             # examines the result. Bind that PR only when its identity matches
-            # this work item; genuine no-work results keep the bounded retry.
+            # this work item. A genuine no-work result is terminal.
             adopted_pr = False
             if item.pr is None:
                 candidate = ctx.github.find_pr_for_issue(item.issue)
@@ -4769,7 +4835,23 @@ class ImplementationStage(Stage):
                         item.pr,
                     )
                     return StageOutcome(Disposition.ADVANCE, f"PR #{item.pr} ready for review")
-            return self._retry_no_commit(item)
+            agent_ok = item.payload.get("implement_agent_ok")
+            agent_status = str(agent_ok).lower() if isinstance(agent_ok, bool) else "unavailable"
+            returncode = item.payload.get("implement_agent_returncode")
+            returncode_status = (
+                str(returncode)
+                if isinstance(returncode, int) and not isinstance(returncode, bool)
+                else "unavailable"
+            )
+            summary_status = (
+                "true" if item.payload.get("implement_summary_available") is True else "false"
+            )
+            return StageOutcome(
+                Disposition.FINISH_FAIL,
+                "no_commit: "
+                f"agent_ok={agent_status}; agent_returncode={returncode_status}; "
+                f"summary_available={summary_status}",
+            )
         lock_failure = item.payload.pop("git_lock_failure", None)
         if lock_failure in _TERMINAL_GIT_LOCK_FAILURES:
             item.payload.pop("git_error_retries", None)

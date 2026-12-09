@@ -56,6 +56,7 @@ from hephaestus.git.worktree_manager import (
     WorktreeCreationReceiptError,
     WorktreeManager,
 )
+from hephaestus.git.worktree_receipt import WorktreeReceiptDisposition
 from hephaestus.utils.file_lock import LockUnavailableError, file_lock
 from tests.unit.agents.test_dirty_workspace import _claim
 
@@ -1707,8 +1708,9 @@ def test_direct_writer_checkout_change_after_authorization_has_recovery(
     assert predecessor.cwd.exists()
     assert captured.value.recovery is not None
     assert captured.value.recovery["kind"] == "unproven_predecessor"
-    assert isinstance(captured.value.__cause__, RuntimeError)
-    assert str(captured.value.__cause__) == "implementation writer direct transition is invalid"
+    assert captured.value.disposition is WorktreeReceiptDisposition.DETERMINISTIC
+    assert captured.value.diagnostic is not None
+    assert str(captured.value) == "implementation writer direct transition is invalid"
 
 
 @pytest.mark.parametrize("mutation", ["dirty", "branch", "revision"])
@@ -2971,7 +2973,7 @@ def test_claim_implementation_writer_authority_failure_preserves_existing_receip
 
         with (
             patch.object(manager, "_write_receipt") as write_receipt,
-            pytest.raises(SourceWorkspaceError, match="authority is invalid"),
+            pytest.raises(WorktreeCreationReceiptError, match="authority is missing"),
         ):
             manager.claim_implementation_writer(
                 9,
@@ -3048,7 +3050,7 @@ def test_claim_implementation_writer_rejects_clean_unauthorized_worktree(
     _git(repo, "worktree", "add", "-b", "writer-branch", str(writer), second)
 
     with manager.implementation_writer_handoff(9) as handoff:
-        with pytest.raises(SourceWorkspaceError, match="authority"):
+        with pytest.raises(WorktreeCreationReceiptError, match="authority"):
             manager.claim_implementation_writer(
                 9,
                 branch="writer-branch",
@@ -3070,7 +3072,7 @@ def test_claim_implementation_writer_rejects_a_constructed_authority(
     constructed = cast(ImplementationWriterAuthority, object())
 
     with manager.implementation_writer_handoff(9) as handoff:
-        with pytest.raises(SourceWorkspaceError, match="authority"):
+        with pytest.raises(WorktreeCreationReceiptError, match="authority"):
             manager.claim_implementation_writer(
                 9,
                 branch="writer-branch",
@@ -3103,7 +3105,7 @@ def test_claim_implementation_writer_rejects_a_stale_authority(
         authority = worktree_manager.implementation_writer_authority(writer)
         _git(writer, "reset", "--hard", first)
 
-        with pytest.raises(SourceWorkspaceError, match="authority"):
+        with pytest.raises(WorktreeCreationReceiptError, match="authority"):
             manager.claim_implementation_writer(
                 9,
                 branch="writer-branch",
@@ -3480,7 +3482,7 @@ def test_direct_writer_transition_revalidates_predecessor_branch_before_removal(
         remote_git_config=("-c", "protocol.file.allow=always"),
     )
 
-    with pytest.raises(WorktreeCreationReceiptError, match="changed after authorization"):
+    with pytest.raises(WorktreeCreationReceiptError, match="transition is invalid"):
         with source_manager.implementation_writer_handoff(9) as handoff:
             source_manager.authorize_direct_implementation_writer_transition(
                 9,
@@ -4020,6 +4022,45 @@ def test_worker_rejects_uncertain_local_publication_receipt(tmp_path: Path, fail
     assert manager._require_receipt(9, SourceLane.IMPLEMENTATION).revision == (
         head if failure == "readback" else second
     )
+
+
+@pytest.mark.parametrize("deterministic", [True, False])
+def test_handoff_preserves_typed_receipt_failure(tmp_path: Path, deterministic: bool) -> None:
+    """A mixed writer wrapper preserves typed metadata and defaults legacy errors."""
+    from hephaestus.git.worktree_receipt import WorktreeReceiptDiagnostic
+
+    diagnostic = (
+        WorktreeReceiptDiagnostic("transition.content", "utf8_json_object", "invalid")
+        if deterministic
+        else None
+    )
+    handoff = MagicMock(spec=implementation_writer.ImplementationWriterHandoff)
+    handoff._validate.side_effect = SourceWorkspaceError(
+        "private transition detail",
+        disposition=(
+            WorktreeReceiptDisposition.DETERMINISTIC
+            if deterministic
+            else WorktreeReceiptDisposition.OPERATIONAL
+        ),
+        diagnostic=diagnostic,
+    )
+    manager = WorktreeManager(repo_root=tmp_path, base_dir=tmp_path / "worktrees")
+
+    with pytest.raises(WorktreeCreationReceiptError) as captured:
+        manager.create_worktree(
+            issue_number=9,
+            branch_name="9-auto-impl",
+            source_lane="impl",
+            implementation_writer_handoff=handoff,
+        )
+
+    expected = (
+        WorktreeReceiptDisposition.DETERMINISTIC
+        if deterministic
+        else WorktreeReceiptDisposition.OPERATIONAL
+    )
+    assert captured.value.disposition is expected
+    assert captured.value.diagnostic == diagnostic
 
 
 def test_handoff_failure_preserves_journal_without_terminalizing(tmp_path: Path) -> None:

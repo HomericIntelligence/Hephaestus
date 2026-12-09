@@ -1229,21 +1229,39 @@ Implementation converts an approved plan into a published pull request. It may
 adopt an existing pull request, but it cannot approve its own work or authorize
 a merge.
 
-An ordinary implementation with no commits is incomplete work. The host logs
-a warning and retries the implementation within the implement budget. It writes
-no label and no comment.
+An ordinary implementation result without a commit is terminal `no_commit`
+work. After the remediation and dependency gates, the host finishes the item
+without another implementation or worktree attempt. The terminal reason keeps
+only the available Boolean agent result, integer process return code, and
+agent-summary availability. It writes no label and no comment.
 
-The no-commit retry has one exception. The agent can commit, push, and open its
-PR before the host examines the result. The host binds that PR only when it is
-open on `main`, its head branch matches the work item, its head is writable, and
-any usable local head matches the PR head. The host applies the external
-auto-merge gate and advances the verified PR to review. An absent or ineligible
-PR retains the bounded retry.
+The agent can commit, push, and open its PR before the host examines the result.
+The host binds that PR only when it is open on `main`, its head branch matches
+the work item, its head is writable, and any usable local head matches the PR
+head. The host applies the external auto-merge gate and advances the verified PR
+to review. An absent or ineligible PR finishes as `no_commit`.
 
 For an unchanged direct writer, the host releases the unused remote branch
 reservation once. It verifies the local worktree and ownership receipt without
 requiring the deleted remote ref. A real publication still requires matching
 local and remote heads. See issue #3068.
+
+Writer-receipt, transition-journal, and evidence validation distinguish a
+completed check from an incomplete operation. A completed check that disproves
+an identity, authority, reservation, ownership, configuration, adoption, path,
+file-type, or evidence-size invariant is deterministic. This includes a symlink
+or noncanonical parent, a non-regular evidence file, and initial or accumulated
+evidence above the size limit. A deterministic failure stops after one creation
+attempt. Its terminal reason contains only safe field, expected-value, and
+actual-value tokens. The worktree, receipt, reservation, and materialization
+evidence remain available. A validated recovery keeps its ownership route and
+manual action.
+
+Unavailable secure-read support, an incomplete path resolution or operating-
+system operation, and an identity change during a read leave the state unknown.
+These failures are operational. Invalid or incomplete deterministic metadata
+also uses operational handling. Operational failures use the initial attempt
+and at most two Git retries. They do not use the deterministic terminal route.
 
 #### Boundary diagram
 

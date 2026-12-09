@@ -47,6 +47,11 @@ from hephaestus.git.runtime import (
     operation_file_lock,
     remaining_operation_timeout,
 )
+from hephaestus.git.worktree_receipt import (
+    WorktreeCreationReceiptError as WorktreeCreationReceiptError,
+    WorktreeReceiptDiagnostic,
+    WorktreeReceiptDisposition,
+)
 from hephaestus.git.writer import ImplementationWriterHandoff
 from hephaestus.utils.git import _is_full_commit_sha
 from hephaestus.utils.helpers import run_subprocess
@@ -99,13 +104,43 @@ class RemoteGitRefreshError(RuntimeError):
     """Raised when the required remote base refresh does not complete."""
 
 
-class WorktreeCreationReceiptError(RuntimeError):
-    """Raised when a writer checkout has no valid process-owned authority."""
+def _deterministic_receipt_error(
+    message: str,
+    *,
+    recovery: dict[str, object] | None = None,
+    field: str = "writer.receipt",
+    expected: str = "valid",
+    actual: str = "invalid",
+) -> WorktreeCreationReceiptError:
+    """Build a terminal receipt failure without exposing the original message."""
+    return WorktreeCreationReceiptError(
+        message,
+        recovery=recovery,
+        disposition=WorktreeReceiptDisposition.DETERMINISTIC,
+        diagnostic=WorktreeReceiptDiagnostic(field, expected, actual),
+    )
 
-    def __init__(self, message: str, *, recovery: dict[str, object] | None = None) -> None:
-        """Initialize the error and its optional typed recovery payload."""
-        super().__init__(message)
-        self.recovery = recovery
+
+def _receipt_error_from_exception(
+    message: str,
+    exc: Exception,
+    *,
+    recovery: dict[str, object] | None = None,
+) -> WorktreeCreationReceiptError:
+    """Preserve typed source-receipt metadata across a mixed exception wrapper."""
+    source_recovery = getattr(exc, "recovery", None)
+    if recovery is None and isinstance(source_recovery, dict):
+        recovery = source_recovery
+    elif recovery is None and source_recovery is not None:
+        to_dict = getattr(source_recovery, "to_dict", None)
+        if callable(to_dict):
+            recovery = to_dict()
+    return WorktreeCreationReceiptError(
+        message,
+        recovery=recovery,
+        disposition=getattr(exc, "disposition", WorktreeReceiptDisposition.OPERATIONAL),
+        diagnostic=getattr(exc, "diagnostic", None),
+    )
 
 
 BRANCH_WORKTREE_OWNED = "branch_worktree_owned"
@@ -186,7 +221,7 @@ def _mint_implementation_writer_authority(
 ) -> ImplementationWriterAuthority:
     """Mint one opaque process-local authority after a verified writer create."""
     if not _is_full_commit_sha(revision):
-        raise WorktreeCreationReceiptError("implementation writer revision is invalid")
+        raise _deterministic_receipt_error("implementation writer revision is invalid")
     authority = ImplementationWriterAuthority(secrets.token_urlsafe(32))
     record = _ImplementationWriterAuthorityRecord(
         issue_number=issue_number,
@@ -213,7 +248,7 @@ def consume_implementation_writer_authority(
 ) -> object | None:
     """Validate and consume a writer authority exactly once."""
     if not isinstance(authority, ImplementationWriterAuthority):
-        raise WorktreeCreationReceiptError("implementation writer authority is missing")
+        raise _deterministic_receipt_error("implementation writer authority is missing")
     with _IMPLEMENTATION_WRITER_AUTHORITIES_LOCK:
         record = _IMPLEMENTATION_WRITER_AUTHORITIES.get(authority.token)
         if (
@@ -223,7 +258,7 @@ def consume_implementation_writer_authority(
             or record.path != path.resolve()
             or record.revision != revision
         ):
-            raise WorktreeCreationReceiptError(
+            raise _deterministic_receipt_error(
                 "implementation writer authority is invalid or stale"
             )
         del _IMPLEMENTATION_WRITER_AUTHORITIES[authority.token]
@@ -350,7 +385,7 @@ class WorktreeManager:
             **_timeout_kw(timeout),
         ).stdout.strip()
         if branch != branch_name or not _is_full_commit_sha(revision):
-            raise WorktreeCreationReceiptError("implementation writer identity is invalid")
+            raise _deterministic_receipt_error("implementation writer identity is invalid")
         authority = _mint_implementation_writer_authority(
             issue_number=issue_number,
             branch=branch_name,
@@ -395,7 +430,7 @@ class WorktreeManager:
             ) from exc
         issue_number = self._issue_number_from_branch(branch)
         if issue_number is None:
-            raise WorktreeCreationReceiptError(
+            raise _deterministic_receipt_error(
                 f"implementation writer branch {branch!r} does not name an issue"
             )
         return self._mint_writer_authority(
@@ -454,7 +489,7 @@ class WorktreeManager:
             or pending.path != path
             or pending.revision != expected_head
         ):
-            raise WorktreeCreationReceiptError(
+            raise _deterministic_receipt_error(
                 "implementation writer adoption is not authenticated"
             )
         authority = self._mint_writer_authority(
@@ -477,14 +512,16 @@ class WorktreeManager:
                 _IMPLEMENTATION_WRITER_AUTHORITIES.pop(authority.token, None)
             self._implementation_writer_authorities.pop(path, None)
             self._pending_implementation_adoptions.pop(path, None)
-            raise WorktreeCreationReceiptError("implementation writer adoption head changed")
+            raise _deterministic_receipt_error("implementation writer adoption head changed")
         if pending.predecessor_evidence is not None:
             if not isinstance(implementation_writer_handoff, ImplementationWriterHandoff):
-                raise WorktreeCreationReceiptError("implementation writer handoff is missing")
+                raise _deterministic_receipt_error("implementation writer handoff is missing")
             try:
                 implementation_writer_handoff._mark_transition_phase("authority_minted")
+            except WorktreeCreationReceiptError:
+                raise
             except RuntimeError as exc:
-                raise WorktreeCreationReceiptError(str(exc)) from exc
+                raise _receipt_error_from_exception(str(exc), exc) from exc
         del self._pending_implementation_adoptions[path]
         return authority
 
@@ -654,10 +691,12 @@ class WorktreeManager:
                         issue_number,
                         self.source_lane_lock_path(self.repo_root, issue_number, "impl"),
                     )
+                except WorktreeCreationReceiptError:
+                    raise
                 except RuntimeError as exc:
-                    raise WorktreeCreationReceiptError(str(exc)) from exc
+                    raise _receipt_error_from_exception(str(exc), exc) from exc
             elif implementation_writer_handoff is not None:
-                raise WorktreeCreationReceiptError(
+                raise _deterministic_receipt_error(
                     "implementation writer handoff requires the implementation source lane"
                 )
             adopting_implementation_writer = implementation_adoption_head is not None
@@ -670,7 +709,7 @@ class WorktreeManager:
                 or not self._remote_git_config
                 or self._remote_git_env is None
             ):
-                raise WorktreeCreationReceiptError(
+                raise _deterministic_receipt_error(
                     "implementation writer adoption requires an authenticated exact head"
                 )
             if source_lane == "review" and not isolated:
@@ -774,7 +813,7 @@ class WorktreeManager:
                                 ),
                             ) from exc
                         if not predecessor_is_clean:
-                            raise WorktreeCreationReceiptError(
+                            raise _deterministic_receipt_error(
                                 "implementation writer predecessor changed after authorization",
                                 recovery=self._implementation_writer_recovery(
                                     issue_number=issue_number,
@@ -791,7 +830,7 @@ class WorktreeManager:
                             if not isinstance(
                                 implementation_writer_handoff, ImplementationWriterHandoff
                             ):  # pragma: no cover - checked before this lock scope
-                                raise WorktreeCreationReceiptError(
+                                raise _deterministic_receipt_error(
                                     "implementation writer handoff is missing"
                                 )
                             try:
@@ -841,9 +880,17 @@ class WorktreeManager:
                                 current_branch = self._implementation_writer_branch(
                                     worktree_path, timeout=timeout
                                 )
+                            except WorktreeCreationReceiptError as exc:
+                                if exc.recovery is None:
+                                    exc.recovery = self._implementation_writer_recovery(
+                                        issue_number=issue_number,
+                                        worktree_path=worktree_path,
+                                    )
+                                raise
                             except Exception as exc:
-                                raise WorktreeCreationReceiptError(
+                                raise _receipt_error_from_exception(
                                     "implementation writer predecessor changed after authorization",
+                                    exc,
                                     recovery=self._implementation_writer_recovery(
                                         issue_number=issue_number,
                                         worktree_path=worktree_path,
@@ -854,7 +901,7 @@ class WorktreeManager:
                                 or current_revision != predecessor_revision
                                 or current_branch != predecessor_branch
                             ):
-                                raise WorktreeCreationReceiptError(
+                                raise _deterministic_receipt_error(
                                     "implementation writer predecessor changed after authorization",
                                     recovery=self._implementation_writer_recovery(
                                         issue_number=issue_number,
@@ -879,7 +926,7 @@ class WorktreeManager:
                             if not isinstance(
                                 implementation_writer_handoff, ImplementationWriterHandoff
                             ):
-                                raise WorktreeCreationReceiptError(
+                                raise _deterministic_receipt_error(
                                     "implementation writer handoff is missing"
                                 )
                             implementation_writer_handoff._mark_transition_phase(
@@ -950,7 +997,7 @@ class WorktreeManager:
                                         implementation_writer_handoff,
                                         ImplementationWriterHandoff,
                                     ):
-                                        raise WorktreeCreationReceiptError(
+                                        raise _deterministic_receipt_error(
                                             "implementation writer handoff is missing"
                                         )
                                     implementation_writer_handoff._mark_transition_phase(
@@ -968,7 +1015,7 @@ class WorktreeManager:
                                         implementation_writer_handoff,
                                         ImplementationWriterHandoff,
                                     ):
-                                        raise WorktreeCreationReceiptError(
+                                        raise _deterministic_receipt_error(
                                             "implementation writer handoff is missing"
                                         )
                                     implementation_writer_handoff._mark_transition_phase(
@@ -1191,6 +1238,67 @@ class WorktreeManager:
             self._remove_worktree_path_forcefully(worktree_path, timeout=timeout)
         return None
 
+    def _validate_registered_implementation_writer(
+        self,
+        *,
+        issue_number: int,
+        branch_name: str,
+        worktree_path: Path,
+        reserved_remote_branch_sha: str,
+        implementation_writer_handoff: ImplementationWriterHandoff,
+        timeout: int | None,
+    ) -> None:
+        """Validate one registered predecessor against its armed transition."""
+        try:
+            predecessor_revision = run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=worktree_path,
+                capture_output=True,
+                **_timeout_kw(timeout),
+            ).stdout.strip()
+            predecessor_branch = self._implementation_writer_branch(worktree_path, timeout=timeout)
+            predecessor_is_clean = is_clean_working_tree(worktree_path, timeout=timeout)
+            if not predecessor_is_clean:
+                raise _deterministic_receipt_error("implementation writer predecessor is not clean")
+            self._assert_writer_transition_holder_state(
+                worktree_path=worktree_path,
+                predecessor_detached=predecessor_branch is None,
+                predecessor_branch=(
+                    predecessor_branch.removeprefix("refs/heads/")
+                    if predecessor_branch is not None
+                    else None
+                ),
+                successor_branch=branch_name,
+                timeout=timeout,
+            )
+            implementation_writer_handoff._validate_direct_transition(
+                path=worktree_path,
+                predecessor_revision=predecessor_revision,
+                predecessor_branch=predecessor_branch,
+                branch=branch_name,
+                base_sha=reserved_remote_branch_sha,
+                target_ref_revision=self._local_branch_revision(
+                    branch_name,
+                    timeout=timeout,
+                ),
+            )
+        except WorktreeCreationReceiptError as exc:
+            if exc.recovery is None:
+                exc.recovery = self._implementation_writer_recovery(
+                    issue_number=issue_number,
+                    worktree_path=worktree_path,
+                )
+            raise
+        except Exception as exc:
+            raise _receipt_error_from_exception(
+                "implementation writer predecessor changed after authorization",
+                exc,
+                recovery=self._implementation_writer_recovery(
+                    issue_number=issue_number,
+                    worktree_path=worktree_path,
+                ),
+            ) from exc
+
     def _assert_implementation_writer_is_controlled(
         self,
         *,
@@ -1208,57 +1316,20 @@ class WorktreeManager:
             if reserved_remote_branch_sha is not None and isinstance(
                 implementation_writer_handoff, ImplementationWriterHandoff
             ):
-                try:
-                    predecessor_revision = run(
-                        ["git", "rev-parse", "HEAD"],
-                        cwd=worktree_path,
-                        capture_output=True,
-                        **_timeout_kw(timeout),
-                    ).stdout.strip()
-                    predecessor_branch = self._implementation_writer_branch(
-                        worktree_path, timeout=timeout
-                    )
-                    predecessor_is_clean = is_clean_working_tree(worktree_path, timeout=timeout)
-                    if not predecessor_is_clean:
-                        raise WorktreeCreationReceiptError(
-                            "implementation writer predecessor is not clean"
-                        )
-                    self._assert_writer_transition_holder_state(
-                        worktree_path=worktree_path,
-                        predecessor_detached=predecessor_branch is None,
-                        predecessor_branch=(
-                            predecessor_branch.removeprefix("refs/heads/")
-                            if predecessor_branch is not None
-                            else None
-                        ),
-                        successor_branch=branch_name,
-                        timeout=timeout,
-                    )
-                    implementation_writer_handoff._validate_direct_transition(
-                        path=worktree_path,
-                        predecessor_revision=predecessor_revision,
-                        predecessor_branch=predecessor_branch,
-                        branch=branch_name,
-                        base_sha=reserved_remote_branch_sha,
-                        target_ref_revision=self._local_branch_revision(
-                            branch_name,
-                            timeout=timeout,
-                        ),
-                    )
-                except Exception as exc:
-                    raise WorktreeCreationReceiptError(
-                        "implementation writer predecessor changed after authorization",
-                        recovery=self._implementation_writer_recovery(
-                            issue_number=issue_number,
-                            worktree_path=worktree_path,
-                        ),
-                    ) from exc
+                self._validate_registered_implementation_writer(
+                    issue_number=issue_number,
+                    branch_name=branch_name,
+                    worktree_path=worktree_path,
+                    reserved_remote_branch_sha=reserved_remote_branch_sha,
+                    implementation_writer_handoff=implementation_writer_handoff,
+                    timeout=timeout,
+                )
                 return True
-            raise WorktreeCreationReceiptError(
+            raise _deterministic_receipt_error(
                 "deterministic implementation writer is already registered and preserved"
             )
         if worktree_path.exists():
-            raise WorktreeCreationReceiptError(
+            raise _deterministic_receipt_error(
                 "deterministic implementation writer is an existing path and preserved"
             )
         holder = self._worktree_holding_branch(branch_name, timeout=timeout)
@@ -1268,7 +1339,7 @@ class WorktreeManager:
             # blocks the issue: every retry creates the same leftover. Adopt it
             # by discarding it, but only when it provably holds no work.
             if not self._worktree_holds_no_work(holder, timeout=timeout):
-                raise WorktreeCreationReceiptError(
+                raise _deterministic_receipt_error(
                     "implementation writer branch is held by an unowned worktree"
                 )
             logger.warning(
@@ -1293,7 +1364,7 @@ class WorktreeManager:
             # The same interrupted attempt can leave only a local branch. Adopt
             # it only when it holds no commit the base does not already have.
             if not self._branch_holds_no_work(branch_name, timeout=timeout):
-                raise WorktreeCreationReceiptError(
+                raise _deterministic_receipt_error(
                     "implementation writer branch is an unowned existing branch"
                 )
             if preserve_started_lane:
@@ -1323,7 +1394,9 @@ class WorktreeManager:
             ).stdout.strip()
         except Exception as exc:
             logger.warning("cannot prove %s holds no work: %s", branch_name, exc)
-            return False
+            raise WorktreeCreationReceiptError(
+                "cannot inspect the implementation writer branch"
+            ) from exc
         return ahead == "0"
 
     def _implementation_writer_recovery(
@@ -1379,7 +1452,7 @@ class WorktreeManager:
             or current_revision != expected_revision
             or current_branch != expected_branch
         ):
-            raise WorktreeCreationReceiptError(
+            raise _deterministic_receipt_error(
                 "implementation writer predecessor changed before removal",
                 recovery=self._implementation_writer_recovery(
                     issue_number=issue_number,
@@ -1425,9 +1498,16 @@ class WorktreeManager:
         if result.returncode == 1:
             return None
         branch = result.stdout.strip()
-        if result.returncode or not branch.startswith("refs/heads/"):
+        if result.returncode:
             raise WorktreeCreationReceiptError(
                 "implementation writer checkout branch cannot be verified"
+            )
+        if not branch.startswith("refs/heads/"):
+            raise _deterministic_receipt_error(
+                "implementation writer checkout branch cannot be verified",
+                field="writer.branch",
+                expected="branch_ref",
+                actual="invalid",
             )
         return branch
 
@@ -1467,7 +1547,7 @@ class WorktreeManager:
             if "origin" not in (remotes.stdout or "").splitlines():
                 return False
             if self._remote_git_env is None or not self._remote_git_config:
-                raise WorktreeCreationReceiptError(
+                raise _deterministic_receipt_error(
                     "cannot safely verify remote implementation writer branch transport"
                 )
             remote = run(
@@ -1506,7 +1586,7 @@ class WorktreeManager:
             return False
         if reserved_remote_branch_sha is not None:
             if remote_heads != [reserved_remote_branch_sha]:
-                raise WorktreeCreationReceiptError(
+                raise _deterministic_receipt_error(
                     "implementation writer direct reservation changed"
                 )
             return False
@@ -1598,7 +1678,7 @@ class WorktreeManager:
             )
         revision = result.stdout.strip()
         if not _is_full_commit_sha(revision):
-            raise WorktreeCreationReceiptError(
+            raise _deterministic_receipt_error(
                 "local implementation writer branch revision is invalid"
             )
         return revision
@@ -1879,7 +1959,7 @@ class WorktreeManager:
     ) -> None:
         """Fetch and verify the exact adopted head before writer changes."""
         if self._remote_git_env is None or not self._remote_git_config:
-            raise WorktreeCreationReceiptError("implementation writer adoption transport is absent")
+            raise _deterministic_receipt_error("implementation writer adoption transport is absent")
         remote_ref = f"refs/remotes/origin/{branch_name}"
         run(
             [
@@ -1901,7 +1981,7 @@ class WorktreeManager:
             **_timeout_kw(timeout),
         ).stdout.strip()
         if fetched_head != expected_head:
-            raise WorktreeCreationReceiptError("implementation writer adoption head changed")
+            raise _deterministic_receipt_error("implementation writer adoption head changed")
 
     def _add_authenticated_adopted_implementation_writer(
         self,
@@ -1970,10 +2050,10 @@ class WorktreeManager:
             **_timeout_kw(timeout),
         ).stdout.strip()
         if verified_branch != branch_name or verified_head != expected_head:
-            raise WorktreeCreationReceiptError("implementation writer adoption identity is invalid")
+            raise _deterministic_receipt_error("implementation writer adoption identity is invalid")
         if predecessor_evidence is not None:
             if not isinstance(implementation_writer_handoff, ImplementationWriterHandoff):
-                raise WorktreeCreationReceiptError("implementation writer handoff is missing")
+                raise _deterministic_receipt_error("implementation writer handoff is missing")
             implementation_writer_handoff._mark_transition_phase("successor_created")
         self._pending_implementation_adoptions[worktree_path.resolve()] = (
             _ImplementationWriterAuthorityRecord(
@@ -2020,7 +2100,7 @@ class WorktreeManager:
         """
         if not is_clean_working_tree(worktree_path, timeout=timeout):
             if not reuse_dirty_lane:
-                raise WorktreeCreationReceiptError(
+                raise _deterministic_receipt_error(
                     f"authenticated implementation writer is dirty and preserved: {worktree_path}"
                 )
             # The lane already holds the agent's work at the adopted head.
@@ -2079,12 +2159,14 @@ class WorktreeManager:
                     transition="adopted",
                     target_ref_revision=target_ref_revision,
                 )
+            except WorktreeCreationReceiptError:
+                raise
             except RuntimeError as exc:
-                raise WorktreeCreationReceiptError(str(exc)) from exc
+                raise _receipt_error_from_exception(str(exc), exc) from exc
         self._remove_worktree_path_forcefully(worktree_path, timeout=timeout)
         if predecessor_evidence is not None:
             if not isinstance(implementation_writer_handoff, ImplementationWriterHandoff):
-                raise WorktreeCreationReceiptError("implementation writer handoff is missing")
+                raise _deterministic_receipt_error("implementation writer handoff is missing")
             implementation_writer_handoff._mark_transition_phase("successor_creating")
         return predecessor_evidence, False
 
@@ -2127,7 +2209,7 @@ class WorktreeManager:
             **_timeout_kw(timeout),
         ).stdout.strip()
         if verified_branch != branch_name or verified_head != expected_head:
-            raise WorktreeCreationReceiptError("implementation writer adoption identity is invalid")
+            raise _deterministic_receipt_error("implementation writer adoption identity is invalid")
         logger.warning(
             "implementation writer lane %s keeps the agent's uncommitted work at the "
             "adopted head; the agent continues in that lane",
@@ -2182,7 +2264,7 @@ class WorktreeManager:
                 "cannot safely verify local implementation writer adoption branch"
             ) from exc
         if local_head != expected_head:
-            raise WorktreeCreationReceiptError(
+            raise _deterministic_receipt_error(
                 "implementation writer adoption local branch changed"
             )
 
@@ -2689,9 +2771,10 @@ class WorktreeManager:
                 **_timeout_kw(timeout),
             ).stdout.strip()
         except Exception as exc:
-            # An unreadable leftover is not proven empty, so keep it.
             logger.warning("cannot prove %s holds no work: %s", worktree_path, exc)
-            return False
+            raise WorktreeCreationReceiptError(
+                "cannot inspect the implementation writer worktree"
+            ) from exc
         return ahead == "0"
 
     def _worktree_holding_branch(
@@ -2750,7 +2833,7 @@ class WorktreeManager:
     ) -> None:
         """Require the exact predecessor and target holder sets before removal."""
         if worktree_path.is_symlink():
-            raise WorktreeCreationReceiptError("implementation writer transition path is invalid")
+            raise _deterministic_receipt_error("implementation writer transition path is invalid")
         worktrees = self.list_worktrees(raise_on_error=True, timeout=timeout)
         normalized_path = worktree_path.resolve()
         path_records = [
@@ -2763,7 +2846,7 @@ class WorktreeManager:
             None if predecessor_detached else f"refs/heads/{predecessor_branch}"
         )
         if len(path_records) != 1 or path_records[0].get("branch") != expected_predecessor_ref:
-            raise WorktreeCreationReceiptError("implementation writer predecessor holder changed")
+            raise _deterministic_receipt_error("implementation writer predecessor holder changed")
 
         relevant_refs = {f"refs/heads/{successor_branch}"}
         if predecessor_branch is not None:
@@ -2773,7 +2856,7 @@ class WorktreeManager:
         for worktree in worktrees:
             path_value = worktree.get("path")
             if not isinstance(path_value, str) or not path_value:
-                raise WorktreeCreationReceiptError("implementation writer holder record is invalid")
+                raise _deterministic_receipt_error("implementation writer holder record is invalid")
             holder_path = Path(path_value).resolve()
             ref = worktree.get("branch")
             if not isinstance(ref, str):
@@ -2788,7 +2871,7 @@ class WorktreeManager:
         if predecessor_branch is not None:
             predecessor_ref = f"refs/heads/{predecessor_branch}"
             if holders[predecessor_ref] != {normalized_path}:
-                raise WorktreeCreationReceiptError(
+                raise _deterministic_receipt_error(
                     "implementation writer predecessor holder changed"
                 )
         successor_ref = f"refs/heads/{successor_branch}"
@@ -2796,7 +2879,7 @@ class WorktreeManager:
             {normalized_path} if predecessor_branch == successor_branch else set()
         )
         if holders[successor_ref] != expected_successor_holders:
-            raise WorktreeCreationReceiptError("implementation writer target holder changed")
+            raise _deterministic_receipt_error("implementation writer target holder changed")
 
     def _common_git_dir(self, *, timeout: int | None = None) -> Path:
         """Return the repository's resolved common Git metadata directory."""

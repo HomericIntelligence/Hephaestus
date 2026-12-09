@@ -30,6 +30,7 @@ from hephaestus.automation.pipeline.github_jobs import (
     GitHubJob,
     ReadCurrentPlanScopeRequest,
 )
+from hephaestus.automation.pipeline.job_results import ProcessFailureMetadata
 from hephaestus.automation.pipeline.jobs import (
     WORKTREE_MATERIALIZED_KEY,
     AgentJob,
@@ -2524,6 +2525,179 @@ class TestGitErrorRetryCap:
         assert outcome.note == f"source_workspace_ownership:dirty_worktree: {action}"
         assert item.attempts["implement"] == 0
 
+    def test_deterministic_receipt_failure_is_terminal_with_safe_diagnostic(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A validated receipt defect stops without another creation attempt."""
+        stage = ImplementationStage()
+        item = make_work_item(issue=1, state="WORKTREE_WAIT")
+        item.payload["git_error_retries"] = 2
+        stage.on_job_done(
+            item,
+            JobResult(
+                ok=False,
+                error="worktree creation failed: writer_receipt",
+                value={
+                    "failure_kind": "writer_receipt",
+                    "path": "/tmp/auto-1-impl",
+                    WORKTREE_MATERIALIZED_KEY: True,
+                    "receipt_disposition": "deterministic",
+                    "receipt_diagnostic": {
+                        "field": "receipt.content",
+                        "expected": "utf8_json_object",
+                        "actual": "invalid",
+                    },
+                },
+            ),
+            make_ctx(),
+        )
+
+        assert item.payload["source_workspace_ownership_unavailable"] is True
+        assert "git_error_retries" not in item.payload
+        assert item.worktree == "/tmp/auto-1-impl"
+        item.state = "DIRTY_DECISION_WAIT"
+        outcome = stage.step(item, make_ctx())
+
+        assert outcome == StageOutcome(
+            Disposition.FINISH_FAIL,
+            "writer_receipt: receipt.content; expected utf8_json_object; actual invalid",
+        )
+        assert item.attempts["implement"] == 0
+
+    def test_deterministic_receipt_recovery_keeps_manual_action_and_diagnostic(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Receipt evidence retains its bounded recovery and exact diagnostic."""
+        stage = ImplementationStage()
+        item = make_work_item(issue=1, state="WORKTREE_WAIT")
+        item.branch = "1-auto-impl"
+        item.payload["_direct_scope_base_sha"] = "a" * 40
+        action = "Commit or stash the changes in /tmp/auto-1-impl. Then rerun issue #1."
+        stage.on_job_done(
+            item,
+            JobResult(
+                ok=False,
+                error="worktree creation failed: writer_receipt",
+                value={
+                    "failure_kind": "writer_receipt",
+                    "path": "/tmp/auto-1-impl",
+                    WORKTREE_MATERIALIZED_KEY: True,
+                    "receipt_disposition": "deterministic",
+                    "receipt_diagnostic": {
+                        "field": "transition.journal_digest",
+                        "expected": "content_digest",
+                        "actual": "mismatch",
+                    },
+                    "source_workspace_recovery": {
+                        "kind": "dirty_worktree",
+                        "item_number": 1,
+                        "path": "/tmp/auto-1-impl",
+                        "receipt_path": "/tmp/receipts/1-impl.json",
+                        "manual_action": action,
+                    },
+                    "direct_scope_reservation": {
+                        "branch": "1-auto-impl",
+                        "base_sha": "a" * 40,
+                    },
+                },
+            ),
+            make_ctx(),
+        )
+
+        assert item.payload["_direct_scope_reservation"]["created_by_this_attempt"] is False
+        item.state = "DIRTY_DECISION_WAIT"
+        outcome = stage.step(item, make_ctx())
+
+        assert outcome == StageOutcome(
+            Disposition.FINISH_FAIL,
+            f"source_workspace_ownership:dirty_worktree: {action}; "
+            "writer_receipt: transition.journal_digest; expected content_digest; actual mismatch",
+        )
+        assert item.payload["source_workspace_recovery"]["manual_action"] == action
+        assert item.payload[WORKTREE_MATERIALIZED_KEY] is True
+
+    def test_operational_receipt_recovery_does_not_arm_ownership_terminal(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Recovery evidence cannot make an operational receipt failure terminal."""
+        stage = ImplementationStage()
+        item = make_work_item(issue=1, state="WORKTREE_WAIT")
+        stage.on_job_done(
+            item,
+            JobResult(
+                ok=False,
+                error="worktree creation failed: writer_receipt",
+                value={
+                    "failure_kind": "source_workspace_ownership",
+                    "source_workspace_creation_failure": "writer_receipt",
+                    "receipt_disposition": "operational",
+                    "receipt_diagnostic": None,
+                    "source_workspace_recovery": {
+                        "kind": "dirty_worktree",
+                        "item_number": 1,
+                        "path": "/tmp/auto-1-impl",
+                        "receipt_path": "/tmp/receipts/1-impl.json",
+                        "manual_action": "Preserve the writer. Then rerun issue #1.",
+                    },
+                },
+            ),
+            make_ctx(),
+        )
+
+        assert item.payload["git_error"] is True
+        assert "source_workspace_ownership_unavailable" not in item.payload
+        item.state = "DIRTY_DECISION_WAIT"
+        outcome = stage.step(item, make_ctx())
+
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition is Disposition.RETRY
+        assert item.payload["git_error_retries"] == 1
+
+    @pytest.mark.parametrize(
+        ("disposition", "diagnostic"),
+        [
+            ("operational", None),
+            (
+                "deterministic",
+                {"field": "receipt.content", "expected": "../secret", "actual": "invalid"},
+            ),
+            ("deterministic", None),
+        ],
+    )
+    def test_operational_or_invalid_receipt_metadata_uses_git_retry(
+        self,
+        disposition: str,
+        diagnostic: dict[str, str] | None,
+        make_ctx: Any,
+        make_work_item: Any,
+    ) -> None:
+        """Operational and invalid metadata cannot bypass bounded Git retries."""
+        stage = ImplementationStage()
+        item = make_work_item(issue=1, state="WORKTREE_WAIT")
+        stage.on_job_done(
+            item,
+            JobResult(
+                ok=False,
+                error="worktree creation failed: writer_receipt",
+                value={
+                    "failure_kind": "writer_receipt",
+                    "receipt_disposition": disposition,
+                    "receipt_diagnostic": diagnostic,
+                    "source_workspace_recovery": {"kind": "dirty_worktree"},
+                },
+            ),
+            make_ctx(),
+        )
+
+        assert item.payload["git_error"] is True
+        assert "source_workspace_ownership_unavailable" not in item.payload
+        item.state = "DIRTY_DECISION_WAIT"
+        outcome = stage.step(item, make_ctx())
+
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition is Disposition.RETRY
+        assert item.payload["git_error_retries"] == 1
+
     def test_source_workspace_ownership_failure_clears_stale_worktree_state(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
@@ -4549,18 +4723,22 @@ class TestImplementBudget:
         assert "implement_error" not in item.payload
         assert "implement_summary" not in item.payload
 
-    def test_implement_success_counts_attempt_and_stores_summary(
+    def test_implement_success_counts_attempt_and_stores_safe_status(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
-        """A completed implement job counts one attempt and stores its output."""
+        """A completed implement job retains safe status, not agent output."""
         stage = ImplementationStage()
         ctx = make_ctx()
         item = make_work_item(issue=1, state="IMPLEMENT_WAIT")
+        item.payload["implement_summary"] = "stale private agent output"
 
         stage.on_job_done(item, JobResult(ok=True, value="Implemented the helper"), ctx)
 
         assert item.attempts["implement"] == 1
-        assert item.payload["implement_summary"] == "Implemented the helper"
+        assert "implement_summary" not in item.payload
+        assert item.payload["implement_agent_ok"] is True
+        assert item.payload["implement_agent_returncode"] is None
+        assert item.payload["implement_summary_available"] is True
 
     def test_implement_failure_counts_attempt_and_retries(
         self, make_ctx: Any, make_work_item: Any
@@ -6130,10 +6308,14 @@ class TestCommitPushAndPrCreate:
 
         result = ImplementationStage().step(item, make_ctx(github=github))
 
-        assert result == StageOutcome(Disposition.RETRY, "no commits; retrying implementation")
+        assert result == StageOutcome(
+            Disposition.FINISH_FAIL,
+            "no_commit: agent_ok=unavailable; agent_returncode=unavailable; "
+            "summary_available=false",
+        )
         assert item.pr is None
-        assert item.state == "GATE"
-        assert "no_commits" not in item.payload
+        assert item.state == "PR_CREATE"
+        assert item.payload["no_commits"]
         assert github.mutation_log == []
 
     @pytest.mark.parametrize(
@@ -6148,7 +6330,11 @@ class TestCommitPushAndPrCreate:
             pytest.param(
                 "b" * 40,
                 "c" * 40,
-                StageOutcome(Disposition.RETRY, "no commits; retrying implementation"),
+                StageOutcome(
+                    Disposition.FINISH_FAIL,
+                    "no_commit: agent_ok=unavailable; agent_returncode=unavailable; "
+                    "summary_available=false",
+                ),
                 id="mismatching-head",
             ),
             pytest.param(
@@ -6189,7 +6375,10 @@ class TestCommitPushAndPrCreate:
 
         assert result == expected
         assert item.pr == (1001 if expected.disposition is Disposition.ADVANCE else None)
-        assert "no_commits" not in item.payload
+        if expected.disposition is Disposition.ADVANCE:
+            assert "no_commits" not in item.payload
+        else:
+            assert item.payload["no_commits"]
         assert github.mutation_log == []
 
     @pytest.mark.parametrize(
@@ -6293,25 +6482,85 @@ class TestCommitPushAndPrCreate:
         assert github.dependency_fact_requests == [(10,)]
         assert github.mutation_log == []
 
-    def test_no_commits_retries_the_implementation_without_a_label(
-        self, make_ctx: Any, make_work_item: Any, caplog: pytest.LogCaptureFixture
+    @pytest.mark.parametrize(
+        ("agent_ok", "returncode", "summary", "expected_status"),
+        [
+            pytest.param(
+                True,
+                None,
+                "Agent summary.",
+                "agent_ok=true; agent_returncode=unavailable; summary_available=true",
+                id="success-without-exit-code",
+            ),
+            pytest.param(
+                True,
+                0,
+                None,
+                "agent_ok=true; agent_returncode=0; summary_available=false",
+                id="success-with-exit-code",
+            ),
+            pytest.param(
+                True,
+                17,
+                "Raw agent output must stay private.",
+                "agent_ok=true; agent_returncode=17; summary_available=true",
+                id="observed-nonzero-exit-code",
+            ),
+            pytest.param(
+                "malformed",
+                True,
+                None,
+                "agent_ok=unavailable; agent_returncode=unavailable; summary_available=false",
+                id="malformed-status",
+            ),
+        ],
+    )
+    def test_no_commit_terminal_preserves_agent_status_without_git_retry(
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+        agent_ok: object,
+        returncode: object,
+        summary: object,
+        expected_status: str,
     ) -> None:
-        """A run with no commit warns and retries within the implement budget."""
+        """A no-work result stops once and reports only closed agent status."""
         github = FakeStageGitHub()
-        item = make_work_item(issue=9, state="PR_CREATE", payload={"no_commits": True})
-
-        with caplog.at_level("WARNING"):
-            result = ImplementationStage().step(item, make_ctx(github=github))
-
-        assert result == StageOutcome(Disposition.RETRY, "no commits; retrying implementation")
-        assert item.state == "GATE"
-        assert "no_commits" not in item.payload
-        assert github.labels.get(9, set()) == set()
-        assert any(
-            "without a commit: the worktree was clean and its HEAD had not advanced" in message
-            and "retrying within the implement budget" in message
-            for message in caplog.messages
+        item = make_work_item(issue=9, state="IMPLEMENT_WAIT")
+        stage = ImplementationStage()
+        process_failure = ProcessFailureMetadata(
+            exception_class="CalledProcessError",
+            returncode=returncode,  # type: ignore[arg-type]
         )
+        stage.on_job_done(
+            item,
+            JobResult(
+                ok=agent_ok,  # type: ignore[arg-type]
+                value=summary,
+                process_failure=process_failure,
+            ),
+            make_ctx(github=github),
+        )
+        item.state = "COMMIT_PUSH_WAIT"
+        stage.on_job_done(
+            item,
+            JobResult(ok=True, value={"pushed": False}),
+            make_ctx(github=github),
+        )
+        item.state = "PR_CREATE"
+
+        result = stage.step(item, make_ctx(github=github))
+
+        assert result == StageOutcome(
+            Disposition.FINISH_FAIL,
+            f"no_commit: {expected_status}",
+        )
+        assert item.state == "PR_CREATE"
+        assert item.payload["no_commits"] is True
+        assert "git_error_retries" not in item.payload
+        assert github.labels.get(9, set()) == set()
+        assert github.mutation_log == []
+        assert "Raw agent output" not in result.note
 
     def test_push_failure_retries_without_pr(self, make_ctx: Any, make_work_item: Any) -> None:
         """A non-"no commits" push failure RETRYs with no PR created."""
@@ -8458,3 +8707,85 @@ def test_stale_plan_recheck_reads_through_the_selected_artifact_journal() -> Non
     assert item.payload["stale_plan_recheck"]["updated_at"] == "2026-01-02T00:00:00Z"
     assert item.payload["stale_plan_recheck"]["age_days"] >= 7
     assert ctx.artifact_journal.calls == 1
+
+
+def test_incomplete_deterministic_receipt_metadata_uses_git_retry(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """Invalid deterministic metadata keeps the operational retry route."""
+    TestGitErrorRetryCap().test_operational_or_invalid_receipt_metadata_uses_git_retry(
+        "deterministic",
+        {"field": "receipt.content", "expected": "../secret", "actual": "invalid"},
+        make_ctx,
+        make_work_item,
+    )
+
+
+def test_deterministic_receipt_recovery_keeps_manual_action_and_diagnostic(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """Run deterministic recovery through the real stage routing contract."""
+    TestGitErrorRetryCap().test_deterministic_receipt_recovery_keeps_manual_action_and_diagnostic(
+        make_ctx, make_work_item
+    )
+
+
+def test_operational_receipt_recovery_does_not_arm_ownership_terminal(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """Run operational recovery through bounded Git retry rather than terminal ownership."""
+    TestGitErrorRetryCap().test_operational_receipt_recovery_does_not_arm_ownership_terminal(
+        make_ctx, make_work_item
+    )
+
+
+@pytest.mark.parametrize(
+    ("agent_ok", "returncode", "summary", "expected_status"),
+    [
+        pytest.param(
+            True,
+            None,
+            "Agent summary.",
+            "agent_ok=true; agent_returncode=unavailable; summary_available=true",
+            id="success-without-exit-code",
+        ),
+        pytest.param(
+            True,
+            0,
+            None,
+            "agent_ok=true; agent_returncode=0; summary_available=false",
+            id="success-with-exit-code",
+        ),
+        pytest.param(
+            True,
+            17,
+            "Raw agent output must stay private.",
+            "agent_ok=true; agent_returncode=17; summary_available=true",
+            id="observed-nonzero-exit-code",
+        ),
+        pytest.param(
+            "malformed",
+            True,
+            None,
+            "agent_ok=unavailable; agent_returncode=unavailable; summary_available=false",
+            id="malformed-status",
+        ),
+    ],
+)
+def test_no_commit_terminal_preserves_agent_status_without_git_retry(
+    make_ctx: Any,
+    make_work_item: Any,
+    agent_ok: object,
+    returncode: object,
+    summary: object,
+    expected_status: str,
+) -> None:
+    """Run the accepted no-commit status matrix through the real stage."""
+    TestCommitPushAndPrCreate().test_no_commit_terminal_preserves_agent_status_without_git_retry(
+        make_ctx,
+        make_work_item,
+        agent_ok,
+        returncode,
+        summary,
+        expected_status,
+    )
