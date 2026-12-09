@@ -16,6 +16,7 @@ import pytest
 
 import hephaestus.fleet.stage_runner as stage_runner
 import hephaestus.fleet.worker_cli as worker_cli
+from hephaestus.config.child_environments import build_git_child_env
 from hephaestus.fleet.journal import WorkerJournal
 from hephaestus.fleet.provider import ProviderError
 from hephaestus.fleet.stage_contract import bind_result
@@ -32,7 +33,25 @@ TEST_COMMAND = [
 
 
 def _git(cwd: Path, *arguments: str) -> str:
-    return subprocess.check_output(["git", "-C", str(cwd), *arguments], text=True).strip()
+    completed = subprocess.run(
+        [
+            "git",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+            str(cwd),
+            *arguments,
+        ],
+        cwd=cwd,
+        env=build_git_child_env(),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    return completed.stdout.strip()
 
 
 def _command(*, command_id: str = "stage-1", stage: str = "implementation") -> dict[str, Any]:

@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from hephaestus.config.child_environments import read_approved_parent_env
 from hephaestus.fleet.provider import ProviderError
 from hephaestus.fleet.stage_contract import RESULT_SCHEMA, bind_result, digest, validate_command
 from hephaestus.git.commit_paths import parse_porcelain_status
@@ -166,7 +167,6 @@ def _status(workspace: Path) -> list[str]:
     try:
         output = run_git(
             ["git", "-C", str(workspace), "status", "--porcelain", "-z"],
-            env=os.environ.copy(),
             timeout=None,
         ).stdout
     except (OSError, SubprocessError) as error:
@@ -178,7 +178,6 @@ def _head(workspace: Path) -> str:
     try:
         return run_git(
             ["git", "-C", str(workspace), "rev-parse", "HEAD"],
-            env=os.environ.copy(),
             timeout=None,
         ).stdout.strip()
     except (OSError, SubprocessError) as error:
@@ -231,7 +230,7 @@ def _add_worktree(worker: FleetWorker, workspace: Path, base_revision: str) -> N
         base_revision,
     ]
     if not workspace.exists():
-        run_git(arguments, env=os.environ.copy(), timeout=None)
+        run_git(arguments, timeout=None)
         return
     runtime = workspace / ".fleet-runtime"
     with tempfile.TemporaryDirectory(
@@ -240,7 +239,7 @@ def _add_worktree(worker: FleetWorker, workspace: Path, base_revision: str) -> N
         preserved = Path(temporary) / "runtime"
         runtime.rename(preserved)
         try:
-            run_git(arguments, env=os.environ.copy(), timeout=None)
+            run_git(arguments, timeout=None)
         finally:
             preserved.rename(runtime)
 
@@ -346,7 +345,7 @@ def _run_tests(
     try:
         completed = run_subprocess(
             test_command,
-            env=os.environ.copy(),
+            env=read_approved_parent_env(),
             cwd=workspace,
             check=False,
             timeout=timeout,
@@ -378,7 +377,6 @@ def _changed_paths(workspace: Path, base_revision: str) -> list[str]:
     try:
         output = run_git(
             ["git", "-C", str(workspace), "diff", "--name-only", "-z", base_revision, "--"],
-            env=os.environ.copy(),
             timeout=None,
         ).stdout
     except (OSError, SubprocessError) as error:
