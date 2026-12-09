@@ -1,7 +1,7 @@
 """Unit tests for the implementer checkpoint module (issue #3435).
 
-Every Git and clock seam is faked: ``implementer_checkpoint.run_git`` is
-monkeypatched per test and worktrees live under ``tmp_path``.
+Git and clock seams use test doubles except for the real-Git regression cases.
+Worktrees live under ``tmp_path``.
 """
 
 from __future__ import annotations
@@ -40,7 +40,11 @@ from hephaestus.automation.pipeline.jobs import AgentJob, JobHandle, JobResult
 from hephaestus.automation.pipeline.routing import StageName
 from hephaestus.automation.pipeline.work_item import ItemKind, WorkItem
 from hephaestus.constants import IMPLEMENTER_CHECKPOINT_INTERVAL_S
-from hephaestus.git.snapshot import _BoundedGitOutput, _GitInspectionResourceLimitError
+from hephaestus.git.snapshot import (
+    _BoundedGitOutput,
+    _GitInspectionResourceLimitError,
+    _run_bounded_git_output,
+)
 from hephaestus.io.utils import write_secure
 
 HEAD = "a" * 40
@@ -97,6 +101,26 @@ def _raising_run_git(args: list[str], **kwargs: Any) -> subprocess.CompletedProc
 
 def _failing_run_git(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
     raise subprocess.CalledProcessError(1, args, "", "fatal: not a git repository")
+
+
+def _real_git(repo: Path, *args: str) -> str:
+    """Run Git in a temporary repository and return its standard output."""
+    return subprocess.run(
+        ["git", *args], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def _real_repository(tmp_path: Path) -> Path:
+    """Create a repository with one tracked text file."""
+    repo = tmp_path / "real-lane"
+    repo.mkdir()
+    _real_git(repo, "init", "-q", "-b", "main")
+    _real_git(repo, "config", "user.email", "test@example.invalid")
+    _real_git(repo, "config", "user.name", "Test User")
+    (repo / "tracked.txt").write_bytes(b"before\n")
+    _real_git(repo, "add", "tracked.txt")
+    _real_git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial")
+    return repo
 
 
 def _config(**overrides: Any) -> Any:
@@ -355,6 +379,39 @@ class TestCheckpointRoundTrip:
             first_sidecar
         ]
 
+    def test_transient_checkpoint_read_failure_preserves_previous_generation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        first_lane = self._patched_lane(tmp_path, "first patch\n")
+        first = _write_test_checkpoint(first_lane, worktree=str(tmp_path / "lane"))
+        path = checkpoint_path(first_lane.git_dir)
+        before = path.read_bytes()
+        assert first.patch_filename is not None
+        first_sidecar = first_lane.git_dir / first.patch_filename
+        sidecar_before = first_sidecar.read_bytes()
+        real_read_text = Path.read_text
+
+        def fail_checkpoint_read(filepath: Path, *args: Any, **kwargs: Any) -> str:
+            if filepath == path:
+                raise OSError("injected checkpoint read failure")
+            return real_read_text(filepath, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", fail_checkpoint_read)
+        failed_capture = LaneSnapshot(
+            git_dir=first_lane.git_dir,
+            head_sha=HEAD,
+            changed_files=("a.py",),
+            patch_capture_failed=True,
+        )
+        with pytest.raises(OSError, match="injected checkpoint read failure"):
+            _write_test_checkpoint(failed_capture, worktree=str(tmp_path / "lane"))
+
+        assert path.read_bytes() == before
+        assert first_sidecar.read_bytes() == sidecar_before
+        assert list(first_lane.git_dir.glob("hephaestus-implementer-checkpoint-*.patch")) == [
+            first_sidecar
+        ]
+
     def test_oversized_diff_preserves_previous_generation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -422,6 +479,33 @@ class TestCheckpointRoundTrip:
         assert not orphan.exists()
         assert foreign.read_text(encoding="utf-8") == "keep"
 
+    def test_failed_checkpoint_unlink_preserves_sidecars(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        lane = self._patched_lane(tmp_path)
+        checkpoint = _write_test_checkpoint(lane, worktree=str(tmp_path / "lane"))
+        assert checkpoint.patch_filename is not None
+        assert lane.patch is not None
+        sidecar = lane.git_dir / checkpoint.patch_filename
+        orphan = lane.git_dir / (
+            f"{implementer_checkpoint.CHECKPOINT_PATCH_PREFIX}{'1' * 32}.patch"
+        )
+        orphan.write_text("orphan", encoding="utf-8")
+        path = checkpoint_path(lane.git_dir)
+        real_unlink = Path.unlink
+
+        def fail_checkpoint_unlink(filepath: Path, *args: Any, **kwargs: Any) -> None:
+            if filepath == path:
+                raise OSError("injected checkpoint unlink failure")
+            real_unlink(filepath, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", fail_checkpoint_unlink)
+        discard_checkpoint(path)
+
+        assert path.exists()
+        assert sidecar.read_text(encoding="utf-8") == lane.patch.text
+        assert orphan.read_text(encoding="utf-8") == "orphan"
+
 
 class TestCollectLane:
     """Lane snapshot collection through the faked Git seam."""
@@ -460,7 +544,7 @@ class TestCollectLane:
 
         assert calls == [
             {
-                "argv": ("diff", "--binary", "--no-ext-diff", "HEAD", "--"),
+                "argv": ("git", "diff", "--binary", "--no-ext-diff", "HEAD", "--"),
                 "cwd": tmp_path / "lane",
                 "timeout": 10,
                 "max_bytes": IMPLEMENTATION_INSPECTION_DIFF_MAX_BYTES,
@@ -470,6 +554,44 @@ class TestCollectLane:
         assert lane.patch is not None
         assert "BINARY-PATCH" in lane.patch.text
         assert lane.untracked_files == ("notes.txt", "assets/data.bin")
+
+    def test_real_git_captures_tracked_text_diff(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = _real_repository(tmp_path)
+        (repo / "tracked.txt").write_text("after\n", encoding="utf-8")
+        monkeypatch.setattr(
+            implementer_checkpoint, "_run_bounded_git_output", _run_bounded_git_output
+        )
+
+        lane = collect_lane(repo, timeout_s=10)
+
+        assert not lane.patch_capture_failed
+        assert lane.changed_files == ("tracked.txt",)
+        assert lane.patch is not None
+        assert "+after" in lane.patch.text
+
+    def test_real_git_preserves_non_utf8_diff_bytes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = _real_repository(tmp_path)
+        (repo / "tracked.txt").write_bytes(b"after \xff\n")
+        monkeypatch.setattr(
+            implementer_checkpoint, "_run_bounded_git_output", _run_bounded_git_output
+        )
+        lane = collect_lane(repo, timeout_s=10)
+        assert lane.patch is not None
+
+        checkpoint = _write_test_checkpoint(lane, worktree=str(repo))
+
+        assert checkpoint.patch_filename is not None
+        sidecar = lane.git_dir / checkpoint.patch_filename
+        expected = lane.patch.text.encode("utf-8", errors="surrogateescape")
+        assert b"\xff" in expected
+        assert sidecar.read_bytes() == expected
+        assert sidecar.stat().st_mode & 0o777 == 0o600
+        assert checkpoint.patch_byte_count == len(expected)
+        assert checkpoint.patch_sha256 == hashlib.sha256(expected).hexdigest()
 
     def test_collect_rejects_non_full_sha_head(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

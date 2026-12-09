@@ -278,7 +278,7 @@ def collect_lane(worktree: Path, *, timeout_s: int) -> LaneSnapshot:
     patch_capture_failed = False
     try:
         patch = _run_bounded_git_output(
-            ("diff", "--binary", "--no-ext-diff", "HEAD", "--"),
+            ("git", "diff", "--binary", "--no-ext-diff", "HEAD", "--"),
             cwd=worktree,
             timeout=timeout_s,
             max_bytes=IMPLEMENTATION_INSPECTION_DIFF_MAX_BYTES,
@@ -441,7 +441,8 @@ def write_checkpoint(
             patch_sha256=lane.patch.sha256,
         )
         try:
-            write_secure(new_patch_path, lane.patch.text)
+            patch_bytes = lane.patch.text.encode("utf-8", errors="surrogateescape")
+            write_secure(new_patch_path, patch_bytes)
         except (OSError, ValueError) as exc:
             logger.warning(
                 "implementer checkpoint: patch sidecar write failed (%s); "
@@ -483,10 +484,16 @@ def read_checkpoint(path: Path) -> dict[str, Any] | None:
     Returns:
         The decoded mapping, or ``None`` for a missing or undecodable file.
 
+    Raises:
+        OSError: If an existing checkpoint cannot be read. Callers must not
+            replace or remove checkpoint files whose contents are unknown.
+
     """
     try:
         raw: Any = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    except FileNotFoundError:
+        return None
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return None
     return raw if isinstance(raw, dict) else None
 
@@ -562,8 +569,21 @@ def validate_checkpoint(
 
 
 def discard_checkpoint(path: Path) -> None:
-    """Remove the JSON record, its referenced sidecar, and generated orphans."""
-    raw = read_checkpoint(path)
+    """Remove the JSON record, its referenced sidecar, and generated orphans.
+
+    A read or JSON unlink failure leaves every patch sidecar in place because
+    the JSON record can still reference one of them.
+    """
+    try:
+        raw = read_checkpoint(path)
+    except OSError as exc:
+        logger.warning(
+            "implementer checkpoint: could not read %s before discard (%s); "
+            "leaving patch sidecars in place",
+            path,
+            type(exc).__name__,
+        )
+        return
     patch_filename = raw.get("patch_filename") if raw is not None else None
     try:
         path.unlink()
@@ -571,8 +591,11 @@ def discard_checkpoint(path: Path) -> None:
         pass
     except OSError as exc:
         logger.warning(
-            "implementer checkpoint: could not discard %s (%s)", path, type(exc).__name__
+            "implementer checkpoint: could not discard %s (%s); leaving patch sidecars in place",
+            path,
+            type(exc).__name__,
         )
+        return
     if isinstance(patch_filename, str) and _valid_patch_filename(patch_filename):
         _remove_patch(path.parent / patch_filename)
     _cleanup_orphan_patches(path, active_filename=None)
