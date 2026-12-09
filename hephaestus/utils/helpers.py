@@ -32,6 +32,7 @@ NETWORK_TIMEOUT: int = 120
 
 # Re-export the standard failure types at the process boundary. Callers can
 # classify failures without importing the process-execution module.
+CalledProcessError = subprocess.CalledProcessError
 SubprocessError = subprocess.SubprocessError
 TimeoutExpired = subprocess.TimeoutExpired
 

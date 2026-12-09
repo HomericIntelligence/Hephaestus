@@ -10,7 +10,6 @@ import re
 import tempfile
 import time
 from pathlib import Path
-from subprocess import CalledProcessError
 from typing import TYPE_CHECKING, Any
 
 from hephaestus.config.child_environments import build_git_signing_env, read_approved_parent_env
@@ -28,6 +27,7 @@ from hephaestus.git.gh.client import _gh_call
 from hephaestus.git.git_utils import commit_if_changes, publish_branch_if_absent
 from hephaestus.utils.git import run_git
 from hephaestus.utils.helpers import (
+    CalledProcessError,
     SubprocessError,
     SubprocessOutputLimitExceeded,
     TimeoutExpired,
