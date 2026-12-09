@@ -17,12 +17,14 @@ import pytest
 
 import hephaestus.fleet.stage_runner as stage_runner
 import hephaestus.fleet.worker_cli as worker_cli
+import hephaestus.git.commit_runtime as commit_runtime
 from hephaestus.config.child_environments import build_git_child_env, build_git_signing_env
 from hephaestus.fleet.journal import WorkerJournal
 from hephaestus.fleet.provider import ProviderError
 from hephaestus.fleet.stage_contract import bind_result
 from hephaestus.fleet.worker import FleetWorker
 from hephaestus.git.commit_paths import parse_porcelain_status
+from hephaestus.git.git_utils import commit_if_changes
 from scripts.check_conventional_commit import validate_subject
 
 pytestmark = pytest.mark.precommit
@@ -511,6 +513,64 @@ def test_post_turn_malformed_status_is_a_terminal_result(monkeypatch, harness) -
     assert _receipt(result)["outcome"] == "failed"
     assert _receipt(result)["reasonCode"] == "workspace_unavailable"
     assert worker.journal.commands[command["idempotencyKey"]]["result"] == result
+
+
+def test_commit_signing_failure_is_terminal_and_replays(
+    monkeypatch, harness, tmp_path: Path
+) -> None:
+    """Retain a real Git signing failure as one deterministic stage receipt."""
+    worker, _ = harness
+    command = _base_command(worker)
+    real_commit = commit_if_changes
+    calls = _publish(monkeypatch, worker)
+    monkeypatch.setattr(stage_runner, "commit_if_changes", real_commit)
+
+    def unavailable_message_agent(**kwargs: Any) -> str:
+        raise RuntimeError("fixture message agent unavailable")
+
+    monkeypatch.setattr(commit_runtime, "_invoke_git_message_agent", unavailable_message_agent)
+    source = worker.workspace_root.parent
+    _git(source, "config", "gpg.format", "ssh")
+    _git(source, "config", "user.signingkey", str(tmp_path / "missing-ed25519"))
+
+    result = stage_runner.run_stage(worker, _message(command))
+
+    assert result["status"] == "failed"
+    assert _receipt(result)["outcome"] == "failed"
+    assert _receipt(result)["reasonCode"] == "commit_failed"
+    assert worker.journal.commands[command["idempotencyKey"]]["result"] == result
+    assert _git(worker.workspace, "rev-parse", "HEAD") == worker.base
+    assert calls["pushes"] == []
+    assert calls["pulls"] == []
+
+    assert stage_runner.run_stage(worker, _message(command)) == result
+    assert worker.turns == 1
+    assert calls["pushes"] == []
+    assert calls["pulls"] == []
+
+
+def test_commit_timeout_retains_intent_without_repeating_publication(monkeypatch, harness) -> None:
+    """Keep an uncertain commit outcome distinct from a deterministic rejection."""
+    worker, _ = harness
+    calls = _publish(monkeypatch, worker)
+
+    def timeout(issue: int, worktree: Path, **kwargs: Any) -> str:
+        calls["commits"].append((issue, worktree, kwargs))
+        raise subprocess.TimeoutExpired(["git", "commit", "-S"], 1)
+
+    monkeypatch.setattr(stage_runner, "commit_if_changes", timeout)
+    command = _base_command(worker)
+
+    blocked = stage_runner.run_stage(worker, _message(command))
+
+    assert blocked["status"] == "blocked"
+    assert "result" not in worker.journal.commands[command["idempotencyKey"]]
+    assert stage_runner.run_stage(worker, _message(command))["receipt"] == {
+        "error": "outcome_unknown"
+    }
+    assert len(calls["commits"]) == 1
+    assert calls["pushes"] == []
+    assert calls["pulls"] == []
 
 
 def test_push_rejection_is_failed_without_a_second_push(monkeypatch, harness) -> None:

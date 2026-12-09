@@ -10,6 +10,7 @@ import re
 import tempfile
 import time
 from pathlib import Path
+from subprocess import CalledProcessError
 from typing import TYPE_CHECKING, Any
 
 from hephaestus.config.child_environments import build_git_signing_env, read_approved_parent_env
@@ -450,7 +451,7 @@ def _publish_implementation(
             signing_env_factory=build_git_signing_env,
             timeout=_remaining(deadline),
         )
-    except RuntimeError as error:
+    except (RuntimeError, CalledProcessError) as error:
         raise _StageError("commit_failed") from error
     if pending and committed is False:
         raise _StageError("commit_failed")
