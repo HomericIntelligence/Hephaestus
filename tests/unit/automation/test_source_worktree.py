@@ -25,7 +25,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from hephaestus.agents.workspace import SourceLane, WorkspaceBinding
+from hephaestus.agents.workspace import SourceLane, WorkspaceBinding, WorkspaceBindingError
 from hephaestus.automation.pipeline.coordinator_types import PipelineConfig
 from hephaestus.automation.pipeline.git_cleanup import run_cleanup_job
 from hephaestus.automation.pipeline.git_jobs import GitJob
@@ -41,6 +41,7 @@ from hephaestus.automation.pipeline.work_item import ItemKind, WorkItem
 from hephaestus.automation.pipeline.worker_pool import WorkerPool
 from hephaestus.config.child_environments import build_git_child_env
 from hephaestus.git import source_worktree, worktree_manager, writer as implementation_writer
+from hephaestus.git.snapshot import _dirty_worktree_content_snapshot
 from hephaestus.git.source_worktree import (
     SourceWorkspaceError,
     SourceWorkspaceManager,
@@ -56,6 +57,7 @@ from hephaestus.git.worktree_manager import (
     WorktreeManager,
 )
 from hephaestus.utils.file_lock import LockUnavailableError, file_lock
+from tests.unit.agents.test_dirty_workspace import _claim
 
 
 def _proc_state_is_terminal(status_path: Path) -> bool:
@@ -5007,3 +5009,41 @@ def test_bounded_prepare_log_never_self_attributes_the_waiter_pid(
         assert waiter_pid not in named_pids, "the wait message must not name the waiter"
         for pid in named_pids:
             assert pid == contender_pid
+
+
+def test_stale_dirty_claim_translation_is_claim_scoped(tmp_path: Path) -> None:
+    """The typed dirty-claim reader translates only nested claim failures."""
+    root, _, head = _repository(tmp_path, origin_repository="example/project")
+    manager = SourceWorkspaceManager(root, repository="project")
+    branch = "9-auto-impl-direct-" + "a" * 32
+    original = manager.prepare(9, SourceLane.IMPLEMENTATION, head, branch=branch)
+    (original.cwd / "tracked.txt").write_text("pending\n")
+    snapshot = _dirty_worktree_content_snapshot(original.cwd, timeout=10)
+    claim = replace(
+        _claim(),
+        branch=branch,
+        reservation_base_sha=head,
+        index_sha256=snapshot["index_sha256"],
+        worktree_sha256=snapshot["worktree_sha256"],
+        untracked_sha256=snapshot["untracked_sha256"],
+    )
+    manager.claim_dirty_direct_continuation(9, claim=claim, expected_generation=original.generation)
+
+    receipt_path = manager._receipt_path(9, SourceLane.IMPLEMENTATION)
+    payload = json.loads(receipt_path.read_text())
+    payload["dirty_claim"]["nonce"] = "zzzz"
+    receipt_path.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n")
+
+    with pytest.raises(SourceWorkspacePreparationError) as captured:
+        manager._read_receipt_for_dirty_claim_locked(9, SourceLane.IMPLEMENTATION)
+    assert captured.value.cause is SourceWorkspacePreparationCause.DIRTY_CLAIM_STALE
+    assert isinstance(captured.value.__cause__, WorkspaceBindingError)
+
+    with pytest.raises(WorkspaceBindingError):
+        manager._read_receipt(9, SourceLane.IMPLEMENTATION)
+
+    # Non-binding failures are not translated by the claim-scoped reader.
+    receipt_path.write_text("not-json\n")
+    with pytest.raises(SourceWorkspaceError) as plain:
+        manager._read_receipt_for_dirty_claim_locked(9, SourceLane.IMPLEMENTATION)
+    assert not isinstance(plain.value, SourceWorkspacePreparationError)

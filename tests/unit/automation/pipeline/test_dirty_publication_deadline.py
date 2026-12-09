@@ -1,5 +1,6 @@
 """Tests for the job budget during dirty writer publication."""
 
+import json
 import queue
 import threading
 import time
@@ -285,5 +286,42 @@ def test_dirty_plan_read_keeps_the_existing_git_job_deadline(tmp_path: Path) -> 
         )
         assert runner.run.call_args.kwargs["deadline_s"] == job.deadline_s
         assert runner.run.call_args.kwargs["shutdown"] is shutdown
+    finally:
+        pool.shutdown(mark_interrupted=False)
+
+
+def test_dirty_finalization_keeps_stale_receipt_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale receipt failure stays terminal, not a timeout."""
+    root, manager, binding = _consumed_dirty_writer(tmp_path)
+    receipt_path = manager._receipt_path(12, SourceLane.IMPLEMENTATION)
+    payload = json.loads(receipt_path.read_text())
+    payload["dirty_claim"]["nonce"] = "zzzz"
+    receipt_path.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n")
+    pool = WorkerPool(
+        size=1,
+        shutdown=threading.Event(),
+        completion_q=queue.Queue(),
+        lock_dir=tmp_path / "locks",
+        host_capabilities=WorkerCapabilities(None, "unit-worker", FakeSigningProvider()),
+    )
+    try:
+        result = pool._run_git(
+            GitJob(
+                "repo",
+                "finish_dirty_direct_publication",
+                30,
+                kwargs={
+                    "source_workspace": binding.to_dict(),
+                    "repo_root": str(root),
+                    "issue_number": 12,
+                    "expected_head": binding.revision,
+                    "pr_number": 17,
+                },
+            )
+        )
+        assert not result.ok
+        assert result.error == "dirty_direct_source_finalization_failed"
     finally:
         pool.shutdown(mark_interrupted=False)

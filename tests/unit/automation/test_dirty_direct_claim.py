@@ -1424,3 +1424,200 @@ def test_registered_receiptless_writer_survives_probe_and_create(
         assert runner.run.call_count == 0
     finally:
         pool._executor.shutdown()
+
+
+def test_stale_dirty_claim_is_archived_and_reclaimed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale schema-2 receipt is archived, reset to schema 1, and reclaimed."""
+    import json
+    import stat
+    from unittest.mock import patch
+
+    from tests.unit.automation.test_source_worktree import _git
+
+    _repo, branch, manager, pool, claim_job = _claim_predicate_scaffold(tmp_path, monkeypatch)
+    try:
+        original = manager._require_receipt(12, SourceLane.IMPLEMENTATION)
+        head = _git(original.path, "rev-parse", "HEAD")
+        snapshot = _dirty_worktree_content_snapshot(original.path, timeout=10)
+        claim = replace(
+            _claim(),
+            reservation_base_sha=head,
+            index_sha256=snapshot["index_sha256"],
+            worktree_sha256=snapshot["worktree_sha256"],
+            untracked_sha256=snapshot["untracked_sha256"],
+        )
+        binding = manager.claim_dirty_direct_continuation(
+            12, claim=claim, expected_generation=original.generation
+        )
+        assert binding.lane is SourceLane.IMPLEMENTATION
+        receipt_path = manager._receipt_path(12, SourceLane.IMPLEMENTATION)
+        payload = json.loads(receipt_path.read_text())
+        pre_generation = payload["generation"]
+        payload["dirty_claim"]["nonce"] = "zzzz"
+        stale_bytes = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode()
+        receipt_path.write_bytes(stale_bytes)
+
+        pre_head = _git(original.path, "rev-parse", "HEAD")
+        pre_snapshot = snapshot
+        pre_head_branch = _git(original.path, "rev-parse", "--abbrev-ref", "HEAD")
+
+        with (
+            patch.object(pool, "_read_remote_branch_state", return_value=None),
+            patch.object(
+                pool,
+                "_authenticated_remote_git_configuration",
+                return_value=(build_git_child_env(), ()),
+            ),
+        ):
+            result = pool._run_git(claim_job)
+
+        assert result.ok, result.error
+        assert result.value["dirty_direct_continuation"] is True
+        assert "dirty_direct_not_applicable" not in result.value
+
+        archives = list(manager.state_dir.glob("12-impl-stale-claim-*.json"))
+        assert len(archives) == 1
+        assert archives[0].read_bytes() == stale_bytes
+        assert stat.S_IMODE(archives[0].stat().st_mode) == 0o600
+
+        assert original.path.exists()
+        assert _git(original.path, "rev-parse", "HEAD") == pre_head
+        assert _git(original.path, "rev-parse", "--abbrev-ref", "HEAD") == pre_head_branch
+        assert manager._path_is_registered_to_repository(original.path)
+        assert _dirty_worktree_content_snapshot(original.path, timeout=10) == pre_snapshot
+
+        replacement = manager._require_receipt(12, SourceLane.IMPLEMENTATION)
+        assert replacement.schema_version == 2
+        assert replacement.dirty_claim is not None
+        assert replacement.dirty_claim.state == "armed"
+        assert replacement.dirty_claim.nonce != payload["dirty_claim"]["nonce"]
+        assert replacement.dirty_claim.reservation_base_sha == pre_head
+        assert replacement.dirty_claim.branch == branch
+        assert replacement.dirty_claim.index_sha256 == pre_snapshot["index_sha256"]
+        assert replacement.dirty_claim.worktree_sha256 == pre_snapshot["worktree_sha256"]
+        assert replacement.dirty_claim.untracked_sha256 == pre_snapshot["untracked_sha256"]
+        assert replacement.generation > pre_generation
+        assert "dirty-direct-continuation" in replacement.obligations
+    finally:
+        pool._executor.shutdown()
+
+
+def test_invalid_dirty_claim_write_stays_strict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A claim that mismatches its physical content never writes a record."""
+    from tests.unit.automation.test_source_worktree import _git
+
+    _repo, _branch, manager, pool, _ = _claim_predicate_scaffold(tmp_path, monkeypatch)
+    try:
+        original = manager._require_receipt(12, SourceLane.IMPLEMENTATION)
+        head = _git(original.path, "rev-parse", "HEAD")
+        bad = replace(
+            _claim(),
+            reservation_base_sha=head,
+            index_sha256="0" * 64,
+            worktree_sha256="1" * 64,
+            untracked_sha256="2" * 64,
+        )
+        with pytest.raises(SourceWorkspaceError):
+            manager.claim_dirty_direct_continuation(
+                12, claim=bad, expected_generation=original.generation
+            )
+        assert manager._require_receipt(12, SourceLane.IMPLEMENTATION) == original
+    finally:
+        pool._executor.shutdown()
+
+
+def test_stale_dirty_claim_reenters_implementation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale claim re-enters the implementation lane."""
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from hephaestus.automation.pipeline.coordinator_types import PipelineConfig
+    from hephaestus.automation.pipeline.git_jobs import GitJob
+    from hephaestus.automation.pipeline.stages import Continue, JobRequest, StageContext
+    from hephaestus.automation.pipeline.stages.implementation import ImplementationStage
+    from hephaestus.automation.pipeline.work_item import ItemKind, WorkItem
+    from hephaestus.automation.state_labels import STATE_PLAN_GO
+    from tests.unit.automation.pipeline.stages.conftest import FakeStageGitHub
+    from tests.unit.automation.test_source_worktree import _git
+
+    repo, branch, manager, pool, _ = _claim_predicate_scaffold(tmp_path, monkeypatch)
+    try:
+        original = manager._require_receipt(12, SourceLane.IMPLEMENTATION)
+        head = _git(original.path, "rev-parse", "HEAD")
+        snapshot = _dirty_worktree_content_snapshot(original.path, timeout=10)
+        claim = replace(
+            _claim(),
+            reservation_base_sha=head,
+            index_sha256=snapshot["index_sha256"],
+            worktree_sha256=snapshot["worktree_sha256"],
+            untracked_sha256=snapshot["untracked_sha256"],
+        )
+        manager.claim_dirty_direct_continuation(
+            12, claim=claim, expected_generation=original.generation
+        )
+        from hephaestus.automation.pipeline.jobs import JobResult
+
+        start_job = GitJob(
+            repo="project",
+            op="rebase",
+            timeout_s=30,
+            expected_repository="example/project",
+            kwargs={
+                "repo_root": str(repo),
+                "cwd": original.path,
+                "issue_number": 12,
+                "branch": branch,
+            },
+        )
+        path, identity = pool._initial_start_identity(start_job)
+        pool._record_initial_start(
+            start_job, JobResult(ok=True, value={"head_sha": head}), path, identity
+        )
+        receipt_path = manager._receipt_path(12, SourceLane.IMPLEMENTATION)
+
+        payload = json.loads(receipt_path.read_text())
+        payload["dirty_claim"]["nonce"] = "zzzz"
+        receipt_path.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n")
+
+        stage = ImplementationStage()
+        item = WorkItem(repo="project", kind=ItemKind.ISSUE, issue=12, state="WORKTREE_WAIT")
+        ctx = StageContext(
+            config=PipelineConfig(org="example", repos=["project"]),
+            org="example",
+            dry_run=False,
+            github=FakeStageGitHub(labels=[STATE_PLAN_GO]),
+            paths=SimpleNamespace(repo_root=repo, source_workspaces=manager),
+        )
+        probe = stage.step(item, ctx)
+        assert isinstance(probe, JobRequest)
+        assert isinstance(probe.job, GitJob)
+        assert probe.job.op == "claim_dirty_direct_continuation"
+        assert probe.job.kwargs["probe"] is True
+        with (
+            patch.object(pool, "_read_remote_branch_state", return_value=None),
+            patch.object(
+                pool,
+                "_authenticated_remote_git_configuration",
+                return_value=(build_git_child_env(), ()),
+            ),
+        ):
+            result = pool._run_git(probe.job)
+
+        assert result.ok, result.error
+        assert result.value["implementation_started"] is True
+        assert result.value["branch"] == branch
+        assert "dirty_direct_not_applicable" not in result.value
+        assert result.value["source_workspace"]["schema_version"] == 2
+
+        item.state = probe.on_done_state
+        stage.on_job_done(item, result, ctx)
+        assert stage.step(item, ctx) == Continue(next_state="IMPLEMENT_WAIT")
+    finally:
+        pool._executor.shutdown()

@@ -1282,6 +1282,18 @@ Architectural contract:
   version 2 claim. It consumes the claim under the source lane lock before
   provider entry. Tests can run after that turn, but failure cannot request
   another implementation or test-fix turn.
+- A schema-2 receipt whose nested dirty claim fails identity validation is a
+  stale claim record (`dirty_claim_stale`). Only the dirty-claim claim path
+  translates the failure; the generic receipt readers are unchanged and still
+  raise the original error. Under the lane lock, the host archives the exact
+  stale bytes to an owner-only durable `<issue>-impl-stale-claim-<uuid>.json`
+  sibling and rewrites the receipt as a plain schema-1 receipt with an advanced
+  generation and no `dirty-direct-continuation` obligation. The worktree,
+  branch, registration, and content are preserved. A fresh claim is rebuilt
+  from current evidence with a new nonce and the current head and digests
+  before it arms. A valid receipt is unchanged. Malformed, foreign, unsafe, or
+  invalid writes stay terminal. The archive records no stale contents, and the
+  recovery warning names only the issue, the typed cause, and the archive path.
 - Dirty direct publication holds the repository, Git, and source lane locks
   in that order. It checks current plan and PR evidence before staging and
   push. It publishes only an exact scoped signed DCO commit with the original

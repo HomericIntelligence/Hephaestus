@@ -7118,7 +7118,23 @@ class WorkerPool:
         )
         try:
             with manager._acquire_lane(issue, SourceLane.IMPLEMENTATION, deadline):
-                original = manager._read_receipt(issue, SourceLane.IMPLEMENTATION)
+                try:
+                    original = manager._read_receipt_for_dirty_claim_locked(
+                        issue, SourceLane.IMPLEMENTATION
+                    )
+                except SourceWorkspacePreparationError as exc:
+                    if exc.cause is not SourceWorkspacePreparationCause.DIRTY_CLAIM_STALE:
+                        raise
+                    archive_path = manager._archive_stale_dirty_claim_locked(issue)
+                    if archive_path is not None:
+                        logger.warning(
+                            "dirty direct continuation recovered stale dirty-claim record "
+                            "for issue %s (%s); archived at %s",
+                            issue,
+                            exc.cause.value,
+                            archive_path,
+                        )
+                    original = manager._read_receipt(issue, SourceLane.IMPLEMENTATION)
                 if job.kwargs.get("probe") is True:
                     probe = self._dirty_direct_probe_result(manager, issue, original, deadline)
                     if probe is not None:

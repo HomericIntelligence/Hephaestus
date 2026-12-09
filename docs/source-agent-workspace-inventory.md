@@ -52,3 +52,16 @@ Without a transition journal, the manager preserves the checkout and reports the
 recorded and observed branch and revision. The operator must supply the missing
 ownership record or separately reviewed recovery instructions. The terminal
 snapshot does not permit receipt editing or automatic adoption.
+
+A schema-2 receipt whose nested dirty claim fails identity validation is a
+stale claim record. Only the dirty-claim claim path translates that failure
+into the typed `dirty_claim_stale` cause; the generic receipt readers are
+unchanged and still raise the original error. Under the lane lock, the host
+archives the exact stale bytes to an owner-only durable
+`<issue>-impl-stale-claim-<uuid>.json` sibling and rewrites the receipt as a
+plain schema-1 receipt with an advanced generation and no
+`dirty-direct-continuation` obligation. The worktree, branch, registration, and
+content are preserved. A fresh claim is rebuilt from current evidence with a
+new nonce and the current head and digests before it arms. A valid receipt is
+unchanged. Malformed, foreign, unsafe, or invalid writes stay terminal. The
+archive records no stale contents and is not a permission to change the checkout.
