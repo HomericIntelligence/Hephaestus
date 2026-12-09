@@ -1443,14 +1443,19 @@ resolutions with the finding
 ([`artifact_store.py`](../hephaestus/automation/artifact_store.py),
 [`artifact_store_discussion.py`](../hephaestus/automation/artifact_store_discussion.py)).
 
-An exact top-level
-`<!-- HomericIntelligence:resolve:<64-lowercase-hex> -->` marker closes the
-finding with that ID. Wrong IDs, oversized markers or replies, quoted or fenced
-markers, inline markers, and trailing text do not close it. Native GitHub
-resolution is native
-`isResolved` OR an exact marker. Alternate backends use exact markers only.
-Markers never reopen a finding, and a later review round does not clear an
-existing marker.
+An exact whole-body marker closes the finding with that ID. The marker is a
+bounded line whose entire body is
+`<!-- HomericIntelligence:resolve:<64-lowercase-hex> -->` for the finding's
+own ID. Wrong IDs, oversized markers or replies, quoted or fenced markers,
+inline markers, and trailing text do not close it. A later review round
+publishes a new revision with the same stable identity: markers written for an
+older revision do not close the new revision, while markers for the same
+revision still do. Markers never reopen a finding.
+
+Native GitHub storage closes a thread only through its native `isResolved`
+state. Alternate backends close a finding only through a host-generated exact
+whole-body marker bound to the current finding ID and thread reference; a
+marker for another finding's ID never closes this one.
 
 The implementation agent returns backend-neutral `review_decisions` after
 remediation. It does not call a storage API. The host validates each finding ID,

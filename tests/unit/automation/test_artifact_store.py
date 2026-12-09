@@ -371,3 +371,75 @@ def test_body_only_findings_carry_their_conversation_for_routing(tmp_path: Path)
         "[Response] Working on it",
     ]
     assert [comment["author"] for comment in comments] == ["reviewer", "automation"]
+
+
+def test_filesystem_review_store_drops_resolution_when_a_revision_changes(
+    tmp_path: Path,
+) -> None:
+    """An old line revision cannot self-close a republished revision."""
+    store = FilesystemReviewStore(tmp_path)
+    first = ReviewFinding.from_payload({"path": "a.py", "line": 4, "body": "First"})
+    store.publish(7, [first], [])
+    store.apply_decisions(
+        7,
+        [FindingDecision(thread_id=first.finding_id.value, resolved=True)],
+    )
+    assert store.read_open(7).unresolved_threads == ()
+
+    revised = ReviewFinding.from_payload({"path": "a.py", "line": 9, "body": "First"})
+    assert revised.finding_id == first.finding_id
+    store.publish(7, [revised], [])
+
+    stored = store.read_open(7)
+    assert [thread["body"] for thread in stored.unresolved_threads] == ["First"]
+    assert stored.unresolved_threads[0]["line"] == 9
+    assert stored.unresolved_threads[0]["finding_id"] == first.finding_id.value
+
+    # A new decision resolves the new revision, and the finding stays closed.
+    store.apply_decisions(
+        7,
+        [FindingDecision(thread_id=first.finding_id.value, resolved=True)],
+    )
+    assert store.read_open(7).unresolved_threads == ()
+
+
+def test_filesystem_review_store_keeps_resolution_for_the_same_revision(
+    tmp_path: Path,
+) -> None:
+    """A same-revision publish keeps the resolved state."""
+    store = FilesystemReviewStore(tmp_path)
+    first = ReviewFinding.from_payload({"path": "a.py", "line": 4, "body": "First"})
+    store.publish(7, [first], [])
+    store.apply_decisions(
+        7,
+        [FindingDecision(thread_id=first.finding_id.value, resolved=True)],
+    )
+
+    store.publish(7, [first], [])
+
+    assert store.read_open(7).unresolved_threads == ()
+
+
+def test_filesystem_review_store_binds_resolution_to_the_current_thread_ref(
+    tmp_path: Path,
+) -> None:
+    """A marker for another finding's ID never closes this finding."""
+    store = FilesystemReviewStore(tmp_path)
+    finding = ReviewFinding.from_payload({"path": "a.py", "line": 4, "body": "First"})
+    store.publish(7, [finding], [])
+
+    second = ReviewFinding.from_payload({"path": "b.py", "line": 5, "body": "Second"})
+    path = next((tmp_path / "prs" / "7" / "findings").glob("*.md"))
+    body = path.read_text()
+    payload = json.dumps(
+        [{"body": resolution_marker(second.finding_id.value), "author": "automation"}],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    path.write_text(body.rstrip("\n") + f"\n\n<!-- HomericIntelligence:replies:{payload} -->\n")
+
+    stored = store.read_open(7)
+    assert len(stored.unresolved_threads) == 1
+    thread = stored.unresolved_threads[0]
+    assert thread["finding_id"] == finding.finding_id.value
+    assert thread["thread_id"] == finding.finding_id.value

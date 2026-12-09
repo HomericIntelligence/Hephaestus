@@ -539,3 +539,58 @@ def test_decisions_fan_out_to_inline_and_body_findings_with_the_same_stable_id()
         ]
     assert store.read_open(7).unresolved_threads == ()
     assert store.read_open(7).body_only_findings == ()
+
+
+def test_marker_for_another_finding_never_closes_the_current_one() -> None:
+    """Only a marker bound to the current finding ID closes it."""
+    graphql = FakeGraphQL()
+    store = _review_store(graphql)
+    finding = ReviewFinding.from_payload(
+        {"path": "a.py", "line": 4, "body": "Fix this"}, placeable=True
+    )
+    other = ReviewFinding.from_payload(
+        {"path": "b.py", "line": 7, "body": "Other finding"}, placeable=True
+    )
+    store.publish(7, [finding, other], [])
+
+    comment = next(
+        comment
+        for discussion in graphql.discussions
+        for comment in discussion["comments"]
+        if comment["body"].startswith("<!-- HomericIntelligence:finding:")
+        and "Fix this" in comment["body"]
+    )
+    graphql.reply(comment["id"], resolution_marker(other.finding_id.value))
+
+    stored = store.read_open(7)
+    bodies = sorted(str(thread["body"]) for thread in stored.unresolved_threads)
+    assert bodies == ["Fix this", "Other finding"]
+    # The marker bound to the current finding ID still closes it.
+    graphql.reply(comment["id"], resolution_marker(finding.finding_id.value))
+    bodies = sorted(str(thread["body"]) for thread in store.read_open(7).unresolved_threads)
+    assert bodies == ["Other finding"]
+
+
+def test_read_open_binds_resolution_to_the_current_finding_id_and_thread_ref() -> None:
+    """Both the finding ID and the thread ref are bound by the resolution."""
+    graphql = FakeGraphQL()
+    store = _review_store(graphql)
+    finding = ReviewFinding.from_payload(
+        {"path": "a.py", "line": 4, "body": "Fix this"}, placeable=True
+    )
+    published = store.publish(7, [finding], [])
+    handle = published.findings[0].handle
+
+    assert handle.finding_id.value == finding.finding_id.value
+    assert handle.thread_ref == published.findings[0].handle.thread_ref
+    assert handle.backend == "github-discussion"
+
+    store.apply_decisions(
+        7,
+        [FindingDecision(thread_id=handle.thread_ref, resolved=True)],
+    )
+    assert store.read_open(7).findings == ()
+    comment = graphql._comment_by_id(handle.thread_ref)
+    assert [reply["body"] for reply in comment["replies"]] == [
+        resolution_marker(finding.finding_id.value)
+    ]

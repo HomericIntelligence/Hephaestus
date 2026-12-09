@@ -42,15 +42,20 @@ def _history_identity(body: str) -> str:
 
 
 class _IssueArtifactGitHub(Protocol):
-    def discover_plan(self, issue_number: int) -> PlanDiscoveryResult: ...
+    def discover_plan(self, issue_number: int) -> PlanDiscoveryResult:
+        """Discover the current plan for one issue."""
 
-    def issue_comments(self, issue_number: int) -> list[IssueComment]: ...
+    def issue_comments(self, issue_number: int) -> list[IssueComment]:
+        """Read every issue comment, oldest first."""
 
-    def upsert_plan_comment(self, issue_number: int, body: str) -> None: ...
+    def upsert_plan_comment(self, issue_number: int, body: str) -> None:
+        """Replace the current plan comment."""
 
-    def upsert_issue_comment(self, issue_number: int, marker: str, body: str) -> None: ...
+    def upsert_issue_comment(self, issue_number: int, marker: str, body: str) -> None:
+        """Replace the marker-keyed issue comment."""
 
-    def append_issue_comment(self, issue_number: int, marker: str, body: str) -> None: ...
+    def append_issue_comment(self, issue_number: int, marker: str, body: str) -> None:
+        """Append the immutable marker-keyed issue comment."""
 
 
 class GitHubIssueArtifactStore:
@@ -205,9 +210,11 @@ class _ReviewGitHub(Protocol):
         inline: list[dict[str, Any]],
         body_only: list[dict[str, Any]],
         summary: str = "",
-    ) -> None: ...
+    ) -> None:
+        """Post one review with inline and body-only findings."""
 
-    def list_unresolved_review_threads(self, pr_number: int) -> list[dict[str, Any]]: ...
+    def list_unresolved_review_threads(self, pr_number: int) -> list[dict[str, Any]]:
+        """Read every still-open review thread for one pull request."""
 
     def apply_review_thread_decisions(
         self,
@@ -215,7 +222,8 @@ class _ReviewGitHub(Protocol):
         *,
         resolved_thread_ids: tuple[str, ...],
         feedback: dict[str, str],
-    ) -> None: ...
+    ) -> None:
+        """Apply native resolution and reviewer feedback decisions."""
 
 
 _THREAD_REPLY_MUTATION = (

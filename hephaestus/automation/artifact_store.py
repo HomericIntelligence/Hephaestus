@@ -333,6 +333,14 @@ def exact_resolution_record(reply_body: str, finding_id: str) -> bool:
     return reply_body == resolution_marker(finding_id)
 
 
+def resolution_marker_id(reply_body: str) -> str | None:
+    """Return the ID from a whole-body exact resolution marker, or None."""
+    if len(reply_body) > MAX_REPLY_CHARS:
+        return None
+    match = _RESOLUTION_RE.fullmatch(reply_body)
+    return match.group(1) if match else None
+
+
 def parse_review_decisions(
     raw: object, allowed_finding_ids: set[str]
 ) -> tuple[FindingDecision, ...]:
@@ -663,6 +671,17 @@ class FilesystemReviewStore:
             replies.append(ReviewReply(body, author))
         return tuple(replies)
 
+    @staticmethod
+    def _revision_changed(finding: ReviewFinding, stored: _FilesystemFinding) -> bool:
+        previous = stored.finding.location
+        current = finding.location
+        return (
+            previous.path != current.path
+            or previous.line != current.line
+            or previous.side != current.side
+            or previous.placeable != current.placeable
+        )
+
     def publish(
         self,
         pr_number: int,
@@ -678,7 +697,20 @@ class FilesystemReviewStore:
             for finding in values:
                 path = self._finding_path(root, finding, bucket)
                 previous = self._read_finding(path) if path.exists() else None
-                replies = previous.replies if previous is not None else ()
+                replies: tuple[ReviewReply, ...] = ()
+                if previous is not None:
+                    if self._revision_changed(finding, previous):
+                        # A new revision is not the old revision's finding. Drop
+                        # resolution markers so an old marker cannot self-close,
+                        # and stale markers bound to an older finding ID can
+                        # never close the new revision.
+                        replies = tuple(
+                            reply
+                            for reply in previous.replies
+                            if resolution_marker_id(reply.body) is None
+                        )
+                    else:
+                        replies = previous.replies
                 _atomic_write(path, self._render_finding(finding, bucket, replies))
                 round_records.append({"bucket": bucket, "id": finding.finding_id.value})
         round_body = summary.rstrip() + "\n"
