@@ -1,4 +1,4 @@
-# ADR-0079: Selectable plan and review artifact storage
+# ADR-0080: Selectable plan and review artifact storage
 
 - Status: Accepted
 - Date: 2026-12-07

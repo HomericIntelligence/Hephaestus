@@ -912,7 +912,7 @@ replaced, not appended. Bounded hidden fingerprints preserve oscillation
 detection without exposing old plans or raw patches. A plan that cannot
 improve ends the item with a warning; it does not latch a label.
 
-[ADR-0079](adr/0079-selectable-artifact-storage-backends.md) selects one
+[ADR-0080](adr/0080-selectable-artifact-storage-backends.md) selects one
 content backend for each run. The default `github-issue-comment` backend keeps
 the native issue-comment journal. The `filesystem` and `github-discussion`
 backends store current plans, current plan reviews, immutable history, and
@@ -2694,7 +2694,7 @@ replies in those Discussions
 The run uses only the selected content backend and does not mirror its artifacts
 to another backend. GitHub remains authoritative for issue bodies, labels,
 native human review threads, pull request state, required checks, and merges.
-See [ADR-0079](adr/0079-selectable-artifact-storage-backends.md).
+See [ADR-0080](adr/0080-selectable-artifact-storage-backends.md).
 
 The lazy package surface exposes `PipelineConfig`, `PipelineScope`,
 `StageName`, and `run_pipeline`. The base library import does not load the
