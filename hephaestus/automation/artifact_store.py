@@ -479,11 +479,7 @@ class CompositeReviewStore:
         primary_decisions = [
             decision for decision in decisions if decision.thread_id in primary_ids
         ]
-        native_decisions = [
-            decision
-            for decision in decisions
-            if decision.thread_id not in primary_ids and decision.thread_id in native_ids
-        ]
+        native_decisions = [decision for decision in decisions if decision.thread_id in native_ids]
         if primary_decisions:
             self.primary.apply_decisions(pr_number, primary_decisions)
         if native_decisions:

@@ -594,3 +594,33 @@ def test_read_open_binds_resolution_to_the_current_finding_id_and_thread_ref() -
     assert [reply["body"] for reply in comment["replies"]] == [
         resolution_marker(finding.finding_id.value)
     ]
+
+
+def test_republished_location_revision_is_exposed(tmp_path=None) -> None:
+    """Resolving a.py:4 then republishing at a.py:9 exposes the revised finding."""
+    graphql = FakeGraphQL()
+    store = _review_store(graphql)
+    first = ReviewFinding.from_payload(
+        {"path": "a.py", "line": 4, "body": "Fix this"}, placeable=True
+    )
+    published = store.publish(7, [first], [], summary="Round one")
+    handle = published.findings[0].handle
+    store.apply_decisions(
+        7,
+        [FindingDecision(thread_id=handle.thread_ref, resolved=True)],
+    )
+    assert store.read_open(7).findings == ()
+
+    revised = ReviewFinding.from_payload(
+        {"path": "a.py", "line": 9, "body": "Fix this"}, placeable=True
+    )
+    assert revised.finding_id == first.finding_id
+    store.publish(7, [revised], [], summary="Round two")
+
+    stored = store.read_open(7)
+    assert len(stored.findings) == 1
+    assert stored.findings[0].finding.location.line == 9
+    assert stored.findings[0].finding.finding_id.value == first.finding_id.value
+    # The revised finding's marker does not close it until it is re-decided.
+    assert [thread["body"] for thread in stored.unresolved_threads] == ["Fix this"]
+    assert stored.unresolved_threads[0]["line"] == 9

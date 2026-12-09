@@ -307,7 +307,7 @@ class GitHubIssueReviewStore:
         return stored, raw, resolved
 
     def read_open(self, pr_number: int) -> StoredReview:
-        """Read open native threads and apply native-or-marker resolution."""
+        """Read open native threads and apply native resolution only."""
         findings: list[StoredFinding] = []
         raw_threads: list[dict[str, object]] = []
         for thread in self.github.list_unresolved_review_threads(pr_number):

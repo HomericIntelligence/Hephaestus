@@ -116,3 +116,55 @@ def test_composite_retains_native_threads_and_routes_stable_decisions(tmp_path: 
     )
     assert [decision.thread_id for decision in native.decisions] == ["thread-native"]
     assert store.primary.read_open(7).unresolved_threads == ()
+
+
+def test_composite_fans_out_shared_stable_id_to_both_stores(tmp_path: Path) -> None:
+    """A stable ID present in both stores applies to every occurrence."""
+    from hephaestus.automation.artifact_store import FilesystemReviewStore
+
+    primary = FilesystemReviewStore(tmp_path)
+
+    class SharedNative:
+        def __init__(self) -> None:
+            self.decisions: list[FindingDecision] = []
+
+        def read_open(self, pr_number: int) -> StoredReview:
+            finding = ReviewFinding.from_payload({"path": "a.py", "line": 3, "body": "Automated"})
+            return StoredReview(
+                findings=(
+                    StoredFinding(
+                        finding, FindingHandle(finding.finding_id, "thread-native", "github")
+                    ),
+                ),
+                raw_threads=(
+                    {
+                        "id": "thread-native",
+                        "thread_id": "thread-native",
+                        "finding_id": finding.finding_id.value,
+                        "path": "a.py",
+                        "line": 3,
+                        "body": "Automated",
+                        "comments": [{"body": "Automated", "author": "reviewer"}],
+                        "review_id": "native-review",
+                    },
+                ),
+            )
+
+        def apply_decisions(
+            self, pr_number: int, decisions: Sequence[FindingDecision]
+        ) -> StoredReview:
+            self.decisions.extend(decisions)
+            return self.read_open(pr_number)
+
+    native = SharedNative()
+    store = CompositeReviewStore(primary, native)
+    finding = ReviewFinding.from_payload({"path": "a.py", "line": 3, "body": "Automated"})
+    primary.publish(7, [finding], [])
+
+    store.apply_decisions(
+        7,
+        [FindingDecision(thread_id=finding.finding_id.value, resolved=True)],
+    )
+
+    assert [decision.thread_id for decision in native.decisions] == [finding.finding_id.value]
+    assert store.primary.read_open(7).unresolved_threads == ()

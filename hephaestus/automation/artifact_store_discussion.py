@@ -659,12 +659,24 @@ class DiscussionReviewStore(_DiscussionStore):
     def _review(records: Sequence[_StoredRecord], *, include_resolved: bool) -> StoredReview:
         inline: dict[str, StoredFinding] = {}
         body: dict[str, StoredFinding] = {}
+        # Skip resolved records; later revision comments replace earlier ones,
+        # so stale evidence never wins a duplicate stable ID.
         for record in records:
             if record.resolved and not include_resolved:
                 continue
+            key = record.stored.handle.finding_id.value
             target = inline if record.bucket == "inline" else body
-            target.setdefault(record.stored.handle.finding_id.value, record.stored)
+            target[key] = record.stored
         return StoredReview(tuple(inline.values()), tuple(body.values()))
+
+    @staticmethod
+    def _same_revision(stored: ReviewFinding, incoming: ReviewFinding) -> bool:
+        return (
+            stored.location.path == incoming.location.path
+            and stored.location.line == incoming.location.line
+            and stored.location.side == incoming.location.side
+            and stored.location.placeable == incoming.location.placeable
+        )
 
     @staticmethod
     def _placed(finding: ReviewFinding, bucket: str) -> ReviewFinding:
@@ -696,16 +708,19 @@ class DiscussionReviewStore(_DiscussionStore):
 
         discussion = self._discussion(pr_number)
         records = self._records(discussion)
-        existing = {(record.bucket, record.stored.handle.finding_id.value) for record in records}
+        existing: dict[tuple[str, str], _StoredRecord] = {}
+        for record in records:
+            existing.setdefault((record.bucket, record.stored.handle.finding_id.value), record)
         for bucket, incoming in incoming_buckets:
-            prior = tuple(record.stored.finding for record in records if record.bucket == bucket)
-            union, _empty = collapse_findings([*incoming, *prior], ())
-            for finding in union:
+            for finding in incoming:
                 placed = self._placed(finding, bucket)
                 key = (bucket, placed.finding_id.value)
-                if key not in existing:
-                    self._add_comment(discussion.id, self._render_finding(placed, bucket))
-                    existing.add(key)
+                existing_record = existing.get(key)
+                if existing_record is not None and self._same_revision(
+                    existing_record.stored.finding, placed
+                ):
+                    continue
+                self._add_comment(discussion.id, self._render_finding(placed, bucket))
         self._add_comment(discussion.id, rendered_round)
         return self.read_open(pr_number)
 

@@ -109,14 +109,18 @@ The exact resolution marker is:
 <!-- HomericIntelligence:resolve:<64-lowercase-hex> -->
 ```
 
-The marker must be an exact top-level line in a bounded reply, and its digest
-must match the finding ID. A wrong or malformed ID, an oversized marker or
-reply, a quoted or fenced marker, an inline marker, or trailing text does not
-close a finding.
-Native GitHub review storage treats native `isResolved` state or an exact marker
-as resolved. The filesystem and Discussions backends use exact markers only.
+The marker must be the entire bounded reply body whose digest matches the
+finding ID. A wrong or malformed ID, an oversized marker or reply, a quoted or
+fenced marker, an inline marker, or trailing text does not close a finding.
 A marker closes a finding; it never reopens one. Publishing the same finding in
-a later round does not remove that resolution.
+a later round at the same revision does not remove that resolution. Publishing
+at a new revision drops the old revision's markers, so stale evidence cannot
+close the new revision. The stable finding ID is unchanged across line and
+location revision; only the revision evidence changes.
+Native GitHub review storage closes a thread only through native `isResolved`.
+The filesystem and Discussions backends use exact whole-body markers only,
+bound to the current finding ID and thread reference; a marker for another
+finding's ID never closes this one.
 
 The review gate requires no open finding in the selected backend and no
 unresolved native GitHub review thread, including a human thread, before it can
