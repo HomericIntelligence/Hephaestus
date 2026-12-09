@@ -96,6 +96,7 @@ if TYPE_CHECKING:
         _wave_mode_active: bool
         _repo_entry_source: _RepoEntrySource | None
         _repo_issue_sources: deque[_ActiveRepoIssueSource]
+        _last_fair_stage: StageName
         _live_work_permit_ids: set[int]
         _seen_item_ids: set[int]
         _manual_rebase_selected: set[tuple[str, str, int]]
@@ -137,7 +138,7 @@ if TYPE_CHECKING:
             self, repo: str, issue: int, *, github: StageGitHub
         ) -> _seeding.SeedEntry: ...
 
-        def _drain_implementation(self) -> None: ...
+        def _drain_implementation(self, *, max_dispatches: int | None = None) -> bool: ...
 
         def _select_implementation_dispatch(
             self, items: list[ct.WorkItem]

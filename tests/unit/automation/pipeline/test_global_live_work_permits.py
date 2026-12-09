@@ -82,6 +82,37 @@ def test_global_permit_refuses_c_plus_one_across_distinct_stage_queues(tmp_path:
     assert coordinator.live_work_count == 1
 
 
+def test_planning_reserve_admits_only_one_additional_planning_item(tmp_path: Path) -> None:
+    """One PLANNING item can use the reserve while other new work stays bounded."""
+    coordinator = _coordinator(tmp_path)
+    ordinary = _issue(1, StageName.PLAN_REVIEW)
+    reserved = _issue(2, StageName.PLANNING)
+    non_planning = _issue(3, StageName.PLAN_REVIEW)
+    excess_planning = _issue(4, StageName.PLANNING)
+
+    assert coordinator._push_item(ordinary, StageName.PLAN_REVIEW, enter=True) is True
+    assert coordinator._push_item(reserved, StageName.PLANNING, enter=True) is True
+    assert coordinator.live_work_count == 2
+
+    assert coordinator._push_item(non_planning, StageName.PLAN_REVIEW, enter=True) is False
+    assert coordinator._push_item(excess_planning, StageName.PLANNING, enter=True) is False
+    assert coordinator.live_work_count == 2
+    assert coordinator.queues[StageName.PLANNING].snapshot() == [reserved]
+    assert coordinator.queues[StageName.PLAN_REVIEW].snapshot() == [ordinary]
+
+    # Terminal release of the ordinary item leaves the reserve occupied. The
+    # main lane cannot admit non-PLANNING work until that permit also releases.
+    coordinator._finish(claim_test_item(coordinator, ordinary), passed=True, reason="done")
+    assert coordinator.live_work_count == 1
+    assert coordinator._push_item(non_planning, StageName.PLAN_REVIEW, enter=True) is False
+    _complete_finished_item(coordinator, ordinary)
+
+    assert coordinator._claim_item(StageName.PLANNING) is reserved
+    coordinator._finish(claim_test_item(coordinator, reserved), passed=True, reason="done")
+    assert coordinator.live_work_count == 0
+    assert coordinator._push_item(non_planning, StageName.PLAN_REVIEW, enter=True) is True
+
+
 def test_global_permit_survives_a_lease_and_timer_park(tmp_path: Path) -> None:
     """A timer-parked item keeps its permit until terminal completion."""
     coordinator = _coordinator(tmp_path)

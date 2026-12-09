@@ -16,17 +16,18 @@ logger = logging.getLogger("hephaestus.automation.pipeline.coordinator")
 class ImplementationDispatcher(_CoordinatorHost):
     """Own dependency-safe implementation admission and file reservations."""
 
-    def _drain_implementation(self) -> None:
-        """Apply repository dependency order and file reservations before dispatch."""
+    def _drain_implementation(self, *, max_dispatches: int | None = None) -> bool:
+        """Apply dependency and file reservations, then dispatch ready items."""
         q = self.queues[ct.StageName.IMPLEMENTATION]
         if not len(q):
-            return
+            return False
         # Derive topology from a bounded snapshot, then lease only selected
         # items. A raw pop makes an item ownerless; each lease preserves its
         # original FIFO ticket while other ready work may still dispatch.
+        dispatched = 0
         for duplicate in self._implementation_duplicates(q.snapshot()):
             if not self._claim_selected_implementation_item(duplicate):
-                return
+                return False
             logger.warning(
                 "implementation %s#%s already queued; dropping duplicate work item",
                 duplicate.repo,
@@ -38,7 +39,7 @@ class ImplementationDispatcher(_CoordinatorHost):
                 reason=f"{duplicate.repo}#{duplicate.issue} superseded by queued duplicate",
             )
             if id(duplicate) in self._leases:
-                return
+                return False
 
         items = q.snapshot()
         dispatch_items = self._select_implementation_dispatch(items)
@@ -51,6 +52,10 @@ class ImplementationDispatcher(_CoordinatorHost):
             item.payload.pop(ct._FILE_OVERLAP_BLOCKED_CLAIMS_KEY, None)
             self._record_event("drain", ct.StageName.IMPLEMENTATION.value, self._item_key(item))
             self._run_item(item)
+            dispatched += 1
+            if max_dispatches is not None and dispatched >= max_dispatches:
+                break
+        return dispatched > 0
 
     def _select_implementation_dispatch(self, items: list[ct.WorkItem]) -> list[ct.WorkItem]:
         """Order each repository, then select ready work by its deferral age."""

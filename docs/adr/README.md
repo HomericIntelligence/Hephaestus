@@ -94,3 +94,4 @@ confirm all three.
 | [0078](0078-worker-owned-stage-execution.md) | A Fleet stage belongs to the worker that runs it | Proposed |
 | [0079](0079-review-panel-contracts-and-reference-composition.md) | Review panels use versioned contracts across compositions | Accepted |
 | [0080](0080-selectable-artifact-storage-backends.md) | Selectable plan and review artifact storage | Accepted |
+| [0081](0081-bounded-planning-reserve-and-fair-lookahead.md) | Bounded planning reserve and fair source lookahead | Accepted |

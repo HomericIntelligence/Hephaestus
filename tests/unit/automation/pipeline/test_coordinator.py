@@ -34,7 +34,11 @@ from hephaestus.automation.direct_review_recovery import record_direct_review_re
 from hephaestus.automation.pipeline import worker_pool as worker_pool_module
 from hephaestus.automation.pipeline.admission import PlanFileClaim
 from hephaestus.automation.pipeline.coordinator import Coordinator
-from hephaestus.automation.pipeline.coordinator_types import _FAIL_BACK_CAP, PipelineConfig
+from hephaestus.automation.pipeline.coordinator_types import (
+    _FAIL_BACK_CAP,
+    _IMPLEMENTATION_FILE_CLAIMS_PAYLOAD,
+    PipelineConfig,
+)
 from hephaestus.automation.pipeline.direct_scope_keys import (
     DIRECT_SCOPE_BASE_SHA_KEY,
     DIRECT_SCOPE_RESERVATION_KEY,
@@ -1211,6 +1215,158 @@ class TestDrainOrder:
         assert drained.index("merge_wait") < drained.index("pr_review")
         assert drained.index("pr_review") < drained.index("planning")
         assert drained.index("planning") < drained.index("repo")
+
+
+class TestPlanningFairness:
+    """PLANNING and IMPLEMENTATION alternate after successful dispatches."""
+
+    def test_planning_reserve_and_round_robin_start_planner_at_capacity(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The reserve admits one planner without exceeding C main AgentJobs."""
+        coordinator, pool, _ = make_coordinator(
+            tmp_path,
+            monkeypatch,
+            max_workers=20,
+            serialize_file_overlap=False,
+            enable_learn=False,
+        )
+        coordinator.stages[StageName.IMPLEMENTATION] = StubStage(
+            *(
+                JobRequest(_agent_job(issue=number), on_done_state="VERIFY")
+                for number in range(1, 21)
+            )
+        )
+        coordinator.stages[StageName.PLANNING] = StubStage(
+            JobRequest(_agent_job(issue=21), on_done_state="VERIFY")
+        )
+        for number in range(1, 21):
+            item = _issue_item(number, StageName.IMPLEMENTATION)
+            assert coordinator._push_item(item, StageName.IMPLEMENTATION, enter=True) is True
+        planner = _issue_item(21, StageName.PLANNING)
+        assert coordinator._push_item(planner, StageName.PLANNING, enter=True) is True
+
+        coordinator._drain_queues()
+
+        assert len(pool.submitted) == 20
+        assert pool.submitted_claims[1] == ("repo-a#21", "planning")
+        assert len(coordinator.queues[StageName.IMPLEMENTATION]) == 1
+        assert coordinator.queues[StageName.PLANNING].snapshot() == []
+
+    def test_fair_turn_persists_across_completion_drained_ticks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A ready IMPLEMENTATION retry cannot consume PLANNING's next turn."""
+        coordinator, pool, _ = make_coordinator(
+            tmp_path, monkeypatch, max_workers=1, enable_learn=False
+        )
+        coordinator.stages[StageName.IMPLEMENTATION] = StubStage(
+            JobRequest(_agent_job(issue=1), on_done_state="VERIFY"),
+            StageOutcome(Disposition.RETRY, "retry once"),
+            JobRequest(_agent_job(issue=1), on_done_state="VERIFY"),
+            StageOutcome(Disposition.FINISH_PASS, "done"),
+        )
+        coordinator.stages[StageName.PLANNING] = StubStage(
+            JobRequest(_agent_job(issue=2), on_done_state="VERIFY"),
+            StageOutcome(Disposition.FINISH_PASS, "done"),
+        )
+        implementation = _issue_item(1, StageName.IMPLEMENTATION)
+        planner = _issue_item(2, StageName.PLANNING)
+        assert coordinator._push_item(implementation, StageName.IMPLEMENTATION, enter=True) is True
+        assert coordinator._push_item(planner, StageName.PLANNING, enter=True) is True
+
+        dispatched_stages: list[str] = []
+        for _ in range(3):
+            coordinator._drain_queues()
+            dispatched_stages.extend(stage for _, stage in pool.submitted_claims)
+            del pool.submitted_claims[:]
+            coordinator._drain_completions()
+            if coordinator.timers:
+                _deadline, sequence, parked = coordinator.timers[0]
+                coordinator.timers[0] = (0.0, sequence, parked)
+                coordinator._wake_timers()
+
+        assert dispatched_stages == ["implementation", "planning", "implementation"]
+
+    def test_empty_preferred_stage_does_not_consume_a_turn(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Dispatching PLANNING with IMPLEMENTATION empty leaves IMPLEMENTATION next."""
+        coordinator, pool, _ = make_coordinator(
+            tmp_path, monkeypatch, max_workers=1, enable_learn=False
+        )
+        coordinator.stages[StageName.PLANNING] = StubStage(
+            JobRequest(_agent_job(issue=1), on_done_state="VERIFY"),
+            StageOutcome(Disposition.FINISH_PASS, "done"),
+        )
+        coordinator.stages[StageName.IMPLEMENTATION] = StubStage(
+            JobRequest(_agent_job(issue=2), on_done_state="VERIFY")
+        )
+        planner = _issue_item(1, StageName.PLANNING)
+        assert coordinator._push_item(planner, StageName.PLANNING, enter=True) is True
+
+        coordinator._drain_queues()
+        coordinator._drain_completions()
+        coordinator._drain_queues()  # Release the terminal PLANNING permit.
+        implementation = _issue_item(2, StageName.IMPLEMENTATION)
+        assert coordinator._push_item(implementation, StageName.IMPLEMENTATION, enter=True) is True
+        coordinator._drain_queues()
+
+        assert [stage for _, stage in pool.submitted_claims] == ["planning", "implementation"]
+
+    def test_overlap_blocked_preferred_stage_does_not_consume_a_turn(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An overlap deferral leaves PLANNING eligible without taking IMPLEMENTATION's turn."""
+        coordinator, pool, _ = make_coordinator(
+            tmp_path,
+            monkeypatch,
+            max_workers=2,
+            serialize_file_overlap=True,
+            enable_learn=False,
+        )
+        coordinator.stages[StageName.IMPLEMENTATION] = StubStage(
+            JobRequest(_agent_job(issue=1), on_done_state="VERIFY"),
+            JobRequest(_agent_job(issue=2), on_done_state="VERIFY"),
+        )
+        coordinator.stages[StageName.PLANNING] = StubStage(
+            JobRequest(_agent_job(issue=11), on_done_state="VERIFY"),
+            StageOutcome(Disposition.FINISH_PASS, "done"),
+            JobRequest(_agent_job(issue=12), on_done_state="VERIFY"),
+            StageOutcome(Disposition.FINISH_PASS, "done"),
+        )
+        claim = frozenset({(("org", "repo-a"), "src/shared.py")})
+        owner = _issue_item(1, StageName.IMPLEMENTATION)
+        owner.payload[_IMPLEMENTATION_FILE_CLAIMS_PAYLOAD] = claim
+        assert coordinator._push_item(owner, StageName.IMPLEMENTATION, enter=True)
+        assert coordinator._push_item(
+            _issue_item(11, StageName.PLANNING), StageName.PLANNING, enter=True
+        )
+        coordinator._drain_queues()
+        _owner_completion = pool.completion_q.get_nowait()
+        coordinator._handle_completion(*pool.completion_q.get_nowait())
+        coordinator._drain_queues()
+        assert [stage for _, stage in pool.submitted_claims] == ["implementation", "planning"]
+        assert owner in coordinator.in_flight.values()
+        del pool.submitted_claims[:]
+
+        blocked = _issue_item(2, StageName.IMPLEMENTATION)
+        blocked.payload[_IMPLEMENTATION_FILE_CLAIMS_PAYLOAD] = claim
+        assert coordinator._push_item(blocked, StageName.IMPLEMENTATION, enter=True)
+        assert coordinator._push_item(
+            _issue_item(12, StageName.PLANNING), StageName.PLANNING, enter=True
+        )
+        coordinator._drain_queues()
+
+        assert [stage for _, stage in pool.submitted_claims] == ["planning"]
+        assert coordinator.queues[StageName.IMPLEMENTATION].snapshot() == [blocked]
+        del pool.submitted_claims[:]
+
+        owner.payload[_IMPLEMENTATION_FILE_CLAIMS_PAYLOAD] = frozenset()
+        coordinator._drain_completions()
+        coordinator._drain_queues()
+
+        assert [stage for _, stage in pool.submitted_claims] == ["implementation"]
 
 
 class TestAdmission:

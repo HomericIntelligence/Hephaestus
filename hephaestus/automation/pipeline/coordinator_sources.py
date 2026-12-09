@@ -75,35 +75,82 @@ class SourceCoordinator(_CoordinatorHost):
             if self._drain_repo_issue_source(active):
                 self._repo_issue_sources.append(active)
 
+    def _planning_probe_available(self, deferred: deque[ct._DeferredIssue]) -> bool:
+        """Return whether a saturated source may classify into the planning reserve."""
+        work_window = ct._work_window(self.config)
+        planning_enabled = (
+            self.config.scope is None or ct.StageName.PLANNING in self.config.scope.stages
+        )
+        return (
+            planning_enabled
+            and self.live_work_count >= work_window
+            and self.live_work_count < work_window + 1
+            and len(deferred) < work_window + 1
+            and self.queues[ct.StageName.PLANNING].can_offer()
+        )
+
+    @staticmethod
+    def _is_ordinary_main_stage(stage: ct.StageName) -> bool:
+        """Return whether source lookahead defers an item instead of routing it."""
+        return stage not in {
+            ct.StageName.PLANNING,
+            ct.StageName.REPO,
+            ct.StageName.FINISHED,
+            ct.StageName.LEARNING,
+        }
+
+    def _retry_repo_deferred(self, active: ct._ActiveRepoIssueSource) -> tuple[int, bool]:
+        """Retry the oldest deferred row and preserve one admission per round."""
+        deferred = active.deferred
+        for _ in range(len(deferred)):
+            record = deferred.popleft()
+            item = record.item
+            if item.issue is not None and (item.repo, item.issue) in self._live_issue_keys():
+                self._progress = True
+                continue
+            if self._push_item(item, item.stage, enter=True, defer_if_full=True):
+                self._progress = True
+                return 1, False
+            if item.issue is not None and (item.repo, item.issue) in self._live_issue_keys():
+                self._progress = True
+                continue
+            deferred.appendleft(record)
+            return 0, True
+        return 0, False
+
     def _drain_repo_issue_source(  # noqa: C901 - source lifecycle is intentionally linear
         self, active: ct._ActiveRepoIssueSource
     ) -> bool:
-        """Consume one detached repository cursor until one child is admitted.
-
-        A pending row stays in ``source.pending`` until every possible entry
-        queue and the global permit budget can accept it; no classified
-        product is retained. Tracker-shaped issues are admitted for semantic
-        planning instead of being skipped from metadata alone.
-
-        Returns:
-            ``True`` while this cursor remains active, otherwise ``False``
-            after normal exhaustion or a recorded discovery failure.
-
-        """
+        """Admit one eligible row, or probe a bounded FIFO for one planner."""
         repo = active.repo
         source = active.source
-        while True:
+        pushed, blocked = self._retry_repo_deferred(active)
+        if active.exhausted:
+            return bool(active.deferred)
+        if pushed or (blocked and not self._planning_probe_available(active.deferred)):
+            return True
+
+        work_window = ct._work_window(self.config)
+        classifications = 0
+        while classifications < work_window + 1:
+            below_capacity = self._repo_source_can_admit()
+            at_capacity = self.live_work_count >= work_window
+            probe = self._planning_probe_available(active.deferred)
+            if not below_capacity and not probe:
+                return True
             metadata = source.pending
             if metadata is None:
                 try:
                     metadata = next(source.metadata)
                 except StopIteration:
+                    active.exhausted = True
                     self._record_event("repo_source_complete", repo, source.seeded_count)
-                    return False
+                    return bool(active.deferred)
                 except Exception as exc:
                     logger.warning("repo:%s: discovery source failed: %s", repo, exc)
                     self._record_repo_source_failure(repo, f"discovery failed: {exc}")
-                    return False
+                    active.exhausted = True
+                    return bool(active.deferred)
 
             try:
                 number = int(metadata["number"])
@@ -111,20 +158,17 @@ class SourceCoordinator(_CoordinatorHost):
                 self._record_repo_source_failure(
                     repo, f"discovery failed: malformed metadata: {exc}"
                 )
-                return False
-            if (
-                self.live_work_count >= ct._work_window(self.config)
-                or not self._repo_source_can_admit()
-            ):
-                source.pending = metadata
-                return True
+                active.exhausted = True
+                return bool(active.deferred)
             github = self._ctx_for_repo(repo).github
             try:
                 entry = self._classify_repo_issue_entry(repo, source, number, github)
             except Exception as exc:
                 logger.warning("repo:%s: discovery source failed: %s", repo, exc)
                 self._record_repo_source_failure(repo, f"discovery failed: {exc}")
-                return False
+                active.exhausted = True
+                return bool(active.deferred)
+            classifications += 1
             if entry is None:
                 return True
             if entry.stage is None:
@@ -161,13 +205,32 @@ class SourceCoordinator(_CoordinatorHost):
                         }
             if source.base_main_sha is not None:
                 new_item.payload[SYNCED_MAIN_SHA_KEY] = source.base_main_sha
+            if (
+                at_capacity
+                and self._is_ordinary_main_stage(new_item.stage)
+                and len(active.deferred) < work_window + 1
+            ):
+                if new_item.issue is not None and (repo, new_item.issue) in self._live_issue_keys():
+                    source.pending = None
+                    self._progress = True
+                    return True
+                active.deferred.append(ct._DeferredIssue(new_item))
+                source.pending = None
+                source.seeded_count += 1
+                self._progress = True
+                continue
             if self._push_item(new_item, new_item.stage, enter=True, defer_if_full=True):
                 source.pending = None
                 source.seeded_count += 1
                 self._progress = True
                 return True
+            if new_item.issue is not None and (repo, new_item.issue) in self._live_issue_keys():
+                source.pending = None
+                self._progress = True
+                return True
             source.pending = metadata
             return True
+        return True
 
     def _record_repo_source_failure(self, repo: str, reason: str) -> None:
         """Retain a bounded terminal failure after a detached cursor aborts."""
@@ -177,29 +240,29 @@ class SourceCoordinator(_CoordinatorHost):
         self.items.append(item)
         self._record_terminal_result(item)
 
-    def _live_issue_keys(self) -> set[tuple[str, int]]:
-        """Return ``(repo, issue)`` keys currently queued (any stage) or in-flight.
+    @staticmethod
+    def _live_issue_key(item: ct.WorkItem) -> tuple[str, int] | None:
+        """Return the idempotency key for a live issue item."""
+        if item.kind is ItemKind.ISSUE and item.issue is not None:
+            return item.repo, item.issue
+        return None
 
-        The identity set the upstream idempotency guard consults: an ISSUE item is
-        "live" if a ct.WorkItem for the same ``(repo, issue)`` sits in any stage queue
-        or in ``in_flight``. Cross-repo same-number issues are distinct (#2058).
+    def _live_issue_keys(self) -> set[tuple[str, int]]:
+        """Return issue identities owned by queues, execution, timers, or sources.
+
+        Cross-repo same-number issues are distinct (#2058). Deferred source
+        records own their identities until admission or duplicate removal.
         """
-        keys: set[tuple[str, int]] = set()
-        for q in self.queues.values():
-            for it in q.snapshot():
-                if it.kind is ItemKind.ISSUE and it.issue is not None:
-                    keys.add((it.repo, it.issue))
-        for it in self.in_flight.values():
-            if it.kind is ItemKind.ISSUE and it.issue is not None:
-                keys.add((it.repo, it.issue))
-        for it in self.auxiliary_in_flight.values():
-            if it.kind is ItemKind.ISSUE and it.issue is not None:
-                keys.add((it.repo, it.issue))
-        for lease in self._leases.values():
-            it = lease.item
-            if it.kind is ItemKind.ISSUE and it.issue is not None:
-                keys.add((it.repo, it.issue))
-        return keys
+        items = [item for queue in self.queues.values() for item in queue.snapshot()]
+        items.extend(self.in_flight.values())
+        items.extend(self.auxiliary_in_flight.values())
+        items.extend(lease.item for lease in self._leases.values())
+        items.extend(item for _wake, _sequence, item in self.timers)
+        if self._direct_issue_source is not None:
+            items.extend(record.item for record in self._direct_issue_source.deferred)
+        for active in self._repo_issue_sources:
+            items.extend(record.item for record in active.deferred)
+        return {key for item in items if (key := self._live_issue_key(item)) is not None}
 
     def _push_item(
         self,
@@ -480,29 +543,74 @@ class SourceCoordinator(_CoordinatorHost):
             return item, error
         return item, None
 
-    def _drain_direct_issue_source(self) -> int:
-        """Pull explicit issues directly into queues without a seed spill buffer.
+    def _retry_direct_deferred(
+        self,
+        source: ct._DirectIssueSource,
+        active_claims: frozenset[_admission.PlanFileClaim],
+        *,
+        overlap_enabled: bool,
+    ) -> tuple[int, bool]:
+        """Retry eligible deferred rows in FIFO order before new classification."""
+        deferred = source.deferred
+        pushed = 0
+        for _ in range(len(deferred)):
+            record = deferred.popleft()
+            item = record.item
+            if item.issue is not None and (item.repo, item.issue) in self._live_issue_keys():
+                self._progress = True
+                continue
+            item_claims = item.payload.get(ct._IMPLEMENTATION_FILE_CLAIMS_PAYLOAD, frozenset())
+            if overlap_enabled and item_claims.intersection(active_claims):
+                deferred.append(record)
+                continue
+            if not self._push_item(item, item.stage, enter=True, defer_if_full=True):
+                if item.issue is not None and (item.repo, item.issue) in self._live_issue_keys():
+                    self._progress = True
+                    continue
+                deferred.appendleft(record)
+                return pushed, True
+            pushed += 1
+            self._progress = True
+            if record.plan_read_error is not None:
+                if not self._claim_selected_implementation_item(item):
+                    raise RuntimeError("plan admission retry lost its queue item")
+                self._defer_implementation_plan_read(item, record.plan_read_error)
+            if overlap_enabled and item.stage is ct.StageName.IMPLEMENTATION:
+                return pushed, True
+        return pushed, False
 
-        An issue is classified only after its eventual destination is
-        guaranteed to have capacity. With parallel overlap serialization, a
-        bounded deque lets one full source pass rotate conflicting issues and
-        admit the first independent candidate. A fully blocked pass is cached
-        against the immutable active-claim set, preventing hot-loop GitHub
-        plan fetches until implementation ownership changes.
-        """
+    def _drain_direct_issue_source(  # noqa: C901 - source lookahead and overlap share one cursor
+        self,
+    ) -> int:
+        """Admit eligible deferred rows, then run a bounded raw-issue probe."""
         source = self._direct_issue_source
         if source is None:
             return 0
         active_claims = frozenset(self._active_implementation_file_claims())
         overlap_enabled = self._overlap_serialization_enabled()
-        if overlap_enabled and source.overlap_blocked_claims == active_claims:
+        pushed, deferred_blocked = self._retry_direct_deferred(
+            source, active_claims, overlap_enabled=overlap_enabled
+        )
+        if overlap_enabled and source.overlap_blocked_claims == active_claims and not pushed:
             return 0
         source.overlap_blocked_claims = None
-        pushed = 0
         scanned = 0
         scan_limit = len(source.issues)
         blocked_by_overlap = False
-        while self._direct_issue_queues_can_accept() and source.issues and scanned < scan_limit:
+        work_window = ct._work_window(self.config)
+        while (
+            source.issues
+            and scanned < scan_limit
+            and scanned < work_window + 1
+            and len(source.deferred) < work_window + 1
+            and (not deferred_blocked or self._planning_probe_available(source.deferred))
+            and (
+                self._direct_issue_queues_can_accept()
+                or self._planning_probe_available(source.deferred)
+            )
+        ):
+            below_capacity = self._direct_issue_queues_can_accept()
+            at_capacity = self.live_work_count >= work_window
             issue = source.issues.popleft()
             scanned += 1
             item, plan_read_error = self._read_direct_issue_candidate(
@@ -510,8 +618,16 @@ class SourceCoordinator(_CoordinatorHost):
             )
             if item is None:
                 continue
+            ordinary = self._is_ordinary_main_stage(item.stage)
+            if at_capacity and ordinary:
+                if item.issue is not None and (item.repo, item.issue) in self._live_issue_keys():
+                    self._progress = True
+                    continue
+                source.deferred.append(ct._DeferredIssue(item, plan_read_error))
+                self._progress = True
+                continue
             item_claims = item.payload.get(ct._IMPLEMENTATION_FILE_CLAIMS_PAYLOAD, frozenset())
-            if overlap_enabled and item_claims.intersection(active_claims):
+            if below_capacity and overlap_enabled and item_claims.intersection(active_claims):
                 source.issues.append(issue)
                 blocked_by_overlap = True
                 continue
@@ -526,10 +642,14 @@ class SourceCoordinator(_CoordinatorHost):
                 # plans can be queued in the same bootstrap tick.
                 if overlap_enabled and item.stage is ct.StageName.IMPLEMENTATION:
                     break
+                if item.stage is ct.StageName.PLANNING and at_capacity:
+                    break
+            elif item.issue is not None and (item.repo, item.issue) in self._live_issue_keys():
+                self._progress = True
             else:
                 source.issues.appendleft(issue)
                 break
-        if not source.issues:
+        if not source.issues and not source.deferred:
             self._direct_issue_source = None
         elif pushed == 0 and blocked_by_overlap and scanned == scan_limit:
             source.overlap_blocked_claims = active_claims

@@ -67,6 +67,7 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
     _last_snapshot_emit: float | None
     _idle_since: float | None
     _grace_deadline: float | None
+    _last_fair_stage: ct.StageName
     _observed_circuit_breaker_states: dict[str, str]
     _observed_inflight_repos: set[str]
     _pool_shut_down: bool
@@ -932,6 +933,57 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
             return "timeout"
         return "error"
 
+    def _drain_planning_one(self) -> bool:
+        """Dispatch at most one admissible PLANNING item and preserve retry order."""
+        stage_name = ct.StageName.PLANNING
+        queue = self.queues[stage_name]
+        for index, candidate in enumerate(queue.snapshot()):
+            if self.shutdown.is_set():
+                return False
+            item = self._claim_item(stage_name, index=index)
+            if item is not candidate:  # pragma: no cover - coordinator-thread atomic
+                if item is not None:
+                    self._restore_source_lease(item)
+                continue
+            if not self._admit(item):
+                self._restore_source_lease(item)
+                continue
+            self._record_event("drain", stage_name.value, self._item_key(item))
+            self._run_item(item)
+            return True
+        return False
+
+    def _drain_fair_planning_implementation(self) -> None:
+        """Alternate turns after dispatch, without changing global drain order."""
+        unavailable: set[ct.StageName] = set()
+        while not self.shutdown.is_set():
+            preferred = (
+                ct.StageName.IMPLEMENTATION
+                if self._last_fair_stage is ct.StageName.PLANNING
+                else ct.StageName.PLANNING
+            )
+            fallback = (
+                ct.StageName.PLANNING
+                if preferred is ct.StageName.IMPLEMENTATION
+                else ct.StageName.IMPLEMENTATION
+            )
+            for stage_name in (preferred, fallback):
+                if stage_name in unavailable:
+                    continue
+                dispatched = (
+                    self._drain_implementation(max_dispatches=1)
+                    if stage_name is ct.StageName.IMPLEMENTATION
+                    else self._drain_planning_one()
+                )
+                if not dispatched:
+                    unavailable.add(stage_name)
+                    continue
+                self._last_fair_stage = stage_name
+                self._drain_pending_handoffs()
+                break
+            else:
+                return
+
     def _drain_queues(self) -> None:
         """Drain queues downstream-first with admission control."""
         # A transition that previously found a full target owns its source
@@ -942,8 +994,15 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
             if self.shutdown.is_set():
                 return
             if stage_name is ct.StageName.IMPLEMENTATION:
-                self._drain_implementation()
+                self._drain_fair_planning_implementation()
                 self._drain_pending_handoffs()
+                continue
+            if stage_name is ct.StageName.PLANNING:
+                for _ in range(len(self.queues[stage_name])):
+                    if not self._drain_planning_one():
+                        break
+                    self._last_fair_stage = ct.StageName.PLANNING
+                    self._drain_pending_handoffs()
                 continue
             q = self.queues[stage_name]
             for _ in range(len(q)):
