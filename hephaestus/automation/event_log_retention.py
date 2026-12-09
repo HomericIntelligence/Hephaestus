@@ -24,15 +24,26 @@ from hephaestus.automation.event_log_io import (
 )
 from hephaestus.utils.file_lock import LockUnavailableError, file_lock
 
-__all__ = ["LockUnavailableError", "event_log_lifecycle", "file_lock"]
+__all__ = [
+    "LockUnavailableError",
+    "delete_run_event_log_files",
+    "event_log_lifecycle",
+    "file_lock",
+]
 
 LOG = logging.getLogger(__name__)
 
 DEFAULT_EVENT_LOG_RETENTION_DAYS = 30
 DEFAULT_EVENT_LOG_RETENTION_COUNT = 100
+# The active log rotates near this size. Heartbeat snapshots are bounded
+# separately, so a 50 MB cap keeps one active log plus its rotated siblings
+# small enough for a diagnostic directory.
+DEFAULT_EVENT_LOG_ROTATE_BYTES = 50 * 1024 * 1024
+DEFAULT_EVENT_LOG_ROTATE_COUNT = 3
 
 _EVENT_LOG_NAME = re.compile(
-    r"\Apipeline-events-(?P<timestamp>\d{8}T\d{6}Z)-(?P<pid>[1-9]\d*)\.jsonl\Z"
+    r"\A(?P<active_name>pipeline-events-(?P<active_timestamp>\d{8}T\d{6}Z)-[1-9]\d*\.jsonl)"
+    r"(?:\.(?P<rotation_timestamp>\d{8}T\d{6}Z)-[1-9]\d*\.\d+\.jsonl)?\Z"
 )
 _RETENTION_LOCK_NAME = ".pipeline-events-retention.lock"
 
@@ -44,22 +55,30 @@ def _event_log_lock_path(path: Path) -> Path:
 
 @dataclass(frozen=True)
 class _EventLog:
-    """A recognized regular event-log file and its name-derived timestamp."""
+    """A recognized log, its retention timestamp, and its originating lock path."""
 
     path: Path
     timestamp: datetime
+    lock_path: Path
 
 
 def _parse_event_log(path: Path) -> _EventLog | None:
-    """Parse a recognized event-log name, returning ``None`` otherwise."""
+    """Parse an active or rotated event-log name, returning ``None`` otherwise."""
     match = _EVENT_LOG_NAME.fullmatch(path.name)
     if match is None:
         return None
     try:
-        timestamp = datetime.strptime(match.group("timestamp"), "%Y%m%dT%H%M%SZ")
+        timestamp = datetime.strptime(match.group("active_timestamp"), "%Y%m%dT%H%M%SZ")
+        rotation_timestamp = match.group("rotation_timestamp")
+        if rotation_timestamp is not None:
+            timestamp = datetime.strptime(rotation_timestamp, "%Y%m%dT%H%M%SZ")
     except ValueError:
         return None
-    return _EventLog(path=path, timestamp=timestamp.replace(tzinfo=UTC))
+    return _EventLog(
+        path=path,
+        timestamp=timestamp.replace(tzinfo=UTC),
+        lock_path=path.with_name(match.group("active_name")),
+    )
 
 
 def _scan_event_logs(handle: EventLogHandle) -> list[_EventLog]:
@@ -104,7 +123,7 @@ def _remove_event_log(handle: EventLogHandle, log: _EventLog, *, dry_run: bool) 
         return False
 
     try:
-        with handle.lock(_event_log_lock_path(log.path).name, blocking=False):
+        with handle.lock(_event_log_lock_path(log.lock_path).name, blocking=False):
             try:
                 mode = handle.stat_name(log.path.name).st_mode
             except OSError as exc:
@@ -193,6 +212,38 @@ def _cleanup_event_logs(
         LOG.warning("pipeline event-log cleanup skipped: %s", exc)
 
 
+def delete_run_event_log_files(handle: EventLogHandle, *, dry_run: bool) -> None:
+    """Delete one active run log, its strict rotated siblings, and its lock.
+
+    Deletion is best effort. A dry run reports the same paths without removing
+    them. Names come from the bound event-log handle, not from a broad directory
+    pattern, so unrelated diagnostic files stay untouched.
+    """
+    try:
+        rotated_names = handle.rotated_names()
+    except OSError as exc:
+        LOG.warning("pipeline event-log rotation scan failed for %s: %s", handle.path, exc)
+        rotated_names = []
+    names = [handle.path.name, *rotated_names, _event_log_lock_path(handle.path).name]
+    for name in names:
+        path = handle.path.parent / name
+        if dry_run:
+            LOG.info("[dry-run] would remove pipeline event-log file %s", path)
+            continue
+        try:
+            handle.unlink_name(name)
+        except FileNotFoundError:
+            if name == handle.path.name:
+                handle.active_deleted = True
+            continue
+        except OSError as exc:
+            LOG.warning("pipeline event-log deletion failed for %s: %s", path, exc)
+            continue
+        if name == handle.path.name:
+            handle.active_deleted = True
+        LOG.info("removed pipeline event-log file %s", path)
+
+
 @contextmanager
 def event_log_lifecycle(
     path: Path | None,
@@ -200,6 +251,8 @@ def event_log_lifecycle(
     retention_days: int,
     retention_count: int,
     dry_run: bool,
+    rotate_bytes: int = DEFAULT_EVENT_LOG_ROTATE_BYTES,
+    rotate_count: int = DEFAULT_EVENT_LOG_ROTATE_COUNT,
     now: datetime | None = None,
     candidates: tuple[EventLogCandidate, ...] = (),
 ) -> Iterator[EventLogHandle | None]:
@@ -208,7 +261,13 @@ def event_log_lifecycle(
     Cleanup is deliberately best effort.  Lock, scan, stat, and unlink
     failures are logged and leave the pipeline's execution and exit status
     unchanged.
+
+    Clean exit removes this run's lock sidecar and prunes rotated siblings of
+    the active log to ``rotate_count``.  A sibling that another run holds is
+    retained.  On an exception exit the lock sidecar stays in place so a later
+    run can still distinguish the interrupted log from an inactive one.
     """
+    clean_exit = False
     if path is None:
         yield None
         return
@@ -223,7 +282,13 @@ def event_log_lifecycle(
     for candidate in options:
         candidate_stack = ExitStack()
         try:
-            candidate_handle = candidate_stack.enter_context(open_event_log_handle(candidate))
+            candidate_handle = candidate_stack.enter_context(
+                open_event_log_handle(
+                    candidate,
+                    rotate_bytes=rotate_bytes,
+                    rotate_count=rotate_count,
+                )
+            )
             candidate_handle.probe_write()
             candidate_stack.enter_context(
                 candidate_handle.lock(
@@ -261,8 +326,36 @@ def event_log_lifecycle(
         except Exception as exc:  # pragma: no cover - defensive final boundary
             LOG.warning("pipeline event-log cleanup failed: %s", exc)
         yield handle
+        clean_exit = True
     finally:
+        if clean_exit:
+            _finalize_event_log(handle, dry_run=dry_run)
         try:
             selected_stack.close()
         except Exception as exc:  # pragma: no cover - defensive final boundary
             LOG.warning("pipeline event-log lock release failed: %s", exc)
+
+
+def _finalize_event_log(handle: EventLogHandle, *, dry_run: bool) -> None:
+    """Prune rotated siblings and remove this run's lock on clean exit."""
+    try:
+        if not dry_run and not handle.active_deleted:
+            handle.prune_rotated()
+    except (LockUnavailableError, OSError, RuntimeError) as exc:
+        LOG.warning("pipeline event-log rotated-log cleanup skipped: %s", exc)
+    lock_name = _event_log_lock_path(handle.path).name
+    if dry_run:
+        LOG.info(
+            "[dry-run] would remove pipeline event-log lock %s",
+            handle.path.parent / lock_name,
+        )
+        return
+    try:
+        handle.unlink_name(lock_name)
+    except FileNotFoundError as exc:
+        # Opt-in deletion already removed this run's sidecar. Preserve the
+        # existing warning when ordinary lifecycle cleanup finds no lock.
+        if not handle.active_deleted:
+            LOG.warning("pipeline event-log lock cleanup skipped for %s: %s", handle.path, exc)
+    except OSError as exc:
+        LOG.warning("pipeline event-log lock cleanup skipped for %s: %s", handle.path, exc)

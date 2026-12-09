@@ -29,6 +29,8 @@ from hephaestus.agents.selection import AgentSpec
 from hephaestus.automation.event_log_retention import (
     DEFAULT_EVENT_LOG_RETENTION_COUNT,
     DEFAULT_EVENT_LOG_RETENTION_DAYS,
+    DEFAULT_EVENT_LOG_ROTATE_BYTES,
+    DEFAULT_EVENT_LOG_ROTATE_COUNT,
     event_log_lifecycle,
 )
 from hephaestus.automation.pipeline.routing import StageName
@@ -45,6 +47,7 @@ def dispatch(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:
         "preflight": MagicMock(),
         "submit": MagicMock(),
         "event_log_lifecycle": MagicMock(),
+        "delete_run_event_log_files": MagicMock(),
     }
     mocks["event_log_lifecycle"].return_value.__enter__.side_effect = lambda: SimpleNamespace(
         path=mocks["event_log_lifecycle"].call_args.args[0]
@@ -54,6 +57,12 @@ def dispatch(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:
     monkeypatch.setattr(loop_runner, "_preflight_token_scopes", mocks["preflight"])
     monkeypatch.setattr(WorkerPool, "submit", mocks["submit"])
     monkeypatch.setattr(loop_runner, "event_log_lifecycle", mocks["event_log_lifecycle"])
+    monkeypatch.setattr(
+        loop_runner,
+        "delete_run_event_log_files",
+        mocks["delete_run_event_log_files"],
+        raising=False,
+    )
     monkeypatch.setattr(
         loop_runner, "_resolve_org_and_repos", lambda args: ("org", ["repo-a"], None)
     )
@@ -150,6 +159,8 @@ def test_build_pipeline_config_maps_cli_fields(
         retention_days=DEFAULT_EVENT_LOG_RETENTION_DAYS,
         retention_count=DEFAULT_EVENT_LOG_RETENTION_COUNT,
         dry_run=True,
+        rotate_bytes=DEFAULT_EVENT_LOG_ROTATE_BYTES,
+        rotate_count=DEFAULT_EVENT_LOG_ROTATE_COUNT,
         candidates=config.event_log_candidates,
     )
 
@@ -211,17 +222,80 @@ def test_event_log_retention_flags_reach_lifecycle(
             "14",
             "--event-log-retention-count",
             "25",
+            "--event-log-snapshot-interval-s",
+            "2.5",
+            "--event-log-snapshot-idle-grace-s",
+            "0",
+            "--event-log-max-bytes",
+            "4096",
+            "--event-log-keep-rotated",
+            "7",
         ]
     )
 
     (config,) = dispatch["run_pipeline"].call_args.args
+    assert config.snapshot_min_interval_s == 2.5
+    assert config.snapshot_idle_grace_s == 0.0
+    assert config.event_log_max_bytes == 4096
+    assert config.event_log_keep_rotated == 7
     dispatch["event_log_lifecycle"].assert_called_once_with(
         config.event_log_path,
         retention_days=14,
         retention_count=25,
         dry_run=True,
+        rotate_bytes=4096,
+        rotate_count=7,
         candidates=config.event_log_candidates,
     )
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "delete_on_exit", "dry_run", "expected_calls"),
+    [
+        (0, True, False, 1),
+        (1, True, False, 0),
+        (0, False, False, 0),
+        (0, True, True, 1),
+    ],
+)
+def test_clean_exit_deletion_is_opt_in_and_preserves_dry_run(
+    dispatch: dict[str, MagicMock],
+    exit_code: int,
+    delete_on_exit: bool,
+    dry_run: bool,
+    expected_calls: int,
+) -> None:
+    """Only an opted-in successful run requests active event-log deletion."""
+    dispatch["run_pipeline"].return_value = exit_code
+    args = ["--event-log-delete-on-exit"] if delete_on_exit else []
+    if dry_run:
+        args.append("--dry-run")
+
+    assert loop_runner.main(args) == exit_code
+
+    (config,) = dispatch["run_pipeline"].call_args.args
+    assert config.event_log_delete_on_exit is delete_on_exit
+    deletion = dispatch["delete_run_event_log_files"]
+    assert deletion.call_count == expected_calls
+    if expected_calls:
+        deletion.assert_called_once_with(config.event_log_handle, dry_run=dry_run)
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--event-log-snapshot-interval-s", "0"),
+        ("--event-log-snapshot-interval-s", "nan"),
+        ("--event-log-snapshot-idle-grace-s", "-1"),
+        ("--event-log-snapshot-idle-grace-s", "inf"),
+        ("--event-log-max-bytes", "-1"),
+        ("--event-log-keep-rotated", "-1"),
+    ],
+)
+def test_event_log_controls_reject_out_of_range_values(option: str, value: str) -> None:
+    """Event-log controls reject invalid values at the CLI boundary."""
+    with pytest.raises(SystemExit):
+        loop_runner.main([option, value])
 
 
 def test_build_pipeline_config_maps_explicit_gh_root(

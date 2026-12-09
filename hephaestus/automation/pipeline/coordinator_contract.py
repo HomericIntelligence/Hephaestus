@@ -106,6 +106,8 @@ if TYPE_CHECKING:
         _ctx_cache_capacity: int
         _learning_claim_registry: LearningClaimRegistry
         _event_log_disabled: bool
+        _last_snapshot_emit: float | None
+        _idle_since: float | None
         _observed_inflight_repos: set[str]
         _observed_circuit_breaker_states: dict[str, str]
         _impl_checkpoint_ticks: dict[str, tuple[float, float]]
@@ -224,7 +226,11 @@ if TYPE_CHECKING:
             result: ct.ItemResult | None,
         ) -> None: ...
 
-        def _record_event(self, event: str, *fields: ct.Any) -> None: ...
+        def _emit_event(self, event: str, *fields: ct.Any) -> None:
+            """Discard event admission for a None-returning callback."""
+
+        def _record_event(self, event: str, *fields: ct.Any, heartbeat: bool = True) -> bool:
+            """Record an event and return its admission result."""
 
         def _observe_agent_heartbeats(self) -> None: ...
 

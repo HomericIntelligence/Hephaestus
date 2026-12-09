@@ -405,6 +405,13 @@ class PipelineConfig:
     # authority for labels, checks, and merge state.
     artifact_backend: str = "github-issue-comment"
     artifact_discussion_category: str = ""
+    # Snapshot and durable event-log bounds. Keep these fields appended so
+    # positional construction remains compatible.
+    snapshot_min_interval_s: float = 30.0
+    snapshot_idle_grace_s: float = 5.0
+    event_log_max_bytes: int = 50 * 1024 * 1024
+    event_log_keep_rotated: int = 3
+    event_log_delete_on_exit: bool = False
 
     @property
     def enable_advise(self) -> bool:

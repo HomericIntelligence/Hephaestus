@@ -64,6 +64,8 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
     """Own the event loop, timers, completions, routing, and shutdown."""
 
     _event_log_disabled: bool
+    _last_snapshot_emit: float | None
+    _idle_since: float | None
     _grace_deadline: float | None
     _observed_circuit_breaker_states: dict[str, str]
     _observed_inflight_repos: set[str]
@@ -163,11 +165,52 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
 
     def _record_stage_event(self, event: StageEvent) -> None:
         """Validate and persist a closed-schema event emitted by a stage."""
-        _observability.record_stage_event(event, record_fn=self._record_event)
+        _observability.record_stage_event(event, record_fn=self._emit_event)
 
-    def _record_event(self, event: str, *fields: ct.Any) -> None:
-        """Append an event to memory and, when configured, to JSONL on disk."""
-        _observability.record_event(self, event, *fields, now_fn=self._wall_time, logger=logger)
+    def _emit_event(self, event: str, *fields: ct.Any) -> None:
+        """Supply the None-returning callback used by observability helpers."""
+        self._record_event(event, *fields)
+
+    def _record_event(self, event: str, *fields: ct.Any, heartbeat: bool = True) -> bool:
+        """Record an admitted event and return whether the gate accepted it.
+
+        The emitter passes ``heartbeat=False`` for a deduplicated snapshot
+        tick that must stay in memory only.
+        """
+        if not self._maybe_record_event(event):
+            return False
+        _observability.record_event(
+            self,
+            event,
+            *fields,
+            now_fn=self._wall_time,
+            logger=logger,
+            heartbeat=heartbeat,
+        )
+        return True
+
+    def _snapshot_writer_suppressed(self, now: float) -> bool:
+        """Return whether the idle grace period has elapsed."""
+        idle_since = self._idle_since
+        return (
+            self.config.snapshot_idle_grace_s > 0
+            and idle_since is not None
+            and self._all_idle()
+            and now - idle_since >= self.config.snapshot_idle_grace_s
+        )
+
+    def _maybe_record_event(self, event: str) -> bool:
+        """Gate only metrics snapshots; all operational events pass through."""
+        if event != "metrics_snapshot":
+            return True
+        now = self._monotonic()
+        last_emit = self._last_snapshot_emit
+        if last_emit is not None and now - last_emit < self.config.snapshot_min_interval_s:
+            return False
+        if self._snapshot_writer_suppressed(now):
+            return False
+        self._last_snapshot_emit = now
+        return True
 
     def _observe_timing(
         self,
@@ -210,7 +253,7 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
             interval_s=_checkpoint.interval_from_config(self.config),
             item_key=self._item_key,
             metadata_timeout_s=self.config.metadata_timeout,
-            emit=self._record_event,
+            emit=self._emit_event,
         )
 
     def _observe_agent_heartbeats(self) -> None:
@@ -236,11 +279,14 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         if emitter is None:
             emitter = _observability.CoordinatorGaugeEmitter(
                 snapshot=lambda: self._observability_snapshot(),
-                record_event=lambda name, fields: self._record_event(name, fields),
+                record_event=lambda name, fields, **kwargs: self._record_event(
+                    name, fields, **kwargs
+                ),
                 metrics_registry=lambda: self._metrics_registry,
                 alert_tracker=lambda: self._alert_tracker,
                 observed_inflight_repos=self._observed_inflight_repos,
                 observed_circuit_breaker_states=self._observed_circuit_breaker_states,
+                clock=self._monotonic,
             )
             self._gauge_emitter_instance = emitter
         return emitter
@@ -314,9 +360,12 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
                 self._drain_direct_pr_source()
                 self._drain_direct_issue_source()
                 if self._all_idle():
+                    if self._idle_since is None:
+                        self._idle_since = self._monotonic()
                     if not self._reseed_if_converged():
                         break
                     continue
+                self._idle_since = None
                 self._idle_wait()
         except Exception:
             logger.exception("pipeline run failed")
