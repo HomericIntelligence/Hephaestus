@@ -98,6 +98,74 @@ def test_combined_age_and_count_retention_applies_age_first(tmp_path: Path) -> N
     assert current.exists()
 
 
+@pytest.mark.parametrize(
+    ("retention_days", "retention_count", "rotated_age_days", "newer_age_days"),
+    [(30, 0, 31, 1), (0, 2, 3, 2)],
+    ids=["age", "count"],
+)
+def test_retention_removes_orphaned_rotated_siblings(
+    tmp_path: Path,
+    retention_days: int,
+    retention_count: int,
+    rotated_age_days: int,
+    newer_age_days: int,
+) -> None:
+    """Age and count cleanup include rotations left by an interrupted run."""
+    now = datetime(2026, 1, 31, 12, tzinfo=UTC)
+    origin = _event_log(tmp_path, now - timedelta(days=rotated_age_days + 1), 101)
+    rotated = tmp_path / (
+        f"{origin.name}."
+        f"{(now - timedelta(days=rotated_age_days)).strftime('%Y%m%dT%H%M%SZ')}"
+        "-101.1.jsonl"
+    )
+    origin.rename(rotated)
+    newer = _event_log(tmp_path, now - timedelta(days=newer_age_days), 102)
+    current = _event_log(tmp_path, now, 103)
+
+    with event_log_lifecycle(
+        current,
+        retention_days=retention_days,
+        retention_count=retention_count,
+        dry_run=False,
+        now=now,
+    ):
+        pass
+
+    assert not rotated.exists()
+    assert newer.exists()
+    assert current.exists()
+    assert not event_log_retention._event_log_lock_path(rotated).exists()
+
+
+def test_retention_preserves_rotated_sibling_of_active_log(tmp_path: Path) -> None:
+    """The originating active log's sidecar protects its rotated siblings."""
+    now = datetime(2026, 1, 31, 12, tzinfo=UTC)
+    active = _event_log(tmp_path, now - timedelta(days=31), 101)
+    rotated = tmp_path / (
+        f"{active.name}.{(now - timedelta(days=30)).strftime('%Y%m%dT%H%M%SZ')}-101.1.jsonl"
+    )
+    rotated.write_text("{}\n", encoding="utf-8")
+    current = _event_log(tmp_path, now, 102)
+
+    with event_log_lifecycle(
+        active,
+        retention_days=0,
+        retention_count=0,
+        dry_run=False,
+        now=now,
+    ):
+        with event_log_lifecycle(
+            current,
+            retention_days=30,
+            retention_count=0,
+            dry_run=False,
+            now=now,
+        ):
+            assert rotated.exists()
+
+    assert rotated.exists()
+
+
 def test_only_recognized_regular_logs_are_candidates(tmp_path: Path) -> None:
     """Malformed names, directories, and symlinks remain untouched."""
     now = datetime(2026, 1, 31, tzinfo=UTC)

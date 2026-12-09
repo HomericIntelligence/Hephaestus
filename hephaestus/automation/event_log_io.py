@@ -209,15 +209,6 @@ class EventLogHandle:
             return False
         return size > 0 and size >= self.rotate_bytes
 
-    def rotate_active(self) -> bool:
-        """Rotate the active log now under its lock; return whether it moved.
-
-        The caller holds no file lock. This method takes the same stable lock
-        that ``_rotating_append`` uses, so the rename never races an append.
-        """
-        with self.lock(self.path.name, blocking=True):
-            return self._rotate_locked()
-
     def _rotate_locked(self) -> bool:
         """Rename the active log to a bounded sibling; prune oldest first."""
         try:

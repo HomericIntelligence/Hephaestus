@@ -42,7 +42,8 @@ DEFAULT_EVENT_LOG_ROTATE_BYTES = 50 * 1024 * 1024
 DEFAULT_EVENT_LOG_ROTATE_COUNT = 3
 
 _EVENT_LOG_NAME = re.compile(
-    r"\Apipeline-events-(?P<timestamp>\d{8}T\d{6}Z)-(?P<pid>[1-9]\d*)\.jsonl\Z"
+    r"\A(?P<active_name>pipeline-events-(?P<active_timestamp>\d{8}T\d{6}Z)-[1-9]\d*\.jsonl)"
+    r"(?:\.(?P<rotation_timestamp>\d{8}T\d{6}Z)-[1-9]\d*\.\d+\.jsonl)?\Z"
 )
 _RETENTION_LOCK_NAME = ".pipeline-events-retention.lock"
 
@@ -54,22 +55,30 @@ def _event_log_lock_path(path: Path) -> Path:
 
 @dataclass(frozen=True)
 class _EventLog:
-    """A recognized regular event-log file and its name-derived timestamp."""
+    """A recognized log, its retention timestamp, and its originating lock path."""
 
     path: Path
     timestamp: datetime
+    lock_path: Path
 
 
 def _parse_event_log(path: Path) -> _EventLog | None:
-    """Parse a recognized event-log name, returning ``None`` otherwise."""
+    """Parse an active or rotated event-log name, returning ``None`` otherwise."""
     match = _EVENT_LOG_NAME.fullmatch(path.name)
     if match is None:
         return None
     try:
-        timestamp = datetime.strptime(match.group("timestamp"), "%Y%m%dT%H%M%SZ")
+        timestamp = datetime.strptime(match.group("active_timestamp"), "%Y%m%dT%H%M%SZ")
+        rotation_timestamp = match.group("rotation_timestamp")
+        if rotation_timestamp is not None:
+            timestamp = datetime.strptime(rotation_timestamp, "%Y%m%dT%H%M%SZ")
     except ValueError:
         return None
-    return _EventLog(path=path, timestamp=timestamp.replace(tzinfo=UTC))
+    return _EventLog(
+        path=path,
+        timestamp=timestamp.replace(tzinfo=UTC),
+        lock_path=path.with_name(match.group("active_name")),
+    )
 
 
 def _scan_event_logs(handle: EventLogHandle) -> list[_EventLog]:
@@ -114,7 +123,7 @@ def _remove_event_log(handle: EventLogHandle, log: _EventLog, *, dry_run: bool) 
         return False
 
     try:
-        with handle.lock(_event_log_lock_path(log.path).name, blocking=False):
+        with handle.lock(_event_log_lock_path(log.lock_path).name, blocking=False):
             try:
                 mode = handle.stat_name(log.path.name).st_mode
             except OSError as exc:
