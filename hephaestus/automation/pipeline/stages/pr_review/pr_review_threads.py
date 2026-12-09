@@ -185,6 +185,18 @@ def _thread_snapshots(live_threads: list[dict[str, Any]]) -> list[dict[str, Any]
     return snapshots
 
 
+def _remediation_review_threads(
+    live_threads: list[dict[str, Any]], body_only: object = ()
+) -> list[dict[str, Any]]:
+    """Include backend-neutral body-only findings in remediation."""
+    extra = (
+        [dict(finding) for finding in body_only if isinstance(finding, dict)]
+        if isinstance(body_only, list)
+        else []
+    )
+    return [*live_threads, *(finding for finding in extra if finding.get("finding_id"))]
+
+
 def _normalize_remediation_threads(
     threads: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -195,7 +207,13 @@ def _normalize_remediation_threads(
     """
     normalized: list[dict[str, Any]] = []
     for thread in threads:
-        thread_id = _durable_thread_id(thread)
+        backend_thread_id = _durable_thread_id(thread)
+        finding_id = thread.get("finding_id")
+        thread_id = (
+            finding_id.strip()
+            if isinstance(finding_id, str) and finding_id.strip()
+            else backend_thread_id
+        )
         if thread_id is None:
             continue
         line = thread.get("line")
@@ -297,6 +315,7 @@ __all__ = [
     "_normalize_remediation_threads",
     "_parse_review_response",
     "_parse_validation_result",
+    "_remediation_review_threads",
     "_review_context_kind",
     "_scope_retraction_paths",
     "_thread_snapshots",

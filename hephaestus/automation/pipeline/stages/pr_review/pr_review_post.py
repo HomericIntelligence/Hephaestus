@@ -37,6 +37,7 @@ from .pr_review_threads import (
     _issue_number,
     _normalize_remediation_threads,
     _PrReviewHost,
+    _remediation_review_threads,
     _review_context_kind,
     _thread_snapshots,
     _validation_decisions,
@@ -71,7 +72,11 @@ class PrReviewPost(_PrReviewHost):
         if item.pr is None:
             return StageOutcome(Disposition.FINISH_FAIL, "no_pr")
         try:
-            live_threads = ctx.github.list_unresolved_review_threads(item.pr)
+            stored_review = ctx.reviews.read_open(item.pr)
+            live_threads = [
+                *stored_review.unresolved_threads,
+                *stored_review.body_only_findings,
+            ]
             pr_context = ctx.github.pr_review_context(item.pr)
         except Exception as error:
             logger.warning(
@@ -217,15 +222,19 @@ class PrReviewPost(_PrReviewHost):
         if item.payload.pop(_COMMENT_VALIDATION_ONLY, None):
             # Validating answers settles threads. It does not approve the pull request.
             item.payload.pop("review_audit", None)
-            if unresolved:
-                remediation = _normalize_remediation_threads(unresolved)
+            if unresolved or body_only:
+                remediation = _normalize_remediation_threads(
+                    _remediation_review_threads(unresolved, body_only)
+                )
                 item.payload["remediation_threads"] = remediation
                 item.payload["remediation_thread_snapshots"] = [dict(t) for t in unresolved]
                 item.payload["unresolved_threads_before_address"] = len(remediation)
                 return self._handoff_implementation(item, ctx)
             return Continue(next_state=REVIEW_WAIT)
         if unresolved:
-            remediation = _normalize_remediation_threads(unresolved)
+            remediation = _normalize_remediation_threads(
+                _remediation_review_threads(unresolved, body_only)
+            )
             item.payload["remediation_threads"] = remediation
             item.payload["remediation_thread_snapshots"] = [dict(t) for t in unresolved]
             item.payload["unresolved_threads_before_address"] = len(remediation)

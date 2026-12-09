@@ -3444,3 +3444,43 @@ class TestPlanningFlowWithFakePool:
         assert github.labels[40] == {STATE_NEEDS_PLAN}
         assert PLAN_COMMENT_MARKER in github.comments[40][0]
         assert github.comments[40][0].endswith("Steps.")
+
+
+class TestPlanningArtifactJournal:
+    """Plan artifacts use the selected journal while issue authority stays native."""
+
+    def test_existing_plan_reads_and_reconciles_selected_journal(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        journal = FakeStageGitHub()
+        journal.comments[9] = [render_current_plan("Journal plan")]
+        ctx = replace(make_ctx(github=github), artifact_store=journal)
+        item = make_work_item(issue=9, state="ENTER")
+
+        outcome = PlanningStage().on_enter(item, ctx)
+
+        assert outcome is None
+        assert item.state == "VERIFY"
+        assert github.mutation_log == []
+        assert github.comments.get(9, []) == []
+        assert [action for action, _args in journal.mutation_log] == ["gh_issue_upsert_comment"]
+
+    def test_verify_publishes_plan_pair_to_selected_journal(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        journal = FakeStageGitHub()
+        ctx = replace(make_ctx(github=github), artifact_store=journal)
+        item = make_work_item(issue=11, state="VERIFY")
+        item.payload["plan_text"] = "# Implementation Plan\n\nUse the journal."
+
+        outcome = PlanningStage().step(item, ctx)
+
+        assert outcome == StageOutcome(Disposition.ADVANCE, "plan generated and verified")
+        assert github.mutation_log == []
+        assert github.comments.get(11, []) == []
+        assert journal.mutation_log == [
+            ("gh_issue_upsert_comment", (11, PLAN_CANONICAL_MARKER)),
+            ("gh_issue_upsert_comment", (11, PLAN_REVIEW_CANONICAL_MARKER)),
+        ]

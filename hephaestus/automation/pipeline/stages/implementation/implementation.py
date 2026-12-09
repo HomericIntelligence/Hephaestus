@@ -151,8 +151,11 @@ from ...direct_scope_keys import (
     is_full_commit_sha,
 )
 from ...github_jobs import (
+    ApplyPrReviewDecisionsRequest,
     CurrentPlanScopeRead,
+    FrozenJson,
     GitHubJob,
+    PrReviewReconciled,
     ReadCurrentPlanScopeRequest,
 )
 from ...host_capabilities import CapabilityRequestTarget
@@ -188,7 +191,7 @@ from ...stage_base import (
     stage_network_deadline,
     stage_timeout,
 )
-from ..durable_request import PENDING_GITHUB_REQUEST
+from ..durable_request import PENDING_GITHUB_REQUEST, pending_request
 from .implementation_diagnostics import (
     _git_failure_fallback as _git_failure_fallback,
     _git_failure_summary as _git_failure_summary,
@@ -358,6 +361,7 @@ _PUBLICATION_RECOVERY_COMPLETE = "first_publication_recovery_complete"
 ADOPTED = "ADOPTED"
 ADVISE_WAIT = "ADVISE_WAIT"
 IMPLEMENT_WAIT = "IMPLEMENT_WAIT"
+REVIEW_DECISIONS_WAIT = "REVIEW_DECISIONS_WAIT"
 TEST_WAIT = "TEST_WAIT"
 TESTFIX_WAIT = "TESTFIX_WAIT"
 COMMIT_PUSH_WAIT = "COMMIT_PUSH_WAIT"
@@ -379,6 +383,7 @@ _STEP_HANDLER_NAMES: dict[str, str] = {
     ADOPTED: "_adopted",
     ADVISE_WAIT: "_advise_wait",
     IMPLEMENT_WAIT: "_implement_wait",
+    REVIEW_DECISIONS_WAIT: "_review_decisions_wait",
     TEST_WAIT: "_test_wait",
     TESTFIX_WAIT: "_testfix_wait",
     COMMIT_PUSH_WAIT: "_commit_push_wait",
@@ -528,7 +533,7 @@ def _stale_plan_recheck_outcome(
     if item.payload.get("stale_plan_recheck"):
         return None
     try:
-        comments = ctx.github.issue_comments(item.issue)
+        comments = ctx.artifact_journal.issue_comments(item.issue)
     except CommentJournalReadError:
         return None
     identity = newest_plan_comment_identity(comments)
@@ -1200,6 +1205,7 @@ def _clear_remediation_cycle(item: WorkItem) -> None:
     """Remove state that is valid only for the completed remediation cycle."""
     item.payload.pop("implementation_remediation", None)
     item.payload.pop("remediation_threads", None)
+    item.payload.pop("_remediation_agent_response", None)
 
 
 def _consume_initial_rebase_reservation(item: WorkItem, result: JobResult) -> JobResult:
@@ -2893,6 +2899,7 @@ class ImplementationStage(Stage):
         # never replay an earlier attempt's output downstream.
         item.payload.pop("implement_error", None)
         item.payload.pop("implement_summary", None)
+        item.payload.pop("_remediation_agent_response", None)
         if item.payload.get("implementation_remediation"):
             remediation_threads = item.payload.get("remediation_threads")
             if (
@@ -2977,7 +2984,7 @@ class ImplementationStage(Stage):
                 descr="address_review",
             )
             _consume_plan_scope(item)
-            return JobRequest(job, on_done_state=TEST_WAIT)
+            return JobRequest(job, on_done_state=REVIEW_DECISIONS_WAIT)
         logger.info("implementation:%d: requesting implement job", issue)
         try:
             workspace = _existing_impl_workspace(item)
@@ -3224,6 +3231,35 @@ class ImplementationStage(Stage):
             item.payload.pop(_REBASE_CONFLICT_VALIDATION_KEY, None)
             return StageOutcome(Disposition.FINISH_FAIL, "rebase_conflict_out_of_scope_edit")
         return StageOutcome(Disposition.FINISH_FAIL, "rebase_conflict_validation_missing")
+
+    def _review_decisions_wait(self, item: WorkItem, ctx: StageContext) -> StepResult:
+        """Apply remediation replies through the host-owned review store."""
+        if item.payload.get("implement_error"):
+            return Continue(next_state=TEST_WAIT)
+        if item.pr is None:
+            return StageOutcome(Disposition.FINISH_FAIL, "no_pr")
+        pending = pending_request(item)
+        if not isinstance(pending, ApplyPrReviewDecisionsRequest):
+            threads = item.payload.get("remediation_threads")
+            if not isinstance(threads, list):
+                return StageOutcome(Disposition.FINISH_FAIL, "remediation_threads_invalid")
+            pending = ApplyPrReviewDecisionsRequest(
+                pr_number=item.pr,
+                issue_number=item.issue,
+                response=str(item.payload.get("_remediation_agent_response") or ""),
+                remediation_threads=FrozenJson.snapshot(threads),
+                deadline_s=stage_network_deadline(ctx),
+            )
+            item.payload[PENDING_GITHUB_REQUEST] = pending
+        return JobRequest(
+            GitHubJob(
+                repo=item.repo,
+                repo_root=Path(str(ctx.paths.repo_root)).resolve(),
+                request=pending,
+                descr="apply_pr_review_decisions",
+            ),
+            on_done_state=TEST_WAIT,
+        )
 
     def _test_wait(self, item: WorkItem, ctx: StageContext) -> StepResult:
         """TEST_WAIT either retries the implementer or runs the pre-PR tests."""
@@ -3634,6 +3670,10 @@ class ImplementationStage(Stage):
             self._on_implement_done(item, result)
             return
 
+        if item.state == REVIEW_DECISIONS_WAIT:
+            self._on_review_decisions_done(item, result)
+            return
+
         if item.state == REBASE_CONFLICT_WAIT:
             self._on_rebase_conflict_agent_done(item, result)
             return
@@ -3701,6 +3741,24 @@ class ImplementationStage(Stage):
         item.payload["git_error"] = True
 
     @staticmethod
+    def _on_review_decisions_done(item: WorkItem, result: JobResult) -> None:
+        """Record host mediation failures and retain fresh open findings."""
+        item.payload.pop(PENDING_GITHUB_REQUEST, None)
+        if not result.ok or not isinstance(result.value, PrReviewReconciled):
+            logger.warning(
+                "implementation:%s: applying review decisions failed: %s",
+                item.issue,
+                result.error or "invalid review decision receipt",
+            )
+            item.payload["implement_error"] = True
+            return
+        threads = result.value.unresolved_threads.thaw()
+        item.payload["unresolved_threads"] = threads if isinstance(threads, list) else []
+        body_only = result.value.body_only_findings.thaw()
+        item.payload["review_body_only_findings"] = body_only if isinstance(body_only, list) else []
+        item.payload.pop("implement_error", None)
+
+    @staticmethod
     def _on_implement_done(item: WorkItem, result: JobResult) -> None:
         """Count the implement attempt and record its outcome.
 
@@ -3723,6 +3781,10 @@ class ImplementationStage(Stage):
         item.payload.pop("rebase_conflict", None)
         if result.value and not item.payload.get("implementation_remediation"):
             item.payload["implement_summary"] = str(result.value)
+        if item.payload.get("implementation_remediation"):
+            item.payload["_remediation_agent_response"] = (
+                str(result.value) if result.value else str(result.stdout_tail or "")
+            )
 
     @staticmethod
     def _on_rebase_conflict_agent_done(item: WorkItem, result: JobResult) -> None:

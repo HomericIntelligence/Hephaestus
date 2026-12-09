@@ -355,7 +355,7 @@ def _fleet_finalized_plan_outcome(item: WorkItem, ctx: StageContext) -> StageOut
     """Check the admitted sealed plan through its existing authenticated reader."""
     if item.issue is None:
         return StageOutcome(Disposition.BLOCKED, "fleet_finalized_plan_changed")
-    current = read_current_plan(item.issue, ctx.github)
+    current = read_current_plan(item.issue, ctx.artifact_journal)
     body = current.plan.plan_text
     if (
         not current.finalized_body
@@ -866,7 +866,7 @@ def _confirm_pending_amendment_transition(
     assert item.issue is not None  # noqa: S101 - stage validates the issue
     # A resumed transition can write a label without re-running the review.
     # Validate both shared roles before it changes that durable state.
-    journal_snapshot(ctx.github.issue_comments(item.issue))
+    journal_snapshot(ctx.artifact_journal.issue_comments(item.issue))
     labels = _require_issue_labels(item, ctx)
     if not is_exclusive_plan_state(labels, STATE_NEEDS_PLAN):
         add, remove = enter_planning_transition()
@@ -993,7 +993,7 @@ def _restart_review_conversation(item: WorkItem, ctx: StageContext) -> StageOutc
     failure = _reviewer_failure(item, "review-session-lost")
     if failure.disposition is Disposition.FINISH_FAIL:
         return failure
-    snapshot = journal_snapshot(reconcile_plan_journal(item.issue, ctx.github))
+    snapshot = journal_snapshot(reconcile_plan_journal(item.issue, ctx.artifact_journal))
     if not snapshot.current_plan:
         return StageOutcome(Disposition.FAIL_BACK, "plan_missing")
     item.payload["plan_text"] = snapshot.current_plan
@@ -1138,7 +1138,9 @@ def _record_review_value(item: WorkItem, value: object, ctx: StageContext) -> No
 def _record_amendment_value(item: WorkItem, plan_text: str, ctx: StageContext) -> None:
     """Publish an amended plan and append its durable handoff artifact."""
     assert item.issue is not None  # noqa: S101 - caller validates issue
-    publication = publish_plan_revision(item.issue, plan_text, ctx.github, require_change=True)
+    publication = publish_plan_revision(
+        item.issue, plan_text, ctx.artifact_journal, require_change=True
+    )
     item.payload["plan_text"] = publication.plan
     item.payload["plan_revision"] = publication.revision
     if publication.canonical_body:
@@ -1362,7 +1364,7 @@ class PlanReviewStage(Stage):
         if item.issue is not None:
             labels = _require_issue_labels(item, ctx)
             try:
-                comments = reconcile_plan_journal(item.issue, ctx.github)
+                comments = reconcile_plan_journal(item.issue, ctx.artifact_journal)
             except CommentJournalReadError as exc:
                 logger.warning(
                     "plan_review:%d: plan journal reconciliation read failed: %s",
@@ -1741,7 +1743,7 @@ class PlanReviewStage(Stage):
         if not isinstance(plan_comment_body, str) or not plan_comment_body:
             # Preserve marker-conflict detection for a legacy in-flight item
             # that predates the exact-body binding.
-            journal_snapshot(ctx.github.issue_comments(issue_number))
+            journal_snapshot(ctx.artifact_journal.issue_comments(issue_number))
             item.payload.pop("accepted_plan_review", None)
             return _reviewer_failure(item, "reviewed plan identity is unavailable")
         review = _AcceptedPlanReview(verdict, revision, plan_comment_body)
@@ -1780,7 +1782,7 @@ class PlanReviewStage(Stage):
         # GO/NOGO audit text is durable before its proposed label. Regardless
         # of prose, only the confirmed exclusive label below can route.
         if not review.comment_published:
-            ctx.github.upsert_issue_comment(
+            ctx.artifact_journal.upsert_issue_comment(
                 issue_number,
                 PLAN_REVIEW_CANONICAL_MARKER,
                 _normalize_review_comment(verdict.raw, revision=review.revision),
@@ -1852,7 +1854,7 @@ class PlanReviewStage(Stage):
                 "issue_body": item.payload.get("issue_body", ""),
                 "advise_findings": item.payload.get("advise_findings", ""),
                 "prior_review": item.payload.get("prior_review", ""),
-                "plan_history": _plan_history(ctx.github.issue_comments(item.issue)),
+                "plan_history": _plan_history(ctx.artifact_journal.issue_comments(item.issue)),
             },
             descr="amend",
         )
@@ -1902,7 +1904,7 @@ class PlanReviewStage(Stage):
                 "issue_body": item.payload.get("issue_body", ""),
                 "advise_findings": item.payload.get("advise_findings", ""),
                 "prior_review": item.payload.get(_PLAN_REVIEW_FINDINGS, ""),
-                "plan_history": _plan_history(ctx.github.issue_comments(item.issue)),
+                "plan_history": _plan_history(ctx.artifact_journal.issue_comments(item.issue)),
             },
             descr="feedback-integrate",
         )
@@ -2021,16 +2023,16 @@ class PlanReviewStage(Stage):
         epoch = requirements_epoch(_issue_body(item))
         item.payload[_DECOMP_EPOCH_KEY] = epoch
         item.payload[_DECOMP_TRIGGER_KEY] = trigger
-        comments = ctx.github.issue_comments(item.issue)
+        comments = ctx.artifact_journal.issue_comments(item.issue)
         intent = recover_decomposition_intent(comments, epoch)
         if intent is None:
             intent = publish_decomposition_intent(
                 item.issue,
                 build_decomposition_intent(item, comments, epoch, trigger),
-                ctx.github,
+                ctx.artifact_journal,
             )
         item.payload[_DECOMP_INTENT_KEY] = intent
-        comments = ctx.github.issue_comments(item.issue)
+        comments = ctx.artifact_journal.issue_comments(item.issue)
         # Fast-forward through durable records, newest first.
         transition = recover_decomposition_transition(comments, epoch)
         bindings = recover_decomposition_bindings(comments, epoch)
@@ -2063,7 +2065,7 @@ class PlanReviewStage(Stage):
 
         assert item.issue is not None  # noqa: S101 - step() validates the issue
         epoch = requirements_epoch(_issue_body(item))
-        comments = ctx.github.issue_comments(item.issue)
+        comments = ctx.artifact_journal.issue_comments(item.issue)
         intent = recover_decomposition_intent(comments, epoch)
         requirement_ids = (
             [ref["identifier"] for ref in intent.requirement_manifest]
@@ -2104,7 +2106,7 @@ class PlanReviewStage(Stage):
             logger.error("plan_review:%d: generation rounds exhausted", item.issue)
             return StageOutcome(Disposition.BLOCKED, "plan_decomposition_generation_exhausted")
         item.payload[_DECOMP_GEN_ROUNDS_KEY] = rounds + 1
-        comments = ctx.github.issue_comments(item.issue)
+        comments = ctx.artifact_journal.issue_comments(item.issue)
         plan_text = complete_current_plan_context(comments)
         logger.info(
             "plan_review:%d: requesting decomposition generation job epoch=%s round=%d",
@@ -2206,7 +2208,11 @@ class PlanReviewStage(Stage):
         epoch = str(item.payload.get(_DECOMP_EPOCH_KEY) or "")
         draft_digest = tree_digest(units)
         publish_decomposition_draft(
-            item.issue, epoch, draft_digest, [unit.as_dict() for unit in units], ctx.github
+            item.issue,
+            epoch,
+            draft_digest,
+            [unit.as_dict() for unit in units],
+            ctx.artifact_journal,
         )
         item.payload[_DECOMP_DRAFT_KEY] = [unit.as_dict() for unit in units]
         item.payload[_DECOMP_DRAFT_DIGEST_KEY] = draft_digest
@@ -2240,7 +2246,7 @@ class PlanReviewStage(Stage):
         if layers is None:
             return StageOutcome(Disposition.BLOCKED, "plan_decomposition_draft_unreadable")
         intent = item.payload.get(_DECOMP_INTENT_KEY)
-        comments = ctx.github.issue_comments(item.issue)
+        comments = ctx.artifact_journal.issue_comments(item.issue)
         logger.info(
             "plan_review:%d: requesting independent decomposition review job draft=%s",
             item.issue,
@@ -2313,7 +2319,7 @@ class PlanReviewStage(Stage):
                 verdict="GO",
                 recorded_at=recorded_at(),
             ),
-            ctx.github,
+            ctx.artifact_journal,
         )
         draft = item.payload.get(_DECOMP_DRAFT_KEY)
         units = normalize_work_tree(draft) if isinstance(draft, list) else None
@@ -2326,7 +2332,7 @@ class PlanReviewStage(Stage):
                 draft_digest=digest,
                 nodes=tuple(unit.as_dict() for unit in units),
             ),
-            ctx.github,
+            ctx.artifact_journal,
         )
         logger.info("plan_review:%d: sealed approved tree %s", item.issue, digest[:12])
         return Continue(next_state=DECOMP_CHILDREN_WAIT)
@@ -2390,7 +2396,7 @@ class PlanReviewStage(Stage):
                 seal_digest=receipt.seal_digest,
                 bindings=tuple((str(entry["node_id"]), int(entry["issue"])) for entry in children),
             ),
-            ctx.github,
+            ctx.artifact_journal,
         )
         item.payload[_DECOMP_CHILDREN_KEY] = [
             {
@@ -2533,7 +2539,7 @@ class PlanReviewStage(Stage):
                 needs_plan_confirmed=tuple(confirmed_nodes),
                 summary_confirmed=True,
             ),
-            ctx.github,
+            ctx.artifact_journal,
         )
         children = item.payload.get(_DECOMP_CHILDREN_KEY)
         count = len(children) if isinstance(children, list) else 0
@@ -2576,7 +2582,7 @@ class PlanReviewStage(Stage):
         """Reject a changed plan and remove any label this result proposed."""
         assert item.issue is not None  # noqa: S101 - EVAL validates the issue
         if snapshot is None:
-            snapshot = journal_snapshot(ctx.github.issue_comments(item.issue))
+            snapshot = journal_snapshot(ctx.artifact_journal.issue_comments(item.issue))
         if (
             snapshot.current_plan
             and snapshot.revision == review.revision

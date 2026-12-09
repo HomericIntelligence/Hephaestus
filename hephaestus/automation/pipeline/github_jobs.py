@@ -223,6 +223,27 @@ class ReconcilePrReviewRequest:
 
 
 @dataclass(frozen=True)
+class ApplyPrReviewDecisionsRequest:
+    """Apply backend-neutral implementation replies and resolution decisions."""
+
+    pr_number: int
+    response: str
+    remediation_threads: FrozenJson
+    deadline_s: float
+    issue_number: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate the closed worker request."""
+        _positive_identifier(self.pr_number, "pr_number")
+        if not isinstance(self.response, str):
+            raise ValueError("response must be a string")
+        _json_root(self.remediation_threads, list, "remediation_threads")
+        _deadline(self.deadline_s)
+        if self.issue_number is not None:
+            _positive_identifier(self.issue_number, "issue_number")
+
+
+@dataclass(frozen=True)
 class RunMergeWaitCycleRequest:
     """Run one merge admission cycle: arm native auto-merge and observe the PR."""
 
@@ -478,6 +499,7 @@ type GitHubRequest = (
     | InspectDirtyDirectPrStateRequest
     | InspectRebaseConflictRequest
     | ReconcilePrReviewRequest
+    | ApplyPrReviewDecisionsRequest
     | RunMergeWaitCycleRequest
     | DecompositionChildrenRequest
     | DecompositionParentTransitionRequest
@@ -696,6 +718,7 @@ class GitHubJob:
                 InspectDirtyDirectPrStateRequest,
                 InspectRebaseConflictRequest,
                 ReconcilePrReviewRequest,
+                ApplyPrReviewDecisionsRequest,
                 RunMergeWaitCycleRequest,
                 DecompositionChildrenRequest,
                 DecompositionParentTransitionRequest,
@@ -738,7 +761,7 @@ class PrReviewReconciled:
     because the diff cannot place them inline.
     """
 
-    request: ReconcilePrReviewRequest
+    request: ReconcilePrReviewRequest | ApplyPrReviewDecisionsRequest
     unresolved_threads: FrozenJson
     body_only_findings: FrozenJson = field(default_factory=_empty_frozen_list)
 

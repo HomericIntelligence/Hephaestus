@@ -58,9 +58,12 @@ Optimization"), file paths are repo-relative.
 queue-only cutover. Historical ADRs retain their original text. Current
 runtime ownership and recovery follow this document and the live source.
 
-- **Durable journals.** GitHub labels, comments, and PR state are the normal
- crash-resistant truth. `LearningJournalStore` records auxiliary intent
- claims and terminal results. Source ownership and publication records retain
+- **Durable journals.** GitHub labels, issue bodies, and PR state remain the
+ crash-resistant GitHub authority. Current plans, plan reviews, history, and
+ automated review findings use the selected artifact backend. The default keeps
+ native issue comments and pull request reviews; alternate backends do not
+ mirror that content. `LearningJournalStore` records auxiliary intent claims and
+ terminal results. Source ownership and publication records retain
  exact workspaces and uncertain external effects. The repository-scoped issue-wave checkpoint
  records only immutable selected issue identifiers, pending or retired
  reviewed non-code intents, terminal outcomes, merge receipts, and verified
@@ -328,13 +331,15 @@ back to them.
 ### Journal-order invariant: durable write BEFORE the queue push
 
 A stage confirms each required durable write before it advances the queue.
-Current labels, plan pointers, comments, source records, and publication
+Current labels, selected-store artifacts, source records, and publication
 receipts let a restart reconcile prior effects. A missing response does not
 prove that a write failed. Recovery checks the exact request and live outcome
 before it can retry. Recovered evidence supplies a workflow candidate; it
 cannot restore process-local review authority.
-Implementation: coordinator-local writes use the single-owner
-[`ctx.github`](../hephaestus/automation/pipeline/stage_github.py) accessor. Reply
+Implementation: coordinator-local GitHub writes use the single-owner
+[`ctx.github`](../hephaestus/automation/pipeline/stage_github.py) accessor.
+Plan artifacts use `ctx.artifact_journal`, and review content uses `ctx.reviews`
+from [`stage_base.py`](../hephaestus/automation/pipeline/stage_base.py). Reply
 journal recovery/append and delivery, PR-review reconciliation, and merge-wait
 admission and the policy-selected merge request instead submit a closed
 `GitHubJob`. Its receipt
@@ -729,15 +734,18 @@ The coordinator records the cycle outcome in the durable event journal:
 - `merge_admission.attempted` — whether an auto-merge enablement was attempted.
 
 Plan-review labels remain durable routing state. Native review records remain
-part of review-thread and scope data, but a second user and a marked native
+part of review-thread and scope data. Alternate open findings join all
+unresolved native threads, including human threads, as gate inputs, but a second
+user and a marked native
 `APPROVED` review are not merge prerequisites. Comment markers locate
 actor-owned journal artifacts only; foreign marker text is ignored.
 
 Implementation reviewers emit a structural audit, not a textual decision.
-The host derives any implementation-state transition from that audit and
-current GitHub facts, then confirms the relevant GitHub `state:*` label. Text
-such as `Verdict: GO` or `Verdict: NOGO` is rejected as an implementation
-review decision and cannot authorize, block, or backfill a transition. Plan
+The host derives any implementation-state transition from that audit, selected
+review-store findings, and current GitHub facts, then confirms the relevant
+GitHub `state:*` label. Text such as `Verdict: GO` or `Verdict: NOGO` is
+rejected as an implementation review decision and cannot authorize, block, or
+backfill a transition. Plan
 review instead ends with its explicit `state:plan-*` journal token. On restart,
 seeding reads labels and PR state, never reviewer decision prose.
 
@@ -904,6 +912,18 @@ replaced, not appended. Bounded hidden fingerprints preserve oscillation
 detection without exposing old plans or raw patches. A plan that cannot
 improve ends the item with a warning; it does not latch a label.
 
+[ADR-0080](adr/0080-selectable-artifact-storage-backends.md) selects one
+content backend for each run. The default `github-issue-comment` backend keeps
+the native issue-comment journal. The `filesystem` and `github-discussion`
+backends store current plans, current plan reviews, immutable history, and
+keyed history without mirroring them to issue comments.
+[`ArtifactJournal`](../hephaestus/automation/artifact_journal.py) adapts the
+selected store to the planning journal. The issue body and labels remain in
+GitHub. A valid finalized issue-body plan keeps its authority; otherwise the
+current-plan reader uses the selected journal
+([`current_plan.py`](../hephaestus/automation/current_plan.py),
+[`artifact_backends.py`](../hephaestus/automation/artifact_backends.py)).
+
 #### Boundary diagram
 
 ```mermaid
@@ -911,12 +931,12 @@ flowchart LR
     Issue["Issue text"] --> RecoveryGate
     RecoveryGate -->|"canonical derived marker"| Recover["Requirements reconstruction"]
     Recover --> IndependentReview["Independent recovery review"]
-    IndependentReview -->|"GO + provenance upsert"| Provenance["Recovered requirements comment"]
+    IndependentReview -->|"GO + provenance upsert"| Provenance["Recovered requirements artifact"]
     Provenance --> Context
     RecoveryGate -->|"requirements"| Context
     History["Current rejected plan/review"] --> Context
     Context --> SourceWorkspace["Bounded source workspace"]
-    SourceWorkspace --> Planner --> Canonical["Canonical plan comment"]
+    SourceWorkspace --> Planner --> Canonical["Current plan artifact"]
     Canonical --> PlanReview["Plan review"]
 ```
 
@@ -952,14 +972,17 @@ stateDiagram-v2
 
 Architectural contract:
 
-- The first automation journal role is the canonical implementation plan,
-  identified only when its opaque marker is the exact first raw line and
-  updated only by its owning GitHub actor. The human-readable `# Implementation
-  Plan` heading remains display text on the next line; heading-only,
-  whitespace-prefixed, and same-line-suffix lookalikes are inert audit text.
-- If no canonical plan pointer exists, an upsert creates a new canonical
-  comment beside any historical heading-only comment. It never patches,
-  deletes, or migrates that historical display record.
+- The first automation journal role is the canonical implementation plan. Its
+  opaque marker must be the exact first raw line of the artifact body. With the
+  native backend, only the owning GitHub actor can update the canonical issue
+  comment. The human-readable `# Implementation Plan` heading remains display
+  text on the next line; heading-only, whitespace-prefixed, and same-line-suffix
+  lookalikes are inert audit text.
+- If no current plan exists, an upsert creates one in the selected store. The
+  native backend creates a new canonical comment beside any historical
+  heading-only comment. It never patches, deletes, or migrates that historical
+  display record. An alternate backend does not copy its current artifact to
+  the issue timeline.
 - A restarted rejected plan receives only its bounded current canonical plan
   and paired current review. Superseded revisions are not public comments; the
   latest plan carries bounded prior fingerprints for no-progress detection.
@@ -970,11 +993,11 @@ Architectural contract:
   rejected before publication.
 - Requirements recovery is a planning substate, not a separate queue. The
   hidden provenance marker records the source-body, reconstructed-requirements,
-  and evidence-binding SHA-256 digests in one actor-owned comment. Publication
-  is read back by the role upsert; restart accepts it only when GitHub proves
-  its ownership and its source digest matches the current issue body. GitHub
-  exposes no atomic issue-body compare-and-swap, so automation never replaces
-  the body and cannot overwrite a concurrent human edit.
+  and evidence-binding SHA-256 digests in one artifact. Publication is read back
+  by the role upsert. With the native backend, restart accepts the artifact only
+  when GitHub proves its ownership and its source digest matches the current
+  issue body. GitHub exposes no atomic issue-body compare-and-swap, so automation
+  never replaces the body and cannot overwrite a concurrent human edit.
 - Duplicate canonical plan/review pairs are reconciled only by the
   operator-authorized consolidation command. No code path selects a winner
   by age, tool name, label, or a historical GO. Pre-delete validation reads
@@ -988,13 +1011,14 @@ Architectural contract:
   comment are inert metadata.
 - Tracker and obsolete dispositions require matching planner and independent
   reviewer decisions. Both apply `state:skip`; tracker confirmation also adds
-  `epic`. An obsolete outcome retains exactly one actor-owned explanation
-  comment beside the label; it is audit context only, and labels remain the
-  restart-routing authority. The issue remains open.
+  `epic`. An obsolete outcome retains exactly one explanation artifact beside
+  the label. The native backend uses an actor-owned issue comment. The artifact
+  is audit context only, and labels remain the restart-routing authority. The
+  issue remains open.
 - Ordinary recovery-review or plan-review exhaustion leaves
   `state:plan-no-go`.
 - Each durable state transition is published with its corresponding canonical
-  artifact, and restart routing reads the label rather than comment prose.
+  artifact, and restart routing reads the label rather than artifact prose.
 - Source-workspace preparation runs before each source-reading planning job. It
   uses a 45-second deadline, takes the source-lane lock before the Git metadata
   lock, and uses non-blocking lock acquisition in this bounded path. Lock
@@ -1025,13 +1049,16 @@ Architectural contract:
 
 ### 5.3 Plan review
 
-Plan review decides whether the canonical plan is ready, can improve through a
-bounded revision. The GitHub issue label is the sole durable authority:
+Plan review decides whether the canonical plan is ready or can improve through
+a bounded revision. The GitHub issue label is the sole durable authority:
 `state:plan-go` or `state:plan-no-go`. The reviewer ends its response with one
 JSON verdict field (`GO` or `NOGO`). The host parses that field and proposes the
 matching label. Routing occurs only after GitHub confirms the label write. The
 canonical review remains an audit record and context source, never an
-authorization fallback.
+authorization fallback. The default backend stores it as a native issue
+comment. An alternate backend stores it through
+[`ArtifactStore`](../hephaestus/automation/artifact_store.py) without changing
+the GitHub label transition.
 
 #### Boundary diagram
 
@@ -1039,7 +1066,7 @@ authorization fallback.
 flowchart LR
     Plan["Canonical plan"] --> Review
     History["Current plan and direct critique"] --> Review
-    Review -->|"plan-go / plan-no-go"| CanonicalReview["Canonical review comment"]
+    Review -->|"plan-go / plan-no-go"| CanonicalReview["Current plan-review artifact"]
     CanonicalReview --> Label["Confirmed GitHub plan-state label"]
     Label -->|"plan-go"| Implementation
     Label -->|"plan-no-go"| Planning
@@ -1050,15 +1077,15 @@ flowchart LR
 ```mermaid
 stateDiagram-v2
     [*] --> ReconcileJournal
-    ReconcileJournal --> LoadHistory: canonical comments complete
-    ReconcileJournal --> Failed: conflicting actor-owned immutable artifact
+    ReconcileJournal --> LoadHistory: current artifacts complete
+    ReconcileJournal --> Failed: conflicting owned immutable artifact
     LoadHistory --> Review: context available
     LoadHistory --> Failed: context unavailable
     Review --> RetryReview: invalid reviewer response
     RetryReview --> Review: retry available
     RetryReview --> Failed: reviewer failures exhausted
     Review --> PublishAudit: plan-go or plan-no-go proposal
-    PublishAudit --> ApplyLabel: review comment stored
+    PublishAudit --> ApplyLabel: review artifact stored
     ApplyLabel --> ApplyLabel: bounded publication retry; accepted round retained
     ApplyLabel --> Approved: state:plan-go confirmed
     ApplyLabel --> AssessRevision: state:plan-no-go confirmed
@@ -1066,26 +1093,30 @@ stateDiagram-v2
     AssessRevision --> Failed: no improvement and planning is stuck
     AssessRevision --> Failed: revision limit reached
     Amend --> PublishRevision: revised plan produced
-    PublishRevision --> Review: canonical comments updated
+    PublishRevision --> Review: current artifacts updated
     Approved --> [*]
     Failed --> [*]
 ```
 
 Architectural contract:
 
-- The second automation journal role is the canonical plan review, identified
-  only when its opaque marker is the exact first raw line and updated only by
-  its owning GitHub actor. The human-readable `## 🔍 Plan Review` heading is
-  display text only; heading-only history cannot be reconstructed or mutated.
+- The second automation journal role is the canonical plan review. Its opaque
+  marker must be the exact first raw line of the artifact body. With the native
+  backend, only the owning GitHub actor can update the canonical issue comment.
+  The human-readable `## 🔍 Plan Review` heading is display text only;
+  heading-only history cannot be reconstructed or mutated.
 - A consolidated plan/review epoch always runs a fresh independent plan
   review: the consolidated review carries no terminal state token, and the
   consolidation moves a historical `state:plan-go` to `state:plan-no-go`
   before the round.
-- Marker collisions authored by other actors are inert. They cannot become
-  canonical artifacts, establish replay identity, or stop an owned write.
-- Canonical comments are replaced in place. On restart, a stale or missing
-  canonical review is repaired to the current revision before another agent
-  runs. Retired archive comments are inert; there is no migration reader.
+- With the native backend, marker collisions authored by other actors are inert.
+  They cannot become canonical artifacts, establish replay identity, or stop an
+  owned write.
+- Current plan and review artifacts are replaced in the selected store. The
+  native backend replaces their issue comments in place. On restart, a stale or
+  missing current review is repaired to the current revision before another
+  agent runs. Retired archive comments are inert; there is no migration reader.
+  Selecting another backend does not migrate artifacts from the prior backend.
 - Review receives the current plan and direct prior critique. An amendment
   receives the bounded current canonical plan and direct critique. Superseded
   revisions are summarized only as cumulative high-level bullets in the
@@ -1118,11 +1149,13 @@ Architectural contract:
 
 #### Plan decomposition triggers (issue #2982)
 
-Every real NOGO verdict publishes one durable record comment on the parent
+Every real NOGO verdict publishes one durable history artifact for the parent
 issue, bound to the review identity and the requirements epoch (the SHA-256
-digest of the authoritative issue body). The record publish is idempotent:
-an exact duplicate recovers, a conflicting payload fails closed, and a
-foreign or malformed comment is ignored by the count. Missing verdicts,
+digest of the authoritative issue body). The native backend uses an actor-owned
+issue comment; an alternate backend uses its selected history store. The record
+publish is idempotent: an exact duplicate recovers, a conflicting payload fails
+closed, and a foreign or malformed record is ignored by the count. Missing
+verdicts,
 provider errors, timeouts, and BLOCKED outcomes never persist a record, so
 they never increase the count. Only an issue-body change starts a new epoch;
 plan-cycle resets and process restarts keep the count.
@@ -1172,9 +1205,10 @@ step; only the host validates, publishes, and mutates:
    generation, node id), verifies one exact readback against the sealed
    specification, and applies the confirmed child labels
    (`state:needs-plan` plus the parent severity).
-4. **Parent transition.** The host publishes one parent summary comment and
-   applies the exclusive label transition: `epic` and `state:skip` replace
-   `state:needs-plan`, `state:plan-no-go`, and `state:plan-go`. The exact
+4. **Parent transition.** The host publishes one parent summary artifact in the
+   selected store and applies the exclusive GitHub label transition: `epic` and
+   `state:skip` replace `state:needs-plan`, `state:plan-no-go`, and
+   `state:plan-go`. The exact
    parent title and body are digest-verified before and after the write.
 5. **Admission.** The coordinator re-reads the seal, bindings, and
    transition records, verifies each bound child, and queues ready children
@@ -1183,8 +1217,8 @@ step; only the host validates, publishes, and mutates:
    finishes every not-yet-queued descendant failed.
 
 Restart reconciliation resumes inside the transaction and fast-forwards
-through recovered records. Provider and GitHub write failures retry within
-the bounded budget and then block the item; a partial tree is never
+through recovered records. Provider, artifact-store, and GitHub write failures
+retry within the bounded budget and then block the item; a partial tree is never
 admitted. The same-run recursion guard defers a generated child issue to a
 later run, and dry-run publishes no decomposition mutation and queues no
 child. See [ADR-0068](adr/0068-plan-decomposition.md).
@@ -1381,36 +1415,88 @@ Architectural contract:
 
 ### 5.5 PR review
 
-PR review is the sole authority for implementation approval. Reviews and
-findings are recorded on the GitHub pull request so their history survives
-local process or agent-session loss. The implementation stage owns each PR
-branch writer, including rebase and lease-publish. At entry, and again
+PR review is the sole authority for implementation approval. The selected
+review store records reviews and findings so their history survives local
+process or agent-session loss. The default store uses GitHub pull-request
+review comments. Filesystem and Discussion stores retain the same finding and
+resolution state without changing GitHub label, check, or merge authority.
+Native unresolved GitHub review threads, including human threads, remain gate
+inputs on every backend. The implementation stage owns each PR branch writer, including rebase
+and lease-publish. At entry, and again
 immediately before submitting a broad audit, PR review reads the complete
-open-thread set. In the automatic queue path, threads without a current-head
+open-finding set. In the automatic queue path, findings without a current-head
 implementation response go directly to writer remediation and do not create
-another broad review batch. A complete set of current-head responses creates a detached,
-disposable checkout for comment validation only; the reviewer resolves the
-validated threads or leaves corrective feedback. An explicit operator broad
-review is the only exception. It reconciles dependencies, verifies a detached
+another broad review batch. A complete set of current-head responses creates a
+detached, disposable checkout for comment validation only; the reviewer
+resolves the validated findings or leaves corrective feedback. An explicit
+operator broad review is the only exception. It reconciles dependencies, verifies a detached
 checkout of head `H`, and submits a fresh source-anchored review before it
-routes all inherited and new open threads through validation, publication,
-and implementation remediation. A thread-free entry also creates a detached
+routes all inherited and new open findings through validation, publication,
+and implementation remediation. A finding-free entry also creates a detached
 checkout of head `H`, verifies that checkout once, submits one batched
 source-anchored review for `H`, and removes the checkout before handoff. A
 later branch push does not invalidate that posted review; only the final
 `state:implementation-go` transition requires the reviewed head to still be
 the current open, unarmed PR head.
 
+#### Artifact stores, finding identity, and resolution
+
+The `github-issue-comment` backend preserves native GitHub pull request review
+publication. The `filesystem` and `github-discussion` backends store automated
+inline and body-only findings in the selected store. They do not also publish
+those findings as native GitHub reviews. A composite store reads their open
+findings together with all unresolved native GitHub threads, including human
+threads
+([`artifact_backends.py`](../hephaestus/automation/artifact_backends.py),
+[`artifact_store_github.py`](../hephaestus/automation/artifact_store_github.py)).
+
+A finding ID uses only the path and whitespace-normalized redacted body. It
+does not use the line, so a line move preserves identity. In alternate stores,
+identical path and body values collapse separately within the inline and
+body-only buckets. The alternate stores retain the cross-round union of
+unresolved findings. The
+filesystem store keeps Markdown finding and review-round documents with atomic
+replacement. The Discussions store keeps owned finding comments and review
+rounds in the owned pull request Discussion. Both store host-owned replies and
+resolutions with the finding
+([`artifact_store.py`](../hephaestus/automation/artifact_store.py),
+[`artifact_store_discussion.py`](../hephaestus/automation/artifact_store_discussion.py)).
+
+An exact whole-body marker closes the finding with that ID. The marker is a
+bounded line whose entire body is
+`<!-- HomericIntelligence:resolve:<64-lowercase-hex> -->` for the finding's
+own ID. Wrong IDs, oversized markers or replies, quoted or fenced markers,
+inline markers, and trailing text do not close it. A later review round
+publishes a new revision with the same stable identity: markers written for an
+older revision do not close the new revision, while markers for the same
+revision still do. Markers never reopen a finding.
+
+Native GitHub storage closes a thread only through its native `isResolved`
+state. Alternate backends close a finding only through a host-generated exact
+whole-body marker bound to the current finding ID and thread reference; a
+marker for another finding's ID never closes this one.
+
+The implementation agent returns backend-neutral `review_decisions` after
+remediation. It does not call a storage API. The host validates each finding ID,
+writes the `[Response]` reply, and applies the resolution through the selected
+store. The review gate reads open backend findings and all unresolved native
+GitHub threads, including human threads. No open finding or unresolved native
+thread can remain when the host applies `state:implementation-go`
+([`implementation.py`](../hephaestus/automation/pipeline/stages/implementation/implementation.py),
+[`pipeline_github_jobs.py`](../hephaestus/automation/pipeline_github_jobs.py),
+[`pr_review_gate.py`](../hephaestus/automation/pipeline/stages/pr_review/pr_review_gate.py)).
+
 The host validates each finding against the complete immutable diff before it
 selects a publication surface. It gives each finding a stable SHA-256 ID.
 Validation of one finding is informational. A finding with an anchor that the
 reviewed diff cannot place is not discarded and does not fail publication. The
-host demotes it from the inline surface and renders it in the visible review
-body. The body uses a warning marker and states the location, the finding ID, the
-finding text, and a recovery instruction. GitHub renders a review-level body as
-an unanchored general comment, so the feedback stays on the pull request. The
-host then sends all valid blocking findings in one GitHub review request. It
-never asks the reviewer for a second turn.
+host demotes it from the inline surface to the body-only surface. With the
+native backend, the visible review body uses a warning marker and states the
+location, finding ID, finding text, and a recovery instruction. GitHub renders
+that review-level body as an unanchored general comment, so the feedback stays
+on the pull request. The host sends all valid blocking native findings in one
+GitHub review request. An alternate backend retains the body-only finding in
+its selected store instead. The host never asks the reviewer for a second turn.
 
 A malformed finding is also reported, not skipped. The host keeps every other
 finding, emits one warning for the malformed item, and carries its content as
@@ -1419,10 +1505,10 @@ message, and a recovery instruction that states the operator action. The host
 never infers a verdict from warning text, and a missing or malformed reviewer
 verdict still invalidates the whole audit before any label write.
 
-Before that GitHub review request, the host writes one actor-owned finding
+Before a native GitHub review request, the host writes one actor-owned finding
 journal for the exact reviewed head. This first write marks each inline
-finding as pending, not published. After GitHub confirms the review request,
-the host writes the published inline outcomes to the journal. The journal also records
+finding as pending, not published. After GitHub confirms the native review
+request, the host writes the published inline outcomes to the journal. The journal also records
 demoted and not-publishable outcomes, the original and final anchors, and the
 typed failure reason. Restart seeding keeps these bounded records for a new
 review. A final public GO audit includes the retained records. Only a confirmed
@@ -1547,14 +1633,14 @@ informational and never grants implementation authorization.
 
 ```mermaid
 flowchart LR
-    PR["PR diff and requirements"] --> ThreadGate{"Open thread state"}
+    PR["PR diff and requirements"] --> ThreadGate{"Open finding state"}
     PR --> Explicit["Explicit operator broad review"] --> Snapshot
-    ThreadGate -->|"no thread"| Snapshot["Immutable source checkout"] --> Review
-    ThreadGate -->|"unreplied thread"| Address["Implementation fixes and replies"]
-    ThreadGate -->|"all threads replied"| Validate["Reviewer validates reply + diff"]
-    Review --> GitHub["GitHub review and inline threads"]
-    GitHub --> Gate{"New open review thread?"}
-    Gate -->|"open thread"| Address
+    ThreadGate -->|"no finding"| Snapshot["Immutable source checkout"] --> Review
+    ThreadGate -->|"unreplied finding"| Address["Implementation fixes and replies"]
+    ThreadGate -->|"all findings replied"| Validate["Reviewer validates reply + diff"]
+    Review --> Store["Selected review store"]
+    Store --> Gate{"New open finding?"}
+    Gate -->|"open finding"| Address
     Address --> Validate
     Validate -->|"resolved"| ThreadGate
     Validate -->|"needs work"| Address
@@ -1572,10 +1658,10 @@ stateDiagram-v2
     [*] --> VerifyUnarmed
     VerifyUnarmed --> ThreadGate: open, complete, and unarmed
     VerifyUnarmed --> OperatorOwned: external arm or incomplete state
-    ThreadGate --> Implementation: thread lacks current-head response; durable no-go
-    ThreadGate --> Checkout: no open threads; broad audit
-    ThreadGate --> Checkout: all threads have current-head responses; comment validation
-    ThreadGate --> Checkout: explicit operator broad review; preserve inherited threads
+    ThreadGate --> Implementation: finding lacks current-head response; durable no-go
+    ThreadGate --> Checkout: no open findings; broad audit
+    ThreadGate --> Checkout: all findings have current-head responses; comment validation
+    ThreadGate --> Checkout: explicit operator broad review; preserve inherited findings
     Checkout --> Review: broad audit entry and clean snapshot matches H
     Checkout --> Validate: comment-validation entry and clean snapshot matches H
     Checkout --> SourcePreparation: bound checkout manifest
@@ -1600,9 +1686,9 @@ stateDiagram-v2
     Validate --> Journal: valid findings partitioned; demoted and reported findings carried
     Journal --> Post: exact-head finding record has exact readback
     Journal --> Failed: finding record is not durable
-    Post --> Implementation: any open review thread, after durable no-go and checkout cleanup
-    Post --> Evaluate: no open review thread
-    Evaluate --> Implementation: a late open thread, after durable no-go and checkout cleanup
+    Post --> Implementation: any open finding, after durable no-go and checkout cleanup
+    Post --> Evaluate: no open finding
+    Evaluate --> Implementation: a late open finding, after durable no-go and checkout cleanup
     Evaluate --> Approve: verdict GO and no unresolved or reported findings; cleanup then implementation-go durable
     Approve --> MergeReady
     MergeReady --> [*]
@@ -1612,21 +1698,26 @@ stateDiagram-v2
 
 Architectural contract:
 
-- Every implementation review is posted to the pull request.
+- With the default backend, every implementation review is posted to the pull
+  request. An alternate backend publishes its automated findings to the selected
+  review store without a duplicate native automated review.
 - The initial review fetches and verifies one detached checkout of `H`, then
-  validates all severities before it selects inline or audit publication. It
-  submits all valid blocking inline findings in one GitHub review request. It
-  neither rebases nor pushes the PR branch, and its checkout is removed before it
-  exits.
+  validates all severities before it selects inline or audit publication. The
+  native backend submits all valid blocking inline findings in one GitHub review
+  request. An alternate backend writes one selected-store review round. The
+  review neither rebases nor pushes the PR branch, and its checkout is removed
+  before it exits.
 - Validation of one finding is informational. The host keeps every usable
   finding. A malformed finding becomes a warning plus bounded reported text. A
-  finding the reviewed diff cannot anchor inline becomes a demoted finding that
-  the review body shows with a warning marker and a recovery instruction. The
-  host starts no second reviewer turn for either case. Only `minor` and
-  `nitpick` findings use the audit surface.
-- The demoted-findings section and every per-finding field stay bounded. If the
-  section cannot hold every demoted finding, the host omits the later blocks and
-  states that it omitted them, so no demoted finding disappears silently.
+  finding the reviewed diff cannot anchor inline becomes a demoted body-only
+  finding. The native review body shows it with a warning marker and a recovery
+  instruction; an alternate store retains its body-only record. The host starts
+  no second reviewer turn for either case. Only `minor` and `nitpick` findings
+  use the audit surface.
+- The native demoted-findings section and every per-finding field stay bounded.
+  If the section cannot hold every demoted finding, the host omits the later
+  blocks and states that it omitted them, so no demoted finding disappears
+  silently.
 - A demoted or reported finding prevents a clean sign-off. The gate never raises
   and never fails open.
 - A durable item that still holds the wait state of the removed anchor-repair
@@ -1656,21 +1747,30 @@ Architectural contract:
   anchors for full records. It records the bounded identity fields for compacted
   records. It does not record the finding body or evidence, and it is not
   restart authority.
-- Actionable findings use durable inline threads. Severity describes newly
-  posted findings only; it never makes an existing unresolved thread advisory.
-- Prior rounds remain visible in the PR timeline.
-- Any open review thread without a current-head implementation response
-  produces `state:implementation-no-go` and is handed to implementation
+- Native actionable findings use durable inline threads. Alternate backends use
+  durable inline finding records. Severity describes newly posted findings only;
+  it never makes an existing unresolved finding advisory.
+- Native prior rounds remain visible in the PR timeline. Alternate stores retain
+  their prior unresolved findings across rounds.
+- Any open backend finding or unresolved native thread, including a human
+  thread, without a current-head implementation response produces
+  `state:implementation-no-go`
+  and is handed to implementation
   before another broad review in the automatic queue path. An explicit operator
   broad review first uses the dependency, exact-head checkout, and complete
-  thread-read gates. It then preserves all inherited and new open threads for
+  finding-read gates. It then preserves all inherited and new open findings for
   the validation, publication, and implementation-remediation lifecycle. A
-  fresh broad audit of a thread-free PR, or a
-  fresh comment-validation pass that resolves every current thread, may produce
+  fresh broad audit with no open findings, or a fresh comment-validation pass
+  that resolves every current finding, may produce
   `state:implementation-go` only when its typed reviewer verdict is `GO`. The
   parser treats a missing, malformed, `NOGO`, or `BLOCKED` verdict as a failed
   closed audit before any label write. The letter grade is audit metadata only.
-- The implementation agent replies to every fixed open thread but never resolves it.
+- The implementation agent returns backend-neutral `review_decisions` for stable
+  finding identifiers. It does not call a storage API. The writer host validates
+  the decisions and applies `[Response]` replies and requested resolutions
+  through the selected store. The reviewer validator decides whether the
+  response settles each finding; the host applies that feedback or resolution
+  through the same store.
 - After successful adopted-PR remediation, a host Git job stores the exact
   dirty candidate before the first test job. The separate version-one
   `pretest-candidate` record binds the source receipt, candidate bytes, complete
@@ -1755,8 +1855,9 @@ Architectural contract:
   Remediation recovery accepts only complete format 3 records. A restarted loop can recover only the exact record for
   the current repository, issue, PR, branch, head, and thread snapshot. An old
   record for another head is not a recovery candidate. The journal is a machine
-  recovery artifact, not an implementation response, so the only human-facing
-  `[Response]` remains anchored to the source review thread.
+  recovery artifact, not an implementation response. The only human-facing
+  `[Response]` remains anchored to the native source review thread or its
+  selected-backend finding.
 - Before its first push, the Git worker stores the exact prepared commit receipt
   and batch identity in a bounded no-follow host record. A restarted coordinator
   can use this record only if the repository, writer, branch, remote parent,
@@ -1768,16 +1869,17 @@ Architectural contract:
   It does not create a dependency request for an older or unrelated head. If
   the expected head does not become visible within the bounded wait, the
   stage fails closed.
-- The reviewer validates each implementation reply against the current diff;
-  it resolves validated threads or posts corrective feedback and leaves them open.
+- The reviewer validates each implementation reply against the current diff.
+  The host resolves validated findings or posts corrective feedback and leaves
+  them open through the selected review store.
 - Validation stores an immutable fingerprint of every implementation reply
   receipt. If the current receipts differ at validation time, the stage returns
   to validation without reconciling; it never resolves based on a stale
   receipt. An unproven resolution similarly returns through fresh review and
   never attempts an unsafe compensating unresolve mutation.
-- Review-thread pagination and multi-page conversation reads are stabilized by
-  two matching complete rereads before they become remediation or mutation
-  facts. Each reread binds the exact open PR identity before and after it,
+- Native review-thread pagination and multi-page conversation reads are
+  stabilized by two matching complete rereads before they become remediation or
+  mutation facts. Each reread binds the exact open PR identity before and after it,
   repeats the full pagination for all resolved and unresolved threads, and
   reads the complete comment history for every thread. A final PR identity read
   must also match. Only then does the host derive the unresolved set. A thread,
@@ -1789,7 +1891,7 @@ Architectural contract:
   use `comments(first:1)` because later comments are outside those contracts.
 - Transient implementation-reply recovery records use the PR's issue-comment
   channel, never the linked issue. Human-facing implementation responses remain
-  attached to their native PR review threads.
+  attached to their native PR review threads or alternate finding records.
 - The review decision proof is a fresh GitHub snapshot plus a clean checkout
   at that snapshot's head. A GitHub marker can recover only a candidate reply
   after restart; it is never a substitute for that fresh proof.
@@ -2575,6 +2677,44 @@ to six workers and five passes. Scoped commands default to three workers and
 one pass. The merge budget defaults to five for every profile. `--issues` and
 `--prs` accept comma-separated positive identifiers for one repository.
 
+### Artifact backend configuration
+
+The shared parser accepts
+`--artifact-backend {github-issue-comment,filesystem,github-discussion}` and
+`--artifact-discussion-category NAME`. `PipelineConfig.artifact_backend` holds
+one active content backend for the run.
+`PipelineConfig.artifact_discussion_category` holds the category name. The
+Discussion backend requires a nonblank category;
+the other backends ignore that option
+([`pipeline_cli.py`](../hephaestus/automation/pipeline_cli.py),
+[`coordinator_types.py`](../hephaestus/automation/pipeline/coordinator_types.py)).
+
+| Backend | Plan and review content |
+| --- | --- |
+| `github-issue-comment` | Default. Preserve native issue-comment plans, plan reviews, and history, plus native GitHub pull request reviews. |
+| `filesystem` | Store human-readable Markdown below `build/.automation-state/artifacts` in the repository state root. |
+| `github-discussion` | Store artifacts and automated findings in automation-owned GitHub Discussions and comments in the configured category. |
+
+The filesystem store keeps current plans, current plan reviews, immutable
+history, keyed history, findings, replies, resolutions, and review rounds. It
+uses atomic replacement and SHA-256 body-digest versions. Its open review state
+is the cross-round union of unresolved findings
+([`artifact_store.py`](../hephaestus/automation/artifact_store.py)).
+
+Discussion discovery requires an automation-owned Discussion with an exact
+hidden top-level identity marker:
+`<!-- HomericIntelligence:discussion:issue:<issue-number> -->` for plan
+artifacts or `<!-- HomericIntelligence:discussion:pr:<pr-number> -->` for
+review findings. Exact marker-keyed comments identify current artifacts,
+history, review rounds, and findings. The store writes owned comments and
+replies in those Discussions
+([`artifact_store_discussion.py`](../hephaestus/automation/artifact_store_discussion.py)).
+
+The run uses only the selected content backend and does not mirror its artifacts
+to another backend. GitHub remains authoritative for issue bodies, labels,
+native human review threads, pull request state, required checks, and merges.
+See [ADR-0080](adr/0080-selectable-artifact-storage-backends.md).
+
 The lazy package surface exposes `PipelineConfig`, `PipelineScope`,
 `StageName`, and `run_pipeline`. The base library import does not load the
 product runtime.
@@ -2885,7 +3025,11 @@ log-and-skip mutators; when a stage requests a job the coordinator
 logs `[dry-run] would <descr>` and ADVANCEs the item instead of
 submitting ([`_run_item`](../hephaestus/automation/pipeline/coordinator.py)).
 `--dry-run --loops 1` validates seed classification and route
-reconstruction end-to-end without consuming rate budget.
+reconstruction end-to-end without consuming rate budget. Dry-run wrappers also
+suppress filesystem and Discussion artifact and review writes while retaining
+selected-backend reads. They return preview or current read results instead of
+durable alternate-backend writes. Native GitHub dry-run guards are unchanged
+([`artifact_backends.py`](../hephaestus/automation/artifact_backends.py)).
 Dry-run also overrides two retry semantics that would otherwise stall:
 
 - **RETRY with `retry_delay_s`**: under dry-run a delayed retry waits on

@@ -13,6 +13,7 @@ from .pr_review_threads import (
     _issue_number,
     _normalize_remediation_threads,
     _PrReviewHost,
+    _remediation_review_threads,
     logger,
     write_skip_label,
 )
@@ -40,7 +41,8 @@ class PrReviewGate(_PrReviewHost):
         ):
             return self._handle_error_verdict(item, None if audit is None else audit)
         try:
-            live_threads = ctx.github.list_unresolved_review_threads(item.pr)
+            stored_review = ctx.reviews.read_open(item.pr)
+            live_threads = list(stored_review.unresolved_threads)
             state = ctx.github.gh_pr_state(item.pr)
         except Exception as error:
             logger.warning(
@@ -56,7 +58,12 @@ class PrReviewGate(_PrReviewHost):
         round_done = payload.get("pr_review_round", 0) + 1
         payload["pr_review_round"] = round_done
         item.attempts["pr_review_iter"] = item.attempts.get("pr_review_iter", 0) + 1
-        body_only = payload.get("review_body_only_findings") or []
+        body_only = (
+            [dict(finding) for finding in stored_review.body_only_findings]
+            if ctx.review_backend is not None
+            else payload.get("review_body_only_findings") or []
+        )
+        payload["review_body_only_findings"] = body_only
         if not live_threads and not body_only:
             outcome = self._write_go(item, ctx)
             return self._cleanup_review_worktree_then(item, outcome)
@@ -90,7 +97,9 @@ class PrReviewGate(_PrReviewHost):
             return self._cleanup_review_worktree_then(
                 item, StageOutcome(Disposition.SKIP, "exhaustion")
             )
-        remediation = _normalize_remediation_threads(live_threads)
+        remediation = _normalize_remediation_threads(
+            _remediation_review_threads(live_threads, body_only)
+        )
         payload["remediation_threads"] = remediation
         payload["remediation_thread_snapshots"] = [dict(thread) for thread in live_threads]
         payload["unresolved_threads_before_address"] = len(remediation)

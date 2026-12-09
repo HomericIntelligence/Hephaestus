@@ -84,6 +84,9 @@ from .stage_results import Continue, JobRequest
 from .work_item import ItemKind, WorkItem
 
 if TYPE_CHECKING:
+    from hephaestus.automation.artifact_journal import ArtifactJournal
+    from hephaestus.automation.artifact_store import ReviewStore
+
     from .coordinator_types import PipelineConfig
     from .stage_github import StageGitHub
 
@@ -218,6 +221,22 @@ class StageContext:
     branch_worktree_owner_status: (
         Callable[[WorkItem, str, str], BranchWorktreeOwnerStatus] | None
     ) = None
+    artifact_store: ArtifactJournal | StageGitHub | None = None
+    review_backend: ReviewStore | None = None
+
+    @property
+    def artifact_journal(self) -> ArtifactJournal | StageGitHub:
+        """Return the selected plan journal, preserving the native default."""
+        return self.artifact_store if self.artifact_store is not None else self.github
+
+    @property
+    def reviews(self) -> ReviewStore:
+        """Return the selected review store, preserving the native default."""
+        if self.review_backend is not None:
+            return self.review_backend
+        from hephaestus.automation.artifact_store_github import GitHubReviewStore
+
+        return GitHubReviewStore(self.github)
 
     def now(self) -> float:
         """Return the injected stage clock value (monotonic in the coordinator)."""

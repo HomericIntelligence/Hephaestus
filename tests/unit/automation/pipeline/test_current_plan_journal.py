@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pytest
 
+from hephaestus.automation.current_plan import read_current_plan
 from hephaestus.automation.issue_timeline import plan_issue_timeline_compaction
 from hephaestus.automation.pipeline.plan_journal import reconcile_plan_journal
 from hephaestus.automation.plan_review_session import (
     PlanReviewSessionLostError,
     PlanReviewSessionStore,
 )
+from hephaestus.automation.requirements_recovery import ATHENA_FINALIZED_PLAN_PREFIX
 from hephaestus.automation.review_journal import (
     IssueComment,
     journal_snapshot,
@@ -98,3 +101,26 @@ def test_direct_provider_rejects_unversioned_model_metadata(tmp_path: Path) -> N
 
     with pytest.raises(PlanReviewSessionLostError):
         store.recover_active(repo="org/repo", issue=602)
+
+
+def test_current_plan_keeps_finalized_issue_body_before_journal_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The selected journal delegates sealed issue-body authority before discovery."""
+    template = (
+        "## Files to Modify\n- `src/selected.py`\n\n"
+        f"{ATHENA_FINALIZED_PLAN_PREFIX}R={'a' * 64} P=123456789:{'b' * 64} "
+        f"V=987654321:{'c' * 64} F=<F> -->"
+    )
+    body = template.replace("F=<F>", f"F={hashlib.sha256(template.encode()).hexdigest()}")
+    journal = FakeStageGitHub(issue_body=body)
+
+    def unexpected_discovery(_issue: int) -> None:
+        pytest.fail("finalized issue-body authority must precede journal discovery")
+
+    monkeypatch.setattr(journal, "discover_plan", unexpected_discovery)
+
+    current = read_current_plan(265, journal)
+
+    assert current.finalized_body
+    assert current.plan.plan_text == body

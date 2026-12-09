@@ -107,11 +107,25 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
             return self.config.repo_state_roots.get(repo, root) / "build" / ".automation-state"
 
         github_factory = self._github_factory
+        github = github_factory(repo, root) if github_factory is not None else self.github
+        from hephaestus.automation.artifact_backends import build_backend_stores
+
+        artifact_store, review_backend = build_backend_stores(
+            github=github,
+            org=self.config.org,
+            repo=repo,
+            backend=getattr(self.config, "artifact_backend", "github-issue-comment"),
+            state_root=learning_state_dir(),
+            discussion_category=getattr(self.config, "artifact_discussion_category", ""),
+            dry_run=self.config.dry_run,
+        )
         ctx = stages_mod.StageContext(
             config=self.config,
             org=self.config.org,
             dry_run=self.config.dry_run,
-            github=(github_factory(repo, root) if github_factory is not None else self.github),
+            github=github,
+            artifact_store=artifact_store,
+            review_backend=review_backend,
             paths=ct._Paths(
                 repo_root=root,
                 worktree=root,

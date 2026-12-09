@@ -5,16 +5,27 @@ from __future__ import annotations
 import hashlib
 import logging
 import subprocess
+from collections.abc import Mapping
 from concurrent.futures import CancelledError
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from threading import Event
 from typing import Any
 
+from hephaestus.automation.artifact_backends import build_backend_stores
+from hephaestus.automation.artifact_journal import ArtifactJournal
+from hephaestus.automation.artifact_store import (
+    FindingDecision,
+    ReviewStore,
+    collapse_findings,
+    parse_review_decisions,
+)
 from hephaestus.automation.comment_identity import CommentAliasConflictError
 from hephaestus.automation.current_plan import read_current_plan
 from hephaestus.automation.operation_deadlines import operation_deadline_after
 from hephaestus.automation.pipeline.admission import parse_publication_scope_files
 from hephaestus.automation.pipeline.github_jobs import (
+    ApplyPrReviewDecisionsRequest,
     CurrentPlanScopeRead,
     DecompositionChildLabelsApplied,
     DecompositionChildLabelsRequest,
@@ -57,6 +68,9 @@ class PipelineGitHubJobRunner:
     org: str
     dry_run: bool
     gh_timeout: int = 120
+    repo_state_roots: Mapping[str, Path] = field(default_factory=dict)
+    artifact_backend: str = "github-issue-comment"
+    artifact_discussion_category: str = ""
 
     def run(
         self,
@@ -83,12 +97,23 @@ class PipelineGitHubJobRunner:
             repo_root=job.repo_root,
             gh_timeout=self.gh_timeout,
         )
+        state_root = self.repo_state_roots.get(job.repo, job.repo_root)
+        artifact_journal, review_store = build_backend_stores(
+            github=github,
+            org=self.org,
+            repo=job.repo,
+            backend=self.artifact_backend,
+            state_root=state_root / "build" / ".automation-state",
+            discussion_category=self.artifact_discussion_category,
+            dry_run=self.dry_run,
+        )
         request_deadline_s = (
             job.request.deadline_s
             if isinstance(
                 job.request,
                 (
                     ReconcilePrReviewRequest,
+                    ApplyPrReviewDecisionsRequest,
                     ReadRateBudgetRequest,
                     ReadCurrentPlanScopeRequest,
                     ReadRepositoryValidationCIRequest,
@@ -103,7 +128,12 @@ class PipelineGitHubJobRunner:
                 operation_deadline_s = min(operation_deadline_s, bound)
         try:
             with github.operation_deadline(operation_deadline_s, shutdown=shutdown):
-                return self._run_request(job, github)
+                return self._run_request(
+                    job,
+                    github,
+                    review_store=review_store,
+                    artifact_journal=artifact_journal,
+                )
         except (subprocess.TimeoutExpired, CancelledError) as error:
             if not isinstance(job.request, ReadRepositoryValidationCIRequest):
                 raise
@@ -167,13 +197,21 @@ class PipelineGitHubJobRunner:
             return RebaseConflictInspected(request, False, "rebase live state is unavailable")
         return RebaseConflictInspected(request, True, "exact GO conflict confirmed")
 
-    def _run_request(self, job: GitHubJob, github: PipelineGitHub) -> GitHubReceipt:
+    def _run_request(
+        self,
+        job: GitHubJob,
+        github: PipelineGitHub,
+        review_store: ReviewStore | None = None,
+        artifact_journal: ArtifactJournal | None = None,
+    ) -> GitHubReceipt:
         """Dispatch one closed request inside its operation deadline."""
         match job.request:
             case InspectRebaseConflictRequest():
                 return self._inspect_rebase_conflict(job.request, github)
             case ReadCurrentPlanScopeRequest():
-                return self._read_current_plan_scope(job.request, github)
+                return self._read_current_plan_scope(
+                    job.request, artifact_journal if artifact_journal is not None else github
+                )
             case ReadRepositoryValidationCIRequest():
                 return github.read_repository_validation_ci(job.request)
             case ReadRateBudgetRequest():
@@ -184,21 +222,35 @@ class PipelineGitHubJobRunner:
                     reset_epoch=facts[1] if facts is not None else None,
                 )
             case InspectDirtyDirectPrStateRequest():
-                return _read_dirty_direct_state(job.request, github)
+                return _read_dirty_direct_state(
+                    job.request,
+                    github,
+                    artifact_journal=artifact_journal,
+                )
             case ReconcilePrReviewRequest():
-                return self._reconcile_pr_review(job.request, github)
+                return self._reconcile_pr_review(job.request, github, review_store=review_store)
+            case ApplyPrReviewDecisionsRequest():
+                return self._apply_pr_review_decisions(
+                    job.request, github, review_store=review_store
+                )
             case RunMergeWaitCycleRequest():
                 return self._run_merge_wait_cycle(job.request, github)
             case DecompositionChildrenRequest():
-                return _create_decomposition_children(job.request, github)
+                return _create_decomposition_children(
+                    job.request, github, artifact_journal=artifact_journal
+                )
             case DecompositionParentTransitionRequest():
-                return _transition_decomposition_parent(job.request, github)
+                return _transition_decomposition_parent(
+                    job.request, github, artifact_journal=artifact_journal
+                )
             case DecompositionChildLabelsRequest():
                 return _apply_decomposition_child_labels(job.request, github)
+        # The match is closed: every closed request case returns above.
+        raise AssertionError(f"unhandled request: {job.request!r}")
 
     @staticmethod
     def _read_current_plan_scope(
-        request: ReadCurrentPlanScopeRequest, github: PipelineGitHub
+        request: ReadCurrentPlanScopeRequest, github: Any
     ) -> CurrentPlanScopeRead:
         """Return scope only after a complete current-plan read."""
         plan = read_current_plan(request.issue_number, github).plan
@@ -229,31 +281,82 @@ class PipelineGitHubJobRunner:
     def _reconcile_pr_review(
         request: ReconcilePrReviewRequest,
         github: Any,
+        review_store: ReviewStore | None = None,
     ) -> PrReviewReconciled:
-        """Apply thread decisions, post the findings, and read GitHub back.
-
-        GitHub is the record: the receipt carries the threads GitHub lists after
-        the post, not the host's own bookkeeping.
-        """
-        github.apply_review_thread_decisions(
-            request.pr_number,
-            resolved_thread_ids=request.resolved_thread_ids,
-            feedback=request.feedback.thaw(),
-        )
+        """Publish findings and read the selected review store back."""
         findings = request.findings.thaw()
         findings = findings if isinstance(findings, list) else []
         inline, body_only = place_findings(
             [finding for finding in findings if isinstance(finding, dict)],
             request.review_diff,
         )
-        if inline or body_only or request.summary:
-            github.post_review(request.pr_number, inline, body_only, request.summary)
+        feedback = request.feedback.thaw()
+        feedback = feedback if isinstance(feedback, dict) else {}
+        resolved = set(request.resolved_thread_ids)
+        decisions = [
+            *(FindingDecision(thread_id=thread_id, resolved=True) for thread_id in resolved),
+            *(
+                FindingDecision(thread_id=thread_id, feedback=str(detail))
+                for thread_id, detail in feedback.items()
+                if thread_id not in resolved
+            ),
+        ]
+        if review_store is None:
+            from hephaestus.automation.artifact_store_github import GitHubReviewStore
+
+            review_store = GitHubReviewStore(github)
+            review_store.apply_decisions(request.pr_number, decisions)
+            # Keep native publication payloads unchanged, including duplicates.
+            if inline or body_only or request.summary:
+                github.post_review(request.pr_number, inline, body_only, request.summary)
+            stored = review_store.read_open(request.pr_number)
+        else:
+            stored = review_store.apply_decisions(request.pr_number, decisions)
+            if inline or body_only or request.summary:
+                placed, unplaced = collapse_findings(inline, body_only)
+                stored = review_store.publish(
+                    request.pr_number, placed, unplaced, summary=request.summary
+                )
+        unresolved = list(stored.unresolved_threads)
         return PrReviewReconciled(
             request=request,
-            unresolved_threads=FrozenJson.snapshot(
-                github.list_unresolved_review_threads(request.pr_number)
-            ),
+            unresolved_threads=FrozenJson.snapshot(unresolved),
             body_only_findings=FrozenJson.snapshot(body_only),
+        )
+
+    @staticmethod
+    def _apply_pr_review_decisions(
+        request: ApplyPrReviewDecisionsRequest,
+        github: Any,
+        review_store: ReviewStore | None = None,
+    ) -> PrReviewReconciled:
+        """Apply implementation decisions through host-owned storage operations."""
+        if review_store is None:
+            from hephaestus.automation.artifact_store_github import GitHubReviewStore
+
+            review_store = GitHubReviewStore(github)
+        raw_threads_value = request.remediation_threads.thaw()
+        raw_threads = raw_threads_value if isinstance(raw_threads_value, list) else []
+        allowed = {
+            str(thread.get("finding_id") or thread.get("thread_id") or "").strip()
+            for thread in raw_threads
+            if isinstance(thread, dict)
+        }
+        decisions = parse_review_decisions(request.response, allowed - {""})
+        stored = review_store.read_open(request.pr_number)
+        open_ids = {
+            str(value)
+            for thread in (*stored.unresolved_threads, *stored.body_only_findings)
+            for key in ("finding_id", "thread_id", "id")
+            if isinstance((value := thread.get(key)), str) and value
+        }
+        pending = tuple(decision for decision in decisions if decision.thread_id in open_ids)
+        if pending:
+            stored = review_store.apply_decisions(request.pr_number, pending)
+        return PrReviewReconciled(
+            request=request,
+            unresolved_threads=FrozenJson.snapshot(list(stored.unresolved_threads)),
+            body_only_findings=FrozenJson.snapshot(list(stored.body_only_findings)),
         )
 
     @staticmethod
@@ -471,12 +574,16 @@ def _blocked_failing_check_names(github: Any, pr_number: int) -> tuple[str, ...]
 
 
 def _read_dirty_direct_state(
-    request: InspectDirtyDirectPrStateRequest, github: StageGitHub
+    request: InspectDirtyDirectPrStateRequest,
+    github: StageGitHub,
+    *,
+    artifact_journal: ArtifactJournal | None = None,
 ) -> DirtyDirectPrStateRead:
     """Read complete PR and actor-owned plan evidence through one fresh accessor."""
     branches = github.open_prs_for_branch(request.branch)
     issue_pr = github.find_pr_for_issue(request.issue_number)
-    comments = github.issue_comments(request.issue_number)
+    journal = artifact_journal if artifact_journal is not None else github
+    comments = journal.issue_comments(request.issue_number)
     issue = github.gh_issue_json(request.issue_number)
     issue_number = issue.get("number")
     if type(issue_number) is not int or issue_number != request.issue_number:
@@ -513,7 +620,10 @@ def _read_parent_preservation_digests(github: PipelineGitHub, issue_number: int)
 
 
 def _create_decomposition_children(
-    request: DecompositionChildrenRequest, github: PipelineGitHub
+    request: DecompositionChildrenRequest,
+    github: PipelineGitHub,
+    *,
+    artifact_journal: ArtifactJournal | None = None,
 ) -> DecompositionChildrenCreated:
     """Create or recover every child, then verify one exact readback each.
 
@@ -528,6 +638,7 @@ def _create_decomposition_children(
         tree_digest,
     )
 
+    journal = artifact_journal if artifact_journal is not None else github
     failures: list[str] = []
     units = normalize_work_tree(request.tree.thaw())
     if units is None:
@@ -582,7 +693,7 @@ def _create_decomposition_children(
                 parent_issue=request.issue_number,
                 unit=unit,
                 prerequisite_issues=prerequisite_issues,
-                plan_revision=_read_parent_revision(github, request.issue_number),
+                plan_revision=_read_parent_revision(journal, request.issue_number),
                 requirements_epoch=request.requirements_epoch,
                 marker=marker,
             )
@@ -622,7 +733,7 @@ def _create_decomposition_children(
             parent_issue=request.issue_number,
             unit=unit,
             prerequisite_issues=prerequisite_issues,
-            plan_revision=_read_parent_revision(github, request.issue_number),
+            plan_revision=_read_parent_revision(journal, request.issue_number),
             requirements_epoch=request.requirements_epoch,
             marker=marker,
         )
@@ -658,7 +769,7 @@ def _create_decomposition_children(
     )
 
 
-def _read_parent_revision(github: PipelineGitHub, issue_number: int) -> int:
+def _read_parent_revision(github: Any, issue_number: int) -> int:
     """Read the parent's current plan revision for child provenance."""
     try:
         from hephaestus.automation.review_journal import journal_snapshot
@@ -697,21 +808,29 @@ def _open_issue_bodies(github: PipelineGitHub) -> dict[int, dict[str, object]]:
 
 
 def _transition_decomposition_parent(
-    request: DecompositionParentTransitionRequest, github: PipelineGitHub
+    request: DecompositionParentTransitionRequest,
+    github: PipelineGitHub,
+    *,
+    artifact_journal: ArtifactJournal | None = None,
 ) -> DecompositionParentTransitioned:
     """Publish the summary, apply the exclusive labels, and read everything back."""
     failures: list[str] = []
     title_before, body_before = _read_parent_preservation_digests(github, request.issue_number)
-    from hephaestus.automation.github_api.issues import gh_issue_upsert_comment
-
     try:
-        owner, name = github._owner_name()
-        gh_issue_upsert_comment(
-            request.issue_number,
-            request.summary_marker,
-            request.summary_body,
-            repo=(owner, name),
-        )
+        if artifact_journal is not None:
+            artifact_journal.upsert_issue_comment(
+                request.issue_number, request.summary_marker, request.summary_body
+            )
+        else:
+            from hephaestus.automation.github_api.issues import gh_issue_upsert_comment
+
+            owner, name = github._owner_name()
+            gh_issue_upsert_comment(
+                request.issue_number,
+                request.summary_marker,
+                request.summary_body,
+                repo=(owner, name),
+            )
     except Exception as error:
         failures.append(f"summary publication failed: {error}")
     try:

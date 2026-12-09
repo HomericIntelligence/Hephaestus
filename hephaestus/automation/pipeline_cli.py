@@ -664,6 +664,20 @@ def build_parser(*, profile: str = "full") -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--artifact-backend",
+        choices=("github-issue-comment", "filesystem", "github-discussion"),
+        default="github-issue-comment",
+        help=text(
+            "Store plans and review findings in one selected backend (default: %(default)s)."
+        ),
+    )
+    parser.add_argument(
+        "--artifact-discussion-category",
+        default="",
+        metavar="NAME",
+        help=text("GitHub Discussion category required by the github-discussion artifact backend."),
+    )
+    parser.add_argument(
         "--rebase",
         action="store_true",
         help=text("Rebase each selected worktree against origin/main, then continue the queue."),
@@ -860,6 +874,11 @@ def parse_args(argv: list[str] | None = None, *, profile: str = "full") -> argpa
         parser.error(text("--rebase requires the implementation stage"))
     if args.reset_plan_review_session and not args.issues:
         parser.error(text("--reset-plan-review-session requires explicit --issues"))
+    if (
+        args.artifact_backend == "github-discussion"
+        and not args.artifact_discussion_category.strip()
+    ):
+        parser.error(text("--artifact-discussion-category is required for GitHub Discussions"))
     return args
 
 
@@ -930,6 +949,8 @@ def build_config(
         "host_verification_pyxis_quota_root",
         "podman_machine",
         "podman_machine_preflight_failed",
+        "artifact_backend",
+        "artifact_discussion_category",
     )
     options = {name: getattr(args, name) for name in common_fields}
     agent = args.agent_spec.agent or getattr(args, "agent", None) or "claude"

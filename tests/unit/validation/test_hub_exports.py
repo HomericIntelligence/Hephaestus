@@ -40,6 +40,7 @@ PR_REVIEW_THREADS_INTENDED_PRIVATES = frozenset(
         "_issue_number",
         "_normalize_remediation_threads",
         "_parse_review_response",
+        "_remediation_review_threads",
         "_parse_validation_result",
         "_review_context_kind",
         "_scope_retraction_paths",
