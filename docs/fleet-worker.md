@@ -296,13 +296,21 @@ remain at the base revision. A dirty worktree keeps every edit. The worker
 classifies its paths and never resets or cleans it to make a command succeed.
 
 After the provider turn, the worker runs `testCommand` in the workspace with
-`budgets.testTimeoutSeconds`. It retains only the command digest, exit code,
-duration, and output digest. An implementation stage signs a commit when changes
-exist, runs the configured Git hooks, publishes the admitted branch with
-absent-ref force-with-lease protection, and creates a pull request whose body
-contains `Closes #<issue>` on its own line. Planning and review stages do not
-publish. Their terminal records use `plan_recorded` or `review_recorded` and the
-private result reference.
+`budgets.testTimeoutSeconds`. It bounds captured test output at 64 KiB and
+retains only the command digest, exit code, duration, and output digest. Excess
+output returns `failed` with `test_output_limit`.
+
+An implementation stage signs a commit when changes exist, runs the configured
+Git hooks, publishes the admitted branch with absent-ref force-with-lease
+protection, and creates a pull request whose body contains `Closes #<issue>` on
+its own line. The worker image MUST configure `user.name`, `user.email`,
+`gpg.format`, `user.signingkey`, and `commit.gpgsign` in repository-local Git
+configuration. The stage runner uses a sanitized Git signing environment that
+ignores global and system Git configuration. The commit helper requires `git
+commit -S`; unavailable or invalid signing configuration returns `commit_failed`.
+
+Planning and review stages do not publish. Their terminal records use
+`plan_recorded` or `review_recorded` and the private result reference.
 
 The reply uses the common worker acknowledgment envelope. Its receipt is one
 validated `hi/fleet/stage-result/v1` record. A retained command ID returns the

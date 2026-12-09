@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 from argparse import Namespace
@@ -16,11 +17,12 @@ import pytest
 
 import hephaestus.fleet.stage_runner as stage_runner
 import hephaestus.fleet.worker_cli as worker_cli
-from hephaestus.config.child_environments import build_git_child_env
+from hephaestus.config.child_environments import build_git_child_env, build_git_signing_env
 from hephaestus.fleet.journal import WorkerJournal
 from hephaestus.fleet.provider import ProviderError
 from hephaestus.fleet.stage_contract import bind_result
 from hephaestus.fleet.worker import FleetWorker
+from hephaestus.git.commit_paths import parse_porcelain_status
 from scripts.check_conventional_commit import validate_subject
 
 pytestmark = pytest.mark.precommit
@@ -183,8 +185,10 @@ def _publish(monkeypatch: pytest.MonkeyPatch, worker: FakeWorker) -> dict[str, A
         calls["commits"].append((issue, worktree, kwargs))
         return _git(worktree, "rev-parse", "HEAD")
 
-    def publish(branch: str, source_sha: str, worktree: Path) -> None:
-        calls["pushes"].append((branch, source_sha, worktree))
+    def publish(
+        branch: str, source_sha: str, worktree: Path, *, timeout: int | None = None
+    ) -> None:
+        calls["pushes"].append((branch, source_sha, worktree, timeout))
 
     def pull(arguments: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls["pulls"].append((arguments, kwargs))
@@ -234,6 +238,13 @@ def test_fresh_workspace_runs_tests_publishes_and_replays(monkeypatch, harness) 
     assert calls["commits"][0][2]["disable_hooks"] is False
     assert calls["commits"][0][2]["claude_message_agent"] is None
     assert calls["pushes"][0][:2] == ("3853-stage", worker.base)
+    assert isinstance(calls["pushes"][0][3], int)
+    assert 0 < calls["pushes"][0][3] <= command["budgets"]["deadlineSeconds"]
+    signing_env_factory = calls["commits"][0][2]["signing_env_factory"]
+    assert signing_env_factory is build_git_signing_env
+    signing_env = signing_env_factory()
+    assert signing_env["GIT_CONFIG_GLOBAL"] == os.devnull
+    assert signing_env["GIT_CONFIG_NOSYSTEM"] == "1"
     pull_request = calls["pulls"][0][0]
     title = pull_request[pull_request.index("--title") + 1]
     assert title == "feat(fleet): implement issue #3853"
@@ -434,13 +445,81 @@ def test_test_failures_are_terminal_results(harness, test_command, reason, exit_
     assert worker.journal.commands[command["idempotencyKey"]]["result"] == result
 
 
+def test_test_output_limit_is_a_terminal_result(monkeypatch, harness) -> None:
+    """Bound captured test output and retain a deterministic failure receipt."""
+    worker, _ = harness
+    calls = _publish(monkeypatch, worker)
+    command = _base_command(worker)
+    test_command = [sys.executable, "-c", "print('x' * 65537)"]
+
+    result = stage_runner.run_stage(worker, _message(command, test_command=test_command))
+
+    assert _receipt(result)["outcome"] == "failed"
+    assert _receipt(result)["reasonCode"] == "test_output_limit"
+    assert _receipt(result)["tests"]["exitCode"] == 1
+    assert worker.journal.commands[command["idempotencyKey"]]["result"] == result
+    assert calls == {"commits": [], "pushes": [], "pulls": []}
+
+
+def test_post_turn_change_limit_is_a_terminal_result(monkeypatch, harness) -> None:
+    """Reject an oversized post-turn path set before result-schema validation."""
+    worker, _ = harness
+    command = _base_command(worker)
+    original_status = stage_runner._status
+    status_calls = 0
+
+    def status(workspace: Path) -> list[str]:
+        nonlocal status_calls
+        status_calls += 1
+        if status_calls == 1:
+            return original_status(workspace)
+        return [f"path-{index}.py" for index in range(4097)]
+
+    monkeypatch.setattr(stage_runner, "_status", status)
+
+    result = stage_runner.run_stage(
+        worker,
+        _message(command, test_command=[sys.executable, "-c", "raise SystemExit(7)"]),
+    )
+
+    assert _receipt(result)["outcome"] == "failed"
+    assert _receipt(result)["reasonCode"] == "workspace_change_limit"
+    assert worker.journal.commands[command["idempotencyKey"]]["result"] == result
+
+
+def test_post_turn_malformed_status_is_a_terminal_result(monkeypatch, harness) -> None:
+    """Translate malformed porcelain output into a durable terminal failure."""
+    worker, _ = harness
+    command = _base_command(worker)
+    original_parse = parse_porcelain_status
+    parse_calls = 0
+
+    def parse(output: str) -> Any:
+        nonlocal parse_calls
+        parse_calls += 1
+        if parse_calls == 1:
+            return original_parse(output)
+        raise RuntimeError("malformed porcelain status")
+
+    monkeypatch.setattr(stage_runner, "parse_porcelain_status", parse)
+
+    result = stage_runner.run_stage(
+        worker,
+        _message(command, test_command=[sys.executable, "-c", "raise SystemExit(7)"]),
+    )
+
+    assert _receipt(result)["outcome"] == "failed"
+    assert _receipt(result)["reasonCode"] == "workspace_unavailable"
+    assert worker.journal.commands[command["idempotencyKey"]]["result"] == result
+
+
 def test_push_rejection_is_failed_without_a_second_push(monkeypatch, harness) -> None:
     """Classify a rejected publication and retain the deterministic result."""
     worker, _ = harness
     calls = _publish(monkeypatch, worker)
 
-    def reject(branch: str, source_sha: str, worktree: Path) -> None:
-        calls["pushes"].append((branch, source_sha, worktree))
+    def reject(branch: str, source_sha: str, worktree: Path, *, timeout: int | None = None) -> None:
+        calls["pushes"].append((branch, source_sha, worktree, timeout))
         raise subprocess.CalledProcessError(1, ["git", "push"], stderr="rejected")
 
     monkeypatch.setattr(stage_runner, "publish_branch_if_absent", reject)
@@ -500,8 +579,10 @@ def test_push_timeout_retains_intent_without_repeating_publication(monkeypatch, 
     worker, _ = harness
     calls = _publish(monkeypatch, worker)
 
-    def timeout(branch: str, source_sha: str, worktree: Path) -> None:
-        calls["pushes"].append((branch, source_sha, worktree))
+    def timeout(
+        branch: str, source_sha: str, worktree: Path, *, timeout: int | None = None
+    ) -> None:
+        calls["pushes"].append((branch, source_sha, worktree, timeout))
         raise subprocess.TimeoutExpired(["git", "push"], 1)
 
     monkeypatch.setattr(stage_runner, "publish_branch_if_absent", timeout)

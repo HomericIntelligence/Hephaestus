@@ -12,14 +12,26 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from hephaestus.config.child_environments import read_approved_parent_env
+from hephaestus.config.child_environments import build_git_signing_env, read_approved_parent_env
 from hephaestus.fleet.provider import ProviderError
-from hephaestus.fleet.stage_contract import RESULT_SCHEMA, bind_result, digest, validate_command
+from hephaestus.fleet.session_output import MAX_OUTPUT_BYTES
+from hephaestus.fleet.stage_contract import (
+    MAX_PATHS,
+    RESULT_SCHEMA,
+    bind_result,
+    digest,
+    validate_command,
+)
 from hephaestus.git.commit_paths import parse_porcelain_status
 from hephaestus.git.gh.client import _gh_call
 from hephaestus.git.git_utils import commit_if_changes, publish_branch_if_absent
 from hephaestus.utils.git import run_git
-from hephaestus.utils.helpers import SubprocessError, TimeoutExpired, run_subprocess
+from hephaestus.utils.helpers import (
+    SubprocessError,
+    SubprocessOutputLimitExceeded,
+    TimeoutExpired,
+    run_subprocess,
+)
 
 if TYPE_CHECKING:
     from hephaestus.fleet.worker import FleetWorker
@@ -169,9 +181,9 @@ def _status(workspace: Path) -> list[str]:
             ["git", "-C", str(workspace), "status", "--porcelain", "-z"],
             timeout=None,
         ).stdout
-    except (OSError, SubprocessError) as error:
+        return [path for _status, path in parse_porcelain_status(output)]
+    except (OSError, RuntimeError, SubprocessError) as error:
         raise _StageError("workspace_unavailable") from error
-    return [path for _status, path in parse_porcelain_status(output)]
 
 
 def _head(workspace: Path) -> str:
@@ -277,7 +289,7 @@ def _prepare_workspace(worker: FleetWorker, command: dict[str, Any]) -> tuple[li
         raise
     except (OSError, SubprocessError) as error:
         raise _StageError("workspace_unavailable") from error
-    if len(paths) > 4096:
+    if len(paths) > MAX_PATHS:
         raise _StageError("workspace_change_limit")
     classification = "clean" if not paths else "dirty: " + ", ".join(paths[:128])
     return paths, classification
@@ -349,6 +361,7 @@ def _run_tests(
             cwd=workspace,
             check=False,
             timeout=timeout,
+            max_output_bytes=MAX_OUTPUT_BYTES,
         )
     except TimeoutExpired as error:
         record.update(
@@ -357,6 +370,13 @@ def _run_tests(
             summaryDigest=_output_digest(error.stdout, error.stderr),
         )
         return record, "test_timeout"
+    except SubprocessOutputLimitExceeded as error:
+        record.update(
+            exitCode=1,
+            durationSeconds=min(86_400, int(time.monotonic() - started)),
+            summaryDigest=_output_digest(error.stdout, error.stderr),
+        )
+        return record, "test_output_limit"
     except OSError:
         record.update(
             exitCode=127,
@@ -379,10 +399,13 @@ def _changed_paths(workspace: Path, base_revision: str) -> list[str]:
             ["git", "-C", str(workspace), "diff", "--name-only", "-z", base_revision, "--"],
             timeout=None,
         ).stdout
-    except (OSError, SubprocessError) as error:
+        committed = {path for path in output.split("\0") if path}
+        paths = committed | set(_status(workspace))
+    except (OSError, RuntimeError, SubprocessError) as error:
         raise _StageError("workspace_unavailable") from error
-    committed = {path for path in output.split("\0") if path}
-    return sorted(committed | set(_status(workspace)))
+    if len(paths) > MAX_PATHS:
+        raise _StageError("workspace_change_limit")
+    return sorted(paths)
 
 
 def _pull_request(command: dict[str, Any], deadline: float) -> dict[str, Any]:
@@ -424,6 +447,7 @@ def _publish_implementation(
             issue_body=f"Closes #{command['issue']}",
             disable_hooks=False,
             claude_message_agent=None,
+            signing_env_factory=build_git_signing_env,
             timeout=_remaining(deadline),
         )
     except RuntimeError as error:
@@ -432,7 +456,9 @@ def _publish_implementation(
         raise _StageError("commit_failed")
     head_revision = committed if isinstance(committed, str) else _head(workspace)
     try:
-        publish_branch_if_absent(command["branch"], head_revision, workspace)
+        publish_branch_if_absent(
+            command["branch"], head_revision, workspace, timeout=_remaining(deadline)
+        )
     except (OSError, TimeoutExpired):
         raise
     except (RuntimeError, SubprocessError) as error:
