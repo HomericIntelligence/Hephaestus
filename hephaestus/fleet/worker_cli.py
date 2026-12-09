@@ -76,6 +76,8 @@ def _receive_response(connection: socket.socket, deadline: float) -> bytes:
 
 def _dispatch(worker: FleetWorker, message: dict[str, Any]) -> dict[str, Any]:
     operation = message.get("operation")
+    if operation == "run-stage":
+        return worker.run_stage(message)
     if operation == "associate-job":
         return worker.associate_job(message)
     if operation == "job-result":
@@ -160,6 +162,26 @@ def _export_output(args: argparse.Namespace) -> int:
     return 0
 
 
+def _attach(args: argparse.Namespace) -> int:
+    """Forward attach operations, including one bounded private stage message."""
+    if args.operation == "run-stage":
+        data = sys.stdin.buffer.read(_MAX_MESSAGE + 1)
+        if len(data) > _MAX_MESSAGE:
+            raise ValueError("message_limit")
+        message = json.loads(data)
+        if not isinstance(message, dict) or message.get("operation") != "run-stage":
+            raise ValueError("invalid_message")
+        budgets = message.get("budgets", {})
+        deadline = budgets.get("deadlineSeconds") if isinstance(budgets, dict) else None
+        timeout = deadline + 5 if type(deadline) is int and 1 <= deadline <= 86_400 else 40
+        print(json.dumps(exchange(args.state_dir, message, timeout=timeout)))
+        return 0
+    for line in sys.stdin:
+        message = json.loads(line)
+        print(json.dumps(exchange(args.state_dir, message)), flush=True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run hephaestus-fleet-worker through the shared console-script boundary.
 
@@ -190,7 +212,7 @@ def _run(argv: list[str] | None = None) -> int:
     exporting.add_argument("--session-id", required=True)
     exporting.add_argument("--generation", required=True, type=int)
     exporting.add_argument("--output", required=True, type=Path)
-    for operation in ("attach", "inventory", "events"):
+    for operation in ("attach", "run-stage", "inventory", "events"):
         command = subcommands.add_parser(operation)
         command.add_argument("--state-dir", required=True, type=Path)
         if operation == "events":
@@ -220,10 +242,8 @@ def _run(argv: list[str] | None = None) -> int:
                 runtime.close()
     elif args.operation == "export-output":
         return _export_output(args)
-    elif args.operation == "attach":
-        for line in sys.stdin:
-            message = json.loads(line)
-            print(json.dumps(exchange(args.state_dir, message)), flush=True)
+    elif args.operation in {"attach", "run-stage"}:
+        return _attach(args)
     else:
         print(
             json.dumps(
