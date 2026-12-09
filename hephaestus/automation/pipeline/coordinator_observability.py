@@ -262,7 +262,7 @@ class CoordinatorGaugeEmitter:
         self,
         *,
         snapshot: Callable[[], dict[str, Any]],
-        record_event: Callable[..., None],
+        record_event: Callable[..., bool],
         metrics_registry: Callable[[], Any],
         alert_tracker: Callable[[], Any],
         observed_inflight_repos: set[str],
@@ -285,9 +285,11 @@ class CoordinatorGaugeEmitter:
     def _record_snapshot(self, snapshot: dict[str, Any]) -> None:
         """Record one snapshot in memory and durably on change or interval.
 
-        Every tick reaches the bounded in-memory ring. The durable write
-        happens only when the snapshot changed or the heartbeat interval
-        elapsed, so a quiet 1 Hz tick does not fill the event log.
+        Accepted ticks reach the bounded in-memory ring. The emitter requests
+        a durable write only when the snapshot changed or the heartbeat
+        interval elapsed, so a quiet 1 Hz tick does not fill the event log.
+        The host can reject that request at its own throttle. Durable
+        bookkeeping follows acceptance so a rejected change remains pending.
         """
         encoded = json.dumps(snapshot, sort_keys=True, default=str)
         now = self._clock()
@@ -297,10 +299,10 @@ class CoordinatorGaugeEmitter:
             or now - self._last_recorded_at >= self._heartbeat_interval_s
         )
         durable = changed or due
-        if durable:
+        accepted = self._record_event("metrics_snapshot", snapshot, heartbeat=durable)
+        if durable and accepted:
             self._last_encoded_snapshot = encoded
             self._last_recorded_at = now
-        self._record_event("metrics_snapshot", snapshot, heartbeat=durable)
 
     def emit_observability_tick(self) -> None:
         """Update live gauges and record alert state transitions."""

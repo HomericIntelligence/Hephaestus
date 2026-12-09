@@ -165,16 +165,20 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
 
     def _record_stage_event(self, event: StageEvent) -> None:
         """Validate and persist a closed-schema event emitted by a stage."""
-        _observability.record_stage_event(event, record_fn=self._record_event)
+        _observability.record_stage_event(event, record_fn=self._emit_event)
 
-    def _record_event(self, event: str, *fields: ct.Any, heartbeat: bool = True) -> None:
-        """Append an event to memory and, when configured, to JSONL on disk.
+    def _emit_event(self, event: str, *fields: ct.Any) -> None:
+        """Supply the None-returning callback used by observability helpers."""
+        self._record_event(event, *fields)
+
+    def _record_event(self, event: str, *fields: ct.Any, heartbeat: bool = True) -> bool:
+        """Record an admitted event and return whether the gate accepted it.
 
         The emitter passes ``heartbeat=False`` for a deduplicated snapshot
         tick that must stay in memory only.
         """
         if not self._maybe_record_event(event):
-            return
+            return False
         _observability.record_event(
             self,
             event,
@@ -183,6 +187,7 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
             logger=logger,
             heartbeat=heartbeat,
         )
+        return True
 
     def _snapshot_writer_suppressed(self, now: float) -> bool:
         """Return whether the idle grace period has elapsed."""
@@ -248,7 +253,7 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
             interval_s=_checkpoint.interval_from_config(self.config),
             item_key=self._item_key,
             metadata_timeout_s=self.config.metadata_timeout,
-            emit=self._record_event,
+            emit=self._emit_event,
         )
 
     def _observe_agent_heartbeats(self) -> None:

@@ -105,8 +105,9 @@ def test_gauge_emitter_resolves_host_seams_at_each_tick(
     fresh_registry = MetricsRegistry()
     recorded: list[str] = []
 
-    def record(name: str, *fields: Any, **_kwargs: Any) -> None:
+    def record(name: str, *fields: Any, **_kwargs: Any) -> bool:
         recorded.append(name)
+        return True
 
     monkeypatch.setattr(coordinator, "_observability_snapshot", lambda: snapshot)
     monkeypatch.setattr(coordinator, "_metrics_registry", fresh_registry)
@@ -144,7 +145,7 @@ def _emitter_with_clock(
     coordinator.event_log.clear()
     fake_logger = logging.getLogger("hephaestus.automation.pipeline.test-emitter")
 
-    def record(name: str, fields: Any, *, heartbeat: bool = True, **_kwargs: Any) -> None:
+    def record(name: str, fields: Any, *, heartbeat: bool = True, **_kwargs: Any) -> bool:
         # Mirror the host: ``record_event`` appends to the ring, and writes
         # durably only when ``heartbeat`` is True. Unselected snapshot ticks
         # stay in memory. ``recorded`` holds durable writes only.
@@ -158,6 +159,7 @@ def _emitter_with_clock(
         )
         if heartbeat:
             recorded.append((name, fields))
+        return True
 
     emitter = CoordinatorGaugeEmitter(
         snapshot=lambda: coordinator._observability_snapshot(),

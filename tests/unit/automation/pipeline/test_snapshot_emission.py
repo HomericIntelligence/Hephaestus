@@ -42,6 +42,35 @@ def test_throttle_stops_changed_stall_snapshots_before_the_interval(
     assert _ring_snapshot_count(coordinator) == 2
 
 
+@pytest.mark.parametrize("change_burst", [False, True], ids=["control", "change-burst"])
+def test_heartbeat_survives_stabilization_before_the_interval_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change_burst: bool
+) -> None:
+    """A stable snapshot keeps its durable heartbeat after a change burst."""
+    coordinator = _coordinator(tmp_path)
+    coordinator.config = replace(
+        coordinator.config,
+        snapshot_min_interval_s=30.0,
+        snapshot_idle_grace_s=0.0,
+    )
+    clock = _FakeClock()
+    monkeypatch.setattr(coordinator, "_monotonic", clock)
+    durable_ticks: list[int] = []
+    previous_count = 0
+
+    for tick in range(121):
+        if change_burst and tick < 10:
+            coordinator._stalled_ticks = tick
+        coordinator._emit_observability_tick()
+        durable_count = _durable_snapshot_count(coordinator)
+        if durable_count > previous_count:
+            durable_ticks.append(tick)
+        previous_count = durable_count
+        clock.advance(1.0)
+
+    assert durable_ticks == [0, 30, 60, 90, 120]
+
+
 def test_throttle_uses_the_configured_interval(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
