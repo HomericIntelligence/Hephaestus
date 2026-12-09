@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from threading import Event
 from typing import Any
+from urllib.parse import quote
 
 from .dependency_parser import DependencyFact, canonical_dependency_numbers
 from .github_api.graphql import batch_dependency_facts_query, reviewed_pr_state_query
@@ -647,6 +648,84 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
         if not isinstance(data, dict):
             raise RuntimeError(f"PR #{pr_number} body read returned no object")
         return str(data.get("body") or "")
+
+    def _require_stage_repository(self, repository: str) -> None:
+        """Reject a stage-publication read outside the configured repository."""
+        if repository != self._repo_slug:
+            raise ValueError(f"stage publication repository does not match: {repository}")
+
+    def branch_head(self, repository: str, branch: str) -> str:
+        """Return one validated branch head for stage-publication verification."""
+        self._require_stage_repository(repository)
+        encoded_branch = quote(branch, safe="")
+        response = self._gh(
+            [
+                "api",
+                f"repos/{repository}/branches/{encoded_branch}",
+                "--jq",
+                ".commit.sha",
+            ],
+            check=False,
+            with_repo=False,
+        )
+        if response.returncode != 0:
+            raise RuntimeError(response.stderr.strip() or "GitHub branch read failed")
+        head = response.stdout.strip()
+        if len(head) != 40 or any(character not in "0123456789abcdef" for character in head):
+            raise ValueError("GitHub branch head is not a full lowercase SHA")
+        return head
+
+    def pull_request(self, repository: str, number: int) -> dict[str, Any]:
+        """Return the PR publication fields used by stage verification."""
+        self._require_stage_repository(repository)
+        response = self._gh(
+            [
+                "pr",
+                "view",
+                str(number),
+                "--json",
+                "baseRefOid,body,number,state,url",
+            ],
+            check=False,
+        )
+        if response.returncode != 0:
+            raise RuntimeError(response.stderr.strip() or "GitHub pull request read failed")
+        payload = json.loads(response.stdout)
+        if not isinstance(payload, dict):
+            raise ValueError("GitHub pull request response must be an object")
+        base = payload.get("baseRefOid")
+        body = payload.get("body")
+        state = payload.get("state")
+        url = payload.get("url")
+        if (
+            not isinstance(base, str)
+            or len(base) != 40
+            or any(character not in "0123456789abcdef" for character in base)
+            or not isinstance(state, str)
+            or not state
+            or not isinstance(url, str)
+            or not url
+            or (body is not None and not isinstance(body, str))
+        ):
+            raise ValueError("GitHub pull request response has invalid publication fields")
+        return {
+            "number": number,
+            "base": base,
+            "body": body or "",
+            "state": state,
+            "url": url,
+        }
+
+    def changed_paths(self, repository: str, number: int) -> Sequence[str]:
+        """Return every changed path reported by the PR diff."""
+        self._require_stage_repository(repository)
+        response = self._gh(
+            ["pr", "diff", str(number), "--name-only"],
+            check=False,
+        )
+        if response.returncode != 0:
+            raise RuntimeError(response.stderr.strip() or "GitHub pull request diff failed")
+        return tuple(line for line in response.stdout.splitlines() if line)
 
     def pr_has_implementation_state_label(self, pr_number: int) -> tuple[bool, bool]:
         """Return the exclusive implementation-state label flags."""

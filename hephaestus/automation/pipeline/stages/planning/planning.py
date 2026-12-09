@@ -26,6 +26,7 @@ only issue-planning implementation:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from collections.abc import Sequence
@@ -50,6 +51,7 @@ from hephaestus.automation.agent_config import (
     planner_model,
     reviewer_model,
 )
+from hephaestus.automation.current_plan import read_current_plan
 from hephaestus.automation.issue_waves import (
     WAVE_LEASE_PAYLOAD,
     WAVE_NON_CODE_INTENT_PAYLOAD,
@@ -61,6 +63,13 @@ from hephaestus.automation.issue_waves import (
     non_code_intent_skip_is_applied,
 )
 from hephaestus.automation.pipeline.job_failures import agent_failure_diagnostic
+from hephaestus.automation.pipeline.stage_executor import (
+    StageExecutor,
+    StagePlacement,
+    StageProtocolError,
+    digest_for_body,
+    resolve_stage_setup,
+)
 from hephaestus.automation.pipeline.summary import record_summary_action
 from hephaestus.automation.prompts._shared import fence_content
 from hephaestus.automation.prompts.planning import get_plan_prompt
@@ -965,6 +974,105 @@ def _source_workspace_preparation_failure(
     )
 
 
+def _sealed_plan_body(item: WorkItem, ctx: StageContext) -> str | None:
+    """Read the sealed plan body from GitHub when GitHub carries one."""
+    if item.issue is None:
+        return None
+    try:
+        sealed = read_current_plan(item.issue, ctx.github)
+    except Exception:
+        return None
+    body = sealed.plan.plan_text
+    if (
+        not sealed.finalized_body
+        or sealed.plan.status is not PlanDiscoveryStatus.FOUND
+        or not isinstance(body, str)
+        or not body
+    ):
+        return None
+    return body
+
+
+def _worker_plan_step(
+    item: WorkItem, ctx: StageContext, executor: StageExecutor, placement: StagePlacement
+) -> StepResult:
+    """Run the planning command through the control-side worker route.
+
+    With a sealed plan on GitHub the body is sealed and verified against
+    that hash before it is recorded. Without one (fresh planning), the
+    control accepts the verified body only after the result document and
+    the body digest check passes. Prompt bodies never enter GitHub or
+    Keystone; only references travel to the controller.
+    """
+    issue = item.issue
+    if issue is None:
+        return StageOutcome(Disposition.FINISH_FAIL, "no issue number")
+    sealed_body = _sealed_plan_body(item, ctx)
+    issue_body = item.payload.get("issue_body")
+    if (
+        sealed_body is not None
+        and isinstance(issue_body, str)
+        and issue_body
+        and sealed_body != issue_body
+    ):
+        return StageOutcome(Disposition.FINISH_FAIL, "fleet_finalized_plan_changed")
+    plan_sha256 = (
+        hashlib.sha256(sealed_body.encode()).hexdigest() if sealed_body is not None else None
+    )
+    repository = f"{ctx.org}/{item.repo}"
+    prompt = build_plan_prompt(
+        issue,
+        issue_title=item.payload.get("issue_title", ""),
+        issue_body=sealed_body if sealed_body is not None else str(issue_body or ""),
+        advise_findings=item.payload.get("advise_findings", ""),
+        issue_history=item.payload.get("issue_history", ""),
+    )
+    try:
+        budget = stage_timeout(
+            ctx,
+            "planner",
+            lambda: adaptive_planner_claude_timeout(item.attempts.get("plan", 0)),
+        )
+    except ValueError as exc:
+        return StageOutcome(Disposition.FINISH_FAIL, str(exc))
+    prompt_body = prompt.encode("utf-8")
+    nonce = plan_sha256[:16] if plan_sha256 is not None else "fresh"
+    try:
+        reference = executor.publish_prompt(prompt_body)
+        command = executor.build_command(
+            command_id=f"planning-{issue}-{nonce}",
+            idempotency_key=f"planning-{issue}-{nonce}",
+            stage="planning",
+            repository=repository,
+            issue=issue,
+            placement=placement,
+            prompt_reference=reference,
+            prompt_sha256=digest_for_body(prompt_body),
+            plan_sha256=plan_sha256,
+            branch=None,
+            budgets={
+                "deadlineSeconds": budget,
+                "testTimeoutSeconds": budget,
+                "maxTurns": 1,
+            },
+        )
+        deadline_s = executor.monotonic() + budget
+        outcome = executor.execute(
+            command,
+            deadline_s=deadline_s,
+            shutdown=ctx.cancellation,
+        )
+    except StageProtocolError as exc:
+        return StageOutcome(Disposition.FINISH_FAIL, str(exc))
+    if outcome.body is None or not outcome.body:
+        return StageOutcome(Disposition.FINISH_FAIL, "stage_plan_body_missing")
+    recorded = outcome.body.decode("utf-8")
+    item.payload["plan_text"] = recorded
+    item.payload["_fleet_plan_sha256"] = hashlib.sha256(recorded.encode()).hexdigest()
+    item.payload["_stage_plan_recorded"] = True
+    return Continue(next_state="VERIFY")
+
+
 def _prepare_planning_workspace(
     item: WorkItem,
     ctx: StageContext,
@@ -1126,7 +1234,11 @@ def _requirements_recovery_step(item: WorkItem, ctx: StageContext) -> StepResult
             model=stage_model(ctx, "planner", planner_model),
             prompt_builder=build_recovery_prompt,
             cwd=_planning_job_cwd(item, ctx, workspace),
-            timeout_s=adaptive_planner_claude_timeout(item.attempts.get("plan", 0)),
+            timeout_s=stage_timeout(
+                ctx,
+                "planner",
+                lambda: adaptive_planner_claude_timeout(item.attempts.get("plan", 0)),
+            ),
             workspace=workspace,
             sandbox="read-only",
             allowed_tools="Read,Glob,Grep",
@@ -1729,6 +1841,53 @@ def _planning_main_refresh_step(item: WorkItem, ctx: StageContext) -> StepResult
     return None
 
 
+def _plan_wait_step(item: WorkItem, ctx: StageContext) -> StepResult:
+    """Route to the worker-owned planning command or to the local plan job."""
+    if advise_failure := _advise_wait_failure_outcome(item):
+        return advise_failure
+    try:
+        setup = resolve_stage_setup(item, ctx)
+    except StageProtocolError as exc:
+        return StageOutcome(Disposition.FINISH_FAIL, str(exc))
+    if setup is not None:
+        return _worker_plan_step(item, ctx, setup.executor, setup.placement)
+    if item.issue is None:
+        return StageOutcome(Disposition.FINISH_FAIL, "no issue number")
+    workspace = _prepare_planning_workspace(item, ctx)
+    if isinstance(workspace, StageOutcome):
+        return workspace
+    logger.info("planning:%d: requesting plan job", item.issue)
+    job = AgentJob(
+        repo=item.repo,
+        issue=item.issue,
+        agent=agent_provider(ctx, "planner"),
+        model=stage_model(ctx, "planner", planner_model),
+        prompt_builder=build_plan_prompt,
+        cwd=_planning_job_cwd(item, ctx, workspace),
+        timeout_s=stage_timeout(
+            ctx,
+            "planner",
+            lambda: adaptive_planner_claude_timeout(item.attempts.get("plan", 0)),
+        ),
+        workspace=workspace,
+        sandbox="read-only",
+        allowed_tools="Read,Glob,Grep",
+        session_agent=AGENT_PLANNER,
+        execution_request=ExecutionRequest(
+            AgentRole.PLANNER, AgentOperation.PLAN, SessionLifecycle.START_NEW
+        ),
+        prompt_kwargs={
+            "issue_number": item.issue,
+            "issue_title": item.payload.get("issue_title", ""),
+            "issue_body": item.payload.get("issue_body", ""),
+            "advise_findings": item.payload.get("advise_findings", ""),
+            "issue_history": item.payload.get("issue_history", ""),
+        },
+        descr="plan",
+    )
+    return JobRequest(job, on_done_state="VERIFY")
+
+
 class PlanningStage(Stage):
     """Stage for planning an issue: advise -> plan -> verify.
 
@@ -2023,45 +2182,7 @@ class PlanningStage(Stage):
             return JobRequest(advise_job, on_done_state="PLAN_WAIT")
 
         if item.state == "PLAN_WAIT":
-            if advise_failure := _advise_wait_failure_outcome(item):
-                return advise_failure
-            workspace = _prepare_planning_workspace(item, ctx)
-            if isinstance(workspace, StageOutcome):
-                return workspace
-            logger.info("planning:%d: requesting plan job", item.issue)
-            job = AgentJob(
-                repo=item.repo,
-                issue=item.issue,
-                agent=agent_provider(ctx, "planner"),
-                model=stage_model(ctx, "planner", planner_model),
-                prompt_builder=build_plan_prompt,
-                cwd=_planning_job_cwd(item, ctx, workspace),
-                timeout_s=stage_timeout(
-                    ctx,
-                    "planner",
-                    lambda: adaptive_planner_claude_timeout(item.attempts.get("plan", 0)),
-                ),
-                workspace=workspace,
-                sandbox="read-only",
-                allowed_tools="Read,Glob,Grep",
-                session_agent=AGENT_PLANNER,
-                execution_request=ExecutionRequest(
-                    AgentRole.PLANNER, AgentOperation.PLAN, SessionLifecycle.START_NEW
-                ),
-                # build_plan_prompt composes get_plan_prompt with the issue
-                # title/body and advise findings in-worker, mirroring the
-                # Preserve the cached advisory context through the plan job.
-                # context assembly.
-                prompt_kwargs={
-                    "issue_number": item.issue,
-                    "issue_title": item.payload.get("issue_title", ""),
-                    "issue_body": item.payload.get("issue_body", ""),
-                    "advise_findings": item.payload.get("advise_findings", ""),
-                    "issue_history": item.payload.get("issue_history", ""),
-                },
-                descr="plan",
-            )
-            return JobRequest(job, on_done_state="VERIFY")
+            return _plan_wait_step(item, ctx)
 
         if item.state == "VERIFY":
             return _verify_plan(item, ctx)

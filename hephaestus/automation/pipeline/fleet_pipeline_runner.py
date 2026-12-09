@@ -1,4 +1,12 @@
-"""Public async entry for one admitted Fleet implementation through the normal coordinator."""
+"""Public entry for one admitted Fleet run through the normal coordinator.
+
+Two routes select the executor: the cross-host placement route (default)
+and the legacy single-host local-source route (explicitly selected with
+``mode="local-source"`` on the attempt). The local route requires the
+private spool and the local worker exchange; the cross-host route requires
+the private NATS channel and the GitHub reader. The plan body always comes
+from GitHub — the runner never reads a local plan from disk.
+"""
 
 from __future__ import annotations
 
@@ -19,12 +27,12 @@ from .fleet_execution import (
 
 if TYPE_CHECKING:
     from .coordinator_types import PipelineConfig
+    from .stage_executor import GitHubPublicationReader, StageChannel
 
 
 async def run_fleet_pipeline(
     config: PipelineConfig,
     *,
-    client: FleetController,
     attempt: FleetAttempt,
     private_spool: Path,
     worker_exchange: PrivateWorkerExchange | None = None,

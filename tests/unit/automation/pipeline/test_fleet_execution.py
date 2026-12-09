@@ -408,6 +408,7 @@ def _attempt(manager, binding, plan="Synthetic authenticated finalized plan."):
         "issueUrl": "https://github.com/HomericIntelligence/Athena/issues/265",
     }
     return attempt_type(
+        mode="local-source",
         repository="HomericIntelligence/Athena",
         issue=265,
         plan_sha256=hashlib.sha256(plan.encode()).hexdigest(),

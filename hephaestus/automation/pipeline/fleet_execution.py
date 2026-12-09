@@ -22,9 +22,19 @@ from hephaestus.agents.workspace import SourceLane, WorkspaceBinding, WorkspaceK
 from hephaestus.automation.current_plan import CurrentPlanRead
 from hephaestus.automation.review_journal import PlanDiscoveryStatus
 from hephaestus.fleet.job_results import MAX_ANSWER_BYTES, digest, encoded
+from hephaestus.fleet.stage_contract import STAGES as STAGE_NAMES
 from hephaestus.git.source_worktree import FleetAttemptFence, SourceWorkspaceReceipt
 
 from .job_results import JobResult
+from .stage_executor import (
+    FleetStageController,
+    GitHubPublicationReader,
+    StageChannel,
+    StageExecutor,
+    StagePlacement,
+    StageProtocolError,
+    digest_for_body,
+)
 
 if TYPE_CHECKING:
     from .coordinator_types import PipelineConfig
@@ -175,9 +185,11 @@ class FleetAttempt:
 
     def __post_init__(self) -> None:
         """Freeze the bounded admission references before constructing input."""
+        _require(self.mode in {MODE_LOCAL_SOURCE, MODE_PLACEMENT}, "fleet_mode_invalid")
         _require(type(self.issue) is int and self.issue > 0, "fleet_issue_invalid")
         _require(
-            re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repository) is not None,
+            isinstance(self.repository, str)
+            and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repository) is not None,
             "fleet_repository_invalid",
         )
         _require(_sha(self.plan_sha256) and _sha(self.lease_binding_digest), "fleet_digest_invalid")
@@ -291,6 +303,7 @@ class FleetAttempt:
             {
                 "repository": self.repository,
                 "issue": self.issue,
+                "stage": self.stage,
                 "planSha256": self.plan_sha256,
                 "workspace": self.workspace.to_dict() if self.workspace is not None else None,
                 "sourceReceipt": (
@@ -303,7 +316,6 @@ class FleetAttempt:
                 "jobId": self.job_id,
                 "commandId": self.command_id,
                 "idempotencyKey": self.idempotency_key,
-                "inputRef": self.input_reference,
             }
         )
 
@@ -329,31 +341,22 @@ class FleetAttempt:
                 "providerThreadId": self.provider_thread_id,
             }
         return {
-            **{
-                key: self.assignment[key]
-                for key in (
-                    "workerId",
-                    "poolId",
-                    "allocationId",
-                    "generation",
-                    "sessionId",
-                    "taskId",
-                    "executionId",
-                    "agentId",
-                    "workspace",
-                    "stage",
-                )
-            },
-            "hostId": self.assignment["host"],
-            "providerThreadId": self.provider_thread_id,
+            "workerId": placement.worker_id,
+            "poolId": placement.pool_id,
+            "hostId": placement.host,
+            "allocationId": placement.allocation_id,
+            "generation": placement.generation,
+            "workspaceKey": placement.workspace_key,
+            "baseRevision": placement.base_revision,
+            "stage": self.stage,
         }
 
 
 class FleetController(Protocol):
     """Use the supported caller-owned Agamemnon client."""
 
-    async def fleet_get(self, kind: str, resource_id: str) -> dict[str, Any]:
-        """Read an existing controller resource."""
+    async def fleet_get(self, kind: str, resource_id: str) -> dict[str, Any] | None:
+        """Read an existing controller resource, or return None before admission."""
 
     async def fleet_command(
         self, kind: str, resource_id: str, operation: str, body: dict[str, Any]
@@ -457,13 +460,17 @@ def _read_input(directory: int, reference: str) -> bytes:
 
 
 def _write_input(path: Path, attempt: FleetAttempt, prompt: str) -> None:
+    assignment = attempt.assignment
+    workspace = attempt.workspace
+    assignment = cast(Mapping[str, object], assignment)
+    workspace = cast(WorkspaceBinding, workspace)
     data = encoded(
         {
             "schema": "hi/fleet/private-input/v1",
             "commandId": attempt.command_id,
-            "workerId": attempt.assignment["workerId"],
-            "generation": attempt.assignment["generation"],
-            "sessionId": attempt.assignment["sessionId"],
+            "workerId": assignment["workerId"],
+            "generation": assignment["generation"],
+            "sessionId": assignment["sessionId"],
             "kind": "input",
             "text": prompt,
         }
@@ -514,6 +521,10 @@ class FleetExecutor:
         github: StageGitHub | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         poll_interval_s: float = 0.1,
+        channel: StageChannel | None = None,
+        github_reader: GitHubPublicationReader | None = None,
+        reservation_paths: tuple[str, ...] | None = None,
+        consumer: str = "stage-control",
     ) -> None:
         """Keep credentials and event-loop lifetime with the supplied client."""
         _require(0 <= poll_interval_s <= 1, "fleet_poll_interval_invalid")
@@ -532,6 +543,28 @@ class FleetExecutor:
         self.poll_interval_s = poll_interval_s
         self._used = False
         self._lock = threading.Lock()
+        self._github_reader = github_reader
+        self._reservation_paths = tuple(reservation_paths or attempt.reservation_paths)
+        self._stage_executor = None
+        if attempt.mode == MODE_LOCAL_SOURCE:
+            _require(private_spool is not None, "fleet_spool_required")
+            _require(worker_exchange is not None, "fleet_worker_exchange_required")
+            _require(plan_reader is not None, "fleet_plan_reader_required")
+        elif attempt.mode == MODE_PLACEMENT:
+            _require(channel is not None, "fleet_channel_required")
+            channel = cast(StageChannel, channel)
+            _require(github_reader is not None, "fleet_github_reader_required")
+            _require(plan_reader is not None, "fleet_plan_reader_required")
+            self._stage_executor = StageExecutor(
+                controller=FleetStageController(client),
+                channel=channel,
+                loop=loop,
+                monotonic=monotonic,
+                poll_interval_s=poll_interval_s,
+                consumer=consumer,
+            )
+        else:
+            raise FleetProtocolError("fleet_mode_invalid")
 
     def bind_reservation(self, paths: Iterable[str]) -> None:
         """Bind the accepted file reservation to the admitted plan scope."""
@@ -576,6 +609,7 @@ class FleetExecutor:
         return _record(response)
 
     def _session(self, deadline: float, shutdown: threading.Event) -> dict[str, Any]:
+        assignment = cast(Mapping[str, object], self.attempt.assignment)
         inventory = self._private({"operation": "inventory"}, deadline, shutdown)
         expected = {
             key: self.attempt.owner[key]
@@ -591,8 +625,7 @@ class FleetExecutor:
         matches = [
             value
             for value in sessions
-            if isinstance(value, dict)
-            and value.get("sessionId") == self.attempt.assignment["sessionId"]
+            if isinstance(value, dict) and value.get("sessionId") == assignment["sessionId"]
         ]
         _require(len(matches) == 1, "fleet_session_missing_or_duplicate")
         session = _record(matches[0])
@@ -625,35 +658,31 @@ class FleetExecutor:
             "fleet_job_source_mismatch",
         )
         self.validate_plan(job.prompt_kwargs.get("issue_body"))
-        record = self._control(
-            "get", ("sessions", attempt.assignment["sessionId"]), deadline, shutdown
-        )
+        record = self._control("get", ("sessions", assignment["sessionId"]), deadline, shutdown)
         _require(
             _matches(
                 record,
                 {
                     "schema": "hi/fleet/v1",
                     "kind": "sessions",
-                    "id": attempt.assignment["sessionId"],
-                    **attempt.assignment,
+                    "id": assignment["sessionId"],
+                    **assignment,
                 },
             )
             and record.get("claimStatus") in {"claimed", "reserved"}
             and record.get("status") in {"idle", "running", "admitted"},
             "fleet_controller_owner_mismatch",
         )
-        worker = self._control(
-            "get", ("workers", attempt.assignment["workerId"]), deadline, shutdown
-        )
+        worker = self._control("get", ("workers", assignment["workerId"]), deadline, shutdown)
         _require(
             _matches(
                 worker,
                 {
                     "schema": "hi/fleet/v1",
                     "kind": "workers",
-                    "id": attempt.assignment["workerId"],
+                    "id": assignment["workerId"],
                     **{
-                        key: attempt.assignment[key]
+                        key: assignment[key]
                         for key in ("poolId", "host", "allocationId", "generation")
                     },
                 },
@@ -669,7 +698,8 @@ class FleetExecutor:
 
     def validate_plan(self, expected_body: object) -> None:
         """Require the current authenticated plan to match this admission."""
-        plan = self.plan_reader()
+        plan_reader = cast(Callable[[], CurrentPlanRead], self.plan_reader)
+        plan = plan_reader()
         body = plan.plan.plan_text
         _require(
             plan.finalized_body
@@ -947,14 +977,16 @@ class FleetExecutor:
         source_fence: FleetAttemptFence,
     ) -> tuple[dict[str, Any], str]:
         attempt = self.attempt
+        private_spool = cast(Path, self.private_spool)
+        assignment = cast(Mapping[str, object], attempt.assignment)
         prompt_sha = hashlib.sha256(prompt.encode()).hexdigest()
-        _write_input(self.private_spool, attempt, prompt)
+        _write_input(private_spool, attempt, prompt)
         source_fence.arm()
         selector = {
             "schema": "hi/fleet/job/v1",
             "jobId": attempt.job_id,
-            "targetId": attempt.assignment["sessionId"],
-            "generation": attempt.assignment["generation"],
+            "targetId": assignment["sessionId"],
+            "generation": assignment["generation"],
             "bindingDigest": attempt.binding_digest,
         }
         associated = self._private(
@@ -980,12 +1012,12 @@ class FleetExecutor:
         body = {
             "commandId": attempt.command_id,
             "idempotencyKey": attempt.idempotency_key,
-            "generation": attempt.assignment["generation"],
+            "generation": assignment["generation"],
             "payload": {"inputRef": attempt.input_reference},
         }
         response = self._control(
             "command",
-            ("sessions", attempt.assignment["sessionId"], "input", body),
+            ("sessions", assignment["sessionId"], "input", body),
             deadline,
             shutdown,
         )
@@ -994,9 +1026,9 @@ class FleetExecutor:
             **body,
             "operation": "input",
             "targetKind": "sessions",
-            "targetId": attempt.assignment["sessionId"],
-            "workerId": attempt.assignment["workerId"],
-            **{key: attempt.assignment[key] for key in _COMMAND_OWNER_FIELDS},
+            "targetId": assignment["sessionId"],
+            "workerId": assignment["workerId"],
+            **{key: assignment[key] for key in _COMMAND_OWNER_FIELDS},
         }
         command = _record(response.get("command"))
         _require(
@@ -1131,6 +1163,18 @@ class FleetExecutor:
         source_fence: FleetAttemptFence | None = None,
     ) -> JobResult:
         """Return terminal output or a finite hold, never a second input."""
+        if self.attempt.mode == MODE_PLACEMENT:
+            return self._execute_placement(job, deadline_s=deadline_s, shutdown=shutdown)
+        return self._execute_local_source(
+            job,
+            cwd,
+            deadline_s=deadline_s,
+            shutdown=shutdown,
+            source_fence=source_fence,
+        )
+
+    def _reserve_concurrency(self, job: AgentJob) -> JobResult | None:
+        """One executor, one command: refuse a second execution."""
         with self._lock:
             if self._used:
                 return JobResult(
@@ -1139,6 +1183,43 @@ class FleetExecutor:
                     fleet_hold="new_admission_required",
                 )
             self._used = True
+        return None
+
+    def _require_budget(self, deadline_s: float, shutdown: threading.Event) -> None:
+        _require(not shutdown.is_set(), "fleet_shutdown_requires_reconciliation")
+        _require(deadline_s - self.monotonic() > 0, "fleet_deadline_requires_reconciliation")
+
+    def _await_async(self, coroutine: Any, deadline_s: float, shutdown: threading.Event) -> Any:
+        """Run one async coroutine on the caller-owned loop with a bounded wait."""
+        self._require_budget(deadline_s, shutdown)
+        future = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
+        try:
+            while True:
+                timeout = min(0.1, max(0.0, deadline_s - self.monotonic()))
+                if timeout <= 0:
+                    raise FleetProtocolError("fleet_deadline_requires_reconciliation")
+                try:
+                    return future.result(timeout=timeout)
+                except TimeoutError:
+                    if future.done():
+                        raise
+        except BaseException:
+            future.cancel()
+            raise
+
+    def _execute_local_source(
+        self,
+        job: AgentJob,
+        cwd: Path,
+        *,
+        deadline_s: float,
+        shutdown: threading.Event,
+        source_fence: FleetAttemptFence | None,
+    ) -> JobResult:
+        """Legacy local-source route: keep the admitted workspace lease."""
+        reserved = self._reserve_concurrency(job)
+        if reserved is not None:
+            return reserved
         try:
             if self.attempt.local_source:
                 _require(source_fence is not None, "fleet_source_fence_missing")

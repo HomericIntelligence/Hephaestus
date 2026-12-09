@@ -297,12 +297,17 @@ def stage_model(
     return normalize_model_reference(configured_model)
 
 
+def monotonic() -> float:
+    """Return the pipeline's monotonic clock value."""
+    return time.monotonic()
+
+
 def stage_timeout(
     ctx: StageContext,
     phase: str,
     fallback: Callable[[], int] | int,
 ) -> int:
-    """Return a positive typed phase timeout or the legacy fixed default."""
+    """Return a positive typed phase timeout or its provider-aware default."""
     value = getattr(ctx.config, f"{phase}_timeout", None)
     if value is None:
         value = fallback() if callable(fallback) else fallback
@@ -386,7 +391,7 @@ def source_workspace_binding(
     )
     if timeout <= 0:
         raise ValueError("preparation_timeout_s must be positive")
-    clock = ctx.now_fn or time.monotonic
+    clock = ctx.now_fn or monotonic
     deadline = _PreparationDeadline(
         expires_at=clock() + timeout,
         monotonic=clock,

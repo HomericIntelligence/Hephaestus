@@ -42,7 +42,9 @@ if TYPE_CHECKING:
         ) -> T:
             pass
 
-        def _gh(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        def _gh(
+            self, argv: list[str], *, with_repo: bool = True, **kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
             pass
 
         def _label_names(self) -> set[str]:

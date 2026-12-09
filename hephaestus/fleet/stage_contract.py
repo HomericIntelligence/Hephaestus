@@ -246,10 +246,24 @@ def validate_result(value: Any) -> Json:
     _nullable(identifier, result["reasonCode"])
     _nullable(lambda item: text(item, maximum=MAX_MESSAGE_BYTES, multiline=True), result["message"])
     _nullable(reference, result["resultRef"])
-    if outcome == "completed" and (
-        result["headRevision"] is None or result["branch"] is None or result["pullRequest"] is None
+    if (
+        outcome == "completed"
+        and result["stage"] == "implementation"
+        and (
+            result["headRevision"] is None
+            or result["branch"] is None
+            or result["pullRequest"] is None
+        )
     ):
         raise ValueError("stage completed result requires a revision, branch, and pull request")
+    if (
+        outcome == "completed"
+        and result["stage"] in {"planning", "pr_review"}
+        and result["resultRef"] is None
+    ):
+        raise ValueError(
+            "stage completed planning or pr_review result requires a private result reference"
+        )
     if outcome == "failed" and result["reasonCode"] is None:
         raise ValueError("stage failed result requires a reason code")
     return cast(Json, json.loads(encoded(result)))

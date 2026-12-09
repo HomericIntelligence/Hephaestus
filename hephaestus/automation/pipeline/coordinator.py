@@ -14,6 +14,7 @@ from typing import Any
 
 import hephaestus.automation.pipeline.coordinator_types as ct
 import hephaestus.automation.pipeline.seeding as _seeding
+from hephaestus.agents.workspace import WorkspaceBinding
 from hephaestus.automation.athena_jobs import AthenaSkillExecutor
 from hephaestus.automation.host_capabilities import ValidatedSigningProvider, select_quota_backend
 from hephaestus.automation.pipeline.athena_executor_scope import (
@@ -39,6 +40,7 @@ from hephaestus.automation.pipeline.work_item import (
     WorkItem,
 )
 from hephaestus.git.git_utils import issue_auto_impl_branch_name
+from hephaestus.git.source_worktree import SourceWorkspaceReceipt
 
 from .agent_heartbeat import AgentHeartbeatRegistry
 from .coordinator_dispatch import ImplementationDispatcher
@@ -47,7 +49,8 @@ from .coordinator_issue_classification import IssueClassificationCoordinator
 from .coordinator_learning import LearningRecoveryCoordinator
 from .coordinator_runtime import CoordinatorRuntime
 from .coordinator_sources import SourceCoordinator
-from .fleet_execution import FleetExecutor, validate_fleet_config
+from .fleet_execution import MODE_PLACEMENT, FleetExecutor, validate_fleet_config
+from .stage_executor import StagePlacement
 from .worker_protocol import AuxiliaryWorker, MainWorker, WorkerFactory
 
 logger = logging.getLogger(__name__)
@@ -550,21 +553,10 @@ def _github_accessor(
     # helpers and must stay out of the pure pipeline import surface.
     from hephaestus.automation.pipeline_github import PipelineGitHub
 
-    def _github_for(repo_name: str, repo_root: Path) -> PipelineGitHub:
-        state_root = Path(str(config.repo_state_roots.get(repo_name, repo_root)))
-        return PipelineGitHub(
-            config.org,
-            repo=repo_name,
-            dry_run=config.dry_run,
-            repo_root=repo_root,
-            state_root=state_root,
-            gh_timeout=config.gh_timeout,
-        )
-
     repo = config.repos[0] if config.repos else ""
     repo_root = ct._effective_repo_root(config, repo) if repo else Path(config.projects_dir)
     github = (
-        _github_for(repo, repo_root)
+        _default_github(config, repo, repo_root)
         if repo
         else PipelineGitHub(config.org, dry_run=config.dry_run, gh_timeout=config.gh_timeout)
     )
