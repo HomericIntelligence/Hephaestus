@@ -96,7 +96,7 @@ Each record contains the item key and a payload with the stage, provider,
 elapsed agent-phase seconds, and current process ID. For example:
 
 ```json
-{"ts": 1786040400.0, "event": "agent_heartbeat", "fields": ["org/repo#123:implementation", {"stage": "implementation", "provider": "claude", "elapsed_s": 60.0, "pid": 4321}]}
+{"ts": 1786040400.0, "event": "agent_heartbeat", "fields": ["org/repo#3871", {"stage": "implementation", "provider": "claude", "elapsed_s": 60.0, "pid": 4321}]}
 ```
 
 The `pid` field is `null` before child-process creation and for external Codex

@@ -2,8 +2,24 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
+import threading
+from collections.abc import Callable
 from contextlib import AbstractContextManager
+from pathlib import Path
 from unittest.mock import patch
+
+import pytest
+
+from hephaestus.agents.runtime import ProcessTracker
+from hephaestus.agents.workspace import WorkspaceBinding
+from hephaestus.automation.pipeline.coordinator import Coordinator
+from hephaestus.automation.pipeline.coordinator_types import PipelineConfig
+from hephaestus.automation.pipeline.jobs import AgentJob, JobResult
+from hephaestus.utils.subprocess_registry import process_alive
+from tests.unit.automation.pipeline.stages.conftest import FakeStageGitHub
 
 
 class _Clock:
@@ -127,14 +143,115 @@ def test_finally_removes_observation_after_tracker_error() -> None:
     clock = _Clock()
     registry = _registry(clock)
 
-    try:
+    with pytest.raises(RuntimeError, match="agent failed"):
         with registry.observe("issue:6", "implementation", "claude") as track:
             with track(123):
                 msg = "agent failed"
                 raise RuntimeError(msg)
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError("the agent failure must propagate")
 
     assert registry.due() == []
+
+
+def test_sleeping_agent_job_emits_heartbeat_and_process_is_alive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real submitted job proves liveness while its child produces no output."""
+    clock = [100.0]
+    child_started = threading.Event()
+    release_child = threading.Event()
+    children: list[subprocess.Popen[bytes]] = []
+    event_log_path = tmp_path / "pipeline-events.jsonl"
+
+    def invoke_agent(
+        _job: AgentJob,
+        _cwd: Path,
+        *,
+        deadline_s: float,
+        remaining_timeout: Callable[[], int],
+        source_fence: object | None = None,
+        process_tracker: ProcessTracker | None = None,
+    ) -> JobResult:
+        del deadline_s, remaining_timeout, source_fence
+        assert process_tracker is not None
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            start_new_session=True,
+        )
+        children.append(child)
+        with process_tracker(child.pid):
+            child_started.set()
+            if not release_child.wait(timeout=10):
+                raise TimeoutError("test did not release the sleeping child")
+        return JobResult(ok=True, value="done")
+
+    coordinator = Coordinator(
+        PipelineConfig(
+            org="org",
+            repos=[],
+            loops=1,
+            projects_dir=tmp_path,
+            rate_guard_enabled=False,
+            event_log_path=event_log_path,
+        ),
+        github=FakeStageGitHub(),
+        install_signals=False,
+        monotonic=lambda: clock[0],
+    )
+    monkeypatch.setattr(coordinator.pool, "_invoke_agent", invoke_agent)
+    job = AgentJob(
+        repo="org/repo",
+        issue=3871,
+        agent="claude",
+        model="claude-test",
+        prompt_builder=lambda: "test prompt",
+        cwd=tmp_path,
+        timeout_s=60,
+        workspace=WorkspaceBinding.external(tmp_path),
+    )
+    baseline = (
+        [json.loads(line) for line in event_log_path.read_text(encoding="utf-8").splitlines()]
+        if event_log_path.exists()
+        else []
+    )
+
+    try:
+        handle = coordinator.pool.submit(
+            job,
+            "finished",
+            claim_key="org/repo#3871",
+            claim_stage="implementation",
+        )
+        assert child_started.wait(timeout=5), "the provider child did not start"
+        clock[0] += 60.0
+        coordinator._observe_agent_heartbeats()
+
+        records = [
+            json.loads(line) for line in event_log_path.read_text(encoding="utf-8").splitlines()
+        ]
+        new_records = records[len(baseline) :]
+        assert [record["event"] for record in new_records] == ["agent_heartbeat"]
+        item_key, payload = new_records[0]["fields"]
+        assert item_key == "org/repo#3871"
+        assert payload["stage"] == "implementation"
+        assert payload["provider"] == "claude"
+        assert payload["elapsed_s"] == 60.0
+        assert type(payload["pid"]) is int
+        assert payload["pid"] == children[0].pid
+        assert process_alive(payload["pid"]) is True
+        assert children[0].poll() is None
+
+        release_child.set()
+        completed_handle, result = coordinator.completion_q.get(timeout=5)
+        assert completed_handle == handle
+        assert result.ok is True
+        assert result.value == "done"
+        assert coordinator._agent_heartbeats.due() == []
+    finally:
+        release_child.set()
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=10)
+        coordinator.pool.shutdown(mark_interrupted=False)
+        coordinator.auxiliary_pool.shutdown(mark_interrupted=False)

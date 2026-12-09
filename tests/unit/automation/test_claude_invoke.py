@@ -334,7 +334,7 @@ def test_run_tracked_uses_supplied_process_tracker(monkeypatch: pytest.MonkeyPat
     process.returncode = 0
     process.communicate.return_value = ("quiet output", "")
     tracker = MagicMock(return_value=nullcontext())
-    monkeypatch.setattr(claude_invoke.subprocess, "Popen", MagicMock(return_value=process))
+    monkeypatch.setattr(subprocess, "Popen", MagicMock(return_value=process))
 
     result = claude_invoke._run_tracked(
         ["claude", "--print"],

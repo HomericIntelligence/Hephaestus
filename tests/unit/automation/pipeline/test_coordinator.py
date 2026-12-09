@@ -5554,7 +5554,8 @@ def test_agent_heartbeat_event_uses_current_pid_and_independent_cadence(
     coordinator, _pool, _gh = make_coordinator(tmp_path, monkeypatch)
     clock = [100.0]
     coordinator._agent_heartbeats = AgentHeartbeatRegistry(clock=lambda: clock[0])
-    coordinator._record_event = MagicMock()
+    record_event = MagicMock()
+    monkeypatch.setattr(coordinator, "_record_event", record_event)
 
     with coordinator._agent_heartbeats.observe(
         "org/repo-a#3871", "implementation", "claude"
@@ -5566,7 +5567,7 @@ def test_agent_heartbeat_event_uses_current_pid_and_independent_cadence(
             clock[0] += 1.0
             coordinator._observe_agent_heartbeats()
 
-    assert coordinator._record_event.call_args_list == [
+    assert record_event.call_args_list == [
         (
             (
                 "agent_heartbeat",
@@ -5605,10 +5606,16 @@ def test_coordinator_injects_heartbeat_registry_into_supporting_worker_factory(
     captured: list[AgentHeartbeatRegistry] = []
 
     def pool_factory(
-        *, agent_heartbeats: AgentHeartbeatRegistry, **_kwargs: object
+        *,
+        size: int,
+        shutdown: threading.Event,
+        completion_q: CompletionQueue,
+        agent_heartbeats: AgentHeartbeatRegistry | None = None,
+        **_kwargs: object,
     ) -> FakeWorkerPool:
+        assert agent_heartbeats is not None
         captured.append(agent_heartbeats)
-        return FakeWorkerPool()
+        return FakeWorkerPool(size=size, shutdown=shutdown, completion_q=completion_q)
 
     auxiliary = FakeWorkerPool()
     coordinator = Coordinator(

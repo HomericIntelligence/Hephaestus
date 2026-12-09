@@ -245,28 +245,28 @@ def test_process_alive_maps_only_missing_process_to_false(
         calls.append((pid, sig))
         raise PermissionError
 
-    monkeypatch.setattr(reg.os, "kill", permitted)
+    monkeypatch.setattr(os, "kill", permitted)
     assert reg.process_alive(123) is True
     assert calls == [(123, 0)]
 
-    monkeypatch.setattr(reg.os, "kill", lambda _pid, _sig: None)
+    monkeypatch.setattr(os, "kill", lambda _pid, _sig: None)
     assert reg.process_alive(123) is True
 
     def missing(_pid: int, _sig: int) -> None:
         raise ProcessLookupError
 
-    monkeypatch.setattr(reg.os, "kill", missing)
+    monkeypatch.setattr(os, "kill", missing)
     assert reg.process_alive(123) is False
 
     def failed(_pid: int, _sig: int) -> None:
         raise OSError("injected signal failure")
 
-    monkeypatch.setattr(reg.os, "kill", failed)
+    monkeypatch.setattr(os, "kill", failed)
     with pytest.raises(OSError, match="injected signal failure"):
         reg.process_alive(123)
 
 
-def test_process_alive_is_true_for_a_quiet_sleeping_child() -> None:
+def test_process_alive_sleeping_child() -> None:
     """A live child needs no output to pass the liveness predicate."""
     proc = _spawn(_ACCEPTS_SIGTERM)
     try:
