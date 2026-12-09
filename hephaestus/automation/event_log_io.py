@@ -104,6 +104,9 @@ class EventLogHandle:
         self.rotate_bytes = rotate_bytes
         self.rotate_count = rotate_count
         self._append_count = 0
+        # The retention lifecycle sets this only after explicit clean-exit
+        # deletion, so final pruning cannot recreate the active file.
+        self.active_deleted = False
 
     def _open_file(
         self,

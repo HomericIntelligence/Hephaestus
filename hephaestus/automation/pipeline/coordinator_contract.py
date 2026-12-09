@@ -106,6 +106,8 @@ if TYPE_CHECKING:
         _ctx_cache_capacity: int
         _learning_claim_registry: LearningClaimRegistry
         _event_log_disabled: bool
+        _last_snapshot_emit: float | None
+        _idle_since: float | None
         _observed_inflight_repos: set[str]
         _observed_circuit_breaker_states: dict[str, str]
         _impl_checkpoint_ticks: dict[str, tuple[float, float]]

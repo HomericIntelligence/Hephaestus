@@ -41,8 +41,15 @@ are constructed only when a metrics port is configured.
 - **Structured event log (JSONL).** When a loop runs, the coordinator can append
   a best-effort JSONL diagnostic log (default:
   `~/.hephaestus-diagnostics/<projects-root-name>/pipeline-events-<timestamp>-<pid>.jsonl`,
-  set via `PipelineConfig.event_log_path`). Each metrics tick appends a
-  `metrics_snapshot` record, and every alert transition appends an
+  set via `PipelineConfig.event_log_path`). Metrics-snapshot records have a
+  minimum interval of 30 seconds. Use `--event-log-snapshot-interval-s` or
+  `PipelineConfig.snapshot_min_interval_s` to set a different positive interval.
+  Changes to `stalled_ticks` do not bypass this interval. After 5 seconds with
+  no active pipeline work, the idle gate stops snapshot records. Use
+  `--event-log-snapshot-idle-grace-s` or `PipelineConfig.snapshot_idle_grace_s`
+  to set the grace period; `0` disables this gate. Gauges and alert evaluation
+  continue on every tick during snapshot suppression. Activity resumes snapshot
+  recording, subject to the minimum interval. Every alert transition appends an
   `alert_fired` or `alert_resolved` record carrying the alert `name`,
   `severity`, and `message`. Local JSONL and the in-memory event window are
   diagnostic only. The loop first tries the user-owned directory. It rejects a
@@ -127,6 +134,19 @@ A heartbeat does not prove useful work. A PID can be reused after process exit,
 and an unreaped zombie can pass `process_alive`. Use stage, GitHub, and
 pull-request evidence to assess progress. Do not use `process_alive` or a
 heartbeat as the only restart or termination signal.
+
+  Size rotation keeps the active log and three rotated siblings by default. Use
+  `--event-log-max-bytes` to set the active-file rotation threshold and
+  `--event-log-keep-rotated` to set the sibling count. Their defaults are 50 MiB
+  and 3. A zero threshold disables rotation; a zero count retains no rotated
+  siblings. These limits apply to bound and transient event-log handles.
+
+  `--event-log-delete-on-exit` opts in to deletion after a successful run. It
+  removes the active JSONL file, its strict rotated siblings, and its sidecar
+  lock. A failed or interrupted run preserves the active log. Without this
+  option, clean exit preserves the active log and applies normal retention.
+  `--dry-run` reports the selected paths without deleting them. Deletion
+  failures are warnings and do not change the run result.
 
 The alert queue-depth threshold is configurable via
 `PipelineConfig.alert_queue_depth_threshold` (default `100`). It is a percentage

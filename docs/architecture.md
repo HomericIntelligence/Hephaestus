@@ -2920,17 +2920,25 @@ aggregates the entire run's pass/fail totals after older details are trimmed
 [`Coordinator._record_terminal_result`](../hephaestus/automation/pipeline/coordinator.py)).
 
 When `event_log_path` is configured, the coordinator also appends diagnostic
-records to JSONL. That file is best-effort: an I/O failure logs a
-warning and disables further JSONL writes without changing pipeline routing.
-It is not a queue snapshot or recovery journal. GitHub labels, comments, and
-PR state supply restart candidates. Current learning records, issue-wave
-checkpoints, source ownership, and publication records supply the other durable
-state listed above. They do not restore current-process review authority.
+records to JSONL. A configurable minimum interval bounds `metrics_snapshot`
+records even when `stalled_ticks` changes. A configurable idle grace stops
+snapshot records after the pipeline stays idle; gauges and alert evaluation
+continue. Activity resumes snapshot recording, subject to the minimum interval.
+Other diagnostic events do not use these snapshot gates. The JSONL file is
+best-effort: an I/O failure logs a warning and disables further JSONL writes
+without changing pipeline routing. It is not a queue snapshot or recovery
+journal. GitHub labels, comments, and PR state supply restart candidates.
+Current learning records, issue-wave checkpoints, source ownership, and
+publication records supply the other durable state listed above. They do not
+restore current-process review authority.
 
 The loop runner owns event-log lifecycle outside the pure coordinator: it holds
 the current file's activity lock and prunes only recognized inactive siblings
-under configurable age/count limits. Locking or cleanup failures preserve
-files, emit warnings, and do not affect pipeline routing. See
+under configurable age/count limits. Configurable active-file size and rotated
+sibling limits bound each run's JSONL growth. An explicit clean-exit option can
+delete the active log, its strict rotated siblings, and its sidecar lock after
+a successful run. Dry-run preserves those files. Locking, cleanup, or deletion
+failures emit warnings and do not affect pipeline routing. See
 [`observability.md`](observability.md#enabling-monitoring).
 
 ### Gauges

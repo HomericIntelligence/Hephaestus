@@ -24,7 +24,12 @@ from hephaestus.automation.event_log_io import (
 )
 from hephaestus.utils.file_lock import LockUnavailableError, file_lock
 
-__all__ = ["LockUnavailableError", "event_log_lifecycle", "file_lock"]
+__all__ = [
+    "LockUnavailableError",
+    "delete_run_event_log_files",
+    "event_log_lifecycle",
+    "file_lock",
+]
 
 LOG = logging.getLogger(__name__)
 
@@ -198,6 +203,38 @@ def _cleanup_event_logs(
         LOG.warning("pipeline event-log cleanup skipped: %s", exc)
 
 
+def delete_run_event_log_files(handle: EventLogHandle, *, dry_run: bool) -> None:
+    """Delete one active run log, its strict rotated siblings, and its lock.
+
+    Deletion is best effort. A dry run reports the same paths without removing
+    them. Names come from the bound event-log handle, not from a broad directory
+    pattern, so unrelated diagnostic files stay untouched.
+    """
+    try:
+        rotated_names = handle.rotated_names()
+    except OSError as exc:
+        LOG.warning("pipeline event-log rotation scan failed for %s: %s", handle.path, exc)
+        rotated_names = []
+    names = [handle.path.name, *rotated_names, _event_log_lock_path(handle.path).name]
+    for name in names:
+        path = handle.path.parent / name
+        if dry_run:
+            LOG.info("[dry-run] would remove pipeline event-log file %s", path)
+            continue
+        try:
+            handle.unlink_name(name)
+        except FileNotFoundError:
+            if name == handle.path.name:
+                handle.active_deleted = True
+            continue
+        except OSError as exc:
+            LOG.warning("pipeline event-log deletion failed for %s: %s", path, exc)
+            continue
+        if name == handle.path.name:
+            handle.active_deleted = True
+        LOG.info("removed pipeline event-log file %s", path)
+
+
 @contextmanager
 def event_log_lifecycle(
     path: Path | None,
@@ -293,7 +330,7 @@ def event_log_lifecycle(
 def _finalize_event_log(handle: EventLogHandle, *, dry_run: bool) -> None:
     """Prune rotated siblings and remove this run's lock on clean exit."""
     try:
-        if not dry_run:
+        if not dry_run and not handle.active_deleted:
             handle.prune_rotated()
     except (LockUnavailableError, OSError, RuntimeError) as exc:
         LOG.warning("pipeline event-log rotated-log cleanup skipped: %s", exc)
@@ -306,6 +343,10 @@ def _finalize_event_log(handle: EventLogHandle, *, dry_run: bool) -> None:
         return
     try:
         handle.unlink_name(lock_name)
+    except FileNotFoundError as exc:
+        # Opt-in deletion already removed this run's sidecar. Preserve the
+        # existing warning when ordinary lifecycle cleanup finds no lock.
+        if not handle.active_deleted:
+            LOG.warning("pipeline event-log lock cleanup skipped for %s: %s", handle.path, exc)
     except OSError as exc:
-        # The lock file can already be gone if a peer cleaner removed it.
         LOG.warning("pipeline event-log lock cleanup skipped for %s: %s", handle.path, exc)

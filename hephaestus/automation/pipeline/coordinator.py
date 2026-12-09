@@ -316,6 +316,8 @@ class Coordinator(
         self._terminal_summary = TerminalSummary()
         self.event_log: deque[tuple[ct.Any, ...]] = deque(maxlen=config.event_log_capacity)
         self._event_log_disabled = False
+        self._last_snapshot_emit: float | None = None
+        self._idle_since: float | None = None
         # Observability is opt-in.  Keep imports and all socket setup out of
         # the default construction path so the product layer retains its
         # zero-I/O import contract.

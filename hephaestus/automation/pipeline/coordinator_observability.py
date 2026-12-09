@@ -43,6 +43,8 @@ def _append_event_log(
     record: dict[str, Any],
     *,
     handle: EventLogHandle | None = None,
+    rotate_bytes: int = 0,
+    rotate_count: int = 0,
 ) -> None:
     """Append one record through a bound private directory."""
     line = json.dumps(record, sort_keys=True) + "\n"
@@ -50,7 +52,11 @@ def _append_event_log(
         handle.append_line(line)
         return
     candidate = EventLogCandidate(path=path, private_root=path.parent)
-    with open_event_log_handle(candidate) as transient_handle:
+    with open_event_log_handle(
+        candidate,
+        rotate_bytes=rotate_bytes,
+        rotate_count=rotate_count,
+    ) as transient_handle:
         transient_handle.append_line(line)
 
 
@@ -82,7 +88,13 @@ def record_event(
         "fields": [_json_safe(field) for field in fields],
     }
     try:
-        _append_event_log(path, record, handle=coordinator.config.event_log_handle)
+        _append_event_log(
+            path,
+            record,
+            handle=coordinator.config.event_log_handle,
+            rotate_bytes=coordinator.config.event_log_max_bytes,
+            rotate_count=coordinator.config.event_log_keep_rotated,
+        )
     except OSError as exc:
         logger.warning("failed to write pipeline event log %s: %s", path, exc)
         coordinator._event_log_disabled = True

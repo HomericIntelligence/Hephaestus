@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -31,6 +32,7 @@ from hephaestus.automation.event_log_retention import (
     DEFAULT_EVENT_LOG_RETENTION_DAYS,
     DEFAULT_EVENT_LOG_ROTATE_BYTES,
     DEFAULT_EVENT_LOG_ROTATE_COUNT,
+    delete_run_event_log_files,
     event_log_lifecycle,
 )
 from hephaestus.automation.github_api import configure_github_read_cache_from_args, gh_call
@@ -156,6 +158,41 @@ def _parse_bounded_int(minimum: int, noun: str) -> Callable[[str], int]:
 
 _parse_positive_int = _parse_bounded_int(1, "positive")
 _parse_non_negative_int = _parse_bounded_int(0, "non-negative")
+
+
+def _parse_finite_float(value: str) -> float:
+    """Parse a finite floating-point CLI value."""
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            text("expected a number, got %(value)r", value=value)
+        ) from exc
+    if not math.isfinite(number):
+        raise argparse.ArgumentTypeError(
+            text("expected a finite number, got %(value)r", value=value)
+        )
+    return number
+
+
+def _parse_positive_float(value: str) -> float:
+    """Parse a finite floating-point value greater than zero."""
+    number = _parse_finite_float(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(
+            text("expected a positive number, got %(number)s", number=number)
+        )
+    return number
+
+
+def _parse_non_negative_float(value: str) -> float:
+    """Parse a finite floating-point value greater than or equal to zero."""
+    number = _parse_finite_float(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError(
+            text("expected a non-negative number, got %(number)s", number=number)
+        )
+    return number
 
 
 def _parse_podman_machine_name(value: str) -> str:
@@ -832,6 +869,44 @@ def build_parser(*, profile: str = "full") -> argparse.ArgumentParser:
             ),
         )
     parser.add_argument(
+        "--event-log-snapshot-interval-s",
+        dest="snapshot_min_interval_s",
+        type=_parse_positive_float,
+        default=30.0,
+        metavar="SECONDS",
+        help=text("Minimum seconds between metrics-snapshot records; must be greater than zero."),
+    )
+    parser.add_argument(
+        "--event-log-snapshot-idle-grace-s",
+        dest="snapshot_idle_grace_s",
+        type=_parse_non_negative_float,
+        default=5.0,
+        metavar="SECONDS",
+        help=text("Seconds of idle time before metrics snapshots stop; 0 disables the idle gate."),
+    )
+    parser.add_argument(
+        "--event-log-max-bytes",
+        type=_parse_non_negative_int,
+        default=DEFAULT_EVENT_LOG_ROTATE_BYTES,
+        metavar="BYTES",
+        help=text("Maximum active event-log size before rotation; 0 disables rotation."),
+    )
+    parser.add_argument(
+        "--event-log-keep-rotated",
+        type=_parse_non_negative_int,
+        default=DEFAULT_EVENT_LOG_ROTATE_COUNT,
+        metavar="COUNT",
+        help=text("Rotated siblings to keep for the active event log; 0 keeps none."),
+    )
+    parser.add_argument(
+        "--event-log-delete-on-exit",
+        action="store_true",
+        help=text(
+            "Delete this run's event log and rotated siblings after a successful run; "
+            "dry-run only reports the deletion."
+        ),
+    )
+    parser.add_argument(
         "--plugin-skills-dir",
         type=Path,
         default=None,
@@ -945,6 +1020,11 @@ def build_config(
         "run_pre_pr_tests",
         "serialize_file_overlap",
         "metrics_port",
+        "snapshot_min_interval_s",
+        "snapshot_idle_grace_s",
+        "event_log_max_bytes",
+        "event_log_keep_rotated",
+        "event_log_delete_on_exit",
         "evidence_receipt_dir",
         "force",
         "rebase",
@@ -1138,8 +1218,8 @@ def _run(args: argparse.Namespace, *, profile: str) -> int:
             retention_days=args.event_log_retention_days,
             retention_count=args.event_log_retention_count,
             dry_run=args.dry_run,
-            rotate_bytes=DEFAULT_EVENT_LOG_ROTATE_BYTES,
-            rotate_count=DEFAULT_EVENT_LOG_ROTATE_COUNT,
+            rotate_bytes=config.event_log_max_bytes,
+            rotate_count=config.event_log_keep_rotated,
             candidates=config.event_log_candidates,
         ) as event_log_handle:
             runtime_config = replace(
@@ -1147,7 +1227,10 @@ def _run(args: argparse.Namespace, *, profile: str) -> int:
                 event_log_path=(event_log_handle.path if event_log_handle is not None else None),
                 event_log_handle=event_log_handle,
             )
-            return run_pipeline(runtime_config)
+            exit_code = run_pipeline(runtime_config)
+            if exit_code == 0 and config.event_log_delete_on_exit and event_log_handle is not None:
+                delete_run_event_log_files(event_log_handle, dry_run=config.dry_run)
+            return exit_code
     except KeyboardInterrupt:
         if args.json:
             emit_json_status(130, message="interrupted")

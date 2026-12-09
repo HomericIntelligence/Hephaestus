@@ -436,7 +436,12 @@ def test_lifecycle_handle_survives_parent_replacement(tmp_path: Path) -> None:
     ) as handle:
         assert handle is not None
         coordinator = SimpleNamespace(
-            config=SimpleNamespace(event_log_path=current, event_log_handle=handle),
+            config=SimpleNamespace(
+                event_log_path=current,
+                event_log_handle=handle,
+                event_log_max_bytes=50 * 1024 * 1024,
+                event_log_keep_rotated=3,
+            ),
             event_log=[],
             _event_log_disabled=False,
         )

@@ -64,6 +64,8 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
     """Own the event loop, timers, completions, routing, and shutdown."""
 
     _event_log_disabled: bool
+    _last_snapshot_emit: float | None
+    _idle_since: float | None
     _grace_deadline: float | None
     _observed_circuit_breaker_states: dict[str, str]
     _observed_inflight_repos: set[str]
@@ -171,6 +173,8 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         The emitter passes ``heartbeat=False`` for a deduplicated snapshot
         tick that must stay in memory only.
         """
+        if not self._maybe_record_event(event):
+            return
         _observability.record_event(
             self,
             event,
@@ -179,6 +183,29 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
             logger=logger,
             heartbeat=heartbeat,
         )
+
+    def _snapshot_writer_suppressed(self, now: float) -> bool:
+        """Return whether the idle grace period has elapsed."""
+        idle_since = self._idle_since
+        return (
+            self.config.snapshot_idle_grace_s > 0
+            and idle_since is not None
+            and self._all_idle()
+            and now - idle_since >= self.config.snapshot_idle_grace_s
+        )
+
+    def _maybe_record_event(self, event: str) -> bool:
+        """Gate only metrics snapshots; all operational events pass through."""
+        if event != "metrics_snapshot":
+            return True
+        now = self._monotonic()
+        last_emit = self._last_snapshot_emit
+        if last_emit is not None and now - last_emit < self.config.snapshot_min_interval_s:
+            return False
+        if self._snapshot_writer_suppressed(now):
+            return False
+        self._last_snapshot_emit = now
+        return True
 
     def _observe_timing(
         self,
@@ -328,9 +355,12 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
                 self._drain_direct_pr_source()
                 self._drain_direct_issue_source()
                 if self._all_idle():
+                    if self._idle_since is None:
+                        self._idle_since = self._monotonic()
                     if not self._reseed_if_converged():
                         break
                     continue
+                self._idle_since = None
                 self._idle_wait()
         except Exception:
             logger.exception("pipeline run failed")
