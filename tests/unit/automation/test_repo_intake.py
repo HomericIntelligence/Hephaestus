@@ -1090,6 +1090,8 @@ def test_nested_registered_writer_event_log_does_not_block_intake(
         _event_log_disabled=False,
     )
 
+    diagnostics_dir = config.event_log_path.parent
+    run_lock = diagnostics_dir / f".{config.event_log_path.name}.lock"
     with event_log_lifecycle(
         config.event_log_path,
         retention_days=30,
@@ -1103,10 +1105,10 @@ def test_nested_registered_writer_event_log_does_not_block_intake(
             now_fn=lambda: 0.0,
             logger=logging.getLogger(__name__),
         )
+        assert run_lock.is_file()
 
-    diagnostics_dir = config.event_log_path.parent
     assert config.event_log_path.is_file()
-    assert (diagnostics_dir / f".{config.event_log_path.name}.lock").is_file()
+    assert not run_lock.exists()
     assert (diagnostics_dir / ".pipeline-events-retention.lock").is_file()
     for registered_root in (caller.resolve(), writer.resolve()):
         assert registered_root not in config.event_log_path.resolve().parents

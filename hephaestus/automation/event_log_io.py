@@ -13,6 +13,8 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
+from weakref import WeakValueDictionary
 
 try:
     import fcntl
@@ -34,7 +36,7 @@ _ROTATED_SUFFIX = re.compile(
 
 def event_log_io_supported() -> bool:
     """Return whether the host supports the required descriptor operations."""
-    required_dir_fd = (os.mkdir, os.open, os.stat, os.unlink)
+    required_dir_fd = (os.mkdir, os.open, os.rename, os.stat, os.unlink)
     return (
         os.name == "posix"
         and bool(getattr(os, "O_DIRECTORY", 0))
@@ -42,6 +44,7 @@ def event_log_io_supported() -> bool:
         and all(operation in os.supports_dir_fd for operation in required_dir_fd)
         and os.stat in os.supports_follow_symlinks
         and os.listdir in os.supports_fd
+        and callable(getattr(os, "ftruncate", None))
         and callable(getattr(os, "geteuid", None))
         and fcntl is not None
     )
@@ -71,6 +74,19 @@ def _validate_private_directory(descriptor: int) -> None:
         or status.st_uid != _effective_uid()
     ):
         raise OSError(errno.EPERM, "event-log directory is not private")
+
+
+class _StableLockState:
+    """Share one run lock and serialize its short append transactions."""
+
+    def __init__(self) -> None:
+        self.run_mutex = Lock()
+        self.append_mutex = Lock()
+        self.run_active = False
+
+
+_STABLE_LOCK_STATES: WeakValueDictionary[str, _StableLockState] = WeakValueDictionary()
+_STABLE_LOCK_STATES_GUARD = Lock()
 
 
 @dataclass(frozen=True)
@@ -103,7 +119,14 @@ class EventLogHandle:
         self._directory_descriptor = directory_descriptor
         self.rotate_bytes = rotate_bytes
         self.rotate_count = rotate_count
-        self._append_count = 0
+        self._stable_lock_name = f".{path.name}.lock"
+        lock_key = os.fspath(_absolute_path(path).parent / self._stable_lock_name)
+        with _STABLE_LOCK_STATES_GUARD:
+            lock_state = _STABLE_LOCK_STATES.get(lock_key)
+            if lock_state is None:
+                lock_state = _StableLockState()
+                _STABLE_LOCK_STATES[lock_key] = lock_state
+        self._stable_lock_state = lock_state
         # The retention lifecycle sets this only after explicit clean-exit
         # deletion, so final pruning cannot recreate the active file.
         self.active_deleted = False
@@ -171,33 +194,39 @@ class EventLogHandle:
             data = data[written:]
 
     def _rotating_append(self, line: str) -> None:
-        """Append with size rotation under this log's stable file lock.
+        """Append with size rotation under the stable run-lock sidecar.
 
-        The file descriptor in ``self.path`` carries the process-lifetime
-        run lock. This method opens a second descriptor on the same file, so
-        ``flock`` coordinates only this append and cannot disturb the run lock.
-        A rotation failure is logged and the append continues into the active
-        file, so a diagnostic capture failure never stops the pipeline.
+        The sidecar inode survives active-file renames. A rotation failure is
+        logged and the append continues under the same lock. A write failure
+        rolls the active file back to its original size and propagates; it is
+        never retried as a duplicate append outside the lock.
         """
-        try:
-            with self.lock(self.path.name, blocking=True):
+        with self._append_lock():
+            try:
                 if self._should_rotate():
                     self._rotate_locked()
-                # Open after rotation so the descriptor names the active file.
-                descriptor = self._open_file(self.path.name, append=True)
-                try:
-                    self._write_line(descriptor, line)
-                finally:
-                    os.close(descriptor)
-        except OSError as exc:
-            LOG.warning(
-                "pipeline event-log rotation check failed for %s; appending in place: %s",
-                self.path,
-                exc,
-            )
+            except OSError as exc:
+                LOG.warning(
+                    "pipeline event-log rotation check failed for %s; appending in place: %s",
+                    self.path,
+                    exc,
+                )
+            # Open after rotation so the descriptor names the active file.
             descriptor = self._open_file(self.path.name, append=True)
             try:
-                self._write_line(descriptor, line)
+                original_size = os.fstat(descriptor).st_size
+                try:
+                    self._write_line(descriptor, line)
+                except OSError:
+                    try:
+                        os.ftruncate(descriptor, original_size)
+                    except OSError as rollback_error:
+                        LOG.warning(
+                            "pipeline event-log append rollback failed for %s: %s",
+                            self.path,
+                            rollback_error,
+                        )
+                    raise
             finally:
                 os.close(descriptor)
 
@@ -217,11 +246,7 @@ class EventLogHandle:
             return False
         if not stat.S_ISREG(status.st_mode):
             return False
-        self._append_count += 1
-        target = (
-            f"{self.path.name}."
-            f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}.{self._append_count}.jsonl"
-        )
+        target = self._next_rotation_name()
         os.rename(
             self.path.name,
             target,
@@ -233,12 +258,20 @@ class EventLogHandle:
         self._prune_rotated()
         return True
 
-    def rotated_names(self) -> list[str]:
-        """Return rotated sibling names for this active log, oldest first.
+    def _next_rotation_name(self) -> str:
+        """Return an unused sibling name with the next directory-wide index."""
+        next_index = max((index for index, _name in self._rotated_siblings()), default=0) + 1
+        timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        while True:
+            target = f"{self.path.name}.{timestamp}-{os.getpid()}.{next_index}.jsonl"
+            try:
+                self.stat_name(target)
+            except FileNotFoundError:
+                return target
+            next_index += 1
 
-        Rotation writes a monotonically increasing index, so the index orders
-        siblings even when the UTC second is the same.
-        """
+    def _rotated_siblings(self) -> list[tuple[int, str]]:
+        """Return indexed rotated siblings, oldest first."""
         prefix = self.path.name + "."
         indexed: list[tuple[int, str]] = []
         for name in self.names():
@@ -247,7 +280,15 @@ class EventLogHandle:
             match = _ROTATED_SUFFIX.search(name)
             if match is not None:
                 indexed.append((int(match.group("index")), name))
-        return [name for _index, name in sorted(indexed)]
+        return sorted(indexed)
+
+    def rotated_names(self) -> list[str]:
+        """Return rotated sibling names for this active log, oldest first.
+
+        Rotation derives a monotonically increasing index from existing
+        siblings, so transient handles cannot reuse an index in one UTC second.
+        """
+        return [name for _index, name in self._rotated_siblings()]
 
     def _prune_rotated(self, keep: int | None = None) -> None:
         """Unlink the oldest rotated siblings beyond the retained count."""
@@ -266,19 +307,49 @@ class EventLogHandle:
 
     def prune_rotated(self) -> None:
         """Prune rotated siblings to the retained count under the log lock."""
-        with self.lock(self.path.name, blocking=True):
+        with self._append_lock():
+            # Clean exit historically creates the active file even when the run
+            # emitted no records. Keep that contract without locking its inode.
+            descriptor = self._open_file(self.path.name, append=True)
+            os.close(descriptor)
             self._prune_rotated()
 
     def probe_write(self) -> None:
-        """Create, write, and remove one private probe in the bound directory."""
-        name = f".event-log-probe-{secrets.token_hex(16)}"
-        descriptor = self._open_file(name, exclusive=True)
+        """Verify a private write and a real directory-relative rename."""
+        source = f".event-log-probe-{secrets.token_hex(16)}"
+        target = f".event-log-probe-{secrets.token_hex(16)}"
         try:
-            os.write(descriptor, b"{}\n")
+            descriptor = self._open_file(source, exclusive=True)
+            try:
+                self._write_line(descriptor, "{}\n")
+            finally:
+                os.close(descriptor)
+            os.rename(
+                source,
+                target,
+                src_dir_fd=self._directory_descriptor,
+                dst_dir_fd=self._directory_descriptor,
+            )
+            try:
+                self.stat_name(source)
+            except FileNotFoundError:
+                pass
+            else:
+                raise OSError(errno.ENOTSUP, "event-log rename left its source in place")
+            status = self.stat_name(target)
+            if not stat.S_ISREG(status.st_mode) or status.st_uid != _effective_uid():
+                raise OSError(errno.EPERM, "event-log rename did not preserve the private file")
+            flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+            descriptor = os.open(target, flags, dir_fd=self._directory_descriptor)
+            try:
+                if os.read(descriptor, 4) != b"{}\n":
+                    raise OSError(errno.EIO, "event-log rename changed the probe content")
+            finally:
+                os.close(descriptor)
         finally:
-            os.close(descriptor)
-            with suppress(OSError):
-                os.unlink(name, dir_fd=self._directory_descriptor)
+            for name in (source, target):
+                with suppress(OSError):
+                    os.unlink(name, dir_fd=self._directory_descriptor)
 
     def names(self) -> list[str]:
         """Return names from the bound directory."""
@@ -296,26 +367,97 @@ class EventLogHandle:
         """Remove one child from the bound directory."""
         os.unlink(name, dir_fd=self._directory_descriptor)
 
-    @contextmanager
-    def lock(self, name: str, *, blocking: bool) -> Iterator[None]:
-        """Hold one exclusive advisory lock in the bound directory."""
-        descriptor = self._open_file(name)
+    def _flock(self, descriptor: int, name: str, *, blocking: bool) -> None:
+        """Acquire one advisory lock on an open descriptor."""
+        if fcntl is None:  # pragma: no cover - guarded by capability admission
+            raise OSError(errno.ENOTSUP, "event-log locking is unavailable")
+        operation = fcntl.LOCK_EX
+        if not blocking:
+            operation |= fcntl.LOCK_NB
         try:
-            if fcntl is None:  # pragma: no cover - guarded by capability admission
-                raise OSError(errno.ENOTSUP, "event-log locking is unavailable")
-            operation = fcntl.LOCK_EX
-            if not blocking:
-                operation |= fcntl.LOCK_NB
-            try:
-                fcntl.flock(descriptor, operation)
-            except OSError as exc:
-                if not blocking and exc.errno in {errno.EACCES, errno.EAGAIN}:
-                    raise LockUnavailableError(f"Lock already held: {self.path / name}") from exc
-                raise
+            fcntl.flock(descriptor, operation)
+        except OSError as exc:
+            if not blocking and exc.errno in {errno.EACCES, errno.EAGAIN}:
+                raise LockUnavailableError(f"Lock already held: {self.path.parent / name}") from exc
+            raise
+
+    @contextmanager
+    def _append_lock(self) -> Iterator[None]:
+        """Serialize one append without holding a thread lock for the whole run."""
+        state = self._stable_lock_state
+        descriptor: int | None = None
+        with state.append_mutex:
+            if not state.run_active:
+                descriptor = self._open_file(self._stable_lock_name)
+                try:
+                    self._flock(descriptor, self._stable_lock_name, blocking=True)
+                except BaseException:
+                    os.close(descriptor)
+                    raise
             try:
                 yield
             finally:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                if descriptor is not None:
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(descriptor, fcntl.LOCK_UN)
+                    finally:
+                        os.close(descriptor)
+
+    @contextmanager
+    def _stable_lock(self, *, blocking: bool) -> Iterator[None]:
+        """Own the run sidecar while allowing short appends on other threads."""
+        state = self._stable_lock_state
+        acquired = state.run_mutex.acquire(blocking=blocking)
+        if not acquired:
+            raise LockUnavailableError(
+                f"Lock already held: {self.path.parent / self._stable_lock_name}"
+            )
+        descriptor: int | None = None
+        try:
+            acquired_append = state.append_mutex.acquire(blocking=blocking)
+            if not acquired_append:
+                raise LockUnavailableError(
+                    f"Lock already held: {self.path.parent / self._stable_lock_name}"
+                )
+            try:
+                descriptor = self._open_file(self._stable_lock_name)
+                try:
+                    self._flock(descriptor, self._stable_lock_name, blocking=blocking)
+                except BaseException:
+                    os.close(descriptor)
+                    raise
+                state.run_active = True
+            finally:
+                state.append_mutex.release()
+            try:
+                yield
+            finally:
+                with state.append_mutex:
+                    state.run_active = False
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(descriptor, fcntl.LOCK_UN)
+                    finally:
+                        os.close(descriptor)
+        finally:
+            state.run_mutex.release()
+
+    @contextmanager
+    def lock(self, name: str, *, blocking: bool) -> Iterator[None]:
+        """Hold one exclusive advisory lock in the bound directory."""
+        if name == self._stable_lock_name:
+            with self._stable_lock(blocking=blocking):
+                yield
+            return
+        descriptor = self._open_file(name)
+        try:
+            self._flock(descriptor, name, blocking=blocking)
+            try:
+                yield
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
         finally:
             os.close(descriptor)
 

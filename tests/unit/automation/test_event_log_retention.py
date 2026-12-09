@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
+from errno import ENOTSUP
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic
@@ -14,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hephaestus.automation import event_log_retention
+from hephaestus.automation import event_log_io, event_log_retention
 from hephaestus.automation.event_log_io import (
     EventLogCandidate,
     EventLogHandle,
@@ -719,3 +721,234 @@ def test_rotation_failure_is_logged_and_append_continues(
 
     assert current.read_text(encoding="utf-8") == "{}\n{}\n"
     assert any("rotation" in record.message for record in caplog.records)
+
+
+def test_transient_handles_preserve_fixed_second_rotations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Transient writers derive unique rotation names from existing siblings."""
+    current = tmp_path / "pipeline-events-20260131T000000Z-102.jsonl"
+
+    class FixedDatetime:
+        @classmethod
+        def now(cls, timezone: object) -> datetime:
+            assert timezone is UTC
+            return datetime(2026, 1, 31, tzinfo=UTC)
+
+    monkeypatch.setattr(event_log_io, "datetime", FixedDatetime)
+    coordinator = SimpleNamespace(
+        config=SimpleNamespace(
+            event_log_path=current,
+            event_log_handle=None,
+            event_log_max_bytes=1,
+            event_log_keep_rotated=3,
+        ),
+        event_log=[],
+        _event_log_disabled=False,
+    )
+    for index in range(3):
+        record_event(
+            coordinator,
+            f"record-{index}",
+            now_fn=lambda: 0.0,
+            logger=logging.getLogger(__name__),
+        )
+
+    rotated = sorted(tmp_path.glob(f"{current.name}.*.jsonl"))
+    assert len(rotated) == 2
+    assert sorted(json.loads(path.read_text(encoding="utf-8"))["event"] for path in rotated) == [
+        "record-0",
+        "record-1",
+    ]
+    assert json.loads(current.read_text(encoding="utf-8"))["event"] == "record-2"
+
+
+def test_rotation_serializes_two_writers_on_stable_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second writer cannot append between a peer's rotation and append."""
+    current = tmp_path / "pipeline-events-20260131T000000Z-102.jsonl"
+    current.write_text("record-0\n", encoding="utf-8")
+    candidate = EventLogCandidate(path=current, private_root=tmp_path)
+    first_rotated = Event()
+    allow_first_append = Event()
+    second_appended = Event()
+    errors: list[BaseException] = []
+
+    with ExitStack() as stack:
+        first = stack.enter_context(
+            open_event_log_handle(candidate, rotate_bytes=1, rotate_count=4)
+        )
+        second = stack.enter_context(
+            open_event_log_handle(candidate, rotate_bytes=1, rotate_count=4)
+        )
+        original_rotate = first._rotate_locked
+        original_second_write = second._write_line
+
+        def paused_rotate() -> bool:
+            rotated = original_rotate()
+            first_rotated.set()
+            assert allow_first_append.wait(timeout=5)
+            return rotated
+
+        def observed_second_write(descriptor: int, line: str) -> None:
+            second_appended.set()
+            original_second_write(descriptor, line)
+
+        monkeypatch.setattr(first, "_rotate_locked", paused_rotate)
+        monkeypatch.setattr(second, "_write_line", observed_second_write)
+
+        def append(handle: EventLogHandle, line: str) -> None:
+            try:
+                handle.append_line(line)
+            except BaseException as exc:  # pragma: no cover - reported by assertions
+                errors.append(exc)
+
+        first_writer = Thread(target=append, args=(first, "record-1\n"))
+        second_writer = Thread(target=append, args=(second, "record-2\n"))
+        first_writer.start()
+        assert first_rotated.wait(timeout=5)
+        second_writer.start()
+        overlapped = second_appended.wait(timeout=0.5)
+        allow_first_append.set()
+        first_writer.join(timeout=5)
+        second_writer.join(timeout=5)
+
+        assert not first_writer.is_alive()
+        assert not second_writer.is_alive()
+        assert not errors
+        assert not overlapped
+
+    rotated = sorted(
+        tmp_path.glob(f"{current.name}.*.jsonl"),
+        key=lambda path: int(path.name.rsplit(".", 2)[1]),
+    )
+    retained = [*(path.read_text(encoding="utf-8") for path in rotated), current.read_text()]
+    assert retained == ["record-0\n", "record-1\n", "record-2\n"]
+
+
+def test_lifecycle_lock_allows_cross_thread_appends(tmp_path: Path) -> None:
+    """A worker thread can append while another thread owns the lifecycle."""
+    current = tmp_path / "pipeline-events-20260131T000000Z-102.jsonl"
+    candidate = EventLogCandidate(path=current, private_root=tmp_path)
+    appended = Event()
+    errors: list[BaseException] = []
+
+    with ExitStack() as stack:
+        handle = stack.enter_context(
+            open_event_log_handle(candidate, rotate_bytes=1024, rotate_count=2)
+        )
+        with event_log_lifecycle(
+            current,
+            retention_days=0,
+            retention_count=0,
+            dry_run=False,
+            rotate_bytes=1024,
+            rotate_count=2,
+        ):
+
+            def append() -> None:
+                try:
+                    handle.append_line("worker\n")
+                except BaseException as exc:  # pragma: no cover - reported by assertions
+                    errors.append(exc)
+                else:
+                    appended.set()
+
+            worker = Thread(target=append)
+            worker.start()
+            appended_while_open = appended.wait(timeout=0.5)
+
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert not errors
+    assert appended_while_open
+    assert current.read_text(encoding="utf-8") == "worker\n"
+
+
+@pytest.mark.parametrize("rollback_fails", [False, True], ids=["rollback", "rollback-failure"])
+def test_partial_write_rolls_back_without_unlocked_duplicate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    rollback_fails: bool,
+) -> None:
+    """A failed partial append never retries a duplicate outside the lock."""
+    current = tmp_path / "pipeline-events-20260131T000000Z-102.jsonl"
+    current.write_text("record-0\n", encoding="utf-8")
+    real_write = os.write
+    writes = 0
+
+    with event_log_lifecycle(
+        current,
+        retention_days=0,
+        retention_count=0,
+        dry_run=False,
+        rotate_bytes=1,
+        rotate_count=2,
+    ) as handle:
+        assert handle is not None
+
+        def partial_write_then_fail(descriptor: int, data: bytes) -> int:
+            nonlocal writes
+            writes += 1
+            if writes == 1:
+                return real_write(descriptor, data[:5])
+            if writes == 2:
+                raise OSError("simulated partial append failure")
+            return real_write(descriptor, data)
+
+        monkeypatch.setattr(os, "write", partial_write_then_fail)
+        if rollback_fails:
+            monkeypatch.setattr(
+                os,
+                "ftruncate",
+                lambda descriptor, length: (_ for _ in ()).throw(
+                    OSError("simulated rollback failure")
+                ),
+            )
+        with caplog.at_level("WARNING", logger=event_log_io.LOG.name):
+            with pytest.raises(OSError, match="simulated partial append failure"):
+                handle.append_line("record-1\n")
+
+    rotated = list(tmp_path.glob(f"{current.name}.*.jsonl"))
+    assert len(rotated) == 1
+    assert rotated[0].read_text(encoding="utf-8") == "record-0\n"
+    assert current.read_bytes() == (b"recor" if rollback_fails else b"")
+    assert ("append rollback failed" in caplog.text) is rollback_fails
+
+
+def test_event_log_capability_requires_directory_relative_rename(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hosts without descriptor-relative rename cannot use rotating logs."""
+    supported = set(os.supports_dir_fd)
+    monkeypatch.setattr(os, "supports_dir_fd", supported - {os.rename})
+
+    assert not event_log_io.event_log_io_supported()
+
+
+@pytest.mark.parametrize("rename_behavior", ["error", "noop"])
+def test_probe_requires_effective_directory_relative_rename(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rename_behavior: str,
+) -> None:
+    """The admission probe rejects failed and no-op descriptor-relative renames."""
+    current = tmp_path / "pipeline-events-20260131T000000Z-102.jsonl"
+
+    def unsupported_rename(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        if rename_behavior == "error":
+            raise OSError(ENOTSUP, "simulated unsupported rename")
+
+    supported = set(os.supports_dir_fd)
+    supported.discard(os.rename)
+    supported.add(unsupported_rename)
+    monkeypatch.setattr(os, "supports_dir_fd", supported)
+    monkeypatch.setattr(os, "rename", unsupported_rename)
+    with open_event_log_handle(EventLogCandidate(path=current, private_root=tmp_path)) as handle:
+        with pytest.raises(OSError):
+            handle.probe_write()
+
+    assert list(tmp_path.iterdir()) == []
