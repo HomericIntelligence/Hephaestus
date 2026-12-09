@@ -21,29 +21,42 @@ to skip work: it informs the re-prompted agent only. A stale, corrupt, or
 head-superseded checkpoint fails closed: it is discarded and the retry
 runs a fresh turn.
 
+A bounded binary diff of tracked changes lives in an owner-only sidecar
+beside the JSON record. Untracked paths are metadata only; their contents are
+not captured. The preserved worktree remains authoritative, and the retry
+must inspect it instead of applying the patch blindly.
+
 Config: ``implementer_checkpoint_interval`` (CLI
-``--implementer-checkpoint-interval``) selects the interval. The default is
-zero, which disables the whole feature; an operator selects a positive
-interval to enable it. With the feature disabled there is no new branch on
-the hot path beyond one config read.
+``--implementer-checkpoint-interval``) selects the periodic interval. Dispatch
+and timeout checkpoints always apply. The default zero disables only periodic
+snapshots and progress events.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
+import re
 import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from hephaestus.automation.agent_config import AGENT_IMPLEMENTER, implementer_checkpoint_interval_s
+from hephaestus.git.snapshot import (
+    _BoundedGitOutput,
+    _GitInspectionResourceLimitError,
+    _run_bounded_git_output,
+)
 from hephaestus.io.utils import write_secure
 from hephaestus.prompts import PromptCatalog
 from hephaestus.utils.git import _is_full_commit_sha, run_git
 
+from .git_jobs import IMPLEMENTATION_INSPECTION_DIFF_MAX_BYTES
 from .jobs import AgentJob, JobHandle, JobResult
 from .routing import StageName
 from .work_item import WorkItem
@@ -52,6 +65,11 @@ logger = logging.getLogger(__name__)
 
 CHECKPOINT_SCHEMA_VERSION: int = 1
 CHECKPOINT_FILENAME: str = "hephaestus-implementer-checkpoint.json"
+CHECKPOINT_PATCH_PREFIX: str = "hephaestus-implementer-checkpoint-"
+CHECKPOINT_PATCH_SUFFIX: str = ".patch"
+_CHECKPOINT_PATCH_NAME = re.compile(
+    rf"{re.escape(CHECKPOINT_PATCH_PREFIX)}[0-9a-f]{{32}}{re.escape(CHECKPOINT_PATCH_SUFFIX)}\Z"
+)
 
 _MAX_CHANGED_FILES: int = 50
 _MAX_PATH_CHARS: int = 200
@@ -79,6 +97,10 @@ class ImplementerCheckpoint:
     last_step: str
     last_test_result: str
     session_id: str | None
+    patch_filename: str | None = None
+    patch_byte_count: int | None = None
+    patch_sha256: str | None = None
+    untracked_files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +110,9 @@ class LaneSnapshot:
     git_dir: Path
     head_sha: str | None
     changed_files: tuple[str, ...]
+    untracked_files: tuple[str, ...] = ()
+    patch: _BoundedGitOutput | None = None
+    patch_capture_failed: bool = False
 
 
 #: Tick entries in the coordinator's ``_impl_checkpoint_ticks`` map:
@@ -98,7 +123,8 @@ TickEntry = tuple[float, float]
 def interval_from_config(config: Any) -> int:
     """Return the nonnegative checkpoint interval from pipeline config.
 
-    The value zero disables the checkpoint, progress, and resume paths. A
+    The value zero disables periodic checkpoints and progress events. Dispatch
+    checkpoints, timeout checkpoints, and resume context remain active. A
     negative value is a configuration error and fails plainly.
 
     Args:
@@ -183,6 +209,20 @@ def _parse_porcelain(text: str) -> tuple[str, ...]:
     return tuple(files)
 
 
+def _parse_untracked(text: str) -> tuple[str, ...]:
+    """Return bounded untracked paths without reading their contents."""
+    files: list[str] = []
+    for line in text.splitlines():
+        if not line.startswith("?? ") or len(line) < 4:
+            continue
+        clean = _sanitize_text(line[3:], _MAX_PATH_CHARS)
+        if clean and clean not in files:
+            files.append(clean)
+        if len(files) >= _MAX_CHANGED_FILES:
+            break
+    return tuple(files)
+
+
 def _git_dir(worktree: Path, *, timeout_s: int) -> Path:
     """Return the lane worktree's Git metadata directory, raising plainly.
 
@@ -234,10 +274,36 @@ def collect_lane(worktree: Path, *, timeout_s: int) -> LaneSnapshot:
         timeout=timeout_s,
         check=True,
     )
+    patch: _BoundedGitOutput | None = None
+    patch_capture_failed = False
+    try:
+        patch = _run_bounded_git_output(
+            ("git", "diff", "--binary", "--no-ext-diff", "HEAD", "--"),
+            cwd=worktree,
+            timeout=timeout_s,
+            max_bytes=IMPLEMENTATION_INSPECTION_DIFF_MAX_BYTES,
+            retain_text=True,
+        )
+    except (
+        OSError,
+        subprocess.TimeoutExpired,
+        subprocess.CalledProcessError,
+        _GitInspectionResourceLimitError,
+    ) as exc:
+        patch_capture_failed = True
+        logger.warning(
+            "implementer checkpoint: tracked patch capture failed for %s (%s); "
+            "preserving the previous checkpoint generation when one is valid",
+            worktree,
+            type(exc).__name__,
+        )
     return LaneSnapshot(
         git_dir=git_dir,
         head_sha=head_sha,
         changed_files=_parse_porcelain(status_result.stdout),
+        untracked_files=_parse_untracked(status_result.stdout),
+        patch=patch,
+        patch_capture_failed=patch_capture_failed,
     )
 
 
@@ -256,11 +322,72 @@ def _encode(checkpoint: ImplementerCheckpoint) -> str:
                 "last_step": checkpoint.last_step,
                 "last_test_result": checkpoint.last_test_result,
                 "session_id": checkpoint.session_id,
+                "untracked_files": list(checkpoint.untracked_files),
+                **(
+                    {
+                        "patch_filename": checkpoint.patch_filename,
+                        "patch_byte_count": checkpoint.patch_byte_count,
+                        "patch_sha256": checkpoint.patch_sha256,
+                    }
+                    if checkpoint.patch_filename is not None
+                    else {}
+                ),
             },
             sort_keys=True,
         )
         + "\n"
     )
+
+
+def _valid_patch_filename(value: Any) -> bool:
+    """Return whether a value names only a module-generated patch sidecar."""
+    return isinstance(value, str) and _CHECKPOINT_PATCH_NAME.fullmatch(value) is not None
+
+
+def _remove_patch(path: Path) -> None:
+    """Remove one patch sidecar without hiding a cleanup failure."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        logger.warning(
+            "implementer checkpoint: could not remove patch sidecar %s (%s); "
+            "cleanup will retry at the next capture or discard",
+            path.name,
+            type(exc).__name__,
+        )
+
+
+def _cleanup_orphan_patches(path: Path, *, active_filename: str | None) -> None:
+    """Remove generated sidecars that the committed checkpoint does not reference."""
+    try:
+        entries = list(path.parent.iterdir())
+    except OSError as exc:
+        logger.warning(
+            "implementer checkpoint: could not inspect patch sidecars (%s); cleanup will retry",
+            type(exc).__name__,
+        )
+        return
+    for entry in entries:
+        if entry.name == active_filename or not _valid_patch_filename(entry.name):
+            continue
+        _remove_patch(entry)
+
+
+def _previous_generation(
+    path: Path,
+    lane: LaneSnapshot,
+    *,
+    issue: int,
+    branch: str,
+    worktree: str,
+) -> ImplementerCheckpoint | None:
+    """Return the current valid generation whose sidecar a failed capture must retain."""
+    raw = read_checkpoint(path)
+    if raw is None:
+        return None
+    return validate_checkpoint(raw, issue=issue, branch=branch, worktree=worktree)
 
 
 def write_checkpoint(
@@ -275,15 +402,21 @@ def write_checkpoint(
     last_test_result: str = "",
     session_id: str | None = None,
 ) -> ImplementerCheckpoint:
-    """Build one bounded checkpoint and write it to the lane atomically.
+    """Commit one checkpoint JSON generation after its patch sidecar is durable.
 
-    Raises plainly on a write failure; the checkpoint boundaries degrade on
-    that failure.
+    A failed patch capture or write retains a valid previous generation. A JSON
+    write failure removes only the new sidecar. Orphan cleanup never invalidates
+    the generation that the JSON commit made active.
 
     Returns:
-        The record that was written.
+        The newly committed record, or the retained valid previous record.
 
     """
+    path = checkpoint_path(lane.git_dir)
+    previous = _previous_generation(path, lane, issue=issue, branch=branch, worktree=worktree)
+    if lane.patch_capture_failed and previous is not None:
+        return previous
+
     checkpoint = ImplementerCheckpoint(
         schema_version=CHECKPOINT_SCHEMA_VERSION,
         issue=issue,
@@ -295,8 +428,53 @@ def write_checkpoint(
         last_step=_sanitize_text(step, _MAX_STEP_CHARS),
         last_test_result=_sanitize_text(last_test_result, _MAX_TEST_CHARS),
         session_id=_sanitize_text(session_id, _MAX_SESSION_CHARS) or None,
+        untracked_files=_sanitize_files(lane.untracked_files),
     )
-    write_secure(checkpoint_path(lane.git_dir), _encode(checkpoint))
+    new_patch_path: Path | None = None
+    if lane.patch is not None and lane.patch.byte_count > 0:
+        patch_filename = f"{CHECKPOINT_PATCH_PREFIX}{uuid4().hex}{CHECKPOINT_PATCH_SUFFIX}"
+        new_patch_path = lane.git_dir / patch_filename
+        checkpoint = replace(
+            checkpoint,
+            patch_filename=patch_filename,
+            patch_byte_count=lane.patch.byte_count,
+            patch_sha256=lane.patch.sha256,
+        )
+        try:
+            patch_bytes = lane.patch.text.encode("utf-8", errors="surrogateescape")
+            write_secure(new_patch_path, patch_bytes)
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "implementer checkpoint: patch sidecar write failed (%s); "
+                "preserving the previous checkpoint generation when one is valid",
+                type(exc).__name__,
+            )
+            _remove_patch(new_patch_path)
+            if previous is not None:
+                return previous
+            checkpoint = replace(
+                checkpoint,
+                patch_filename=None,
+                patch_byte_count=None,
+                patch_sha256=None,
+            )
+            new_patch_path = None
+
+    try:
+        write_secure(path, _encode(checkpoint))
+    except (OSError, ValueError):
+        if new_patch_path is not None:
+            _remove_patch(new_patch_path)
+        raise
+
+    previous_patch = previous.patch_filename if previous is not None else None
+    if (
+        isinstance(previous_patch, str)
+        and previous_patch != checkpoint.patch_filename
+        and _valid_patch_filename(previous_patch)
+    ):
+        _remove_patch(lane.git_dir / previous_patch)
+    _cleanup_orphan_patches(path, active_filename=checkpoint.patch_filename)
     return checkpoint
 
 
@@ -306,10 +484,16 @@ def read_checkpoint(path: Path) -> dict[str, Any] | None:
     Returns:
         The decoded mapping, or ``None`` for a missing or undecodable file.
 
+    Raises:
+        OSError: If an existing checkpoint cannot be read. Callers must not
+            replace or remove checkpoint files whose contents are unknown.
+
     """
     try:
         raw: Any = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    except FileNotFoundError:
+        return None
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return None
     return raw if isinstance(raw, dict) else None
 
@@ -355,6 +539,17 @@ def validate_checkpoint(
     if head_sha is not None and not _is_full_commit_sha(head_sha):
         return None
     session_id = raw.get("session_id")
+    patch_filename = raw.get("patch_filename")
+    patch_byte_count = raw.get("patch_byte_count")
+    patch_sha256 = raw.get("patch_sha256")
+    patch_metadata_valid = (
+        _valid_patch_filename(patch_filename)
+        and isinstance(patch_byte_count, int)
+        and not isinstance(patch_byte_count, bool)
+        and 0 < patch_byte_count <= IMPLEMENTATION_INSPECTION_DIFF_MAX_BYTES
+        and isinstance(patch_sha256, str)
+        and re.fullmatch(r"[0-9a-f]{64}", patch_sha256) is not None
+    )
     return ImplementerCheckpoint(
         schema_version=schema_version,
         issue=raw_issue,
@@ -366,20 +561,76 @@ def validate_checkpoint(
         last_step=_sanitize_text(raw.get("last_step"), _MAX_STEP_CHARS),
         last_test_result=_sanitize_text(raw.get("last_test_result"), _MAX_TEST_CHARS),
         session_id=_sanitize_text(session_id, _MAX_SESSION_CHARS) or None,
+        patch_filename=patch_filename if patch_metadata_valid else None,
+        patch_byte_count=patch_byte_count if patch_metadata_valid else None,
+        patch_sha256=patch_sha256 if patch_metadata_valid else None,
+        untracked_files=_sanitize_files(raw.get("untracked_files")),
     )
 
 
 def discard_checkpoint(path: Path) -> None:
-    """Best-effort remove one checkpoint file; a miss is not an error."""
+    """Remove the JSON record, its referenced sidecar, and generated orphans.
+
+    A read or JSON unlink failure leaves every patch sidecar in place because
+    the JSON record can still reference one of them.
+    """
+    try:
+        raw = read_checkpoint(path)
+    except OSError as exc:
+        logger.warning(
+            "implementer checkpoint: could not read %s before discard (%s); "
+            "leaving patch sidecars in place",
+            path,
+            type(exc).__name__,
+        )
+        return
+    patch_filename = raw.get("patch_filename") if raw is not None else None
     try:
         path.unlink()
     except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning(
+            "implementer checkpoint: could not discard %s (%s); leaving patch sidecars in place",
+            path,
+            type(exc).__name__,
+        )
         return
-    except OSError:
-        logger.warning("implementer checkpoint: could not discard %s", path)
+    if isinstance(patch_filename, str) and _valid_patch_filename(patch_filename):
+        _remove_patch(path.parent / patch_filename)
+    _cleanup_orphan_patches(path, active_filename=None)
 
 
-def render_resume_context(checkpoint: ImplementerCheckpoint) -> str:
+def _verified_patch_path(checkpoint: ImplementerCheckpoint, git_dir: Path) -> Path | None:
+    """Return the sidecar path only when its size and SHA-256 match the record."""
+    if checkpoint.patch_filename is None:
+        return None
+    path = git_dir / checkpoint.patch_filename
+    try:
+        with path.open("rb") as stream:
+            content = stream.read(IMPLEMENTATION_INSPECTION_DIFF_MAX_BYTES + 1)
+    except OSError as exc:
+        logger.warning(
+            "implementer checkpoint: patch sidecar unavailable (%s); "
+            "rendering the base checkpoint without patch details",
+            type(exc).__name__,
+        )
+        return None
+    if (
+        len(content) != checkpoint.patch_byte_count
+        or hashlib.sha256(content).hexdigest() != checkpoint.patch_sha256
+    ):
+        logger.warning(
+            "implementer checkpoint: patch sidecar failed size or SHA-256 validation; "
+            "rendering the base checkpoint without patch details"
+        )
+        return None
+    return path
+
+
+def render_resume_context(
+    checkpoint: ImplementerCheckpoint, *, patch_path: Path | None = None
+) -> str:
     """Render the bounded advisory resume-context block for the retry prompt."""
     return PromptCatalog.current().render(
         "implementation/resume_context.j2",
@@ -389,6 +640,11 @@ def render_resume_context(checkpoint: ImplementerCheckpoint) -> str:
         last_step=checkpoint.last_step or "not recorded",
         last_test_result=checkpoint.last_test_result or "none recorded",
         file_cap=_MAX_CHANGED_FILES,
+        patch_path=str(patch_path) if patch_path is not None else None,
+        patch_byte_count=checkpoint.patch_byte_count if patch_path is not None else None,
+        patch_sha256=checkpoint.patch_sha256 if patch_path is not None else None,
+        head_sha=checkpoint.head_sha,
+        untracked_files=list(checkpoint.untracked_files),
     )
 
 
@@ -423,7 +679,7 @@ def resume_context_for(
     yields an empty string, never an exception, so the retry still runs.
 
     Args:
-        config: Pipeline config; a zero interval disables the read.
+        config: Pipeline config; its interval is validated but does not disable resume.
         worktree: The lane worktree path.
         issue: The issue the lane implements.
         branch: The lane branch.
@@ -433,10 +689,10 @@ def resume_context_for(
         The advisory block, or an empty string when none applies.
 
     """
-    if interval_from_config(config) <= 0:
-        return ""
+    interval_from_config(config)
     try:
-        path = checkpoint_path(_git_dir(worktree, timeout_s=timeout_s))
+        git_dir = _git_dir(worktree, timeout_s=timeout_s)
+        path = checkpoint_path(git_dir)
         raw = read_checkpoint(path)
         if raw is None:
             return ""
@@ -450,7 +706,8 @@ def resume_context_for(
             # checkpoint's context no longer matches the lane.
             discard_checkpoint(path)
             return ""
-        return render_resume_context(checkpoint)
+        patch_path = _verified_patch_path(checkpoint, git_dir)
+        return render_resume_context(checkpoint, patch_path=patch_path)
     except (OSError, ValueError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
         logger.warning(
             "implementer checkpoint: resume context unavailable for issue %s (%s); "
@@ -516,7 +773,8 @@ def observe_in_flight(
     immediately. Later observations write at ``interval_s`` from the last
     write and emit one ``implementer_progress`` event with each interval
     write. Tick entries for items that left the in-flight registry are
-    pruned. A zero interval disables every write and event.
+    pruned. A zero interval keeps the dispatch write but disables every later
+    periodic write and every progress event.
 
     Each per-item write is a boundary: a failed Git call or write
     degrades to a warning and the item is skipped this tick.
@@ -525,14 +783,12 @@ def observe_in_flight(
         in_flight: The coordinator's main-lane in-flight registry.
         ticks: Mutable per-item ``(turn_start, next_due)`` tick state.
         now: The monotonic clock reading for this tick.
-        interval_s: The configured interval; zero disables the walk.
+        interval_s: The configured periodic interval; zero allows dispatch only.
         item_key: The coordinator's item-key accessor.
         metadata_timeout_s: Per-call Git metadata timeout in seconds.
         emit: The coordinator's durable event recorder.
 
     """
-    if interval_s <= 0:
-        return
     due_keys: set[str] = set()
     for handle, item in list(in_flight.items()):
         if not _is_implementer_turn(item, handle):
@@ -546,6 +802,7 @@ def observe_in_flight(
         if entry is not None and now < entry[1]:
             continue
         first_write = entry is None
+        next_due = now + interval_s if interval_s > 0 else math.inf
         step = "turn dispatched" if first_write else "turn in progress"
         try:
             checkpoint = _progress_checkpoint(
@@ -566,10 +823,10 @@ def observe_in_flight(
                 key,
                 type(exc).__name__,
             )
-            ticks[key] = (stamp, now + interval_s)
+            ticks[key] = (stamp, next_due)
             continue
-        ticks[key] = (stamp, now + interval_s)
-        if first_write:
+        ticks[key] = (stamp, next_due)
+        if first_write or interval_s <= 0:
             continue
         emit(
             "implementer_progress",
@@ -600,8 +857,7 @@ def apply_timeout_session_continuity(
     checkpoint record still applies. No other classification changes.
     """
     if (
-        interval_s <= 0
-        or result.error != "timeout"
+        result.error != "timeout"
         or result.session_id is not None
         or not _valid_stamp(item.payload.get(_TURN_STAMP_KEY))
         or not job.resume_session_id
@@ -627,7 +883,7 @@ def classify_agent_completion(
     closed so a later turn starts from a clean mark.
     """
     stamp = item.payload.pop(_TURN_STAMP_KEY, None)
-    if not _valid_stamp(stamp) or interval_s <= 0:
+    if not _valid_stamp(stamp):
         return
     if item.issue is None or not item.worktree:
         return

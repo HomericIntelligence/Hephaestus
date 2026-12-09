@@ -2993,7 +2993,7 @@ class ImplementationStage(Stage):
         scope_correction_paths = item.payload.pop(_SCOPE_CORRECTION_PATHS, ())
         if not isinstance(scope_correction_paths, tuple):
             scope_correction_paths = ()
-        checkpoint_interval = interval_from_config(ctx.config)
+        interval_from_config(ctx.config)
         resume_context = resume_context_for(
             config=ctx.config,
             worktree=workspace.cwd,
@@ -3033,8 +3033,7 @@ class ImplementationStage(Stage):
             **_codex_isolation_job_kwargs(ctx, AGENT_IMPLEMENTER),
             descr="implement",
         )
-        if checkpoint_interval > 0:
-            stamp_turn(item, now=ctx.now())
+        stamp_turn(item, now=ctx.now())
         return JobRequest(job, on_done_state=TEST_WAIT)
 
     @staticmethod

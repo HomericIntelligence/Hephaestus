@@ -143,16 +143,16 @@ def plan_review_clarification_timeout() -> int:
 
 
 def implementer_claude_timeout() -> int:
-    """Timeout for the implementer's agent invocation (default 1800s)."""
+    """Timeout for the implementer's agent invocation (default 7200s)."""
     return AGENT_IMPL_TIMEOUT
 
 
 def implementer_checkpoint_interval_s() -> int:
     """Periodic implementer progress/checkpoint interval in seconds.
 
-    The default is zero, which disables the checkpoint feature. An operator
-    selects an interval to enable it. This accessor returns the fixed default
-    only; see
+    The default is zero, which disables periodic snapshots and progress events.
+    Dispatch and timeout checkpoints always apply. This accessor returns the
+    fixed default only; see
     :func:`hephaestus.automation.pipeline.implementer_checkpoint.interval_from_config`
     for the config-backed value.
     """

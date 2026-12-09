@@ -65,7 +65,7 @@ TRANSIENT_ERROR_CORE: frozenset[str] = frozenset(
     }
 )
 
-AGENT_IMPL_TIMEOUT: int = 1800
+AGENT_IMPL_TIMEOUT: int = 7200
 AGENT_REVIEW_TIMEOUT: int = 3600
 AGENT_PLAN_TIMEOUT: int = 1800
 # Provider-specific planner budget. OpenCode agents plan with their configured
@@ -87,8 +87,8 @@ AGENT_REBASE_TIMEOUT: int = 2400
 DIFF_COLLECT_TIMEOUT: int = 60
 PRE_PR_TEST_TIMEOUT: int = 600
 # Periodic progress and lane checkpoint interval for implementer turns.
-# The value zero disables the checkpoint feature (kill switch). The default
-# is zero: an operator selects an interval to enable the feature.
+# Dispatch and timeout checkpoints always apply. The value zero disables
+# periodic snapshots and progress events; a positive value selects their interval.
 IMPLEMENTER_CHECKPOINT_INTERVAL_S: int = 0
 # Agent-phase liveness has a fixed cadence independent of optional checkpoints.
 AGENT_HEARTBEAT_INTERVAL_S: float = 60.0

@@ -60,6 +60,7 @@ from hephaestus.cli.utils import (
 from hephaestus.config.child_environments import build_check_only_git_env
 from hephaestus.config.paths import resolve_projects_dir
 from hephaestus.constants import (
+    AGENT_IMPL_TIMEOUT,
     AGENT_REVIEW_TIMEOUT,
     IMPLEMENTER_CHECKPOINT_INTERVAL_S,
     planner_timeout_for_provider,
@@ -773,7 +774,7 @@ def build_parser(*, profile: str = "full") -> argparse.ArgumentParser:
         # None selects the provider-aware default in ``build_config``.
         ("planner", None),
         ("reviewer", AGENT_REVIEW_TIMEOUT),
-        ("implementer", 1800),
+        ("implementer", AGENT_IMPL_TIMEOUT),
         ("address-review", 7200),
         ("git-message", 1200),
         ("clone", 120),
@@ -797,7 +798,8 @@ def build_parser(*, profile: str = "full") -> argparse.ArgumentParser:
         metavar="SECONDS",
         help=text(
             "Periodic implementer progress and lane checkpoint interval in seconds "
-            "(default: 0, disabled); a positive value enables the checkpoint feature."
+            "(default: 0, no periodic snapshots or events); dispatch and timeout "
+            "checkpoints always apply."
         ),
     )
     parser.add_argument(

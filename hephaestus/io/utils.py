@@ -144,7 +144,7 @@ def safe_write(
 
 def write_secure(
     filepath: str | Path,
-    content: str,
+    content: str | bytes,
     permissions: int = 0o600,
 ) -> None:
     """Write content to a file atomically and with restrictive permissions.
@@ -153,11 +153,12 @@ def write_secure(
     ``chmod``-ed to ``permissions`` before any content is written so it is never
     world-readable — then moved into place with :func:`os.replace`, which is
     atomic on Linux and macOS. An interrupted write therefore never leaves a
-    partial or wrongly-permissioned file at ``filepath``.
+    partial or wrongly-permissioned file at ``filepath``. Bytes are written
+    without text encoding or decoding.
 
     Args:
         filepath: Path to file
-        content: Text content to write
+        content: Text or binary content to write
         permissions: File permission bits (default: 0o600, owner read/write only)
 
     Raises:
@@ -176,10 +177,16 @@ def write_secure(
     )
     try:
         os.chmod(tmp_name, permissions)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
+        if isinstance(content, bytes):
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
         os.replace(tmp_name, filepath)
     except BaseException:
         with suppress(OSError):

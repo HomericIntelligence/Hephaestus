@@ -8,6 +8,7 @@ turn stamp. The checkpoint module itself is covered by
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from hephaestus.automation.pipeline.stages.implementation import (
     ImplementationStage,
     build_implementation_prompt,
 )
+from hephaestus.git.snapshot import _BoundedGitOutput
 from tests.unit.automation.pipeline.conftest import (
     FakeWorkerPool,
     claim_test_item,
@@ -38,9 +40,27 @@ from tests.unit.automation.pipeline.stages.test_stage_implementation import (
 
 HEAD = "a" * 40
 INTERVAL_S = 300
+PATCH_TEXT = "diff --git a/a.py b/a.py\n+tracked change\n"
 
 
-def _fake_run_git(*, git_dir: Path, head: str = HEAD) -> Any:
+@pytest.fixture(autouse=True)
+def _bounded_diff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Supply one bounded binary diff through the checkpoint Git seam."""
+    encoded = PATCH_TEXT.encode()
+    monkeypatch.setattr(
+        implementer_checkpoint,
+        "_run_bounded_git_output",
+        lambda *args, **kwargs: _BoundedGitOutput(
+            text=PATCH_TEXT,
+            sha256=hashlib.sha256(encoded).hexdigest(),
+            byte_count=len(encoded),
+        ),
+    )
+
+
+def _fake_run_git(
+    *, git_dir: Path, head: str = HEAD, status: str = " M a.py\n?? notes.txt\n"
+) -> Any:
     def _run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         subcommand = args[2:]
         if subcommand == ["rev-parse", "--git-dir"]:
@@ -48,7 +68,7 @@ def _fake_run_git(*, git_dir: Path, head: str = HEAD) -> Any:
         if subcommand == ["rev-parse", "HEAD"]:
             return subprocess.CompletedProcess(args, 0, f"{head}\n", "")
         if subcommand == ["status", "--porcelain=v1"]:
-            return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 0, status, "")
         raise AssertionError(f"unexpected git invocation: {args!r}")
 
     return _run
@@ -158,30 +178,29 @@ class TestImplementWaitCheckpointWiring:
         assert result.job.prompt_kwargs["resume_context"] == ""
         assert "_impl_checkpoint_turn_start" in item.payload
 
-    def test_disabled_leaves_prompt_and_payload_untouched(
+    def test_zero_interval_injects_checkpoint_resume_and_stamps_turn(
         self, make_ctx: Any, make_work_item: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Interval zero keeps dispatch byte-identical to the prior behavior."""
+        """Interval zero retains dispatch resume context and turn stamping."""
         stage = ImplementationStage()
         ctx = make_ctx(config_overrides={"implementer_checkpoint_interval": 0})
         item = make_work_item(issue=1, state="IMPLEMENT_WAIT")
-        item.worktree = str(tmp_path / "lane")
-        item.branch = "1-auto-impl"
-        _prepared_writer(item)
-
-        def _raising(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            raise AssertionError(f"disabled path must not call git: {args!r}")
-
-        monkeypatch.setattr(implementer_checkpoint, "run_git", _raising)
+        worktree = _prepared_lane(item, tmp_path)
+        monkeypatch.setattr(
+            implementer_checkpoint,
+            "run_git",
+            _fake_run_git(git_dir=worktree / ".git"),
+        )
 
         result = stage.step(item, ctx)
 
         assert isinstance(result, JobRequest)
         assert isinstance(result.job, AgentJob)
-        assert result.job.prompt_kwargs["resume_context"] == ""
-        prompt = result.job.prompt_builder(**result.job.prompt_kwargs)
-        assert "Mid-Run Checkpoint" not in prompt
-        assert "_impl_checkpoint_turn_start" not in item.payload
+        resume_context = result.job.prompt_kwargs["resume_context"]
+        assert "Mid-Run Checkpoint" in resume_context
+        assert "a.py" in resume_context
+        assert result.job.prompt_builder(**result.job.prompt_kwargs).find(resume_context) >= 0
+        assert "_impl_checkpoint_turn_start" in item.payload
 
 
 class _Clock:
@@ -233,7 +252,7 @@ class TestCoordinatorTimeoutContinuity:
     ) -> None:
         """AC1: a killed resume turn leaves a checkpoint and the retry resumes."""
         stage = ImplementationStage()
-        ctx = make_ctx(config_overrides={"implementer_checkpoint_interval": INTERVAL_S})
+        ctx = make_ctx(config_overrides={"implementer_checkpoint_interval": 0})
         item = make_work_item(issue=1, stage=StageName.IMPLEMENTATION, state="IMPLEMENT_WAIT")
         worktree = tmp_path / "lane"
         git_dir = worktree / ".git"
@@ -256,7 +275,7 @@ class TestCoordinatorTimeoutContinuity:
                 repos=["repo-a"],
                 projects_dir=tmp_path,
                 rate_guard_enabled=False,
-                implementer_checkpoint_interval=INTERVAL_S,
+                implementer_checkpoint_interval=0,
             ),
             github=FakeStageGitHub(),
             **fake_worker_factories(FakeWorkerPool(), None),
@@ -270,14 +289,17 @@ class TestCoordinatorTimeoutContinuity:
         coordinator.in_flight[handle] = item
         coordinator.inflight_per_repo[item.repo] += 1
 
-        # The run-loop walk writes the dispatch snapshot, then one interval one.
+        # Interval zero writes the dispatch snapshot but no periodic snapshot or event.
         coordinator._observe_implementer_progress()
         clock.now += INTERVAL_S + 1
         coordinator._observe_implementer_progress()
-        assert [event for event, *_rest in coordinator.event_log].count("implementer_progress") == 1
+        assert [event for event, *_rest in coordinator.event_log].count("implementer_progress") == 0
         snapshot = _validated_checkpoint(git_dir, item)
         assert snapshot is not None
-        assert snapshot.last_step == "turn in progress"
+        assert snapshot.last_step == "turn dispatched"
+        assert snapshot.patch_filename is not None
+        dispatch_patch = git_dir / snapshot.patch_filename
+        assert dispatch_patch.read_text(encoding="utf-8") == PATCH_TEXT
 
         # The provider died at its deadline while it ran the resume.
         clock.now += 10.0
@@ -292,6 +314,12 @@ class TestCoordinatorTimeoutContinuity:
         assert timeout_record is not None
         assert timeout_record.session_id == "session-1"
         assert "timeout" in timeout_record.last_step
+        assert timeout_record.patch_filename is not None
+        timeout_patch = git_dir / timeout_record.patch_filename
+        assert timeout_patch.read_text(encoding="utf-8") == PATCH_TEXT
+        assert not dispatch_patch.exists()
+        assert timeout_record.untracked_files == ("notes.txt",)
+        assert routed.completions[-1].session_id == "session-1"
 
         # The retry turn renders the advisory block and keeps the resume id.
         item.state = "IMPLEMENT_WAIT"
@@ -299,7 +327,53 @@ class TestCoordinatorTimeoutContinuity:
         assert isinstance(retry, JobRequest)
         assert isinstance(retry.job, AgentJob)
         assert retry.job.resume_session_id == "session-1"
-        assert "Mid-Run Checkpoint" in retry.job.prompt_kwargs["resume_context"]
+        resume_context = retry.job.prompt_kwargs["resume_context"]
+        assert "Mid-Run Checkpoint" in resume_context
+        assert str(timeout_patch) in resume_context
+        assert str(timeout_record.patch_byte_count) in resume_context
+        assert str(timeout_record.patch_sha256) in resume_context
+        assert "notes.txt" in resume_context
+        assert "their contents are not in the patch" in resume_context
+        assert PATCH_TEXT not in resume_context
+
+    def test_legacy_schema1_record_ignores_patch_metadata(self, tmp_path: Path) -> None:
+        """Additive patch fields do not change the legacy base resume context."""
+        lane = LaneSnapshot(git_dir=tmp_path / ".git", head_sha=HEAD, changed_files=("a.py",))
+        lane.git_dir.mkdir()
+        implementer_checkpoint.write_checkpoint(
+            lane,
+            issue=1,
+            branch="1-auto-impl",
+            worktree=str(tmp_path),
+            elapsed_s=42,
+            attempt=1,
+            step="turn in progress",
+        )
+        path = implementer_checkpoint.checkpoint_path(lane.git_dir)
+        raw = implementer_checkpoint.read_checkpoint(path)
+        assert raw is not None
+        legacy = {
+            key: value
+            for key, value in raw.items()
+            if key not in {"patch_filename", "patch_byte_count", "patch_sha256", "untracked_files"}
+        }
+        additive = {
+            **legacy,
+            "patch_filename": f"{implementer_checkpoint.CHECKPOINT_PATCH_PREFIX}{'2' * 32}.patch",
+            "patch_byte_count": 4,
+            "patch_sha256": "0" * 64,
+        }
+        legacy_record = implementer_checkpoint.validate_checkpoint(
+            legacy, issue=1, branch="1-auto-impl", worktree=str(tmp_path)
+        )
+        additive_record = implementer_checkpoint.validate_checkpoint(
+            additive, issue=1, branch="1-auto-impl", worktree=str(tmp_path)
+        )
+        assert legacy_record is not None
+        assert additive_record is not None
+        assert implementer_checkpoint.render_resume_context(
+            legacy_record
+        ) == implementer_checkpoint.render_resume_context(additive_record)
 
 
 def _validated_checkpoint(git_dir: Path, item: Any) -> Any:

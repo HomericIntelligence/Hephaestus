@@ -15,8 +15,20 @@ worktree while the turn ran:
 {% endfor -%}
 - Last recorded step: {{ last_step }}
 - Last pre-PR test result: {{ last_test_result }}
+{% if patch_path %}
+- Base head for the tracked patch: `{{ head_sha }}`
+- Patch sidecar: `{{ patch_path }}`
+- Patch byte count: {{ patch_byte_count }}
+- Patch SHA-256: `{{ patch_sha256 }}`
 
-This checkpoint is advisory only. It is not authoritative state, it does not
-change any file, and it does not decide to skip work. Look at the worktree
-and the issue before you continue, then complete the remaining work in this
-turn.
+The sidecar contains staged and unstaged tracked changes in binary diff format.
+Do not apply the patch blindly.
+{% endif %}
+{% if untracked_files %}
+Untracked paths (their contents are not in the patch):
+{% for path in untracked_files %}  - {{ path }}
+{% endfor %}
+{% endif %}
+This checkpoint is advisory only. The preserved worktree is authoritative.
+Inspect its current files and the issue, then complete the remaining work. Do
+not assume that uncommitted changes are complete or correct.

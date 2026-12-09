@@ -167,6 +167,16 @@ class TestWriteSecure:
         write_secure(f, "sensitive data")
         assert f.read_text() == "sensitive data"
 
+    def test_writes_non_utf8_bytes_atomically(self, tmp_path: Path) -> None:
+        """Binary content keeps its exact bytes and owner-only permissions."""
+        path = tmp_path / "patch.bin"
+        content = b"diff payload \xff\x00\n"
+
+        write_secure(path, content)
+
+        assert path.read_bytes() == content
+        assert path.stat().st_mode & 0o777 == 0o600
+
     def test_default_permissions(self, tmp_path: Path) -> None:
         """Default permissions are 0o600 (owner read/write only)."""
         f = tmp_path / "secret.txt"
