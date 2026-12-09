@@ -6032,6 +6032,172 @@ class TestCommitPushAndPrCreate:
         assert result.disposition == Disposition.ADVANCE
         assert github.mutation_log == []
 
+    def test_no_commits_advances_agent_opened_pr_to_review(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A verified PR opened by the agent advances instead of retrying."""
+        stage = ImplementationStage()
+        github = FakeStageGitHub(open_pr=1001, pr_head_branch="9-auto-impl")
+        ctx = make_ctx(github=github)
+        item = make_work_item(issue=9, state="PR_CREATE", payload={"no_commits": True})
+        item.branch = "9-auto-impl"
+
+        result = stage.step(item, ctx)
+
+        assert result == StageOutcome(Disposition.ADVANCE, "PR #1001 ready for review")
+        assert item.pr == 1001
+        assert "no_commits" not in item.payload
+        assert github.mutation_log == []
+
+    @pytest.mark.parametrize(
+        ("open_pr", "state", "base_ref", "head_branch", "writable"),
+        [
+            pytest.param(None, "OPEN", "main", "9-auto-impl", True, id="no-open-pr"),
+            pytest.param(1001, None, "main", "9-auto-impl", True, id="state-unavailable"),
+            pytest.param(1001, "CLOSED", "main", "9-auto-impl", True, id="not-open"),
+            pytest.param(1001, "OPEN", "develop", "9-auto-impl", True, id="wrong-base"),
+            pytest.param(1001, "OPEN", "main", None, True, id="missing-head-branch"),
+            pytest.param(1001, "OPEN", "main", "other-branch", True, id="wrong-head-branch"),
+            pytest.param(1001, "OPEN", "main", "9-auto-impl", False, id="unwritable-head"),
+        ],
+    )
+    def test_no_commits_rejects_ineligible_agent_opened_pr(
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+        open_pr: int | None,
+        state: str | None,
+        base_ref: str,
+        head_branch: str | None,
+        writable: bool,
+    ) -> None:
+        """An absent or ineligible PR retains the bounded no-work retry."""
+        pr_state = (
+            None
+            if state is None
+            else {
+                "state": state,
+                "headRefOid": "a" * 40,
+                "autoMergeRequest": None,
+                "baseRefName": base_ref,
+            }
+        )
+        github = FakeStageGitHub(
+            open_pr=open_pr,
+            pr_head_branch=head_branch,
+            pr_head_writable=writable,
+            pr_state=pr_state,
+        )
+        item = make_work_item(issue=9, state="PR_CREATE", payload={"no_commits": True})
+        item.branch = "9-auto-impl"
+
+        result = ImplementationStage().step(item, make_ctx(github=github))
+
+        assert result == StageOutcome(Disposition.RETRY, "no commits; retrying implementation")
+        assert item.pr is None
+        assert item.state == "GATE"
+        assert "no_commits" not in item.payload
+        assert github.mutation_log == []
+
+    @pytest.mark.parametrize(
+        ("local_head", "remote_head", "expected"),
+        [
+            pytest.param(
+                "b" * 40,
+                "b" * 40,
+                StageOutcome(Disposition.ADVANCE, "PR #1001 ready for review"),
+                id="matching-head",
+            ),
+            pytest.param(
+                "b" * 40,
+                "c" * 40,
+                StageOutcome(Disposition.RETRY, "no commits; retrying implementation"),
+                id="mismatching-head",
+            ),
+            pytest.param(
+                "not-a-sha",
+                "c" * 40,
+                StageOutcome(Disposition.ADVANCE, "PR #1001 ready for review"),
+                id="unusable-local-head",
+            ),
+        ],
+    )
+    def test_no_commits_pr_head_guard(
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+        local_head: str,
+        remote_head: str,
+        expected: StageOutcome,
+    ) -> None:
+        """A usable local head pins the candidate PR to the same revision."""
+        github = FakeStageGitHub(
+            open_pr=1001,
+            pr_head_branch="9-auto-impl",
+            pr_state={
+                "state": "OPEN",
+                "headRefOid": remote_head,
+                "autoMergeRequest": None,
+                "baseRefName": "main",
+            },
+        )
+        item = make_work_item(
+            issue=9,
+            state="PR_CREATE",
+            payload={"no_commits": True, "_worktree_cleanup_head_sha": local_head},
+        )
+        item.branch = "9-auto-impl"
+
+        result = ImplementationStage().step(item, make_ctx(github=github))
+
+        assert result == expected
+        assert item.pr == (1001 if expected.disposition is Disposition.ADVANCE else None)
+        assert "no_commits" not in item.payload
+        assert github.mutation_log == []
+
+    @pytest.mark.parametrize(
+        ("pr_state", "expected"),
+        [
+            pytest.param(
+                {
+                    "state": "OPEN",
+                    "headRefOid": "a" * 40,
+                    "autoMergeRequest": {"enabledAt": "2026-07-24T00:00:00Z"},
+                    "baseRefName": "main",
+                },
+                StageOutcome(Disposition.BLOCKED, "auto_merge_already_armed"),
+                id="externally-armed",
+            ),
+            pytest.param(
+                {"state": "OPEN", "headRefOid": "a" * 40, "baseRefName": "main"},
+                StageOutcome(Disposition.FINISH_FAIL, "pr_state_unverified"),
+                id="incomplete-open-record",
+            ),
+        ],
+    )
+    def test_no_commits_adopted_pr_preserves_external_arm_gate(
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+        pr_state: dict[str, Any],
+        expected: StageOutcome,
+    ) -> None:
+        """Adoption cannot bypass an armed or unverified external merge gate."""
+        github = FakeStageGitHub(
+            open_pr=1001,
+            pr_head_branch="9-auto-impl",
+            pr_state=pr_state,
+        )
+        item = make_work_item(issue=9, state="PR_CREATE", payload={"no_commits": True})
+        item.branch = "9-auto-impl"
+
+        result = ImplementationStage().step(item, make_ctx(github=github))
+
+        assert result == expected
+        assert item.pr == 1001
+        assert item.payload["no_commits"] is True
+        assert github.mutation_log == []
+
     def test_no_commits_with_externally_armed_pr_blocks_without_skip_label(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
