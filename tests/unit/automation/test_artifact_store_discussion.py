@@ -624,3 +624,52 @@ def test_republished_location_revision_is_exposed(tmp_path=None) -> None:
     # The revised finding's marker does not close it until it is re-decided.
     assert [thread["body"] for thread in stored.unresolved_threads] == ["Fix this"]
     assert stored.unresolved_threads[0]["line"] == 9
+
+
+def test_republish_unchanged_revised_finding_stays_resolved() -> None:
+    """Resolved A -> resolved revised B -> republish unchanged B: B stays closed."""
+    graphql = FakeGraphQL()
+    store = _review_store(graphql)
+    first = ReviewFinding.from_payload(
+        {"path": "a.py", "line": 4, "body": "Fix this"}, placeable=True
+    )
+    published_a = store.publish(7, [first], [], summary="Round one")
+    handle_a = published_a.findings[0].handle
+    store.apply_decisions(7, [FindingDecision(thread_id=handle_a.thread_ref, resolved=True)])
+    assert store.read_open(7).findings == ()
+
+    revised = ReviewFinding.from_payload(
+        {"path": "a.py", "line": 9, "body": "Fix this"}, placeable=True
+    )
+    assert revised.finding_id == first.finding_id
+    published_b = store.publish(7, [revised], [], summary="Round two")
+    handle_b = published_b.findings[0].handle
+    assert handle_b.thread_ref != handle_a.thread_ref
+    store.apply_decisions(7, [FindingDecision(thread_id=handle_b.thread_ref, resolved=True)])
+    assert store.read_open(7).findings == ()
+
+    # Unchanged revision must not reopen B.
+    store.publish(7, [revised], [], summary="Round three")
+    assert store.read_open(7).findings == ()
+
+
+def test_resolve_revised_finding_does_not_expose_stale_revision() -> None:
+    """Unresolved A -> revised B -> resolve B: stale A stays hidden."""
+    graphql = FakeGraphQL()
+    store = _review_store(graphql)
+    first = ReviewFinding.from_payload(
+        {"path": "a.py", "line": 4, "body": "Fix this"}, placeable=True
+    )
+    store.publish(7, [first], [], summary="Round one")
+
+    revised = ReviewFinding.from_payload(
+        {"path": "a.py", "line": 9, "body": "Fix this"}, placeable=True
+    )
+    published_b = store.publish(7, [revised], [], summary="Round two")
+    handle_b = published_b.findings[0].handle
+
+    store.apply_decisions(7, [FindingDecision(thread_id=handle_b.thread_ref, resolved=True)])
+
+    stored = store.read_open(7)
+    assert stored.findings == ()
+    assert stored.unresolved_threads == ()

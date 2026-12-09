@@ -657,16 +657,20 @@ class DiscussionReviewStore(_DiscussionStore):
 
     @staticmethod
     def _review(records: Sequence[_StoredRecord], *, include_resolved: bool) -> StoredReview:
+        # Keep the newest record per (bucket, stable ID). Stale revision
+        # evidence never wins: a republished finding supersedes its prior
+        # comment entirely, and a resolved winner stays closed even if older
+        # records are unresolved.
+        winner: dict[tuple[str, str], _StoredRecord] = {}
+        for record in records:
+            winner[(record.bucket, record.stored.handle.finding_id.value)] = record
         inline: dict[str, StoredFinding] = {}
         body: dict[str, StoredFinding] = {}
-        # Skip resolved records; later revision comments replace earlier ones,
-        # so stale evidence never wins a duplicate stable ID.
-        for record in records:
+        for record in winner.values():
             if record.resolved and not include_resolved:
                 continue
-            key = record.stored.handle.finding_id.value
             target = inline if record.bucket == "inline" else body
-            target[key] = record.stored
+            target[record.stored.handle.finding_id.value] = record.stored
         return StoredReview(tuple(inline.values()), tuple(body.values()))
 
     @staticmethod
@@ -710,7 +714,7 @@ class DiscussionReviewStore(_DiscussionStore):
         records = self._records(discussion)
         existing: dict[tuple[str, str], _StoredRecord] = {}
         for record in records:
-            existing.setdefault((record.bucket, record.stored.handle.finding_id.value), record)
+            existing[(record.bucket, record.stored.handle.finding_id.value)] = record
         for bucket, incoming in incoming_buckets:
             for finding in incoming:
                 placed = self._placed(finding, bucket)
