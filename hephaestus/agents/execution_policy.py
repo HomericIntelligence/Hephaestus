@@ -42,6 +42,7 @@ class AgentOperation(StrEnum):
     GIT_MESSAGE = "git_message"
     PR_REVIEW = "pr_review"
     REVIEW_VALIDATE = "review_validate"
+    REVIEW_AGGREGATE = "review_aggregate"
     LEARN = "learn"
 
 
@@ -249,6 +250,26 @@ _POLICIES: Final[dict[tuple[AgentRole, AgentOperation], ExecutionPolicy]] = {
     (AgentRole.PR_REVIEWER, AgentOperation.REVIEW_VALIDATE): ExecutionPolicy(
         AgentRole.PR_REVIEWER,
         AgentOperation.REVIEW_VALIDATE,
+        frozenset({SessionLifecycle.START_NEW, SessionLifecycle.RESUME_REQUIRED}),
+        FilesystemMode.CHECKOUT_RO,
+        _READ,
+        frozenset(),
+        False,
+        NetworkMode.PROVIDER_RELAY,
+    ),
+    (AgentRole.PLAN_REVIEWER, AgentOperation.REVIEW_AGGREGATE): ExecutionPolicy(
+        AgentRole.PLAN_REVIEWER,
+        AgentOperation.REVIEW_AGGREGATE,
+        frozenset({SessionLifecycle.START_NEW, SessionLifecycle.RESUME_REQUIRED}),
+        FilesystemMode.CHECKOUT_RO,
+        _READ,
+        frozenset(),
+        False,
+        NetworkMode.PROVIDER_RELAY,
+    ),
+    (AgentRole.PR_REVIEWER, AgentOperation.REVIEW_AGGREGATE): ExecutionPolicy(
+        AgentRole.PR_REVIEWER,
+        AgentOperation.REVIEW_AGGREGATE,
         frozenset({SessionLifecycle.START_NEW, SessionLifecycle.RESUME_REQUIRED}),
         FilesystemMode.CHECKOUT_RO,
         _READ,

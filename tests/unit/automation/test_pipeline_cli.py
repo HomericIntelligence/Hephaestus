@@ -526,6 +526,93 @@ def test_discussion_artifact_backend_requires_and_retains_category(tmp_path: Pat
     assert config.artifact_discussion_category == "Automation"
 
 
+def test_parser_accepts_the_panel_flags(tmp_path: Path) -> None:
+    """The panel flags are accepted by the queue parser."""
+    cli = _cli()
+    args = cli.parse_args(
+        [
+            "--agent",
+            "claude",
+            "--plan-review-panel",
+            "claude:sol",
+            "--plan-review-panel",
+            "codex:grok:low",
+            "--plan-review-aggregator",
+            "opencode:mimo",
+            "--pr-review-aggregator",
+            "claude",
+            "--projects-dir",
+            str(tmp_path),
+        ]
+    )
+    assert args.plan_review_panel == ["claude:sol", "codex:grok:low"]
+    assert args.plan_review_aggregator == "opencode:mimo"
+    assert args.pr_review_aggregator == "claude"
+    assert args.pr_review_panel == []
+
+
+def test_build_config_derives_two_slot_panels_from_the_resolved_selections(tmp_path: Path) -> None:
+    """A direct caller with resolved selections gets default two-slot panels."""
+    cli = _cli()
+    args = cli.parse_args(
+        [
+            "--agent",
+            "codex",
+            "--issues",
+            "7",
+            "--projects-dir",
+            str(tmp_path),
+        ]
+    )
+    config = cli.build_config(args, "acme", ["widget"])
+    assert config.plan_review_panel is not None
+    assert config.pr_review_panel is not None
+    assert len(config.plan_review_panel.reviewers) == 2
+    assert len(config.pr_review_panel.reviewers) == 2
+    assert config.plan_review_panel.aggregator.agent == "codex"
+    assert config.pr_review_panel.aggregator.agent == "codex"
+
+
+def test_build_config_leaves_panels_none_when_the_stage_is_unset(tmp_path: Path) -> None:
+    """An unset stage selection leaves panels unset rather than inventing a default."""
+    cli = _cli()
+    args = cli.parse_args(["--projects-dir", str(tmp_path)])
+    config = cli.build_config(args, "acme", ["widget"])
+    assert config.plan_review_panel is None
+    assert config.pr_review_panel is None
+
+
+def test_malformed_panel_flag_exits_through_the_parser_error_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A malformed panel flag exits through the queue error path, not a traceback."""
+    from hephaestus.agents.selection import AgentSpec
+
+    cli = _cli()
+    args = cli.parse_args(
+        [
+            "--agent",
+            "claude",
+            "--plan-review-panel",
+            "ghost",
+            "--issues",
+            "7",
+            "--projects-dir",
+            str(tmp_path),
+        ]
+    )
+    monkeypatch.setattr(
+        cli,
+        "resolve_role_agents",
+        lambda *a, **k: (AgentSpec("claude"), {"plan-reviewer": AgentSpec("claude")}),
+    )
+
+    with pytest.raises(SystemExit) as exit_error:
+        cli._run(args, profile="full")
+
+    assert exit_error.value.code == 2
+
+
 def test_provider_max_concurrency_propagates_to_pipeline_config(tmp_path: Path) -> None:
     """The optional provider cap reaches the queue configuration."""
     cli = _cli()

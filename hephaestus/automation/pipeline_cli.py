@@ -38,6 +38,7 @@ from hephaestus.automation.event_log_retention import (
 from hephaestus.automation.github_api import configure_github_read_cache_from_args, gh_call
 from hephaestus.automation.loop_repo_manager import _detect_cwd_repo, _iter_gh_repos
 from hephaestus.automation.models import DEFAULT_WORKER_COUNT
+from hephaestus.automation.panels import ReviewPanel, build_panels, default_panel
 from hephaestus.automation.pipeline.coordinator_types import (
     PipelineConfig,
     PromptCatalogPreflightError,
@@ -54,6 +55,8 @@ from hephaestus.automation.podman_machine_supervisor import (
 from hephaestus.automation.role_selection import resolve_role_agents
 from hephaestus.cli.localization import text
 from hephaestus.cli.utils import (
+    AGENT_SPEC_HELP,
+    AGENT_SPEC_METAVAR,
     add_github_read_cache_args,
     add_host_verification_pyxis_image_arg,
     add_role_agent_args,
@@ -657,6 +660,52 @@ def build_parser(*, profile: str = "full") -> argparse.ArgumentParser:
         podman_health_timeout=60,
     )
     add_role_agent_args(parser)
+    parser.add_argument(
+        "--plan-review-panel",
+        action="append",
+        default=[],
+        metavar=AGENT_SPEC_METAVAR,
+        help=text(
+            "Independent reviewer selection for the plan-review stage; repeat for more panel "
+            "members. Overrides the plan-reviewer selection for the panel only."
+        )
+        + " "
+        + AGENT_SPEC_HELP,
+    )
+    parser.add_argument(
+        "--plan-review-aggregator",
+        metavar=AGENT_SPEC_METAVAR,
+        default=None,
+        help=text(
+            "Reviewer selection for the plan-review aggregate session. "
+            "Defaults to the plan-reviewer selection."
+        )
+        + " "
+        + AGENT_SPEC_HELP,
+    )
+    parser.add_argument(
+        "--pr-review-panel",
+        action="append",
+        default=[],
+        metavar=AGENT_SPEC_METAVAR,
+        help=text(
+            "Independent reviewer selection for the PR-review stage; repeat for more panel "
+            "members. Overrides the implementation-reviewer selection for the panel only."
+        )
+        + " "
+        + AGENT_SPEC_HELP,
+    )
+    parser.add_argument(
+        "--pr-review-aggregator",
+        metavar=AGENT_SPEC_METAVAR,
+        default=None,
+        help=text(
+            "Reviewer selection for the PR-review aggregate session. "
+            "Defaults to the implementation-reviewer selection."
+        )
+        + " "
+        + AGENT_SPEC_HELP,
+    )
     add_host_verification_pyxis_image_arg(parser)
     if profile == "full":
         parser.add_argument(
@@ -966,6 +1015,13 @@ def parse_args(argv: list[str] | None = None, *, profile: str = "full") -> argpa
     return args
 
 
+def _default_panel_for_spec(spec: AgentSpec, stage: str) -> ReviewPanel | None:
+    """Build the default panel for one stage from the resolved stage spec."""
+    if spec.is_unset:
+        return None
+    return default_panel(stage, agent=spec.agent, model=spec.model, thinking=spec.thinking)
+
+
 def build_config(
     args: argparse.Namespace,
     org: str,
@@ -1074,6 +1130,14 @@ def build_config(
         from hephaestus.resilience import all_circuit_breaker_snapshots
 
         breaker_snapshots = all_circuit_breaker_snapshots
+    review_panels = getattr(args, "review_panels", None)
+    if review_panels is not None:
+        plan_review_panel, pr_review_panel = review_panels
+    else:
+        plan_review_panel = _default_panel_for_spec(specs["plan_reviewer_spec"], "plan-review")
+        pr_review_panel = _default_panel_for_spec(
+            specs["implementation_reviewer_spec"], "pr-review"
+        )
     event_log_candidates = _pipeline_event_log_candidates(
         projects_dir,
         repos,
@@ -1083,6 +1147,8 @@ def build_config(
     return PipelineConfig(
         org=org,
         repos=repos,
+        plan_review_panel=plan_review_panel,
+        pr_review_panel=pr_review_panel,
         repo_source_factory=repo_source_factory,
         package_version=get_version(),
         source_revision=_source_revision(),
@@ -1198,10 +1264,12 @@ def _run(args: argparse.Namespace, *, profile: str) -> int:
         global_spec, resolved_slots = resolve_role_agents(
             args, active_slots, resolver=resolve_agent
         )
+        args.agent_spec = global_spec
+        args.agent = global_spec.agent
+        panels = build_panels(args, resolved_slots)
     except ValueError as exc:
         build_parser(profile=profile).error(_localize_cli_error(exc))
-    args.agent_spec = global_spec
-    args.agent = global_spec.agent
+    args.review_panels = panels
     for slot, spec in resolved_slots.items():
         setattr(args, f"{slot.replace('-', '_')}_spec", spec)
     org, repos, error = _resolve_org_and_repos(args)
