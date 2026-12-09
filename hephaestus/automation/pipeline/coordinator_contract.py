@@ -226,9 +226,11 @@ if TYPE_CHECKING:
             result: ct.ItemResult | None,
         ) -> None: ...
 
-        def _emit_event(self, event: str, *fields: ct.Any) -> None: ...
+        def _emit_event(self, event: str, *fields: ct.Any) -> None:
+            """Discard event admission for a None-returning callback."""
 
-        def _record_event(self, event: str, *fields: ct.Any, heartbeat: bool = True) -> bool: ...
+        def _record_event(self, event: str, *fields: ct.Any, heartbeat: bool = True) -> bool:
+            """Record an event and return its admission result."""
 
         def _observe_agent_heartbeats(self) -> None: ...
 
