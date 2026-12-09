@@ -773,7 +773,7 @@ def test_rotation_serializes_two_writers_on_stable_sidecar(
     first_rotated = Event()
     allow_first_append = Event()
     second_appended = Event()
-    errors: list[BaseException] = []
+    errors: list[Exception] = []
 
     with ExitStack() as stack:
         first = stack.enter_context(
@@ -801,7 +801,7 @@ def test_rotation_serializes_two_writers_on_stable_sidecar(
         def append(handle: EventLogHandle, line: str) -> None:
             try:
                 handle.append_line(line)
-            except BaseException as exc:  # pragma: no cover - reported by assertions
+            except Exception as exc:  # pragma: no cover - reported by assertions
                 errors.append(exc)
 
         first_writer = Thread(target=append, args=(first, "record-1\n"))
@@ -832,7 +832,7 @@ def test_lifecycle_lock_allows_cross_thread_appends(tmp_path: Path) -> None:
     current = tmp_path / "pipeline-events-20260131T000000Z-102.jsonl"
     candidate = EventLogCandidate(path=current, private_root=tmp_path)
     appended = Event()
-    errors: list[BaseException] = []
+    errors: list[Exception] = []
 
     with ExitStack() as stack:
         handle = stack.enter_context(
@@ -850,7 +850,7 @@ def test_lifecycle_lock_allows_cross_thread_appends(tmp_path: Path) -> None:
             def append() -> None:
                 try:
                     handle.append_line("worker\n")
-                except BaseException as exc:  # pragma: no cover - reported by assertions
+                except Exception as exc:  # pragma: no cover - reported by assertions
                     errors.append(exc)
                 else:
                     appended.set()
