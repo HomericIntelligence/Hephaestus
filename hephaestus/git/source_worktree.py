@@ -419,15 +419,16 @@ def _terminal_read_bytes(path: Path) -> bytes:
 
 
 class SourceWorkspacePreparationCause(StrEnum):
-    """Stable causes for bounded source-workspace preparation failures."""
+    """Stable causes for source-workspace failures."""
 
     LANE_LOCK_UNAVAILABLE = "lane_lock_unavailable"
     GIT_METADATA_LOCK_UNAVAILABLE = "git_metadata_lock_unavailable"
     GIT_TIMEOUT = "git_timeout"
+    DIRTY_CLAIM_STALE = "dirty_claim_stale"
 
 
 class SourceWorkspacePreparationError(SourceWorkspaceError):
-    """Raised when bounded preparation cannot complete before its deadline."""
+    """Raised for one typed source-workspace failure."""
 
     def __init__(self, cause: SourceWorkspacePreparationCause, detail: str = "") -> None:
         """Initialize a classified preparation failure."""
@@ -2116,6 +2117,63 @@ class SourceWorkspaceManager:
         if created.returncode != 0:
             raise SourceWorkspaceError(f"cannot preserve unmerged lane branch: {branch}")
         return name
+
+    def _archive_stale_dirty_claim_locked(self, item_number: int) -> Path | None:
+        """Archive one stale schema-2 dirty-claim record and reset it to v1.
+
+        Called only with the lane lock held by the caller. The live record is
+        re-read with bounded terminal reads. A valid replacement claim returns
+        None and leaves the live record untouched. Otherwise the exact stale
+        bytes are archived to a unique sibling, the stale claim is dropped, the
+        record is rewritten as a plain v1 receipt with generation + 1, and the
+        archive path is returned. The exact stale contents are never logged.
+
+        Args:
+            item_number: The item whose implementation lane is held by the caller.
+
+        Returns:
+            The archive path, or None when the live record is not stale.
+
+        Raises:
+            SourceWorkspaceError: When the record or the rewrite is unconfirmed.
+
+        """
+        lane = SourceLane.IMPLEMENTATION
+        path = self._receipt_path(item_number, lane)
+        raw = _terminal_read_bytes(path)
+        payload = _terminal_json_object(raw)
+        if payload.get("schema_version") != 2:
+            return None
+        dirty_claim = payload.get("dirty_claim")
+        if not isinstance(dirty_claim, dict):
+            return None
+        try:
+            DirtyDirectClaim.from_dict(dirty_claim)
+        except WorkspaceBindingError:
+            pass
+        else:
+            return None
+        successor_fields = {key: value for key, value in payload.items() if key != "dirty_claim"}
+        successor_fields["schema_version"] = 1
+        obligations = successor_fields.get("obligations", [])
+        if not isinstance(obligations, list):
+            return None
+        successor_fields["obligations"] = [
+            value for value in obligations if value != "dirty-direct-continuation"
+        ]
+        generation = successor_fields.get("generation")
+        if not isinstance(generation, int) or isinstance(generation, bool) or generation < 1:
+            return None
+        successor_fields["generation"] = generation + 1
+        successor = SourceWorkspaceReceipt.from_dict(successor_fields)
+        self._reject_foreign_owner(successor, item_number, lane)
+        archive_path = self.state_dir / f"{item_number}-impl-stale-claim-{uuid.uuid4().hex}.json"
+        write_secure(archive_path, raw.decode("utf-8"))
+        self._fsync_state_dir()
+        self._write_receipt(successor)
+        if self._read_receipt(item_number, lane) != successor:
+            raise SourceWorkspaceError("stale dirty-claim recovery is unconfirmed")
+        return archive_path
 
     def _release_unadvanced_dirty_claim_locked(self, item_number: int) -> bool:
         """Restore a plain receipt when a consumed claim published nothing.
@@ -4015,6 +4073,34 @@ class SourceWorkspaceManager:
 
     def _receipt_path(self, item_number: int, lane: SourceLane) -> Path:
         return self.state_dir / f"{item_number}-{lane.value}.json"
+
+    def _read_receipt_for_dirty_claim_locked(
+        self, item_number: int, lane: SourceLane
+    ) -> SourceWorkspaceReceipt | None:
+        """Read one receipt for a dirty-claim claim path under the lane lock.
+
+        A stale nested dirty claim is translated into the typed
+        ``DIRTY_CLAIM_STALE`` cause. Every other failure is re-raised unchanged.
+        The stale record contents are never logged.
+
+        Args:
+            item_number: The item whose implementation lane is held by the caller.
+            lane: The source lane whose receipt is read.
+
+        Returns:
+            The parsed receipt, or None when the record is absent.
+
+        Raises:
+            SourceWorkspacePreparationError: When the nested dirty claim is stale.
+            SourceWorkspaceError: For any other unreadable record.
+
+        """
+        try:
+            return self._read_receipt(item_number, lane)
+        except WorkspaceBindingError as exc:
+            raise SourceWorkspacePreparationError(
+                SourceWorkspacePreparationCause.DIRTY_CLAIM_STALE, "stale dirty claim record"
+            ) from exc
 
     def _read_receipt(self, item_number: int, lane: SourceLane) -> SourceWorkspaceReceipt | None:
         path = self._receipt_path(item_number, lane)
