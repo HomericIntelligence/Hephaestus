@@ -14,11 +14,19 @@ Design rules:
 - Every write carries a deterministic ``Nats-Msg-Id`` derived from the
   subject and the caller's request id, so broker deduplication makes a
   replay idempotent across restarts.
+- Read-before-write, CAS-race recovery, and read fallback all use the
+  stream's subject history (``get_last_message`` / stored sequence), so a
+  committed record is never hidden by a consumer pending ack. A replayed
+  request with the same reference and full digest returns the stored
+  acknowledgement; a race won by different content fails.
 - A duplicate write (same reference, same body, same digest) succeeds
   without a second publish.
 - The writer validates the caller's digest against the body before any
   publication. The reader verifies the whole payload before it returns.
 - Reads use an explicit-ack bounded pull consumer, named for the caller.
+  The durable consumer is stream-scoped (``hephaestus.nats.stage.>``), so
+  one consumer identity can serve every reference in the stream; the read
+  must not let a consumer pending ack hide a committed record.
 
 The module does not provision or mutate any legacy stream. It owns only the
 ``HEPHAESTUS_NATS_STAGE`` stream and its own consumer contract.
@@ -37,6 +45,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import Any, Protocol
 
 from hephaestus.nats.consumer import ConsumerInfoView, ExplicitConsumerConfig, NatsConsumerAdmin
@@ -59,6 +68,9 @@ STAGE_STREAM = "HEPHAESTUS_NATS_STAGE"
 
 STAGE_SUBJECT_PREFIX = "hephaestus.nats.stage"
 """Subject prefix: one subject per object reference."""
+
+STREAM_SUBJECT_FILTER = f"{STAGE_SUBJECT_PREFIX}.>"
+"""Stream-scoped filter: one durable consumer serves every reference."""
 
 MAX_OBJECT_BYTES = 131_072
 """Bound for one private stage object (128 KiB)."""
@@ -388,6 +400,12 @@ class StageChannel:
         objects use that reference binding because their closed result schema
         has no separate body-digest field.
 
+        The explicit-ack consumer is stream-scoped, so one durable identity
+        serves every reference in the stream. A consumer pending ack must
+        never hide a committed record: after the bounded consumer fetch is
+        exhausted, the committed record is read from the stream's subject
+        history and authenticated before it is returned.
+
         Raises:
             StageChannelError: The reference, digest, or consumer id is invalid.
             StageChannelDigestError: The payload does not match the digest.
@@ -402,7 +420,7 @@ class StageChannel:
         subject = _subject_for(reference)
         config = ExplicitConsumerConfig(
             durable_name=consumer,
-            filter_subject=subject,
+            filter_subject=STREAM_SUBJECT_FILTER,
             ack_policy="explicit",
             ack_wait=self._ack_wait_seconds,
             max_deliver=self._max_deliver,
@@ -413,33 +431,118 @@ class StageChannel:
         await self._ensure_consumer(config)
         subscription = await self._pull.pull_subscribe(subject, consumer)
         try:
-            try:
-                messages = await subscription.fetch(1, timeout=self._fetch_timeout_seconds)
-            except TimeoutError as exc:
-                raise StageChannelTimeoutError(
-                    "no stage message arrived within the bounded fetch window"
-                ) from exc
-            if not messages:
-                raise StageChannelTimeoutError(
-                    "no stage message arrived within the bounded fetch window"
-                )
-            message = messages[0]
-            data = getattr(message, "data", None)
-            if not isinstance(data, (bytes, bytearray)):
-                raise StageChannelError("stage message payload is not bytes")
-            body = bytes(data)
-            actual_digest = sha256_hex(body)
-            if sha256 is None and not actual_digest.startswith(reference):
-                raise StageChannelDigestError("stage payload does not match its object reference")
-            if sha256 is not None and actual_digest != sha256:
-                raise StageChannelDigestError("stage payload does not match the reference digest")
-            await message.ack_sync()
-            return body
+            body = await self._consume_matching(subscription, subject, reference, sha256)
+            if body is not None:
+                return body
+            return await self._read_from_stream(subject, reference, sha256)
         finally:
             try:
                 await subscription.unsubscribe()
             except Exception as exc:
                 logger.debug("stage pull unsubscribe failed: %s", exc)
+
+    async def _consume_matching(
+        self,
+        subscription: Any,
+        subject: str,
+        reference: str,
+        sha256: str | None,
+    ) -> bytes | None:
+        """Fetch the target object through the consumer, or return ``None``.
+
+        The fetch loop is bounded by the channel's fetch timeout. A message
+        for another reference is verified against the stream record and
+        acknowledged only when the verification holds; anything that cannot
+        be verified is left pending for the consumer.
+
+        Args:
+            subscription: One pull subscription bound to the caller's durable.
+            subject: The exact subject for the target reference.
+            reference: The target 32-hex object reference.
+            sha256: The full expected digest, or ``None`` for prefix auth.
+
+        Returns:
+            The verified body, or ``None`` when the consumer path is exhausted.
+
+        """
+        deadline = time.monotonic() + self._fetch_timeout_seconds
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                messages = await subscription.fetch(1, timeout=remaining)
+            except TimeoutError:
+                return None
+            if not messages:
+                return None
+            message = messages[0]
+            data = getattr(message, "data", None)
+            if not isinstance(data, (bytes, bytearray)):
+                raise StageChannelError("stage message payload is not bytes")
+            message_subject = getattr(message, "subject", None)
+            if message_subject != subject:
+                await self._ack_foreign(message, message_subject, bytes(data))
+                continue
+            body = bytes(data)
+            actual_digest = sha256_hex(body)
+            if sha256 is None:
+                if not actual_digest.startswith(reference):
+                    raise StageChannelDigestError(
+                        "stage payload does not match its object reference"
+                    )
+            elif actual_digest != sha256:
+                raise StageChannelDigestError("stage payload does not match the reference digest")
+            await message.ack_sync()
+            return body
+
+    async def _ack_foreign(self, message: Any, message_subject: Any, data: bytes) -> None:
+        """Acknowledge an out-of-scope stage message after verification."""
+        if not isinstance(message_subject, str) or not message_subject.startswith(
+            f"{STAGE_SUBJECT_PREFIX}."
+        ):
+            return
+        try:
+            stored = await self._admin.get_last_message(self._stream, message_subject)
+        except Exception as exc:
+            logger.debug("stage stream read failed for foreign subject: %s", exc)
+            return
+        if stored is None or sha256_hex(stored.payload) != sha256_hex(data):
+            return
+        try:
+            await message.ack_sync()
+        except Exception as exc:
+            logger.debug("stage foreign ack failed: %s", exc)
+
+    async def _read_from_stream(
+        self,
+        subject: str,
+        reference: str,
+        sha256: str | None,
+    ) -> bytes:
+        """Read the committed record for one reference straight from history.
+
+        The committed record is the stream-scoped source of truth; a pending
+        consumer ack can never hide it.
+
+        Raises:
+            StageChannelTimeoutError: No committed record exists.
+            StageChannelDigestError: The record fails authentication.
+
+        """
+        stored = await self._admin.get_last_message(self._stream, subject)
+        if stored is None:
+            raise StageChannelTimeoutError(
+                "no stage message arrived within the bounded fetch window"
+            )
+        body = bytes(stored.payload)
+        actual_digest = sha256_hex(body)
+        if sha256 is None:
+            if not actual_digest.startswith(reference):
+                raise StageChannelDigestError("stage payload does not match its object reference")
+        elif actual_digest != sha256:
+            raise StageChannelDigestError("stage payload does not match the reference digest")
+        return body
 
     async def _ensure_consumer(self, config: ExplicitConsumerConfig) -> None:
         """Create or update the explicit consumer without migrating."""
@@ -447,12 +550,16 @@ class StageChannel:
         if info is None:
             await self._consumer_admin.add_consumer(self._stream, config)
             return
-        if info.ack_policy != "explicit" or info.filter_subject != config.filter_subject:
+        if info.ack_policy != "explicit":
             raise StageChannelConsumerError(
                 f"consumer {config.durable_name!r} is not an explicit pull consumer "
-                "on the stage subject; refusing to reuse it"
+                "on a stage subject; refusing to reuse it"
             )
-        if info.ack_wait != config.ack_wait or info.max_deliver != config.max_deliver:
+        if (
+            info.filter_subject != config.filter_subject
+            or info.ack_wait != config.ack_wait
+            or info.max_deliver != config.max_deliver
+        ):
             await self._consumer_admin.add_consumer(self._stream, config)
 
 

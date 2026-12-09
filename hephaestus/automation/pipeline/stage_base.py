@@ -74,6 +74,7 @@ from hephaestus.agents.workspace import SourceLane, WorkspaceBinding
 from hephaestus.automation.athena_jobs import AthenaSkillJob, AthenaSkillRequest, AthenaSkillResult
 from hephaestus.automation.operation_deadlines import operation_deadline_after
 from hephaestus.automation.state_labels import STATE_SKIP
+from hephaestus.constants import AGENT_PLAN_TIMEOUT, planner_timeout_for_provider
 from hephaestus.git.source_worktree import _PreparationDeadline
 
 from .events import StageEvent
@@ -307,8 +308,28 @@ def stage_timeout(
     phase: str,
     fallback: Callable[[], int] | int,
 ) -> int:
-    """Return a positive typed phase timeout or the legacy fixed default."""
+    """Return a positive typed phase timeout or the legacy fixed default.
+
+    The planner phase disambiguates an explicit budget from an omitted one
+    (``planner_timeout_explicit``). An omitted budget resolves to the
+    provider's fixed default when the provider has one (7200 s for OpenCode),
+    otherwise to the supplied fallback — the adaptive 1800/2700/3600 s
+    ladder when planning supplies it, and the fixed plan-review fallback
+    elsewhere. An explicit value always wins and never falls back.
+    """
     value = getattr(ctx.config, f"{phase}_timeout", None)
+    if phase == "planner":
+        explicit = getattr(ctx.config, "planner_timeout_explicit", True)
+        if value is None or not explicit:
+            provider_default = planner_timeout_for_provider(agent_provider(ctx, phase))
+            if provider_default == AGENT_PLAN_TIMEOUT:
+                raw = fallback() if callable(fallback) else fallback
+                timeout = int(raw)
+            else:
+                timeout = provider_default
+            if timeout <= 0:
+                raise ValueError(f"{phase}_timeout must be positive")
+            return timeout
     if value is None:
         value = fallback() if callable(fallback) else fallback
     timeout = int(value)

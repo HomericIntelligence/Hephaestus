@@ -20,7 +20,6 @@ from hephaestus.automation.pipeline.stage_executor import (
 from hephaestus.fleet import stage_contract
 
 _BASE = "a" * 40
-_ALT_BASE = "b" * 40
 _ISSUE = 265
 _REPOSITORY = "HomericIntelligence/Athena"
 _PROMPT_BODY = b"BEGIN_TEST_ISSUE_BODY\nBuild the prompt body.\nEND_TEST_ISSUE_BODY"
@@ -151,9 +150,19 @@ class _FakeController:
         self.submitted: list[dict] = []
         self.receipts: dict[str, dict] = {}
         self.scripts: dict[str, list[dict]] = {}
+        self.tests_command: str | None = None
+        self.target_id: str | None = None
 
-    async def submit_stage(self, command: dict) -> dict:
+    async def submit_stage(
+        self,
+        command: dict,
+        *,
+        tests_command: str | None = None,
+        target_id: str | None = None,
+    ) -> dict:
         self.submitted.append(dict(command))
+        self.tests_command = tests_command
+        self.target_id = target_id
         command_id = command["commandId"]
         receipt = {
             "schema": "hi/fleet/v1",

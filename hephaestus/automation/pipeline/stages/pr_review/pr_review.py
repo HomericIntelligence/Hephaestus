@@ -69,6 +69,12 @@ def _worker_review_route(
             expected_head = context_head
     if not is_full_commit_sha(expected_head):
         return StageOutcome(Disposition.FINISH_FAIL, "pr_review_head_unavailable")
+    # The PR base is verified through the GitHub record, never the placement:
+    # the placement's admitted base is a different fact.
+    expected_base = str(context.get("pr_base_sha") or "")
+    if not is_full_commit_sha(expected_base):
+        return StageOutcome(Disposition.FINISH_FAIL, "pr_review_base_unavailable")
+    item.payload["reviewed_pr_base_sha"] = expected_base
     try:
         budget = stage_timeout(ctx, "reviewer", pr_reviewer_claude_timeout)
     except ValueError as exc:
@@ -107,6 +113,7 @@ def _worker_review_route(
                 "testTimeoutSeconds": budget,
                 "maxTurns": 1,
             },
+            base_revision=expected_head,
         )
         outcome = executor.execute(
             command,

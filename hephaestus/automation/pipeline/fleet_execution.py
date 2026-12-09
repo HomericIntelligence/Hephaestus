@@ -22,7 +22,7 @@ from hephaestus.agents.workspace import SourceLane, WorkspaceBinding, WorkspaceK
 from hephaestus.automation.current_plan import CurrentPlanRead
 from hephaestus.automation.review_journal import PlanDiscoveryStatus
 from hephaestus.fleet.job_results import MAX_ANSWER_BYTES, digest, encoded
-from hephaestus.fleet.stage_contract import STAGES as STAGE_NAMES
+from hephaestus.fleet.stage_contract import PIPELINE_SESSION_STAGE, STAGES as STAGE_NAMES
 from hephaestus.git.source_worktree import FleetAttemptFence, SourceWorkspaceReceipt
 
 from .job_results import JobResult
@@ -525,6 +525,8 @@ class FleetExecutor:
         github_reader: GitHubPublicationReader | None = None,
         reservation_paths: tuple[str, ...] | None = None,
         consumer: str = "stage-control",
+        tests_command: str | None = None,
+        target_id: str | None = None,
     ) -> None:
         """Keep credentials and event-loop lifetime with the supplied client."""
         _require(0 <= poll_interval_s <= 1, "fleet_poll_interval_invalid")
@@ -545,7 +547,11 @@ class FleetExecutor:
         self._lock = threading.Lock()
         self._github_reader = github_reader
         self._reservation_paths = tuple(reservation_paths or attempt.reservation_paths)
+        self._channel = None
+        self._consumer = consumer
         self._stage_executor = None
+        self._tests_command = tests_command
+        self._target_id = target_id
         if attempt.mode == MODE_LOCAL_SOURCE:
             _require(private_spool is not None, "fleet_spool_required")
             _require(worker_exchange is not None, "fleet_worker_exchange_required")
@@ -555,6 +561,7 @@ class FleetExecutor:
             channel = cast(StageChannel, channel)
             _require(github_reader is not None, "fleet_github_reader_required")
             _require(plan_reader is not None, "fleet_plan_reader_required")
+            self._channel = channel
             self._stage_executor = StageExecutor(
                 controller=FleetStageController(client),
                 channel=channel,
@@ -607,6 +614,184 @@ class FleetExecutor:
         response = exchange(message, timeout=min(40.0, self._remaining(deadline, shutdown)))
         self._remaining(deadline, shutdown)
         return _record(response)
+
+    def _placement_record_get(
+        self, target_id: str, deadline: float, shutdown: threading.Event
+    ) -> dict[str, Any] | None:
+        """Read one session record from the legacy session registry."""
+        try:
+            record = self._control("get", ("sessions", target_id), deadline, shutdown)
+        except FleetProtocolError as error:
+            if error.args and error.args[0] == "fleet_record_invalid":
+                return None
+            raise
+        if not isinstance(record, dict):
+            return None
+        return record
+
+    def _start_placement_session(
+        self,
+        session_id: str,
+        placement: StagePlacement,
+        deadline_s: float,
+        shutdown: threading.Event,
+    ) -> None:
+        """Send the legacy intake start through the fleet-management boundary."""
+        attempt = self.attempt
+        body = {
+            "schema": "hi/fleet/v1",
+            "commandId": attempt.command_id,
+            "idempotencyKey": attempt.idempotency_key,
+            "generation": placement.generation,
+            "targetKind": "sessions",
+            "targetId": session_id,
+            "operation": "start",
+            "workerId": placement.worker_id,
+            "payload": {
+                "workspace": placement.workspace_key,
+                "agentId": "stage-pipeline",
+                "taskId": f"task-{attempt.issue}",
+                "executionId": f"exec-{attempt.command_id}",
+                "stage": PIPELINE_SESSION_STAGE,
+                "issueRefs": [f"{attempt.repository}#{attempt.issue}"],
+            },
+        }
+        receipt = self._control(
+            "command", ("workers", placement.worker_id, "start", body), deadline_s, shutdown
+        )
+        if receipt.get("status") != "completed":
+            raise FleetProtocolError("fleet_start_failed")
+        returned = receipt.get("receipt")
+        if not isinstance(returned, dict):
+            raise FleetProtocolError("fleet_start_receipt_invalid")
+        if returned.get("sessionId") != session_id:
+            raise FleetProtocolError("fleet_start_receipt_invalid")
+
+    async def establish_session(self, shutdown: threading.Event | None = None) -> str:
+        """Establish the stage session through the legacy intake.
+
+        This is the production path: the legacy ``start`` envelope is sent
+        through the same fleet-management boundary the run-stage command uses.
+        The start command carries the immutable command identity and the
+        admitted workspace key; the worker creates the admitted session, and
+        the control reads the returned session id and identity back off the
+        legacy receipt. If the caller already supplied ``target_id``, the
+        supplied session is verified via the legacy session registry rather
+        than trusted blindly. The returned session id — never fabricated —
+        is what every route (planning, implementation, PR review) forwards as
+        the run-stage ``targetId``.
+        """
+        attempt = self.attempt
+        placement = cast(StagePlacement, attempt.placement)
+        worker_id = placement.worker_id
+        if self._target_id is not None:
+            session_id = self._target_id
+        else:
+            session_id = f"stage-{attempt.command_id}"
+            body = {
+                "schema": "hi/fleet/v1",
+                "commandId": attempt.command_id,
+                "idempotencyKey": attempt.idempotency_key,
+                "generation": placement.generation,
+                "targetKind": "sessions",
+                "targetId": session_id,
+                "operation": "start",
+                "workerId": worker_id,
+                "payload": {
+                    "workspace": placement.workspace_key,
+                    "agentId": "stage-pipeline",
+                    "taskId": f"task-{attempt.issue}",
+                    "executionId": f"exec-{attempt.command_id}",
+                    "stage": PIPELINE_SESSION_STAGE,
+                    "issueRefs": [f"{attempt.repository}#{attempt.issue}"],
+                },
+            }
+            receipt = await self.client.fleet_command("workers", worker_id, "start", body)
+            if receipt.get("status") != "completed":
+                raise FleetProtocolError("fleet_start_failed")
+            returned = receipt.get("receipt")
+            if not isinstance(returned, dict):
+                raise FleetProtocolError("fleet_start_receipt_invalid")
+            if returned.get("sessionId") != session_id:
+                raise FleetProtocolError("fleet_start_receipt_invalid")
+        return await self._verify_placement_session(session_id, shutdown)
+
+    def _establish_placement_session(self, deadline_s: float, shutdown: threading.Event) -> str:
+        """Establish the stage session through the legacy intake (sync caller).
+
+        The runner may establish and re-verify the session asynchronously at
+        the top of the run; the implementation route re-validates the same
+        session identity on every command, and establishes it when a worker
+        has not yet admitted it.
+        """
+        attempt = self.attempt
+        placement = cast(StagePlacement, attempt.placement)
+        supplied = self._target_id
+        session_id = supplied if supplied is not None else f"stage-{attempt.command_id}"
+        record = self._placement_record_get(session_id, deadline_s, shutdown)
+        if record is None and supplied is None:
+            self._start_placement_session(session_id, placement, deadline_s, shutdown)
+            record = self._placement_record_get(session_id, deadline_s, shutdown)
+        if not isinstance(record, dict):
+            raise FleetProtocolError("fleet_session_missing")
+        for key, expected in (
+            ("workerId", placement.worker_id),
+            ("poolId", placement.pool_id),
+            ("hostId", placement.host),
+            ("generation", placement.generation),
+            ("generation", placement.generation),
+        ):
+            if record.get(key) != expected:
+                raise FleetProtocolError("fleet_session_identity_mismatch")
+        if record.get("stage") not in {PIPELINE_SESSION_STAGE, attempt.stage}:
+            raise FleetProtocolError("fleet_session_identity_mismatch")
+        allocation_id = record.get("allocationId")
+        placement_allocation = placement.allocation_id
+        if (
+            allocation_id is not None
+            and placement_allocation is not None
+            and allocation_id != placement_allocation
+        ):
+            raise FleetProtocolError("fleet_session_identity_mismatch")
+        if record.get("released") is not False:
+            raise FleetProtocolError("fleet_session_released")
+        if record.get("admissionReserved") is not True:
+            raise FleetProtocolError("fleet_session_not_admitted")
+        return session_id
+
+    async def _verify_placement_session(
+        self, session_id: str, shutdown: threading.Event | None = None
+    ) -> str:
+        """Read the admitted session record and validate it against the placement."""
+        attempt = self.attempt
+        placement = cast(StagePlacement, attempt.placement)
+        record = await self.client.fleet_get("sessions", session_id)
+        if not isinstance(record, dict):
+            raise FleetProtocolError("fleet_session_missing")
+        for key, expected in (
+            ("workerId", placement.worker_id),
+            ("poolId", placement.pool_id),
+            ("hostId", placement.host),
+            ("generation", placement.generation),
+            ("generation", placement.generation),
+        ):
+            if record.get(key) != expected:
+                raise FleetProtocolError("fleet_session_identity_mismatch")
+        if record.get("stage") not in {PIPELINE_SESSION_STAGE, attempt.stage}:
+            raise FleetProtocolError("fleet_session_identity_mismatch")
+        allocation_id = record.get("allocationId")
+        placement_allocation = placement.allocation_id
+        if (
+            allocation_id is not None
+            and placement_allocation is not None
+            and allocation_id != placement_allocation
+        ):
+            raise FleetProtocolError("fleet_session_identity_mismatch")
+        if record.get("released") is not False:
+            raise FleetProtocolError("fleet_session_released")
+        if record.get("admissionReserved") is not True:
+            raise FleetProtocolError("fleet_session_not_admitted")
+        return session_id
 
     def _session(self, deadline: float, shutdown: threading.Event) -> dict[str, Any]:
         assignment = cast(Mapping[str, object], self.attempt.assignment)

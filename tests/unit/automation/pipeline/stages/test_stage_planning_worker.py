@@ -7,6 +7,7 @@ import hashlib
 from collections.abc import Mapping
 from typing import Any
 
+from hephaestus.agents.selection import AgentSpec
 from hephaestus.automation.pipeline.stage_executor import (
     StageExecutor,
     StagePlacement,
@@ -100,9 +101,19 @@ class _FakeController:
         self.receipts: dict[str, dict] = {}
         self.commands: dict[str, dict] = {}
         self.result_builder = result_builder
+        self.tests_command: str | None = None
+        self.target_id: str | None = None
 
-    async def submit_stage(self, command: Mapping[str, Any]) -> Mapping[str, Any]:
+    async def submit_stage(
+        self,
+        command: Mapping[str, Any],
+        *,
+        tests_command: str | None = None,
+        target_id: str | None = None,
+    ) -> Mapping[str, Any]:
         self.submitted.append(dict(command))
+        self.tests_command = tests_command
+        self.target_id = target_id
         command_id = command["commandId"]
         self.commands[command_id] = dict(command)
         receipt = {"schema": "hi/fleet/v1", "commandId": command_id, "status": "pending"}
@@ -138,10 +149,10 @@ async def _run_step(stage: PlanningStage, ctx: Any, item: Any) -> Any:
     return await asyncio.to_thread(stage.step, item, ctx)
 
 
-def _make_worker_fixture(make_ctx, make_work_item, issue_body, worker_body):
+def _make_worker_fixture(make_ctx, make_work_item, issue_body, worker_body, config_overrides=None):
     """Build the item, GitHub and worker-side fakes for one stage step."""
     github = FakeStageGitHub(issue_title="Implement the admitted issue", issue_body=issue_body)
-    ctx = make_ctx(github=github)
+    ctx = make_ctx(github=github, config_overrides=config_overrides)
     item = make_work_item(issue=_ISSUE, state="PLAN_WAIT")
     item.payload["issue_body"] = issue_body
     item.payload["issue_title"] = "Implement the admitted issue"
@@ -243,6 +254,79 @@ def test_worker_path_reports_missing_placement(make_ctx, make_work_item) -> None
     assert isinstance(result, StageOutcome)
     assert result.disposition.name == "FINISH_FAIL"
     assert "stage_placement" in str(result.note)
+
+
+def test_worker_path_omitted_budget_uses_adaptive_ladder(make_ctx, make_work_item) -> None:
+    """An omitted budget resolves through the adaptive ladder, not the stored default."""
+
+    async def exercise(attempts):
+        ctx, item, controller, _channel, _ = _make_worker_fixture(
+            make_ctx,
+            make_work_item,
+            _PLAIN_ISSUE_BODY,
+            b"## Plan\n\nA worker-generated plan.\n\n",
+            config_overrides={"planner_timeout": None, "planner_timeout_explicit": False},
+        )
+        item.attempts["plan"] = attempts
+        result = await _run_step(PlanningStage(), ctx, item)
+        return result, controller
+
+    # Attempt 1 (2700) and attempt 2 (3600) against an omitted ladder.
+    for attempts, expected in [(1, 2700), (2, 3600)]:
+        result, controller = asyncio.run(exercise(attempts))
+        assert isinstance(result, Continue)
+        assert controller.submitted[0]["budgets"]["deadlineSeconds"] == expected
+
+
+def test_worker_path_omitted_opencode_budget_stays_fixed(make_ctx, make_work_item) -> None:
+    """An omitted OpenCode budget is the fixed 7200 s provider default."""
+
+    async def exercise():
+        ctx, item, controller, _channel, _ = _make_worker_fixture(
+            make_ctx,
+            make_work_item,
+            _PLAIN_ISSUE_BODY,
+            b"## Plan\n\nA worker-generated plan.\n\n",
+            config_overrides={
+                "planner_timeout": None,
+                "planner_timeout_explicit": False,
+                "global_spec": AgentSpec(agent="opencode2"),
+                "planner_spec": AgentSpec(agent="opencode2"),
+            },
+        )
+        item.attempts["plan"] = 2
+        result = await _run_step(PlanningStage(), ctx, item)
+        return result, controller
+
+    result, controller = asyncio.run(exercise())
+
+    assert isinstance(result, Continue)
+    assert controller.submitted[0]["budgets"]["deadlineSeconds"] == 7200
+    assert controller.submitted[0]["budgets"]["testTimeoutSeconds"] == 7200
+
+
+def test_worker_path_explicit_budget_wins(make_ctx, make_work_item) -> None:
+    """An explicit budget is never replaced by the adaptive ladder."""
+
+    async def exercise(explicit):
+        ctx, item, controller, _channel, _ = _make_worker_fixture(
+            make_ctx,
+            make_work_item,
+            _PLAIN_ISSUE_BODY,
+            b"## Plan\n\nA worker-generated plan.\n\n",
+            config_overrides={
+                "planner_timeout": explicit,
+                "planner_timeout_explicit": True,
+            },
+        )
+        item.attempts["plan"] = 2
+        result = await _run_step(PlanningStage(), ctx, item)
+        return result, controller
+
+    for explicit in (1800, 123):
+        result, controller = asyncio.run(exercise(explicit))
+        assert isinstance(result, Continue)
+        assert controller.submitted[0]["budgets"]["deadlineSeconds"] == explicit
 
 
 def test_legacy_plan_job_path_unchanged(make_ctx, make_work_item) -> None:

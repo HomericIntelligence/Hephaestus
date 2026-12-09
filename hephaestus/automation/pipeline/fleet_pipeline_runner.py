@@ -11,6 +11,7 @@ from GitHub — the runner never reads a local plan from disk.
 from __future__ import annotations
 
 import asyncio
+import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -36,6 +37,8 @@ async def run_fleet_pipeline(
     attempt: FleetAttempt,
     private_spool: Path,
     worker_exchange: PrivateWorkerExchange | None = None,
+    tests_command: str | None = None,
+    target_id: str | None = None,
 ) -> int:
     """Run the normal coordinator with a caller-owned admitted Fleet connection."""
     github, _ = _github_accessor(config)
@@ -48,6 +51,13 @@ async def run_fleet_pipeline(
         plan_reader=lambda: read_current_plan(attempt.issue, github),
         github=github,
     )
+    if attempt.mode == "placement":
+        # Establish the stage session through the legacy intake before any
+        # dispatch: the contained worker refuses a run-stage with a supplied
+        # or derived targetId that is not a real admitted session. The
+        # verified session id is what every route forwards.
+        target_id = await executor.establish_session()
+        executor._target_id = target_id
     validate_fleet_config(config, executor)
     coordinator = _build_pipeline_coordinator(
         config, fleet_executor=executor, install_signals=False, github=github

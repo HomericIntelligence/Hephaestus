@@ -3485,7 +3485,7 @@ planning intent, publishes reviews, applies implementation labels, and admits
 merges. Its fleet-management path does not call the host-local associate-job
 socket.
 
-[`StageRunner`](../hephaestus/fleet/stage_runner.py) runs on the worker. It
+[`StageRunner`](../hephaestus/fleet/pipeline_stage_runner.py) runs on the worker. It
 checks the claimed session, allocation, generation, and lease before workspace
 effects. It preserves and classifies a dirty worktree, verifies the prompt
 digest, runs one contained provider turn, and runs the configured tests.

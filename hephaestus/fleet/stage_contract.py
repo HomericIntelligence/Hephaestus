@@ -15,6 +15,7 @@ MAX_PATH_BYTES = 4096
 STAGE_SCHEMA = "hi/fleet/stage/v1"
 RESULT_SCHEMA = "hi/fleet/stage-result/v1"
 STAGES = frozenset({"planning", "implementation", "pr_review"})
+PIPELINE_SESSION_STAGE = "pipeline"
 OUTCOMES = frozenset({"completed", "blocked", "failed"})
 _ASSIGNMENT = "workerId poolId host allocationId generation"
 _BUDGETS = "deadlineSeconds testTimeoutSeconds maxTurns"

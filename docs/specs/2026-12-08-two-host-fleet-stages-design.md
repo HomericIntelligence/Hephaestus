@@ -38,13 +38,22 @@ up to 131072 bytes. The writer checks the complete SHA-256 digest before
 publication.
 
 The first write uses `Nats-Expected-Last-Subject-Sequence: 0` and a bounded
-`Nats-Msg-Id`. A replay of the same reference and body returns the stored
-acknowledgement without another publish. A conflict with different content
-fails. A reader uses its own durable explicit-ack pull consumer, a bounded
-fetch, and whole-body digest verification. It acknowledges only a verified
-body. Prompt reads use the complete `promptSha256`. Result reads hash the whole
-body and bind its digest prefix to `resultRef`. Logs contain references,
-digests, and error classes, never bodies.
+`Nats-Msg-Id`. Read-before-write and compare-and-set conflict recovery read the
+last committed stream message for the reference subject. They authenticate its
+complete digest and return its stored stream and sequence identity. They never
+use a durable consumer backlog as proof that an object is absent. A replay of
+the same reference and body returns that stored acknowledgement without another
+publish. A conflict with different content fails.
+
+A reader uses a durable explicit-ack pull consumer with the stream-scoped filter
+`hephaestus.nats.stage.>`. One consumer identity can serve every reference. A
+bounded read selects the requested subject and verifies the whole body before
+acknowledgement. Foreign or unverifiable records cannot satisfy the read. After
+the bounded consumer budget, stream history supplies the same authenticated
+fallback, so a pending acknowledgement cannot hide a committed object. Prompt
+reads use the complete `promptSha256`. Result reads hash the whole body and bind
+its digest prefix to `resultRef`. Logs contain references, digests, and error
+classes, never bodies.
 
 GitHub and Keystone receive references and digests only. Prompts, plans, test
 logs, review findings, credential material, and signing configuration do not
@@ -54,9 +63,17 @@ enter those records.
 
 `hephaestus/automation/pipeline/stage_executor.py` builds and dispatches stage
 commands. A placement binds the worker, pool, host, allocation, generation,
-workspace key, and base revision. The controller sends `run-stage` through
-fleet management and NATS. It never uses a local associate-job socket for a
-remote worker.
+workspace key, and base revision. The production coordinator routes planning,
+implementation, and PR review through fresh executors for the same placement;
+it does not fall back to local agent jobs or a local worktree. The controller
+sends `run-stage` through fleet management and NATS. It never uses a local
+associate-job socket for a remote worker.
+
+Before dispatch, the runner establishes or verifies a real session through the
+legacy `hi/fleet/v1` start and session registry. The admitted `pipeline` scope
+lets that one worker lease serve all three stage commands without fabricating a
+new session identity. A supplied session identifier is accepted only after the
+same registry and placement checks.
 
 One command identifier identifies one immutable intent. Restart reconciliation
 reads the recorded command, placement, and terminal result. It does not resend
@@ -79,16 +96,24 @@ or free-form verdict applies a label or admits a merge by itself.
 prompt. It verifies `promptSha256` before provider invocation. The worker CLI
 and worker dispatch admit `run-stage` without changing the legacy job schema.
 
-The runner keys the workspace by `workspaceKey` and `baseRevision`. It requires
-the claimed session, current allocation, generation, and lease. A repeated
-command returns its journaled result. An older generation or changed assignment
-fails before a workspace or provider write. A dirty worktree is classified and
-preserved; reset, clean, and history-rewrite recovery are forbidden.
+The runner keys the workspace by `workspaceKey` and `baseRevision`. For a
+contained worker, the `run-stage` message supplies the real admitted session as
+`targetId`. The runner resolves that session through the legacy session registry
+and requires its bound lease, matching workspace and worker identity. The
+session scope is either the command's own stage or `pipeline`; no other stage
+scope is accepted. A missing or released session, an unbound lease, or a
+mismatch fails before an effect. A plain worker retains its per-workspace
+generation lease. No stage-session or execution identifier is fabricated.
 
-The runner journals intent before provider, test, or publication effects. It
-runs at most one contained provider turn for a command and then the configured
-tests. Provider unavailability produces `blocked`. Test or publication failure
-produces `failed` with a stable reason code.
+The implementation envelope also carries a nonblank `testsCommand`; there is no
+default test command. The runner journals intent before provider, test, or
+publication effects. It runs at most one contained provider turn for a command,
+with the admitted environment selection, and then runs that configured command.
+A repeated command returns its journaled result. An older generation or changed
+assignment fails before a workspace or provider write. A dirty worktree is
+classified and preserved; reset, clean, and history-rewrite recovery are
+forbidden. Provider unavailability produces `blocked`. Test or publication
+failure produces `failed` with a stable reason code.
 
 ### Signed publication and recovery
 
@@ -102,26 +127,34 @@ The worker stages only its edited paths, runs `git commit -s -S`, and runs
 target repository and is not the control credential. The pull-request body
 contains `Closes #<issue>`. The worker never enables auto-merge.
 
-A signed commit followed by a failed push or pull-request creation enters the
-`committed-but-unpushed` recovery state. The journal and result fence retain
-the command, commit, and failure evidence. Recovery verifies and publishes that
-commit without another provider turn.
+The durable publication receipt records committed, pushed, and published
+states. A signed commit followed by a failed push or pull-request creation
+retains that receipt and the command fence. Recovery first proves that this
+command created the recorded workspace head. It verifies the signature, retries
+a push only when the receipt has not proved it, and reuses an existing pull
+request or creates one idempotently. Recovery does not start another provider
+turn or run the tests again. A foreign command identifier or head mismatch
+produces a terminal failure instead of adopting another intent.
 
 Planning and PR review do not commit, push, open a pull request, or apply a
 label. PR review uses a detached read-only checkout of the exact head under
-review.
+review. Its command `baseRevision` and result `headRevision` bind that head;
+control verifies the pull-request base separately.
 
 ## Timeout resolution
 
-The parser represents an omitted planner timeout as `None`. After role provider
-selection, the planning boundary applies this order:
+The CLI records whether the planner timeout was explicit separately from its
+stored value. After role provider selection, the planning boundary applies this
+order:
 
-1. Use an explicit `--planner-timeout` value.
-2. For OpenCode or OpenCode 2, use 7200 seconds.
-3. For another provider, use the existing fixed or adaptive fallback.
+1. Use an explicit CLI or programmatic planner budget.
+2. For an omitted OpenCode or OpenCode 2 budget, use 7200 seconds.
+3. For another omitted provider budget, use the existing fixed or adaptive
+   fallback.
 
 The non-OpenCode ladder remains 1800, 2700, and 3600 seconds, with 3600 seconds
-as the ceiling. Provider selection does not replace an explicit value.
+as the ceiling. Plan review retains its fixed 1800-second fallback. Provider
+selection does not replace an explicit value.
 
 ## Failure and recovery rules
 
@@ -143,6 +176,12 @@ They cover object replay and digest checks, stale generations, dirty-tree
 preservation, one-turn execution, signing preflight, publication recovery,
 reference-only planning and review, GitHub verification, and restart
 reconciliation. Legacy golden tests pin canonical bytes and digests.
+
+`tests/integration/nats/test_stage_channel_closed_loop.py` uses a real,
+file-backed NATS server when `HEPHAESTUS_NATS_SERVER_BIN` names its binary. The
+probe uses the production channel adapters for a controller write, an
+independent worker read and result write, a control read, idempotent replay,
+and reconnect. This local production-transport probe is not two-host evidence.
 
 `tests/integration/fleet/test_two_host_canary.py` is opt-in. Its two-host run
 must prove that the control host has no worker workspace, the transport is not

@@ -1383,7 +1383,7 @@ def test_public_route_reads_the_plan_from_the_shared_github_record(tmp_path, mon
 
     result = asyncio.run(
         fleet_pipeline_runner.run_fleet_pipeline(
-            SimpleNamespace(),
+            config,
             client=Mock(),
             attempt=attempt,
             private_spool=tmp_path / "unused-private-spool",
@@ -1393,6 +1393,193 @@ def test_public_route_reads_the_plan_from_the_shared_github_record(tmp_path, mon
 
     assert result == "Record plan"
     assert built["github"] is github
+
+
+class _PlacementClient:
+    """Controlled fleet-management client for the placement runner tests."""
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, dict[str, Any]] = {}
+
+    async def fleet_command(self, kind, resource_id, operation, body):
+        if operation == "start":
+            session_id = body["targetId"]
+            self._sessions[session_id] = {
+                "sessionId": session_id,
+                "workerId": body["workerId"],
+                "poolId": "pool-1",
+                "hostId": "laptop",
+                "allocationId": "allocation-1",
+                "generation": body["generation"],
+                "stage": body["payload"]["stage"],
+                "released": False,
+                "admissionReserved": True,
+            }
+            return {
+                "schema": "hi/fleet/v1",
+                "targetKind": "sessions",
+                "targetId": session_id,
+                "workerId": body["workerId"],
+                "commandId": body["commandId"],
+                "generation": body["generation"],
+                "status": "completed",
+                "receipt": {"sessionId": session_id, "providerThreadId": None},
+            }
+        return {
+            "schema": "hi/fleet/job/v1",
+            "commandId": body["command"]["commandId"],
+            "status": "pending",
+        }
+
+    async def fleet_get(self, kind, resource_id):
+        if kind == "workers":
+            return {
+                "schema": "hi/fleet/v1",
+                "kind": "workers",
+                "id": "worker-1",
+                "workerId": "worker-1",
+                "poolId": "pool-1",
+                "host": "laptop",
+                "allocationId": "allocation-1",
+                "generation": 1,
+                "status": "created",
+            }
+        if kind == "sessions":
+            record = self._sessions.get(resource_id)
+            return dict(record) if record is not None else None
+        return None
+
+
+class _PlacementChannel:
+    async def prepare(self) -> None:
+        return None
+
+    async def write(self, *, reference, body, sha256, request_id) -> None:
+        return None
+
+    async def read(self, *, reference, sha256, consumer) -> bytes:
+        return b""
+
+
+class _CoordinatorStub:
+    def __init__(self) -> None:
+        pass
+
+    def run(self):
+        return 0
+
+
+def _placement_attempt():
+    from hephaestus.automation.pipeline.stage_executor import StagePlacement
+
+    return fleet_execution.FleetAttempt(
+        mode="placement",
+        repository="HomericIntelligence/Athena",
+        issue=265,
+        plan_sha256="a" * 64,
+        command_id="command-1",
+        idempotency_key="key-1",
+        branch="265-auto-impl",
+        placement=StagePlacement(
+            worker_id="worker-1",
+            pool_id="pool-1",
+            host="laptop",
+            allocation_id="allocation-1",
+            generation=1,
+            workspace_key="ws-1",
+            base_revision="a" * 40,
+        ),
+    )
+
+
+def _placement_config(tmp_path, **overrides):
+    from hephaestus.automation.pipeline.coordinator_types import PipelineConfig
+
+    config = PipelineConfig(
+        org="HomericIntelligence",
+        repos=["Athena"],
+        issues=[265],
+        scope=None,
+        run_pre_pr_tests=True,
+        pre_pr_test_argv=("uv", "run", "pytest", "tests", "-q"),
+        projects_dir=tmp_path,
+        repo_roots={},
+        repo_state_roots={},
+    )
+    if overrides:
+        from dataclasses import replace
+
+        config = replace(config, **overrides)
+    return config
+
+
+def test_public_async_route_derives_the_configured_tests_command(tmp_path, monkeypatch):
+    """The implementation intake carries the configured tests command."""
+    config = _placement_config(tmp_path)
+    attempt = _placement_attempt()
+    built = {}
+
+    def build(_config, *, fleet_executor, install_signals):
+        built["executor"] = fleet_executor
+        return _CoordinatorStub()
+
+    monkeypatch.setattr(fleet_pipeline_runner, "validate_fleet_config", lambda *_args: None)
+    monkeypatch.setattr(fleet_pipeline_runner, "_build_pipeline_coordinator", build)
+
+    result = asyncio.run(
+        fleet_pipeline_runner.run_fleet_pipeline(
+            config,
+            client=_PlacementClient(),
+            attempt=attempt,
+            channel=_PlacementChannel(),
+            github_reader=None,
+            reservation_paths=None,
+            private_spool=tmp_path / "unused-private-spool",
+            worker_exchange=Mock(),
+        )
+    )
+
+    assert result == 0
+    executor = built["executor"]
+    assert executor.attempt is attempt
+    assert executor._tests_command == "uv run pytest tests -q"
+    assert executor._tests_command.strip()
+
+
+def test_public_async_route_establishes_the_session_before_dispatch(tmp_path, monkeypatch):
+    """The production runner establishes the session through the legacy intake."""
+    config = _placement_config(tmp_path)
+    attempt = _placement_attempt()
+    built = {}
+
+    def build(_config, *, fleet_executor, install_signals):
+        built["executor"] = fleet_executor
+        return _CoordinatorStub()
+
+    monkeypatch.setattr(fleet_pipeline_runner, "validate_fleet_config", lambda *_args: None)
+    monkeypatch.setattr(fleet_pipeline_runner, "_build_pipeline_coordinator", build)
+
+    client = _PlacementClient()
+    result = asyncio.run(
+        fleet_pipeline_runner.run_fleet_pipeline(
+            config,
+            client=client,
+            attempt=attempt,
+            channel=_PlacementChannel(),
+            github_reader=None,
+            reservation_paths=None,
+            private_spool=tmp_path / "unused-private-spool",
+            worker_exchange=Mock(),
+        )
+    )
+
+    assert result == 0
+    executor = built["executor"]
+    # The session identity is derived from the immutable command, never
+    # blindly trusted — the runner establishes the real admitted session.
+    assert executor._target_id == "stage-command-1"
+    assert executor._target_id != "command-1"
+    assert client._sessions["stage-command-1"]["stage"] == "pipeline"
 
 
 def test_async_route_cancellation_waits_for_the_owned_coordinator_thread(tmp_path, monkeypatch):

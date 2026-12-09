@@ -330,6 +330,7 @@ def test_serve_path_injects_production_channel(tmp_path, monkeypatch):
 
     class StubWorker(Worker):
         def __init__(self, **options: Any) -> None:
+            super().__init__()
             self.options = options
             self.stage_channel = None
             self.started = False
@@ -383,6 +384,7 @@ def test_serve_without_nats_url_leaves_stage_channel_empty(tmp_path, monkeypatch
 
     class StubWorker(Worker):
         def __init__(self, **options: Any) -> None:
+            super().__init__()
             self.options = options
             self.stage_channel = None
             self.started = False
@@ -430,6 +432,7 @@ def test_associate_job_still_works_without_stage_channel(monkeypatch):
 
     class LegacyWorker(Worker):
         def __init__(self) -> None:
+            super().__init__()
             self.associate_calls = 0
             self.run_stage_calls = 0
 
@@ -459,3 +462,317 @@ def test_associate_job_still_works_without_stage_channel(monkeypatch):
     assert worker.associate_calls == 1
     assert worker.run_stage_calls == 0
     assert result["status"] == "associated"
+
+
+class TestProductionWiringProbes:
+    """Production wiring: admitted intake -> run-stage -> result.
+
+    These probes use the real FleetWorker runner boundary, the real
+    worker_cli dispatch, and the real StageRunner, with only the external OS
+    boundaries (Git, gh, tests, signing env) and the private channel controlled.
+    They are not live two-host canary evidence.
+    """
+
+    def _make_channel(self, body: bytes) -> Any:
+        class IntakeChannel:
+            def __init__(self, payload: bytes) -> None:
+                self.payload = payload
+                self.writes: list[dict[str, Any]] = []
+                self.reads: list[dict[str, Any]] = []
+
+            async def read(self, *, reference, sha256, consumer):
+                self.reads.append({"reference": reference, "sha256": sha256, "consumer": consumer})
+                return self.payload
+
+            async def write(self, *, reference, body, sha256, request_id):
+                self.writes.append(
+                    {
+                        "reference": reference,
+                        "body": body,
+                        "sha256": sha256,
+                        "request_id": request_id,
+                    }
+                )
+                return object()
+
+        return IntakeChannel(body)
+
+    def test_intake_runs_stage_and_returns_result(self, tmp_path, monkeypatch):
+        """One admitted command flows from intake to a completed result."""
+        import hephaestus.fleet.pipeline_stage_runner as stage_module
+        from tests.unit.fleet.test_stage_runner_pipeline import (
+            CountingProvider,
+            FakeGitOps,
+            FakePR,
+            command,
+            fake_signing_env_factory,
+            make_tests_runner,
+            make_worker,
+        )
+
+        worker = make_worker(tmp_path)
+        try:
+            git = FakeGitOps(head="d" * 40, diff_paths=["src/change.py"])
+            pr = FakePR()
+            channel = self._make_channel(b"Deploy the stage runner")
+            worker.stage_channel = channel
+            monkeypatch.setattr(stage_module, "_default_git", git)
+            monkeypatch.setattr(stage_module, "_default_pr", pr)
+            monkeypatch.setattr(stage_module, "_default_tests_runner", make_tests_runner())
+            monkeypatch.setattr(
+                stage_module, "_default_signing_env", lambda worker: fake_signing_env_factory()
+            )
+            provider = CountingProvider(worker.provider)
+            worker.provider = provider
+
+            message = {
+                "operation": "run-stage",
+                "command": command(),
+                "testsCommand": "pytest tests/unit/fleet",
+            }
+            result = _dispatch(worker, message)
+
+            assert result["schema"] == "hi/fleet/stage-result/v1"
+            assert result["outcome"] == "completed"
+            assert result["stage"] == "implementation"
+            assert result["headRevision"] == "d" * 40
+            assert result["branch"] == "3853-stage-runner"
+            assert result["pullRequest"] == {
+                "number": 2023,
+                "url": "https://github.com/owner/name/pull/2023",
+            }
+            assert len(provider.turn_starts) == 1
+            joined = "\n".join(git.calls)
+            assert "git clone" in joined
+            assert "checkout -b 3853-stage-runner" in joined
+            assert "push" in joined
+            assert channel.reads and channel.reads[0]["reference"] == "b" * 32
+            session = next(iter(worker.journal.sessions.values()))
+            assert session["workerId"] == "worker-a"
+            assert session["poolId"] == "local"
+            assert session["hostId"] == "laptop"
+            assert session["generation"] == 1
+            assert session["sessionId"] == "stage-command-0001"
+            # The receipt binds this command to the committed head.
+            receipt = json.loads(
+                (tmp_path / "state" / "stage-workspaces" / "workspace-3853.json").read_text()
+            )
+            assert receipt["commandId"] == "command-0001"
+            assert receipt["head"] == "d" * 40
+            assert receipt["publication"] == "published"
+        finally:
+            worker.close()
+
+    def test_exact_head_review_probe(self, tmp_path, monkeypatch):
+        """A PR review checks out the exact reviewed head, read-only."""
+        import hephaestus.fleet.pipeline_stage_runner as stage_module
+        from tests.unit.fleet.test_stage_runner_pipeline import (
+            FakeGitOps,
+            FakePR,
+            command,
+            fake_signing_env_factory,
+            inject_final_answer,
+            make_worker,
+        )
+
+        review_prompt = "Review the pull request head"
+        worker = make_worker(tmp_path)
+        try:
+            git = FakeGitOps(head="e" * 40, branch="HEAD")
+            channel = self._make_channel(review_prompt.encode())
+            worker.stage_channel = channel
+            monkeypatch.setattr(stage_module, "_default_git", git)
+            monkeypatch.setattr(stage_module, "_default_pr", FakePR())
+            monkeypatch.setattr(
+                stage_module, "_default_signing_env", lambda worker: fake_signing_env_factory()
+            )
+            inject_final_answer(worker, "Findings body")
+
+            reviewed_head = "e" * 40
+            message = {
+                "operation": "run-stage",
+                "command": command(
+                    stage="pr_review",
+                    branch=None,
+                    baseRevision=reviewed_head,
+                    promptSha256=_digest_for_test(review_prompt.encode()),
+                ),
+            }
+            result = _dispatch(worker, message)
+
+            assert result["outcome"] == "completed"
+            assert result["stage"] == "pr_review"
+            assert result["headRevision"] == reviewed_head
+            joined = "\n".join(git.calls)
+            assert "checkout --detach" in joined
+            assert reviewed_head in joined
+            assert "checkout -b" not in joined
+            assert "commit" not in joined
+            assert "push" not in joined
+            assert result["resultRef"] is not None
+            thread_start_body = worker.provider.request(
+                "fixture/last-request", {"method": "thread/start"}
+            )
+            filesystem = (
+                thread_start_body.get("config", {})
+                .get("permissions", {})
+                .get("fleet", {})
+                .get("filesystem", {})
+            )
+            for value in filesystem.values():
+                assert value != "write"
+            assert channel.writes and channel.writes[0]["body"] == b"Findings body"
+        finally:
+            worker.close()
+
+
+def _digest_for_test(data: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(data).hexdigest()
+
+
+def _async_channel(body: bytes) -> Any:
+    class IntakeChannel:
+        def __init__(self, payload: bytes) -> None:
+            self.payload = payload
+            self.writes: list[dict[str, Any]] = []
+
+        async def read(self, *, reference, sha256, consumer):
+            return self.payload
+
+        async def write(self, *, reference, body, sha256, request_id):
+            self.writes.append({"reference": reference, "body": body})
+            return object()
+
+    return IntakeChannel(body)
+
+
+class TestContainedLegacyAdmissionProbe:
+    """Contained worker over the real registry and supervisor (production pattern)."""
+
+    def test_stage_runs_against_admitted_contained_session(self, tmp_path, monkeypatch):
+        import copy
+        import tempfile
+        from dataclasses import replace
+        from pathlib import Path as Pp
+
+        import hephaestus.fleet.pipeline_stage_runner as stage_module
+        from hephaestus.fleet.attachment import AttachmentEndpoint
+        from hephaestus.fleet.environments import EnvironmentLease, EnvironmentRegistry
+        from hephaestus.fleet.provider import CodexAppServer
+        from tests.unit.fleet.test_fleet_containment import specification, supervisor
+        from tests.unit.fleet.test_fleet_worker import (
+            command as legacy_command,
+            worker as legacy_worker_fixture,
+        )
+        from tests.unit.fleet.test_stage_runner_pipeline import (
+            FakeGitOps,
+            FakePR,
+            command,
+            fake_signing_env_factory,
+            make_tests_runner,
+        )
+
+        # Build the plain worker first (the production test worker fixture),
+        # then bind it to the contained registry and supervisor.
+        worker_generator = legacy_worker_fixture.__wrapped__(tmp_path)
+        worker_instance = next(worker_generator)
+        try:
+            with tempfile.TemporaryDirectory(prefix="hf-", dir="/tmp") as directory:
+                root = Pp(directory).resolve()
+                owner = supervisor(root)
+                spec = replace(
+                    specification(root),
+                    worker_id="worker-a",
+                    execution_id="session-1-exec",
+                    workspace=worker_instance.workspace_root / "one",
+                )
+                lease = owner.create(spec)
+                endpoint = AttachmentEndpoint(owner, lease["leaseId"])
+                try:
+                    endpoint_lease = EnvironmentLease.from_endpoint(
+                        endpoint, "session-1-env", Pp(sys.executable)
+                    )
+                    registry = EnvironmentRegistry(
+                        worker_instance.codex_home,
+                        [endpoint_lease],
+                    )
+                    registry.write_configuration()
+                    worker_instance.environment_registry = registry
+                    worker_instance.containment_supervisor = owner
+
+                    requests: list[tuple[str, dict[str, Any]]] = []
+                    original_request = CodexAppServer.request
+
+                    def capture(provider, method, params, *, timeout=None):
+                        if method in {"thread/start", "turn/start"}:
+                            requests.append((method, copy.deepcopy(params)))
+                        return original_request(provider, method, params, timeout=timeout)
+
+                    monkeypatch.setattr(CodexAppServer, "request", capture)
+
+                    git = FakeGitOps(head="d" * 40, diff_paths=["src/change.py"])
+                    pr = FakePR()
+                    async_channel = _async_channel(b"Deploy the stage runner")
+                    worker_instance.stage_channel = async_channel
+                    monkeypatch.setattr(stage_module, "_default_git", git)
+                    monkeypatch.setattr(stage_module, "_default_pr", pr)
+                    monkeypatch.setattr(stage_module, "_default_tests_runner", make_tests_runner())
+                    monkeypatch.setattr(
+                        stage_module,
+                        "_default_signing_env",
+                        lambda worker: fake_signing_env_factory(),
+                    )
+
+                    admitted = worker_instance.handle(
+                        legacy_command(
+                            "start",
+                            target="session-1",
+                            payload={
+                                "workspace": "one",
+                                "agentId": "session-1-agent",
+                                "taskId": "session-1-task",
+                                "executionId": "session-1-exec",
+                                "stage": "implementation",
+                                "issueRefs": ["HomericIntelligence/Hephaestus#3853"],
+                            },
+                        )
+                    )
+                    assert admitted.get("status") == "completed"
+
+                    stage_command = command(
+                        baseRevision="a" * 40,
+                        branch="3853-stage-runner",
+                        workspaceKey="one",
+                    )
+                    message = {
+                        "operation": "run-stage",
+                        "command": stage_command,
+                        "targetId": "session-1",
+                        "testsCommand": "pytest tests/unit/fleet",
+                    }
+                    result = _dispatch(worker_instance, message)
+
+                    assert result["schema"] == "hi/fleet/stage-result/v1"
+                    assert result["outcome"] == "completed"
+                    assert result["stage"] == "implementation"
+                    assert result["headRevision"] == "d" * 40
+                    session = worker_instance.journal.sessions["session-1"]
+                    assert session["sessionId"] == "session-1"
+                    assert session["executionId"] == "session-1-exec"
+                    assert session["lease"]["leaseId"] == lease["leaseId"]
+                    turn_params = [params for method, params in requests if method == "turn/start"]
+                    assert len(turn_params) == 1
+                    assert turn_params[0].get("environments") == [
+                        {
+                            "environmentId": "session-1-env",
+                            "cwd": "/workspace",
+                            "runtimeWorkspaceRoots": ["/workspace"],
+                        }
+                    ]
+                finally:
+                    endpoint.close()
+                    owner.close()
+        finally:
+            worker_generator.close()

@@ -25,6 +25,7 @@ from hephaestus.nats.failure_store import (
 )
 from hephaestus.nats.stage_channel import (
     STAGE_STREAM,
+    STREAM_SUBJECT_FILTER,
     StageChannel,
     StageChannelConflictError,
     StageChannelConsumerError,
@@ -140,47 +141,73 @@ class FakeConsumerAdmin:
 class FakeMessage:
     """One delivered stage message (nats-py-shaped)."""
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, subject: str, data: bytes, subscription: FakeSubscription) -> None:
+        self.subject = subject
         self.data = data
+        self._subscription = subscription
         self.acked = False
 
     async def ack_sync(self) -> None:
         self.acked = True
+        self._subscription.mark_acked(self.subject)
 
 
 class FakeSubscription:
-    """One pull subscription (nats-py-shaped)."""
+    """One pull subscription (nats-py-shaped) over the shared record store.
 
-    def __init__(self, subject: str, durable: str, payload: bytes | None) -> None:
+    State is shared by registration in ``FakePull.pending_by_consumer`` so a
+    fresh subscription models a restart: a message delivered to a previous
+    subscription and never acked stays in-flight and is not re-delivered.
+    """
+
+    def __init__(
+        self,
+        subject: str,
+        durable: str,
+        records: dict[str, StoredLedger],
+        pending: set[str],
+    ) -> None:
         self.subject = subject
         self.durable = durable
-        self.payload = payload
+        self._records = records
+        self._pending = pending
+        self._delivered: set[str] = set()
         self.fetches = 0
         self.unsubscribed = False
         self.message: FakeMessage | None = None
 
     async def fetch(self, count: int, timeout: float) -> list[FakeMessage]:
         self.fetches += 1
-        if self.payload is None:
-            raise TimeoutError("fetch timed out")
         assert count == 1
-        self.message = FakeMessage(self.payload)
-        return [self.message]
+        for subject, record in self._records.items():
+            if subject in self._pending or subject in self._delivered:
+                continue
+            self._delivered.add(subject)
+            self._pending.add(subject)
+            self.message = FakeMessage(subject, record.payload, self)
+            return [self.message]
+        raise TimeoutError("fetch timed out")
+
+    def mark_acked(self, subject: str) -> None:
+        self._pending.discard(subject)
 
     async def unsubscribe(self) -> None:
         self.unsubscribed = True
 
 
 class FakePull:
-    """Fake pull seam serving one record per subject."""
+    """Fake pull seam serving stage records to durable-per-caller consumers."""
 
     def __init__(self, records: dict[str, StoredLedger]) -> None:
         self.records = records
         self.subscriptions: list[FakeSubscription] = []
+        # In-flight subjects per durable consumer, mirroring the broker's
+        # consumer-scoped in-flight tracking across restarts.
+        self.pending_by_consumer: dict[str, set[str]] = {}
 
     async def pull_subscribe(self, subject: str, durable: str) -> FakeSubscription:
-        record = self.records.get(subject)
-        sub = FakeSubscription(subject, durable, None if record is None else record.payload)
+        pending = self.pending_by_consumer.setdefault(durable, set())
+        sub = FakeSubscription(subject, durable, self.records, pending)
         self.subscriptions.append(sub)
         return sub
 
@@ -451,6 +478,10 @@ def test_write_recovers_from_cas_conflict_when_record_matches() -> None:
     fixture.admin.race_on_conflict = _BODY
     view = _run(fixture.channel.write(reference=_REF, body=_BODY, sha256=_SHA, request_id=_REQUEST))
     assert view.duplicate is True
+    # The returned acknowledgement is the stored record's identity, not a
+    # freshly assigned sequence from the racing publish.
+    assert view.stream == STAGE_STREAM
+    assert view.sequence == fixture.admin.records[_SUBJECT].sequence
     assert fixture.admin.published[0][0] == _SUBJECT
     assert fixture.admin.records[_SUBJECT].payload == _BODY
 
@@ -524,7 +555,7 @@ def test_read_verifies_whole_payload_and_acks() -> None:
     assert body == _BODY
     config = fixture.consumers.consumers["reader-1"]
     assert config.durable_name == "reader-1"
-    assert config.filter_subject == _SUBJECT
+    assert config.filter_subject == STREAM_SUBJECT_FILTER
     assert config.ack_policy == "explicit"
     assert config.replay_policy == "instant"
     assert config.deliver_policy == "all"
@@ -559,13 +590,118 @@ def test_read_rejects_a_reference_mismatch_without_ack() -> None:
     assert sub.message is not None and sub.message.acked is False
 
 
-def test_read_does_not_publish_or_read_the_admin_side() -> None:
-    """Reads only through the pull seam and never the admin side."""
+def test_read_never_publishes_or_mutates_the_stream() -> None:
+    """Reads through the pull seam and never publish or mutate the stream."""
     fixture = _fixture()
     fixture.admin.records[_SUBJECT] = StoredLedger(sequence=1, payload=_BODY)
     _run(fixture.channel.read(reference=_REF, sha256=_SHA, consumer="reader-1"))
     assert fixture.admin.published == []
     assert fixture.admin.records[_SUBJECT].payload == _BODY
+
+
+def test_write_never_touches_the_consumer() -> None:
+    """Writes read stream history and never consult the durable consumer."""
+    fixture = _fixture()
+    _run(fixture.channel.write(reference=_REF, body=_BODY, sha256=_SHA, request_id=_REQUEST))
+    assert fixture.consumers.consumers == {}
+    assert fixture.pull.subscriptions == []
+
+
+def test_read_uses_stored_subject_history_when_consumer_is_pending() -> None:
+    """A committed record survives a consumer pending ack."""
+    body = b"committed stage body"
+    fixture = _fixture()
+    fixture.admin.records[_SUBJECT] = StoredLedger(sequence=1, payload=body)
+    # Simulate a previous read that delivered the message and crashed before
+    # acking it: the subject is in-flight for this durable, so the consumer
+    # path cannot deliver it.
+    fixture.pull.pending_by_consumer["reader-1"] = {_SUBJECT}
+    body_read = _run(
+        fixture.channel.read(reference=_REF, sha256=sha256_hex(body), consumer="reader-1")
+    )
+    assert body_read == body
+    sub = fixture.pull.subscriptions[0]
+    assert sub.message is None, "no message may be delivered for the pending subject"
+
+
+def test_read_returns_committed_record_after_restart() -> None:
+    """A restarted channel reads committed records through the same seams."""
+    body = b"restart durable record body"
+    fixture = _fixture()
+    _run(
+        fixture.channel.write(
+            reference=_REF, body=body, sha256=sha256_hex(body), request_id=_REQUEST
+        )
+    )
+    # A fresh channel over the same JetStream state models a process restart:
+    # durable consumers persist, but the channel object does not.
+    restarted = StageChannel(fixture.admin, fixture.consumers, fixture.pull)
+    body_read = _run(restarted.read(reference=_REF, sha256=sha256_hex(body), consumer="reader-1"))
+    assert body_read == body
+    # A second writer across the restart does not re-publish.
+    view = _run(
+        restarted.write(reference=_REF, body=body, sha256=sha256_hex(body), request_id=_REQUEST)
+    )
+    assert view.duplicate is True
+    assert view.sequence == 1
+    assert len(fixture.admin.published) == 1
+
+
+def test_read_acks_foreign_reference_only_after_verification() -> None:
+    """A shared durable consumer serves every reference in the stream."""
+    other_body = b"another reference's stage body"
+    other_ref = sha256_hex(other_body)[:32]
+    other_subject = f"hephaestus.nats.stage.{other_ref}"
+    fixture = _fixture()
+    # The foreign record is inserted first so the consumer delivers it before
+    # the target.
+    fixture.admin.records[other_subject] = StoredLedger(sequence=1, payload=other_body)
+    fixture.admin.records[_SUBJECT] = StoredLedger(sequence=1, payload=_BODY)
+    body = _run(fixture.channel.read(reference=_REF, sha256=_SHA, consumer="stage-control"))
+    assert body == _BODY
+
+
+def test_read_ignores_unverifiable_foreign_message() -> None:
+    """An unverifiable foreign message is never acked; the target still reads."""
+    other_ref = sha256_hex(b"other body")[:32]
+    other_subject = f"hephaestus.nats.stage.{other_ref}"
+    fixture = _fixture()
+    fixture.admin.records[other_subject] = StoredLedger(sequence=1, payload=b"other body")
+    fixture.admin.records[_SUBJECT] = StoredLedger(sequence=1, payload=_BODY)
+
+    # A drifting store: the stored record no longer matches the delivered
+    # foreign message, so the foreign message cannot be verified or acked.
+    drifted = StoredLedger(sequence=1, payload=b"drifting payload")
+    original_get_last = fixture.admin.get_last_message
+
+    async def drifting_get_last(stream: str, subject: str) -> StoredLedger | None:
+        if subject == other_subject:
+            return drifted
+        return await original_get_last(stream, subject)
+
+    fixture.admin.get_last_message = drifting_get_last  # type: ignore[method-assign]
+
+    body = _run(fixture.channel.read(reference=_REF, sha256=_SHA, consumer="reader-1"))
+    assert body == _BODY
+    # The unverifiable foreign message was never acked.
+    assert other_subject in fixture.pull.pending_by_consumer["reader-1"]
+
+
+def test_shared_durable_consumer_serves_distinct_references() -> None:
+    """One stream-scoped durable consumer reads every reference."""
+    result_body = b"result object body"
+    result_ref = sha256_hex(result_body)[:32]
+    result_subject = f"hephaestus.nats.stage.{result_ref}"
+    fixture = _fixture()
+    fixture.admin.records[_SUBJECT] = StoredLedger(sequence=1, payload=_BODY)
+    fixture.admin.records[result_subject] = StoredLedger(sequence=1, payload=result_body)
+    prompt = _run(fixture.channel.read(reference=_REF, sha256=_SHA, consumer="stage-control"))
+    result = _run(fixture.channel.read(reference=result_ref, sha256=None, consumer="stage-control"))
+    assert prompt == _BODY
+    assert result == result_body
+    # One consumer identity is reused across references, but each read delivers
+    # its own message.
+    assert set(fixture.consumers.consumers) == {"stage-control"}
 
 
 def test_read_fails_closed_on_timeout_without_ack() -> None:
@@ -620,7 +756,7 @@ def test_read_fails_closed_on_incompatible_consumer() -> None:
     fixture = _fixture()
     fixture.consumers.consumers["reader-1"] = ExplicitConsumerConfig(
         durable_name="reader-1",
-        filter_subject=_SUBJECT,
+        filter_subject=STREAM_SUBJECT_FILTER,
         ack_policy="none",
         ack_wait=30.0,
         max_deliver=6,
@@ -639,7 +775,7 @@ def test_read_updates_drifted_consumer_in_place() -> None:
     fixture.admin.records[_SUBJECT] = StoredLedger(sequence=1, payload=_BODY)
     fixture.consumers.consumers["reader-1"] = ExplicitConsumerConfig(
         durable_name="reader-1",
-        filter_subject=_SUBJECT,
+        filter_subject=STREAM_SUBJECT_FILTER,
         ack_policy="explicit",
         ack_wait=10.0,  # drifted tunable
         max_deliver=6,
@@ -649,6 +785,24 @@ def test_read_updates_drifted_consumer_in_place() -> None:
     )
     _run(fixture.channel.read(reference=_REF, sha256=_SHA, consumer="reader-1"))
     assert fixture.consumers.consumers["reader-1"].ack_wait == 30.0
+
+
+def test_read_migrates_a_legacy_reference_scoped_filter_in_place() -> None:
+    """A legacy per-reference filter is migrated to the stream-scoped filter."""
+    fixture = _fixture()
+    fixture.admin.records[_SUBJECT] = StoredLedger(sequence=1, payload=_BODY)
+    fixture.consumers.consumers["reader-1"] = ExplicitConsumerConfig(
+        durable_name="reader-1",
+        filter_subject=_SUBJECT,  # legacy per-reference filter
+        ack_policy="explicit",
+        ack_wait=30.0,
+        max_deliver=6,
+        replay_policy="instant",
+        deliver_policy="all",
+        opt_start_seq=None,
+    )
+    _run(fixture.channel.read(reference=_REF, sha256=_SHA, consumer="reader-1"))
+    assert fixture.consumers.consumers["reader-1"].filter_subject == STREAM_SUBJECT_FILTER
 
 
 # ---------------------------------------------------------------------------

@@ -2123,7 +2123,13 @@ class PlanningStage(Stage):
                 "planning:%d: plan comment already exists; fast-forward to VERIFY", item.issue
             )
             item.state = "VERIFY"
-        elif item.state == "ENTER" and not item.payload.get("planning_main_refresh_complete"):
+        elif (
+            item.state == "ENTER"
+            and not item.payload.get("planning_main_refresh_complete")
+            # Placement route: the worker owns the checkouts and the refresh is
+            # not a host-A requirement for the worker-owned planning command.
+            and item.payload.get("_stage_placement") is None
+        ):
             # Capture origin once before this planning epoch starts source work.
             item.payload["planning_main_refresh_pending"] = True
 

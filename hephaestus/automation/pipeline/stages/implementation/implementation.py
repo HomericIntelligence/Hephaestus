@@ -1515,6 +1515,10 @@ class ImplementationStage(Stage):
     def _worktree_wait(self, item: WorkItem, ctx: StageContext) -> StepResult:  # noqa: C901
         """WORKTREE_WAIT submits the create-worktree git job."""
         issue = _issue_number(item)
+        if item.payload.get("_stage_placement") is not None:
+            # Placement route: the worker owns the workspace and publication;
+            # the control host needs no local checkout or source metadata.
+            return Continue(next_state=ADVISE_WAIT)
         if item.payload.get("_fleet_attempt_digest"):
             try:
                 if not item.payload.get("_fleet_placement"):
@@ -2922,6 +2926,9 @@ class ImplementationStage(Stage):
     def _advise_wait(self, item: WorkItem, ctx: StageContext) -> StepResult:
         """ADVISE_WAIT either skips advice or submits the advise job."""
         issue = _issue_number(item)
+        if item.payload.get("_stage_placement") is not None:
+            # Placement route: no host-A workspace, nothing to advise.
+            return Continue(next_state=IMPLEMENT_WAIT)
         if not ctx.config.enable_advise:
             logger.info("implementation:%d: advise disabled; skipping", issue)
             return Continue(next_state=IMPLEMENT_WAIT)
@@ -3014,7 +3021,7 @@ class ImplementationStage(Stage):
             if item.payload.get("_impl_source_receipt") is None:
                 return Continue(next_state=WORKTREE_WAIT)
             try:
-                workspace = _existing_impl_workspace(item)
+                remediation_workspace = _existing_impl_workspace(item)
             except (KeyError, TypeError, ValueError):
                 return Continue(next_state=WORKTREE_WAIT)
             if pending := _require_plan_scope(item, ctx):
@@ -3025,9 +3032,9 @@ class ImplementationStage(Stage):
                 agent=agent_provider(ctx, "implementer"),
                 model=stage_model(ctx, "implementer", implementer_model),
                 prompt_builder=get_address_review_prompt,
-                cwd=workspace.cwd,
+                cwd=remediation_workspace.cwd,
                 timeout_s=stage_timeout(ctx, "address_review", implementer_claude_timeout),
-                workspace=workspace,
+                workspace=remediation_workspace,
                 allowed_tools="Read,Write,Edit,Glob,Grep,Bash,Task,Skill",
                 session_agent=AGENT_IMPLEMENTER,
                 resume_session_id=item.session_ids.get(AGENT_IMPLEMENTER),
@@ -3353,6 +3360,14 @@ class ImplementationStage(Stage):
             _reset_dirty_direct_probe_for_retry(item)
             item.state = WORKTREE_WAIT
             return StageOutcome(Disposition.RETRY, "agent_error")
+        if item.payload.get("_stage_placement") is not None:
+            # Placement route: the worker owns tests and publication. The
+            # control host adopts the created PR and advances to review.
+            if item.pr is None:
+                candidate = ctx.github.find_pr_for_issue(issue)
+                if candidate is not None:
+                    item.pr = candidate
+            return StageOutcome(Disposition.ADVANCE, "worker-owned implementation published")
         is_hephaestus = (ctx.org.casefold(), item.repo.casefold()) == (
             "homericintelligence",
             "hephaestus",

@@ -51,6 +51,14 @@ _GENERATION_MAX = 2**63 - 1
 _BUDGET_NAMES = ("deadlineSeconds", "testTimeoutSeconds", "maxTurns")
 
 
+def _has_closes_line(body: object, issue: int) -> bool:
+    """Require an exact ``Closes #<issue>`` line, not a substring match."""
+    if not isinstance(body, str):
+        return False
+    expected = f"Closes #{issue}"
+    return any(line.strip().lower() == expected.lower() for line in body.splitlines())
+
+
 class StageProtocolError(ValueError):
     """Reject an unconfirmed boundary without retrying the command."""
 
@@ -187,8 +195,25 @@ class FleetStageController:
         self._target_kind = target_kind
         self._commands_kind = commands_kind
 
-    async def submit_stage(self, command: Mapping[str, Any]) -> Mapping[str, Any]:
-        """Submit one immutable run-stage command; never resend it."""
+    async def submit_stage(
+        self,
+        command: Mapping[str, Any],
+        *,
+        tests_command: str | None = None,
+        target_id: str | None = None,
+    ) -> Mapping[str, Any]:
+        """Submit one immutable run-stage command; never resend it.
+
+        The body is the exact private message the worker's dispatcher parses:
+        a canonical ``hi/fleet/stage/v1`` command nested under ``command``.
+        No stage payload, identity, or budgets are flattened into a separate
+        ``payload`` object. The prompt body travels by reference and the
+        worker reads it through the private channel — never inline. The
+        configured tests command (implementation stage) rides as a
+        nonblank sibling, never inside the contract command. A contained
+        worker resolves an admitted session through the ``targetId`` leg of
+        the same message.
+        """
         command_id = command.get("commandId")
         if not isinstance(command_id, str) or _IDENTIFIER_RE.fullmatch(command_id) is None:
             raise StageProtocolError("stage_command_invalid")
@@ -199,29 +224,13 @@ class FleetStageController:
         if not isinstance(worker_id, str) or not worker_id:
             raise StageProtocolError("stage_placement_worker_id_invalid")
         body = {
-            "schema": "hi/fleet/v1",
-            "commandId": command_id,
-            "idempotencyKey": command["idempotencyKey"],
-            "generation": command["generation"],
             "operation": "run-stage",
-            "targetKind": self._target_kind,
-            "targetId": worker_id,
-            "workerId": worker_id,
-            "stage": command["stage"],
-            "payload": {
-                "stage": command["stage"],
-                "repository": command["repository"],
-                "issue": command["issue"],
-                "workspaceKey": command["workspaceKey"],
-                "baseRevision": command["baseRevision"],
-                "branch": command["branch"],
-                "budgets": dict(command["budgets"]),
-                "assignment": dict(assignment),
-                "promptRef": command["promptRef"],
-                "promptSha256": command["promptSha256"],
-                "planSha256": command.get("planSha256"),
-            },
+            "command": dict(command),
         }
+        if isinstance(tests_command, str) and tests_command.strip():
+            body["testsCommand"] = tests_command
+        if isinstance(target_id, str) and target_id.strip():
+            body["targetId"] = target_id
         response = await self._client.fleet_command(self._target_kind, worker_id, "run-stage", body)
         return self._normalize_receipt(response, command_id=command_id)
 
@@ -257,33 +266,50 @@ class FleetStageController:
             raise StageProtocolError("stage_placement_draining")
 
     def _normalize_receipt(self, value: Any, *, command_id: str) -> Mapping[str, Any]:
+        """Normalize a worker reply into the shared receipt shape.
+
+        The actual worker replies with the raw ``hi/fleet/stage-result/v1``
+        document: outcome, binding fields, and the private evidence reference
+        (``resultRef``) live in that document itself. In-flight and replay
+        records may carry the legacy ``hi/fleet/job/v1`` envelope with an
+        explicit status and a ``resultRef``. A receipt that carries a nested
+        ``result`` mapping is not a valid terminal shape: the document is the
+        result.
+        """
         if not isinstance(value, Mapping):
             raise StageProtocolError("stage_receipt_invalid")
-        status = value.get("status")
-        result = value.get("result")
-        if isinstance(status, str) and status:
-            pass
-        else:
-            command = value.get("command")
-            if (
-                isinstance(command, Mapping)
-                and isinstance(command.get("status"), str)
-                and command["status"]
-            ):
-                status = command["status"]
-                result = value.get("result", command.get("result"))
-            else:
+        schema = value.get("schema")
+        if schema == stage_contract.RESULT_SCHEMA:
+            outcome = value.get("outcome")
+            status = _STATUS_BY_OUTCOME.get(str(outcome)) if outcome is not None else None
+            if status is None:
                 raise StageProtocolError("stage_receipt_invalid")
-        if status == "completed" and not isinstance(result, Mapping):
-            raise StageProtocolError("stage_result_missing")
-        receipt: dict[str, Any] = {
-            "schema": "hi/fleet/v1",
+            result_ref = value.get("resultRef")
+            return {
+                "schema": "hi/fleet/job-result/v1",
+                "commandId": command_id,
+                "status": status,
+                "result": value,
+                "resultRef": result_ref if isinstance(result_ref, str) else None,
+            }
+        status = value.get("status")
+        if not isinstance(status, str) or status not in _KNOWN_STATUSES:
+            raise StageProtocolError("stage_receipt_invalid")
+        result_ref = value.get("resultRef")
+        return {
+            "schema": "hi/fleet/job-result/v1",
             "commandId": command_id,
             "status": status,
+            "resultRef": result_ref if isinstance(result_ref, str) else None,
         }
-        if isinstance(result, Mapping):
-            receipt["result"] = result
-        return receipt
+
+
+_STATUS_BY_OUTCOME = {
+    "completed": "completed",
+    "failed": "failed",
+    "blocked": "blocked",
+}
+_KNOWN_STATUSES = {"pending", "accepted", "completed", "failed", "blocked"}
 
 
 @runtime_checkable
@@ -309,7 +335,13 @@ class StageChannel(Protocol):
 class StageController(Protocol):
     """Fleet-management controller boundary (NATS, never a local socket)."""
 
-    async def submit_stage(self, command: Mapping[str, Any]) -> Mapping[str, Any]:
+    async def submit_stage(
+        self,
+        command: Mapping[str, Any],
+        *,
+        tests_command: str | None = None,
+        target_id: str | None = None,
+    ) -> Mapping[str, Any]:
         """Submit one run-stage command and return its recorded receipt."""
 
     async def read_stage(self, command_id: str) -> Mapping[str, Any]:
@@ -352,6 +384,8 @@ class StageExecutor:
         poll_interval_s: float = 0.1,
         max_body_bytes: int = _MAX_BODY_BYTES,
         consumer: str = "stage-control",
+        target_id: str | None = None,
+        tests_command: str | None = None,
     ) -> None:
         """Keep the controller, channel, and loop with the supplied values."""
         if not isinstance(controller, StageController):
@@ -364,6 +398,10 @@ class StageExecutor:
             raise StageProtocolError("stage_body_limit_invalid")
         if not isinstance(consumer, str) or _IDENTIFIER_RE.fullmatch(consumer) is None:
             raise StageProtocolError("stage_consumer_invalid")
+        if target_id is not None and not isinstance(target_id, str):
+            raise StageProtocolError("stage_target_id_invalid")
+        if tests_command is not None and not isinstance(tests_command, str):
+            raise StageProtocolError("stage_tests_command_invalid")
         self.controller = controller
         self.channel = channel
         self.loop = loop
@@ -371,9 +409,33 @@ class StageExecutor:
         self.poll_interval_s = poll_interval_s
         self.max_body_bytes = max_body_bytes
         self.consumer = consumer
+        self.target_id = target_id
+        self.tests_command = tests_command
         self._used = False
         self._used_command_id: str | None = None
         self._lock = threading.RLock()
+
+    def fresh(self) -> StageExecutor:
+        """Return a fresh executor bound to the same client and channel.
+
+        One executor instance owns one command: after it executes, the next
+        stage (e.g. PR review after implementation publication) needs a fresh
+        instance reusing the same client, channel, loop, and budgets. A unused
+        instance is returned unchanged.
+        """
+        if not self._used:
+            return self
+        return StageExecutor(
+            controller=self.controller,
+            channel=self.channel,
+            loop=self.loop,
+            monotonic=self.monotonic,
+            poll_interval_s=self.poll_interval_s,
+            max_body_bytes=self.max_body_bytes,
+            consumer=self.consumer,
+            target_id=self.target_id,
+            tests_command=self.tests_command,
+        )
 
     # -- Async plumbing --------------------------------------------------
 
@@ -483,10 +545,20 @@ class StageExecutor:
         plan_sha256: str | None,
         branch: str | None,
         budgets: Mapping[str, int],
+        base_revision: str | None = None,
     ) -> dict[str, Any]:
-        """Build the validated ``hi/fleet/stage/v1`` command."""
+        """Build the validated ``hi/fleet/stage/v1`` command.
+
+        ``base_revision`` overrides the placement's admitted base; the PR-review
+        route uses this to name the exact reviewed PR head while the PR base is
+        verified separately through GitHub.
+        """
         if not isinstance(placement, StagePlacement):
             raise StageProtocolError("stage_placement_invalid")
+        if base_revision is not None and (
+            not isinstance(base_revision, str) or _REVISION_RE.fullmatch(base_revision) is None
+        ):
+            raise StageProtocolError("stage_base_revision_invalid")
         if stage not in stage_contract.STAGES:
             raise StageProtocolError("stage_name_invalid")
         if (
@@ -520,7 +592,7 @@ class StageExecutor:
             "issue": issue,
             "stage": stage,
             "planSha256": plan_sha256,
-            "baseRevision": placement.base_revision,
+            "baseRevision": base_revision if base_revision is not None else placement.base_revision,
             "branch": branch,
             "workspaceKey": placement.workspace_key,
             "promptRef": prompt_reference,
@@ -557,6 +629,8 @@ class StageExecutor:
         *,
         deadline_s: float | None = None,
         shutdown: threading.Event | None = None,
+        tests_command: str | None = None,
+        target_id: str | None = None,
     ) -> Mapping[str, Any]:
         """Read the recorded receipt first; submit only when unrecorded.
 
@@ -573,7 +647,17 @@ class StageExecutor:
             return receipt
         self._require_budget(deadline_s, shutdown)
         try:
-            value = self._await(self.controller.submit_stage(command), deadline_s, shutdown)
+            value = self._await(
+                self.controller.submit_stage(
+                    command,
+                    tests_command=(
+                        tests_command if tests_command is not None else self.tests_command
+                    ),
+                    target_id=target_id if target_id is not None else self.target_id,
+                ),
+                deadline_s,
+                shutdown,
+            )
         except StageReceiptMissingError as exc:
             raise StageProtocolError("stage_submit_not_confirmed") from exc
         if not isinstance(value, Mapping):
@@ -608,11 +692,31 @@ class StageExecutor:
                 return receipt
             raise StageProtocolError("stage_unknown_status")
 
-    def _completed_result(self, receipt: Mapping[str, Any]) -> Mapping[str, Any]:
+    def _completed_result(
+        self,
+        receipt: Mapping[str, Any],
+        *,
+        deadline_s: float | None = None,
+        shutdown: threading.Event | None = None,
+    ) -> Mapping[str, Any]:
         result = receipt.get("result")
-        if not isinstance(result, Mapping):
+        if isinstance(result, Mapping):
+            return result
+        # A terminal receipt may carry the stage result by reference: the
+        # reference points at the whole document. Resolve it through the
+        # private channel (bounded by the caller's deadline) and parse it;
+        # bind_result authenticates the binding to the command afterwards.
+        reference = receipt.get("resultRef")
+        if not isinstance(reference, str) or not reference:
             raise StageProtocolError("stage_result_missing")
-        return result
+        body = self.read_body(reference, deadline_s=deadline_s, shutdown=shutdown)
+        try:
+            value = stage_contract.decode_object(body)
+        except ValueError as exc:
+            raise StageProtocolError("stage_result_invalid") from exc
+        if not isinstance(value, Mapping):
+            raise StageProtocolError("stage_result_invalid")
+        return value
 
     # -- Resume and completion --------------------------------------------
 
@@ -623,6 +727,8 @@ class StageExecutor:
         deadline_s: float,
         shutdown: threading.Event | None,
         expected_head: str | None = None,
+        tests_command: str | None = None,
+        target_id: str | None = None,
     ) -> VerifiedStageResult:
         """Run one immutable command to a verified terminal outcome.
 
@@ -646,14 +752,20 @@ class StageExecutor:
                 raise StageProtocolError("stage_new_admission_required")
             self._used = True
             self._used_command_id = command_id
-        self.dispatch(command, deadline_s=deadline_s, shutdown=shutdown)
+        self.dispatch(
+            command,
+            deadline_s=deadline_s,
+            shutdown=shutdown,
+            tests_command=tests_command,
+            target_id=target_id,
+        )
         terminal = self.wait_for_terminal(command, deadline_s=deadline_s, shutdown=shutdown)
         status = terminal.get("status")
         if status != "completed":
             raise StageProtocolError(f"stage_{status or 'unknown'}")
         return self.verify_completed(
             command,
-            self._completed_result(terminal),
+            self._completed_result(terminal, deadline_s=deadline_s, shutdown=shutdown),
             deadline_s=deadline_s,
             shutdown=shutdown,
             expected_head=expected_head,
@@ -685,7 +797,7 @@ class StageExecutor:
         if receipt.get("status") == "completed":
             return self.verify_completed(
                 command,
-                self._completed_result(receipt),
+                self._completed_result(receipt, deadline_s=deadline_s, shutdown=shutdown),
                 deadline_s=deadline_s,
                 shutdown=shutdown,
                 expected_head=expected_head,
@@ -795,10 +907,12 @@ class StageExecutor:
         pull_request = reader.pull_request(repository, number)
         if not isinstance(pull_request, Mapping):
             raise StageProtocolError("stage_publication_missing_pull_request")
+        if pull_request.get("state") != "open":
+            raise StageProtocolError("stage_publication_pull_request_not_open")
         if pull_request.get("base") != expected_base:
             raise StageProtocolError("stage_publication_base_mismatch")
         body = pull_request.get("body")
-        if not isinstance(body, str) or f"Closes #{issue}" not in body:
+        if not _has_closes_line(body, issue):
             raise StageProtocolError("stage_publication_missing_closes_line")
         changed = validated.get("changedPaths") or []
         self._verify_changed_paths(
@@ -862,6 +976,8 @@ def resolve_stage_setup(item: Any, ctx: Any) -> StageSetup | None:
         return StageSetup(executor=executor, placement=placement)
     factory = getattr(getattr(ctx, "config", None), "stage_setup_factory", None)
     if callable(factory):
+        # The production placement route resolves a fresh executor on demand;
+        # every command gets a new instance and never reuses one.
         setup = factory(item, ctx)
         if isinstance(setup, StageSetup) and isinstance(setup.executor, StageExecutor):
             return setup

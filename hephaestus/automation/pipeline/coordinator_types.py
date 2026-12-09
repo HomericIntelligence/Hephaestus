@@ -271,6 +271,10 @@ class PipelineConfig:
     # source state out of the durable configuration and makes reseeds restart
     # discovery from GitHub, which remains the sole routing authority.
     repo_source_factory: Callable[[Event], Iterator[str]] | None = None
+    # Optional control-side worker-route setup factory. The production
+    # placement route builds a fresh stage executor on demand through this
+    # seam; legacy routes leave it unset.
+    stage_setup_factory: Callable[[Any, Any], Any] | None = None
     package_version: str = "unknown"
     source_revision: str | None = None
     issues: list[int] = field(default_factory=list)
@@ -298,6 +302,12 @@ class PipelineConfig:
     rate_guard_threshold: int = 200
     plugin_skills_dir: Path | None = None
     planner_timeout: int = 1800
+    # Programmatic configs own an explicit planner budget (the legacy default).
+    # ``build_config`` clears this when the raw ``--planner-timeout`` flag was
+    # omitted, so ``stage_timeout`` can resolve the provider default or the
+    # supplied adaptive ladder instead of treating the stored default as
+    # explicit. An explicit flag always wins and never falls back.
+    planner_timeout_explicit: bool = True
     reviewer_timeout: int = AGENT_REVIEW_TIMEOUT
     # Small bounded budget for one plan-review verdict clarification re-ask.
     # It never inherits the primary reviewer timeout (#3823).

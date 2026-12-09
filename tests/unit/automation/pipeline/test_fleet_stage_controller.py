@@ -32,6 +32,7 @@ from hephaestus.automation.pipeline.stage_executor import (
     StageExecutor,
     StagePlacement,
     StageProtocolError,
+    digest_for_body,
     resolve_stage_setup,
     stage_executor_from_config,
 )
@@ -42,8 +43,6 @@ _BASE = "a" * 40
 _ISSUE = 265
 _REPOSITORY = "HomericIntelligence/Athena"
 _FINALIZED_PLAN = "## Files to Modify\n\n- `tracked.txt`\n\nfinalized plan\n"
-_PROMPT_BODY = b"BEGIN_TEST_ISSUE_BODY\nImplement the admitted issue.\nEND_TEST_ISSUE_BODY"
-_RESULT_REF = "f" * 32
 _PR_URL = "https://github.com/HomericIntelligence/Athena/pull/101"
 
 
@@ -152,13 +151,38 @@ class _FakeClient:
         self.receipts: dict[str, dict] = {}
         self.scripts = scripts or {}
         self._workers: dict[str, dict] = {}
+        self._sessions: dict[str, dict] = {}
 
     async def fleet_command(self, kind: str, resource_id: str, operation: str, body: dict) -> dict:
         self.commands.append(
             {"kind": kind, "identity": resource_id, "operation": operation, "body": dict(body)}
         )
-        command_id = body["commandId"]
-        receipt = {"schema": "hi/fleet/v1", "commandId": command_id, "status": "pending"}
+        if operation == "start":
+            session_id = body["targetId"]
+            self._sessions[session_id] = {
+                "sessionId": session_id,
+                "workerId": body["workerId"],
+                "poolId": "pool-1",
+                "hostId": "laptop",
+                "allocationId": "allocation-1",
+                "generation": body["generation"],
+                "workspace": body["payload"]["workspace"],
+                "stage": body["payload"]["stage"],
+                "released": False,
+                "admissionReserved": True,
+            }
+            return {
+                "schema": "hi/fleet/v1",
+                "targetKind": "sessions",
+                "targetId": session_id,
+                "workerId": body["workerId"],
+                "commandId": body["commandId"],
+                "generation": body["generation"],
+                "status": "completed",
+                "receipt": {"sessionId": session_id, "providerThreadId": None},
+            }
+        command_id = body["command"]["commandId"]
+        receipt = {"schema": "hi/fleet/job/v1", "commandId": command_id, "status": "pending"}
         self.receipts[command_id] = receipt
         return dict(receipt)
 
@@ -174,6 +198,9 @@ class _FakeClient:
             return dict(self.receipts[resource_id])
         if kind == "workers":
             return self._workers.get(resource_id)
+        if kind == "sessions":
+            record = self._sessions.get(resource_id)
+            return dict(record) if record is not None else None
         raise AssertionError(f"unexpected fleet_get: {kind}/{resource_id}")
 
     def seed_worker(self, worker_id: str, record: dict | None) -> None:
@@ -256,14 +283,7 @@ def _executor(
 
 def _seed_completion(client: _FakeClient, command_id: str, result_doc: dict) -> None:
     """Seed the worker-owned receipt so the wait sees a completed result."""
-    client.scripts[command_id] = [
-        {
-            "schema": "hi/fleet/v1",
-            "commandId": command_id,
-            "status": "completed",
-            "result": result_doc,
-        }
-    ]
+    client.scripts[command_id] = [result_doc]
 
 
 def _body_reference(body: bytes) -> str:
@@ -331,15 +351,15 @@ def test_placement_route_dispatches_and_verifies() -> None:
 
     assert outcome.ok is True
     assert "PR #101" in str(outcome.value)
-    # One run-stage dispatch, reference-only payload.
-    assert len(client.commands) == 1
-    call = client.commands[0]
+    # One run-stage dispatch, reference-only body.
+    assert len([c for c in client.commands if c["operation"] == "run-stage"]) == 1
+    call = next(c for c in client.commands if c["operation"] == "run-stage")
     assert call["operation"] == "run-stage"
     assert call["body"]["operation"] == "run-stage"
     assert "body" not in call["body"]
     assert "text" not in str(call["body"])
-    assert call["body"]["payload"]["promptRef"]
-    assert call["body"]["payload"]["promptSha256"]
+    assert call["body"]["command"]["promptRef"]
+    assert call["body"]["command"]["promptSha256"]
     # The result body was written under a digest-derived reference (not the command one).
     assert isinstance(outcome.value, str)
 
@@ -356,7 +376,7 @@ def test_placement_route_is_idempotent_across_restart() -> None:
         command_id = attempt.command_id
         # Pre-recorded pending receipt: the command was already admitted.
         client.receipts[command_id] = {
-            "schema": "hi/fleet/v1",
+            "schema": "hi/fleet/job/v1",
             "commandId": command_id,
             "status": "pending",
         }
@@ -387,7 +407,7 @@ def test_placement_route_is_idempotent_across_restart() -> None:
 
     assert outcome.ok is True
     # The command was never re-submitted.
-    assert client.commands == []
+    assert all(c["operation"] != "run-stage" for c in client.commands)
 
 
 def test_placement_route_worker_restart_holds_for_reconciliation() -> None:
@@ -401,7 +421,7 @@ def test_placement_route_worker_restart_holds_for_reconciliation() -> None:
         reader = _FakeGitHubReader()
         command_id = attempt.command_id
         client.receipts[command_id] = {
-            "schema": "hi/fleet/v1",
+            "schema": "hi/fleet/job/v1",
             "commandId": command_id,
             "status": "pending",  # the worker restarted; the receipt never completes
         }
@@ -419,7 +439,7 @@ def test_placement_route_worker_restart_holds_for_reconciliation() -> None:
 
     assert outcome.ok is False
     assert "reconciliation_required" in (outcome.fleet_hold or "")
-    assert client.commands == []
+    assert all(c["operation"] != "run-stage" for c in client.commands)
 
 
 def test_placement_route_rejects_stale_generation() -> None:
@@ -625,7 +645,7 @@ def test_placement_route_rejects_plan_hash_mismatch() -> None:
 
     assert outcome.ok is False
     assert "fleet_finalized_plan_changed" in (outcome.error or "")
-    assert client.commands == []
+    assert all(c["operation"] != "run-stage" for c in client.commands)
 
 
 def test_placement_route_requires_channel_and_github_reader() -> None:
@@ -674,6 +694,148 @@ def test_placement_attempt_binds_placement_fields() -> None:
     assert attempt.reservation_paths == ("tracked.txt", "docs/readme.md")
     digest_first = attempt.binding_digest
     assert len(digest_first) == 64
+
+
+def test_submit_stage_forwards_admitted_target_id_and_tests_command() -> None:
+    """The real admitted session identity travels in the legacy envelope."""
+    from hephaestus.automation.pipeline.stage_executor import FleetStageController
+
+    async def exercise():
+        client = _FakeClient()
+        controller = FleetStageController(client)
+        executor = StageExecutor(
+            controller=controller,
+            channel=_FakeChannel(),
+            loop=asyncio.get_running_loop(),
+            poll_interval_s=0.0,
+        )
+        command = executor.build_command(
+            command_id="command-9",
+            idempotency_key="key-9",
+            stage="planning",
+            repository=_REPOSITORY,
+            issue=_ISSUE,
+            placement=_placement(),
+            prompt_reference="e" * 32,
+            prompt_sha256=digest_for_body(_FINALIZED_PLAN.encode()),
+            plan_sha256=hashlib.sha256(_FINALIZED_PLAN.encode()).hexdigest(),
+            branch=None,
+            budgets={"deadlineSeconds": 30, "testTimeoutSeconds": 30, "maxTurns": 1},
+        )
+        await controller.submit_stage(
+            command, tests_command="pytest tests", target_id="session-admitted-42"
+        )
+        return client
+
+    client = asyncio.run(exercise())
+
+    (call,) = [c for c in client.commands if c["operation"] == "run-stage"]
+    body = call["body"]
+    assert body["operation"] == "run-stage"
+    assert body["targetId"] == "session-admitted-42"
+    assert body["testsCommand"] == "pytest tests"
+    # The canonical command carries no identity fields of its own.
+    assert "targetId" not in body["command"]
+    assert "testsCommand" not in body["command"]
+
+
+def test_submit_stage_omits_target_id_for_a_plain_worker() -> None:
+    """A plain worker carries no admitted session identity."""
+
+    async def exercise():
+        client = _FakeClient()
+        controller = FleetStageController(client)
+        executor = StageExecutor(
+            controller=controller,
+            channel=_FakeChannel(),
+            loop=asyncio.get_running_loop(),
+            poll_interval_s=0.0,
+        )
+        command = executor.build_command(
+            command_id="command-10",
+            idempotency_key="key-10",
+            stage="planning",
+            repository=_REPOSITORY,
+            issue=_ISSUE,
+            placement=_placement(),
+            prompt_reference="e" * 32,
+            prompt_sha256=digest_for_body(_FINALIZED_PLAN.encode()),
+            plan_sha256=hashlib.sha256(_FINALIZED_PLAN.encode()).hexdigest(),
+            branch=None,
+            budgets={"deadlineSeconds": 30, "testTimeoutSeconds": 30, "maxTurns": 1},
+        )
+        await controller.submit_stage(command)
+        return client
+
+    client = asyncio.run(exercise())
+
+    (call,) = [c for c in client.commands if c["operation"] == "run-stage"]
+    body = call["body"]
+    assert "targetId" not in body
+    assert "testsCommand" not in body
+
+
+def test_submit_stage_rejects_a_blank_tests_command() -> None:
+    """A blank tests command is never forwarded; the worker refuses it."""
+
+    async def exercise():
+        client = _FakeClient()
+        controller = FleetStageController(client)
+        executor = StageExecutor(
+            controller=controller,
+            channel=_FakeChannel(),
+            loop=asyncio.get_running_loop(),
+            poll_interval_s=0.0,
+        )
+        command = executor.build_command(
+            command_id="command-11",
+            idempotency_key="key-11",
+            stage="planning",
+            repository=_REPOSITORY,
+            issue=_ISSUE,
+            placement=_placement(),
+            prompt_reference="e" * 32,
+            prompt_sha256=digest_for_body(_FINALIZED_PLAN.encode()),
+            plan_sha256=hashlib.sha256(_FINALIZED_PLAN.encode()).hexdigest(),
+            branch=None,
+            budgets={"deadlineSeconds": 30, "testTimeoutSeconds": 30, "maxTurns": 1},
+        )
+        await controller.submit_stage(command, tests_command="   ", target_id="  ")
+        return client
+
+    client = asyncio.run(exercise())
+
+    (call,) = [c for c in client.commands if c["operation"] == "run-stage"]
+    assert "testsCommand" not in call["body"]
+    assert "targetId" not in call["body"]
+
+
+def test_fleet_executor_rejects_blank_identity_fields() -> None:
+    """A blank target id or tests command is refused at construction."""
+
+    async def exercise():
+        with pytest.raises(FleetProtocolError, match="target_id"):
+            FleetExecutor(
+                _attempt(),
+                client=_FakeClient(),
+                loop=asyncio.get_running_loop(),
+                channel=_FakeChannel(),
+                github_reader=_FakeGitHubReader(),
+                plan_reader=_plan_reader,
+                target_id="   ",
+            )
+        with pytest.raises(FleetProtocolError, match="tests_command"):
+            FleetExecutor(
+                _attempt(),
+                client=_FakeClient(),
+                loop=asyncio.get_running_loop(),
+                channel=_FakeChannel(),
+                github_reader=_FakeGitHubReader(),
+                plan_reader=_plan_reader,
+                tests_command="   ",
+            )
+
+    asyncio.run(exercise())
 
 
 def test_production_seam_builds_executor_from_config() -> None:

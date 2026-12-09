@@ -26,9 +26,16 @@ configuration validation must continue to accept the same configurations.
 Use a dedicated durable JetStream stream named `HEPHAESTUS_NATS_STAGE` for
 private stage objects. Each object has one reference subject, a SHA-256 digest,
 and a 128 KiB limit. The first write uses compare-and-set on the last subject
-sequence. A request identifier supports idempotent replay. Readers use bounded
-pull consumption and acknowledge only after digest verification. Object bodies
-do not enter logs.
+sequence. A request identifier supports idempotent replay. Read-before-write
+and conflict recovery authenticate the last committed stream record for the
+subject and return its stored stream and sequence identity. A durable consumer
+backlog is not an existence record.
+
+Readers use stream-scoped durable explicit-ack consumers. A bounded consumer
+read and a stream-history fallback both verify the requested subject and digest
+before acknowledgement or return. Thus a pending acknowledgement cannot hide a
+committed object, and one consumer identity can serve every reference. Object
+bodies do not enter logs.
 
 Keep `hi/fleet/stage/v1` and `hi/fleet/stage-result/v1` as the command and
 result documents. GitHub and Keystone carry references and digests, not private
@@ -37,25 +44,42 @@ request. A completed planning or PR-review result names its private result
 reference instead.
 
 The control node admits work, selects a worker placement, dispatches `run-stage`
-through fleet management, and reconciles terminal records after a restart. It
-does not use the worker's local associate-job socket. It verifies implementation
-publication against GitHub and owns review labels and merge admission.
+through fleet management, and reconciles terminal records after a restart. A
+legacy `hi/fleet/v1` start establishes a real pipeline-scoped session. The
+`run-stage` fleet-management message carries the nested stage command, that
+admitted session identifier as `targetId`, and the implementation test command
+as `testsCommand`. It does not add these fields to `hi/fleet/stage/v1`. The
+controller does not use the worker's local associate-job socket. It verifies
+implementation publication against GitHub and owns review labels and merge
+admission.
 
-The worker owns the leased workspace, one contained provider turn, configured
-tests, and publication. It preserves a dirty tree and rejects an older or
-mismatched generation before a write. A repeated command identifier returns the
-recorded outcome without another provider turn.
+The worker owns the admitted session, its real lease and workspace, one
+contained provider turn, configured tests, and publication. A contained worker
+resolves that session through the legacy session registry. It rejects a missing
+or released session, an unbound lease, or a workspace, session-scope, or
+worker-identity mismatch before an effect. A pipeline-scoped session admits
+planning, implementation, and PR review on the same worker and lease. A
+single-stage legacy session remains valid only for its own stage. The worker
+preserves a dirty tree and rejects an older or mismatched generation before a
+write. A repeated command identifier returns the recorded outcome without
+another provider turn.
 
 Before a commit, the worker checks its effective isolated signing environment.
 It creates a signed commit with `git commit -s -S` and verifies it with `git
-verify-commit HEAD` before a push through the scoped repository credential. A
-push or pull-request failure retains the `committed-but-unpushed` recovery state
-and fence. Recovery does not start another provider turn. The worker never arms
-auto-merge.
+verify-commit HEAD` before a push through the scoped repository credential. The
+credential comes from the target repository URL. The worker never logs it or
+arms auto-merge.
+
+The durable publication receipt distinguishes committed, pushed, and published
+states. A push or pull-request failure retains that receipt and fence. Recovery
+verifies that this command created the recorded head, skips a push already
+proved by the receipt, and reuses an existing pull request or creates it
+idempotently. It does not start another provider turn or run the tests again.
+A foreign command or head mismatch stops recovery.
 
 Planning returns a digest-verified plan reference. PR review runs in a detached
-read-only checkout of the reviewed head and returns digest-bound findings. Only
-the control node publishes the review and applies the implementation label.
+read-only checkout of the exact reviewed head and returns digest-bound findings.
+Only the control node publishes the review and applies the implementation label.
 
 Resolve an omitted planner timeout after planner provider selection. OpenCode
 uses 7200 seconds. Other providers retain the existing 1800-second default and

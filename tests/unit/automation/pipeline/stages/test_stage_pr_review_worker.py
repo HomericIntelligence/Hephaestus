@@ -21,6 +21,7 @@ from hephaestus.fleet import stage_contract
 from tests.unit.automation.pipeline.stages.conftest import FakeStageGitHub
 
 _BASE = "a" * 40
+_ADMITTED_BASE = "d" * 40
 _OTHER_HEAD = "c" * 40
 _ISSUE = 1
 _PR = 1001
@@ -37,7 +38,7 @@ def _placement() -> StagePlacement:
         allocation_id="allocation-1",
         generation=1,
         workspace_key="ws-1",
-        base_revision=_BASE,
+        base_revision=_ADMITTED_BASE,
     )
 
 
@@ -88,9 +89,19 @@ class _FakeController:
         self.receipts: dict[str, dict] = {}
         self.commands: dict[str, dict] = {}
         self.result_builder = result_builder
+        self.tests_command: str | None = None
+        self.target_id: str | None = None
 
-    async def submit_stage(self, command: Mapping[str, Any]) -> Mapping[str, Any]:
+    async def submit_stage(
+        self,
+        command: Mapping[str, Any],
+        *,
+        tests_command: str | None = None,
+        target_id: str | None = None,
+    ) -> Mapping[str, Any]:
         self.submitted.append(dict(command))
+        self.tests_command = tests_command
+        self.target_id = target_id
         command_id = command["commandId"]
         self.commands[command_id] = dict(command)
         receipt = {"schema": "hi/fleet/v1", "commandId": command_id, "status": "pending"}
@@ -187,6 +198,9 @@ def test_worker_path_posts_review_and_applies_go(make_ctx, make_work_item) -> No
     # The control published the review after the worker's verified body.
     assert len(controller.submitted) == 1
     assert controller.submitted[0]["stage"] == "pr_review"
+    # The command names the exact reviewed head, never the admitted base.
+    assert controller.submitted[0]["baseRevision"] == _BASE
+    assert controller.submitted[0]["baseRevision"] != _ADMITTED_BASE
     # The worker never touched labels or publication.
     assert not any("label" in name for name in names) or any(
         name == "mark_pr_implementation_go" for name in names
