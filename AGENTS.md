@@ -944,6 +944,12 @@ flag uses the unified `<agent>[:<model>[:<thinking>]]` format; the first
 non-unset flag wins. There is no model catalog or alias translation.
 Implementation helpers inherit the implementation tool and model. See ADR-0044.
 
+The planning budget follows the provider that runs the planning stage. An
+explicit `--planner-timeout` always wins. Without one, an OpenCode planner uses
+7200 s and every other provider uses 1800 s. OpenCode plans with its configured
+default model and a measured plan exceeded the 1800 s budget, including its
+1.5x adaptive retry.
+
 The automation loop model options accept `MODEL[:EFFORT]`. The final nonempty
 colon segment is a free-form effort. The runtime maps it to Codex
 `model_reasoning_effort`, OpenCode `--variant`, or Pi `--thinking`. The value

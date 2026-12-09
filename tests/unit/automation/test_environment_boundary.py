@@ -151,8 +151,9 @@ def test_removed_configuration_scan_keeps_prose_strength(quoted: str) -> None:
 def test_loop_parser_exposes_typed_environment_replacements_with_exact_defaults() -> None:
     """Every removed tuning variable has a typed loop option with the same default."""
     args = loop_runner.build_parser().parse_args([])
-    assert (args.planner_timeout, args.reviewer_timeout, args.implementer_timeout) == (
-        1800,
+    # The planner budget is provider-aware and resolved in ``build_config``.
+    assert args.planner_timeout is None
+    assert (args.reviewer_timeout, args.implementer_timeout) == (
         3600,
         1800,
     )
