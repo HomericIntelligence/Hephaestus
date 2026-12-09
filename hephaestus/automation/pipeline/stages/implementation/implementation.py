@@ -392,6 +392,12 @@ _STEP_HANDLER_NAMES: dict[str, str] = {
 
 _DEPENDENCY_RETRY_BACKOFF_S = (1.0, 5.0, 15.0, 60.0, 300.0)
 
+# Bounded dependency wait (#3888). A dependency that never satisfies must not
+# park the item on the timer heap forever; after this many retries the item
+# finishes as blocked so the coordinator's _all_idle() can become true and the
+# run can drain and exit.
+_DEPENDENCY_RETRY_MAX_ATTEMPTS = 24
+
 # A complete plan-scope read can fail at the transport boundary after the plan
 # already exists. Those failures get a short bounded retry; an absent plan or
 # an identity conflict stays terminal.
@@ -469,16 +475,32 @@ def _live_dependency_block_reason(item: WorkItem, ctx: StageContext) -> str | No
 
 
 def _dependency_retry(item: WorkItem, reason: str) -> StageOutcome:
-    """Park the same item without changing its implementation mini-state.
+    """Park the same item, bounded, without changing its implementation mini-state.
 
     Repeated polls are geometric, capped, and visible: the first block logs the
     reason once, every later block advances the per-item ladder up to five
     minutes, and ``dependency_blocked_reason`` stays in the payload so the
     operator can see why the item is parked.
+
+    The wait is bounded. An unbounded RETRY parks the item on the timer heap
+    forever, which keeps ``timers`` non-empty and stops the coordinator's
+    ``_all_idle()`` from ever becoming true, so the run never exits (#3888).
+    After ``_DEPENDENCY_RETRY_MAX_ATTEMPTS`` retries the item finishes as
+    blocked instead of parking again, letting the run drain and exit. The
+    operator can re-run the item once the dependency is satisfied.
     """
     attempts = item.payload.get("dependency_retry_attempt")
     if type(attempts) is not int or attempts < 0:
         attempts = 0
+    if attempts >= _DEPENDENCY_RETRY_MAX_ATTEMPTS:
+        item.payload.pop("retry_delay_s", None)
+        logger.warning(
+            "implementation:%s: dependency wait bounded after %d attempts; marking blocked: %s",
+            _issue_number(item),
+            attempts,
+            reason,
+        )
+        return StageOutcome(Disposition.BLOCKED, reason)
     delay = _DEPENDENCY_RETRY_BACKOFF_S[min(attempts, len(_DEPENDENCY_RETRY_BACKOFF_S) - 1)]
     if attempts == 0:
         try:

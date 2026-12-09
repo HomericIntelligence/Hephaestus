@@ -55,3 +55,23 @@ def test_no_item_identity_does_not_crash() -> None:
     item = SimpleNamespace(issue=None, payload={})
     outcome = _dependency_retry(item, "reason")  # type: ignore[arg-type]
     assert outcome.disposition == Disposition.RETRY
+
+
+def test_dependency_retry_terminalizes_after_a_bounded_wait() -> None:
+    """A dependency that never satisfies must not park the item forever (#3888).
+
+    An unbounded RETRY keeps the item on the timer heap, so the coordinator's
+    ``_all_idle()`` never becomes true and the run never exits. After a bounded
+    number of retries the item must finish as blocked so the run can drain.
+    """
+    from hephaestus.automation.pipeline.stages.implementation.implementation import (
+        _DEPENDENCY_RETRY_MAX_ATTEMPTS,
+    )
+
+    item = _item()
+    for attempt in range(_DEPENDENCY_RETRY_MAX_ATTEMPTS):
+        outcome = _dependency_retry(item, "dependency #3325 is still open")  # type: ignore[arg-type]
+        assert outcome.disposition == Disposition.RETRY, f"attempt {attempt} should still retry"
+    outcome = _dependency_retry(item, "dependency #3325 is still open")  # type: ignore[arg-type]
+    assert outcome.disposition == Disposition.BLOCKED
+    assert "dependency #3325" in outcome.note
