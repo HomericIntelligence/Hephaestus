@@ -113,6 +113,12 @@ class TestSessionName:
     def test_basic(self) -> None:
         assert session_name("Scylla", 1944, AGENT_PLANNER) == "Scylla_1944_planner"
 
+    @pytest.mark.parametrize("slot", ["merge-wait", "drive-green"])
+    def test_implementation_slots_have_distinct_session_identities(self, slot: str) -> None:
+        """Slot-specific repair sessions must pass deterministic name validation."""
+        assert session_name("Scylla", 1944, slot) == f"Scylla_1944_{slot}"
+        assert session_uuid("Scylla", 1944, slot) != session_uuid("Scylla", 1944, AGENT_IMPLEMENTER)
+
     def test_strips_hash_prefix_from_issue(self) -> None:
         assert session_name("R", "#42", AGENT_PLANNER) == "R_42_planner"
 

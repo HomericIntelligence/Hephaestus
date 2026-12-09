@@ -12,7 +12,6 @@ needs operator action.
 | [Recover a corrupted worktree state](corrupted-worktree.md) | An issue's `build/.worktrees/issue-<N>` worktree is dirty, abandoned, or blocking a clean re-run. |
 | [Queue merge stall](ci-driver-stall.md) | A PR with loop-owned `state:implementation-go` remains blocked. |
 | [Queue saturation](queue-saturation.md) | A stage queue is at capacity, or `queue_saturated` fired. |
-| [Stale implementation label](stale-implementation-label.md) | A PR carries `state:implementation-go` while the verdict bound to its current head is `NO-GO`. |
 | [Claude quota exhausted (429)](claude-quota-exhausted.md) | A stage reports a 429 quota/session-limit infrastructure failure and the issue remains unlabeled. |
 | [Reviving a state:skip-labeled issue](state-skip-revival.md) | An issue was labeled `state:skip` after automation already started work on it (planned or opened a PR) and you want to resume driving it. |
 | [Pi issue #2519 evidence run](pi-e2e-2519.md) | You need to reproduce the live Pi/Codex conformance evidence run, regenerate the report, or re-attest the publication artifacts. |
@@ -20,6 +19,7 @@ needs operator action.
 | [No silent failures](no-silent-failures.md) | Policy reference: why `\|\| true`, `continue-on-error`, and advisory `::warning::` are forbidden, and how to fix a tripped hook. |
 | [Backup and disaster recovery](backup-restore.md) | You need to back up or restore `build/.issue_implementer` state, or rebuild a lost workstation end-to-end (policy: ADR-0013). |
 | [Recover the local CI Podman machine](local-ci-podman.md) | The macOS local CI runner cannot connect to Podman and uses the native fallback. |
+| [Codex Podman adapter](codex-podman-adapter.md) | Install, diagnose, or remove the Linux x86_64 host-Codex Podman adapter. |
 | [Compacting issue timelines](compact-issue-timelines.md) | An upgraded release appended plan/review history to linked issues and you want to migrate that history off the issue timeline. |
 
 ## Before you start

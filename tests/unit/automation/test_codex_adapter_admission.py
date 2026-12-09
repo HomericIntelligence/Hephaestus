@@ -407,9 +407,7 @@ def _isolation_request(
         command_digest=protocol.canonical_sha256(command),
         executable_platform="linux",
         executable_target=protocol.CODEX_LINUX_TARGET,
-        executable_release=(
-            f"rust-v{'.'.join(str(part) for part in protocol.SUPPORTED_CODEX_VERSION_MIN)}"
-        ),
+        executable_release="rust-v0.172.0",
         executable_asset_name=f"codex-{protocol.CODEX_LINUX_TARGET}.zst",
         executable_path=str((tmp_path / "codex").resolve()),
         executable_digest="e" * 64,
@@ -2671,3 +2669,250 @@ def test_rekor_evidence_is_bound_to_bundle_and_trusted_root(tmp_path: Path) -> N
             checkpoint_bytes=b"checkpoint",
             inclusion_proof_bytes=_canonical(proof_value),
         )
+
+
+def _v2_deployment(
+    tmp_path: Path,
+    *,
+    version_output: str = "codex-cli 0.172.0",
+    executable_bytes: bytes | None = None,
+) -> tuple[Path, str, dict[str, Any]]:
+    """Build one V2 Linux host-Codex deployment without downloaded artifacts."""
+    root = tmp_path / "offline-v2"
+    root.mkdir(mode=0o700)
+    installed = root / "installed"
+    _regular(
+        installed / "example_adapter" / "__init__.py",
+        b"def factory():\n    return 'locked'\n",
+    )
+    _regular(
+        installed / "example_adapter-1.0.dist-info" / "METADATA",
+        b"Name: example-adapter\nVersion: 1.0\n",
+    )
+    _regular(
+        installed / "example_adapter-1.0.dist-info" / "entry_points.txt",
+        b"[hephaestus.codex_isolation_adapters]\nproduction = example_adapter:factory\n",
+    )
+    _regular(
+        installed / "example_adapter-1.0.dist-info" / "RECORD",
+        (
+            b"example_adapter/__init__.py,,\n"
+            b"example_adapter-1.0.dist-info/METADATA,,\n"
+            b"example_adapter-1.0.dist-info/entry_points.txt,,\n"
+            b"example_adapter-1.0.dist-info/RECORD,,\n"
+        ),
+    )
+    wheel = _regular(root / "example_adapter-1.0-py3-none-any.whl", b"wheel")
+    executable_data = (
+        executable_bytes
+        if executable_bytes is not None
+        else b"\x7fELF\x02\x01" + b"\0" * 12 + b"\x3e\0" + b"\0" * 44
+    )
+    executable = _regular(root / "codex", executable_data)
+    manifest = []
+    for path in sorted(
+        (item for item in installed.rglob("*") if item.is_file()),
+        key=lambda item: item.relative_to(installed).as_posix(),
+    ):
+        manifest.append(
+            {
+                "path": path.relative_to(installed).as_posix(),
+                "sha256": _sha256(path),
+                "size": path.stat().st_size,
+                "mode": path.stat().st_mode & 0o777,
+            }
+        )
+    payload: dict[str, Any] = {
+        "schema_version": 2,
+        "adapter_distribution": "example-adapter",
+        "adapter_version": "1.0",
+        "deployment_lock_version": 2,
+        "wheel_path": str(wheel),
+        "wheel_sha256": _sha256(wheel),
+        "wheel_tags": ["py3", "none", "any"],
+        "installed_tree_root": str(installed),
+        "installed_tree_manifest": manifest,
+        "installed_tree_sha256": hashlib.sha256(_canonical(manifest)).hexdigest(),
+        "entry_point_group": "hephaestus.codex_isolation_adapters",
+        "entry_point_name": "production",
+        "entry_point_module": "example_adapter",
+        "entry_point_factory": "factory",
+        "adapter_api_version": 1,
+        "request_schema_version": 1,
+        "prepared_schema_version": 1,
+        "result_schema_version": 1,
+        "guest_image_sha256": "f" * 64,
+        "guest_image_platform": "x86_64-linux",
+        "codex_target": "x86_64-unknown-linux-musl",
+        "codex_version_output": version_output,
+        "codex_executable_size": executable.stat().st_size,
+        "extracted_elf_path": str(executable),
+        "extracted_elf_sha256": _sha256(executable),
+    }
+    lock = root / "deployment-lock.json"
+    lock.write_bytes(_canonical(payload))
+    lock.chmod(0o600)
+    return lock, _sha256(lock), payload
+
+
+def _v2_admit(module: Any, lock: Path, digest: str, **overrides: Any) -> Any:
+    kwargs: dict[str, Any] = {
+        "lock_path": lock,
+        "expected_sha256": digest,
+        "selected_entry_point": "production",
+        "offline_verifier": lambda _lock: None,
+        "importer": lambda _root, _module, _factory: object(),
+        "host_platform": "linux",
+        "host_machine": "x86_64",
+        "virtualization_available": False,
+        "podman_available": True,
+    }
+    kwargs.update(overrides)
+    return module._admit_codex_adapter(**kwargs)
+
+
+def test_production_admission_parses_the_version_2_lock(tmp_path: Path) -> None:
+    """Production admission returns the accepted Linux x86_64 V2 lock."""
+    lock, digest, _payload = _v2_deployment(tmp_path)
+    module = _module()
+
+    admitted = _v2_admit(module, lock, digest)
+
+    assert type(admitted.lock) is module.CodexAdapterDeploymentLockV2
+    assert admitted.lock.schema_version == 2
+    assert admitted.lock.codex_target == "x86_64-unknown-linux-musl"
+
+
+def test_v2_admission_rejects_a_darwin_host(tmp_path: Path) -> None:
+    """A Linux V2 lock is not admitted on a macOS host."""
+    lock, digest, _payload = _v2_deployment(tmp_path)
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError, match="not admitted"):
+        _v2_admit(
+            module,
+            lock,
+            digest,
+            host_platform="darwin",
+            host_machine="arm64",
+            virtualization_available=True,
+            podman_available=False,
+        )
+
+
+def test_v2_admission_rejects_an_unsupported_host_machine(tmp_path: Path) -> None:
+    """A Linux V2 lock is not admitted on a non-x86_64 host machine."""
+    lock, digest, _payload = _v2_deployment(tmp_path)
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError, match="not admitted"):
+        _v2_admit(module, lock, digest, host_machine="arm64")
+
+
+def test_v2_admission_rejects_a_missing_podman(tmp_path: Path) -> None:
+    """A Linux V2 lock is not admitted when podman is unavailable."""
+    lock, digest, _payload = _v2_deployment(tmp_path)
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError, match="not admitted"):
+        _v2_admit(module, lock, digest, podman_available=False)
+
+
+def test_v2_admission_rejects_a_staging_elf_from_a_different_arch(tmp_path: Path) -> None:
+    """A Linux V2 lock refuses an AArch64 ELF executable."""
+    lock, digest, _payload = _v2_deployment(
+        tmp_path,
+        executable_bytes=b"\x7fELF\x02\x01" + b"\0" * 12 + b"\xb7\0" + b"\0" * 44,
+    )
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError, match="not a valid ELF"):
+        _v2_admit(module, lock, digest)
+
+
+def test_v2_admission_rejects_a_malformed_version_output(tmp_path: Path) -> None:
+    """A Linux V2 lock refuses a measured version output it cannot parse."""
+    lock, digest, _payload = _v2_deployment(tmp_path, version_output="codex-cli 0.153.4x")
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError, match="adapter identity is invalid"):
+        _v2_admit(module, lock, digest)
+
+
+def test_v2_admission_rejects_an_unsupported_target(tmp_path: Path) -> None:
+    """A Linux V2 lock refuses an executable target it does not support."""
+    lock, _digest, payload = _v2_deployment(tmp_path)
+    payload["codex_target"] = "aarch64-unknown-linux-musl"
+    lock.write_bytes(_canonical(payload))
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError, match="adapter identity is invalid"):
+        _v2_admit(module, lock, _sha256(lock))
+
+
+def test_v2_admission_rejects_a_wrong_guest_image_platform(tmp_path: Path) -> None:
+    """A Linux V2 lock refuses an executable platform that is not x86_64-linux."""
+    lock, _digest, payload = _v2_deployment(tmp_path)
+    payload["guest_image_platform"] = "aarch64-linux"
+    lock.write_bytes(_canonical(payload))
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError, match="adapter identity is invalid"):
+        _v2_admit(module, lock, _sha256(lock))
+
+
+def test_v2_admission_rejects_a_schema_version_outside_the_accepted_range(tmp_path: Path) -> None:
+    """A deployment lock with a wrong schema version is not an accepted lock."""
+    lock, _digest, payload = _v2_deployment(tmp_path)
+    payload["schema_version"] = 3
+    lock.write_bytes(_canonical(payload))
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError, match="schema is invalid"):
+        _v2_admit(module, lock, _sha256(lock))
+
+
+def test_v2_admission_rejects_an_unsorted_manifest(tmp_path: Path) -> None:
+    """A deployment lock with a non-sorted manifest is not verifiable."""
+    lock, _digest, payload = _v2_deployment(tmp_path)
+    manifest = list(payload["installed_tree_manifest"])
+    manifest.reverse()
+    payload["installed_tree_manifest"] = manifest
+    payload["installed_tree_sha256"] = hashlib.sha256(_canonical(manifest)).hexdigest()
+    lock.write_bytes(_canonical(payload))
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError, match="sorted"):
+        _v2_admit(module, lock, _sha256(lock))
+
+
+def test_v2_admission_rejects_a_noncanonical_lock(tmp_path: Path) -> None:
+    """A deployment lock that is not canonical JSON is not admitted."""
+    lock, _digest, payload = _v2_deployment(tmp_path)
+    lock.write_bytes(json.dumps(payload, indent=2).encode())
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError, match="not canonical"):
+        _v2_admit(module, lock, _sha256(lock))
+
+
+def test_v2_release_identity_and_asset_name_match_the_host_executable(tmp_path: Path) -> None:
+    """V2 helpers name the host-installed Codex executable, not a release tag."""
+    lock, digest, _payload = _v2_deployment(tmp_path)
+    module = _module()
+
+    admitted = _v2_admit(module, lock, digest)
+
+    assert module.release_identity(admitted.lock) == "codex-cli 0.172.0"
+    assert module.asset_name(admitted.lock) == "codex-x86_64-unknown-linux-musl"
+
+
+def test_v1_release_identity_and_asset_name_are_unchanged(tmp_path: Path) -> None:
+    """V1 helpers keep the release tag and archive asset names."""
+    lock, digest, _payload = _deployment(tmp_path)
+    module = _module()
+
+    admitted = _admit(module, lock, digest)
+
+    assert module.release_identity(admitted.lock) == "rust-v0.153.4"
+    assert module.asset_name(admitted.lock) == "codex-aarch64-unknown-linux-musl.zst"

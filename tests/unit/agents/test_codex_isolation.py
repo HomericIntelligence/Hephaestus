@@ -596,9 +596,27 @@ def test_public_executable_staging_does_not_accept_caller_identity(tmp_path: Pat
     stage.assert_called_once_with(
         source,
         job_root,
+        executable_target=iso.CODEX_LINUX_TARGET,
     )
     with pytest.raises(TypeError):
         iso.stage_linux_executable(source, job_root, expected_digest="0" * 64)
+
+
+def test_public_executable_staging_forwards_the_locked_target(tmp_path: Path) -> None:
+    """The public staging boundary forwards the locked executable target."""
+    iso = _module()
+    source = tmp_path / "source-codex"
+    job_root = tmp_path / "job"
+    expected = object()
+
+    with patch.object(iso, "_stage_linux_executable", return_value=expected) as stage:
+        iso.stage_linux_executable(
+            source,
+            job_root,
+            executable_target=iso.CODEX_LINUX_X86_64_TARGET,
+        )
+
+    assert stage.call_args.kwargs["executable_target"] == iso.CODEX_LINUX_X86_64_TARGET
 
 
 def test_executable_staging_rejects_a_source_path_swap(
@@ -820,14 +838,15 @@ def test_result_evidence_accepts_provider_failure_but_keeps_isolation_checks(
     "tag",
     [
         "rust-v0.153.0",
-        "rust-v0.153.1",
         "rust-v0.153.4",
         "rust-v0.153.99",
+        "rust-v0.172.0",
+        "rust-v1.0.0",
         "rust-v0.153.999999999",
     ],
 )
-def test_parse_release_tag_accepts_supported_line(tag) -> None:
-    """Supported-line release tags are accepted and parsed into tuples."""
+def test_parse_release_tag_accepts_valid_line(tag) -> None:
+    """Any valid ``rust-vX.Y.Z`` release tag is accepted."""
     iso = _module()
     assert iso.parse_release_tag(tag) == tuple(int(p) for p in tag[len("rust-v") :].split("."))
 
@@ -836,9 +855,6 @@ def test_parse_release_tag_accepts_supported_line(tag) -> None:
     "tag",
     [
         "",
-        "rust-v0.152.9",
-        "rust-v0.154.0",
-        "rust-v1.0.0",
         "rust-v0.153",
         "rust-v0.153.4.5",
         "rust-v00.153.4",
@@ -847,10 +863,11 @@ def test_parse_release_tag_accepts_supported_line(tag) -> None:
         "rust-v0.153.4\n",
         "rust-v100000000000.0.0",
         "rust-v9223372036854775807.153.4",
+        "rust-v0.153.4-suffix",
     ],
 )
-def test_parse_release_tag_rejects_outside_supported_line(tag) -> None:
-    """Outside-line, malformed, or Unicode release tags are rejected."""
+def test_parse_release_tag_rejects_invalid_line(tag) -> None:
+    """Malformed, Unicode, or otherwise invalid release tags are rejected."""
     iso = _module()
     assert iso.parse_release_tag(tag) is None
 
@@ -861,47 +878,94 @@ def test_parse_release_tag_rejects_outside_supported_line(tag) -> None:
         "codex-cli 0.153.0",
         "codex-cli 0.153.4",
         "codex-cli 0.153.99",
+        "codex-cli 0.172.0",
+        "codex-cli 0.172.0-beta",
+        "codex-cli 0.172.0-x86_64",
+        "codex-cli 1.0.0",
+        "codex-cli 999999999.0.0",
     ],
 )
-def test_parse_version_output_accepts_supported_line(output) -> None:
-    """Supported-line --version output is accepted and parsed into tuples."""
+def test_parse_version_output_accepts_valid_line(output) -> None:
+    """Any valid ``codex-cli X.Y.Z[-suffix]`` --version output is accepted."""
     iso = _module()
-    assert iso.parse_version_output(output) == tuple(
-        int(p) for p in output[len("codex-cli ") :].split(".")
-    )
+    version = output.split()[1].split("-", 1)[0]
+    assert iso.parse_version_output(output) == tuple(int(p) for p in version.split("."))
 
 
 @pytest.mark.parametrize(
     "output",
     [
         "",
-        "codex-cli 0.152.9",
-        "codex-cli 0.154.0",
         "codex-cli 0.153",
         "codex-cli 0.153.4x",
         "codex-cli 0.153.4\n",
         "codex-cli 0.15٣.4",
-        "codex-cli 9999999999.153.4",
-        "codex-cli 0.153.9999999999",
+        "codex-cli 99999999999.153.4",
+        "codex-cli 0.153.99999999999",
+        "codex-cli 0.153.4-",
+        "codex-cli 0.153.4-!bad",
     ],
 )
-def test_parse_version_output_rejects_outside_supported_line(output) -> None:
-    """Outside-line or malformed --version output is rejected."""
+def test_parse_version_output_rejects_invalid_line(output) -> None:
+    """Malformed --version output is rejected."""
     iso = _module()
     assert iso.parse_version_output(output) is None
 
 
-def test_fleet_version_output_accepts_patch_variants() -> None:
-    """Fleet provider accepts any patch inside the supported line."""
+def test_fleet_version_output_accepts_any_valid_line() -> None:
+    """Fleet provider is not limited to a supported version range."""
     from hephaestus.agents import codex_isolation
 
-    for version in ("codex-cli 0.153.0", "codex-cli 0.153.1", "codex-cli 0.153.99"):
+    for version in (
+        "codex-cli 0.153.0",
+        "codex-cli 0.153.1",
+        "codex-cli 0.153.99",
+        "codex-cli 0.172.0",
+        "codex-cli 0.172.0-beta",
+        "codex-cli 1.0.0",
+    ):
         assert codex_isolation.is_supported_codex_version_output(version)
 
 
-def test_fleet_version_output_rejects_non_supported() -> None:
-    """Fleet provider fails closed outside the supported line."""
+def test_fleet_version_output_rejects_malformed_line() -> None:
+    """Malformed --version output is rejected."""
     from hephaestus.agents import codex_isolation
 
-    for version in ("codex-cli 0.154.0", "codex-cli 0.152.0", "codex-cli", "", "codex-cli 0.153"):
+    for version in ("codex-cli", "", "codex-cli 0.153", "codex-cli 0.153.4x"):
         assert not codex_isolation.is_supported_codex_version_output(version)
+
+
+def test_request_accepts_a_host_measured_version_and_staged_asset_name(tmp_path: Path) -> None:
+    """A host-installed Codex identity and its staged asset name pass validation."""
+    request = _request(
+        tmp_path,
+        executable_target="x86_64-unknown-linux-musl",
+        executable_release="codex-cli 0.172.0",
+        executable_asset_name="codex-x86_64-unknown-linux-musl",
+    )
+
+    assert request.executable_target == "x86_64-unknown-linux-musl"
+    assert request.executable_release == "codex-cli 0.172.0"
+    assert request.executable_asset_name == "codex-x86_64-unknown-linux-musl"
+
+
+def test_request_rejects_a_staged_asset_name_that_does_not_match_the_target(tmp_path: Path) -> None:
+    """A staged asset name that does not match the executable target is rejected."""
+    with pytest.raises(ValueError, match="executable_asset_name is not supported"):
+        _request(
+            tmp_path,
+            executable_target="x86_64-unknown-linux-musl",
+            executable_release="codex-cli 0.172.0",
+            executable_asset_name="codex-aarch64-unknown-linux-musl",
+        )
+
+
+def test_request_rejects_an_unsupported_release_identity(tmp_path: Path) -> None:
+    """A release identity that is neither a rust-v tag nor a codex-cli line is rejected."""
+    with pytest.raises(ValueError, match="executable_release is not supported"):
+        _request(
+            tmp_path,
+            executable_target="x86_64-unknown-linux-musl",
+            executable_release="rust-v0.172.0-extra-suffix",
+            executable_asset_name="codex-x86_64-unknown-linux-musl",
+        )

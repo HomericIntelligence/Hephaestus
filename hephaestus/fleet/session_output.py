@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import os
+import re
 import stat
 import tempfile
 from collections.abc import Iterator
@@ -26,6 +27,8 @@ MAX_OBSERVED = 4096
 MAX_OUTPUT_BYTES = 64 * 1024
 MAX_ITEM_BYTES = 1024 * 1024
 MAX_BUNDLE_BYTES = 2 * 1024 * 1024
+# The recorded provider name is data from the worker receipt, not a dispatch branch.
+_WORKER_PROVIDER_NAME = "codex"
 _MAX_STATE_BYTES = 2 * 1024 * 1024
 _MAX_JOURNAL_BYTES = 64 * 1024 * 1024
 _SAFE_INTEGER = 2**53 - 1
@@ -301,6 +304,30 @@ def retain_command(state_dir: Path, session: dict[str, Any], params: dict[str, A
         _sync_directory(directory)
 
 
+def _retained_provider(state_dir: Path, data: bytes) -> str:
+    """Return the version recorded at worker startup without starting Codex."""
+    version = None
+    for line in data.splitlines():
+        if len(line) > 1024 * 1024:
+            raise ValueError("worker_receipt_limit")
+        entry = fields(decode_object(line), "kind value")
+        if entry["kind"] != "provider":
+            continue
+        value = entry["value"]
+        if not isinstance(value, dict) or value.get("name") != _WORKER_PROVIDER_NAME:
+            raise ValueError("invalid_worker_provider")
+        candidate = value.get("version")
+        if (
+            not isinstance(candidate, str)
+            or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", candidate) is None
+        ):
+            raise ValueError("invalid_worker_provider")
+        version = candidate
+    if version is None:
+        raise ValueError("provider_version_unavailable")
+    return version
+
+
 def _retained_session(state_dir: Path, session_id: str, generation: int) -> dict[str, Any]:
     data = read_private_file(state_dir / "receipts.jsonl", _MAX_JOURNAL_BYTES)
     if not data.endswith(b"\n"):
@@ -391,10 +418,13 @@ def export_session_output(
             or limited != manifest["retentionLimited"]
         ):
             raise ValueError("output_capture_counts_mismatch")
+        provider_version = _retained_provider(
+            state_dir, read_private_file(state_dir / "receipts.jsonl", _MAX_JOURNAL_BYTES)
+        )
         bundle = {
             "schema": "hi/fleet/session-output/v1",
             "identity": identity,
-            "provider": {"name": "codex", "version": "0.153.4"},
+            "provider": {"name": "codex", "version": provider_version},
             "capture": {
                 "profile": "completed_command_items",
                 "complete": False,

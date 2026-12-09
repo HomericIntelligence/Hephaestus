@@ -76,6 +76,9 @@ AGENT_PLAN_TIMEOUT_BY_PROVIDER: dict[str, int] = {
     "opencode": 7200,
     "opencode2": 7200,
 }
+# One plan-review verdict clarification re-ask. A clarification classifies
+# a review that already exists, so it does not need the primary budget.
+AGENT_PLAN_REVIEW_CLARIFICATION_TIMEOUT: int = 300
 AGENT_LEARN_TIMEOUT: int = 1800
 AGENT_GIT_TIMEOUT: int = 30
 AGENT_CLONE_TIMEOUT: int = 120

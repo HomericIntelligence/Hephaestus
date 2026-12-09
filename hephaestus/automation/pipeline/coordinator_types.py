@@ -112,7 +112,11 @@ from hephaestus.automation.pipeline.work_item import (
     WorkItem as WorkItem,
 )
 from hephaestus.cli.localization import text
-from hephaestus.constants import AGENT_REVIEW_TIMEOUT, IMPLEMENTER_CHECKPOINT_INTERVAL_S
+from hephaestus.constants import (
+    AGENT_PLAN_REVIEW_CLARIFICATION_TIMEOUT,
+    AGENT_REVIEW_TIMEOUT,
+    IMPLEMENTER_CHECKPOINT_INTERVAL_S,
+)
 from hephaestus.prompts import PromptCatalog as PromptCatalog
 
 if TYPE_CHECKING:
@@ -292,6 +296,9 @@ class PipelineConfig:
     plugin_skills_dir: Path | None = None
     planner_timeout: int = 1800
     reviewer_timeout: int = AGENT_REVIEW_TIMEOUT
+    # Small bounded budget for one plan-review verdict clarification re-ask.
+    # It never inherits the primary reviewer timeout (#3823).
+    clarification_timeout: int = AGENT_PLAN_REVIEW_CLARIFICATION_TIMEOUT
     implementer_timeout: int = 1800
     # Periodic implementer progress/checkpoint interval in seconds; zero
     # disables the implementer checkpoint feature (kill switch, issue #3435).
