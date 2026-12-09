@@ -23889,3 +23889,113 @@ def test_rebase_receipts_bind_resulting_source_before_publication(
             assert retained.phase == "pending_validation"
             execute.assert_not_called()
             push.assert_not_called()
+
+
+def test_agent_job_emits_heartbeat_with_claude_process_tracker(pool: WorkerPool) -> None:
+    """An ordinary agent attempt exposes its PID during a quiet invocation."""
+    from hephaestus.automation.pipeline.agent_heartbeat import AgentHeartbeatRegistry
+
+    clock = [100.0]
+    registry = AgentHeartbeatRegistry(clock=lambda: clock[0])
+    pool._agent_heartbeats = registry
+    observed = []
+
+    def invoke(**kwargs: object) -> tuple[str, str]:
+        tracker = kwargs["process_tracker"]
+        assert callable(tracker)
+        with tracker(4321):
+            observed.extend(registry.due())
+        return "done", "session-1"
+
+    job = _agent_job()
+    with (
+        patch(f"{_WP}.resolve_agent", return_value="claude"),
+        patch(f"{_WP}.claude_invoke.invoke_claude_with_session", side_effect=invoke),
+    ):
+        result = pool._run(
+            job,
+            claim_key="test/repo#123",
+            claim_stage="implementation",
+        )
+
+    assert result.ok is True
+    assert len(observed) == 1
+    heartbeat = observed[0]
+    assert heartbeat.item_key == "test/repo#123"
+    assert heartbeat.stage == "implementation"
+    assert heartbeat.provider == "claude"
+    assert heartbeat.elapsed_s == 0.0
+    assert heartbeat.pid == 4321
+    assert registry.due() == []
+
+
+def test_external_agent_job_emits_heartbeat_without_a_pid(pool: WorkerPool) -> None:
+    """A Fleet-managed agent has no local subprocess PID to report."""
+    from hephaestus.automation.pipeline.agent_heartbeat import AgentHeartbeatRegistry
+
+    registry = AgentHeartbeatRegistry(clock=lambda: 100.0)
+    pool._agent_heartbeats = registry
+    observed = []
+
+    def execute(*args: object, **kwargs: object) -> JobResult:
+        observed.extend(registry.due())
+        return JobResult(ok=True, value="done")
+
+    pool._fleet_executor = MagicMock()
+    pool._fleet_executor.execute.side_effect = execute
+
+    result = pool._run(
+        _agent_job(
+            descr="implement",
+            execution_request=ExecutionRequest(
+                AgentRole.IMPLEMENTER,
+                AgentOperation.IMPLEMENT,
+                SessionLifecycle.START_NEW,
+            ),
+        ),
+        claim_key="test/repo#123",
+        claim_stage="implementation",
+    )
+
+    assert result.ok is True
+    assert len(observed) == 1
+    assert observed[0].pid is None
+    assert observed[0].provider == "claude"
+
+
+@pytest.mark.parametrize("resume_session_id", [None, "session-1"])
+def test_direct_agent_attempts_use_the_heartbeat_process_tracker(
+    pool: WorkerPool, resume_session_id: str | None
+) -> None:
+    """New and resumed direct-provider attempts publish their local PID."""
+    from hephaestus.automation.pipeline.agent_heartbeat import AgentHeartbeatRegistry
+
+    registry = AgentHeartbeatRegistry(clock=lambda: 100.0)
+    pool._agent_heartbeats = registry
+    observed = []
+
+    def run(**kwargs: object) -> AgentRunResult:
+        tracker = kwargs["process_tracker"]
+        assert tracker is not subprocess_registry.track_process_group
+        with tracker(6789):  # type: ignore[operator]
+            observed.extend(registry.due())
+        return AgentRunResult("done", "", "session-1")
+
+    job = _agent_job(agent="opencode", resume_session_id=resume_session_id)
+    with (
+        patch(f"{_WP}.resolve_agent", return_value="opencode"),
+        patch(f"{_WP}.run_agent_session", side_effect=run) as start,
+        patch(f"{_WP}.resume_agent_session", side_effect=run) as resume,
+    ):
+        result = pool._run(
+            job,
+            claim_key="test/repo#123",
+            claim_stage="implementation",
+        )
+
+    assert result.ok is True
+    (resume if resume_session_id else start).assert_called_once()
+    (start if resume_session_id else resume).assert_not_called()
+    assert len(observed) == 1
+    assert observed[0].pid == 6789
+    assert observed[0].provider == "opencode"

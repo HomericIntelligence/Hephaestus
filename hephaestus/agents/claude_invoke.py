@@ -42,6 +42,7 @@ from hephaestus.agents.invocation_config import (
     session_uuid,
 )
 from hephaestus.agents.model_selection import parse_model_selection
+from hephaestus.agents.runtime import ProcessTracker
 from hephaestus.agents.session_errors import AgentSessionLostError
 from hephaestus.config.child_environments import build_claude_child_env
 from hephaestus.errors import ExternalToolError
@@ -168,6 +169,7 @@ def invoke_claude_with_session(
     session_lifecycle: str | None = None,
     require_new_session: bool = True,
     remaining_timeout: Callable[[], int] | None = None,
+    process_tracker: ProcessTracker | None = None,
 ) -> tuple[str, str]:
     """Invoke Claude with a deterministic per-(repo, issue, agent, model) session.
 
@@ -230,6 +232,8 @@ def invoke_claude_with_session(
             cycle. Ordinary deterministic retries can reuse the transcript.
         remaining_timeout: Optional operation callback that checks the deadline
             and cancellation. It bounds session discovery and provider execution.
+        process_tracker: Optional context manager factory for the child PID.
+            It adds process observation to the default process-group tracking.
 
     Returns:
         ``(stdout, session_uuid)`` — the deterministic id derived from the
@@ -268,6 +272,7 @@ def invoke_claude_with_session(
             session_lifecycle=session_lifecycle,
             require_new_session=require_new_session,
             remaining_timeout=remaining_timeout,
+            process_tracker=process_tracker,
         )
 
     fallback = fallback_model(fallback_model_value)
@@ -380,6 +385,7 @@ def _invoke_claude_once(
     session_lifecycle: str | None,
     require_new_session: bool = True,
     remaining_timeout: Callable[[], int] | None = None,
+    process_tracker: ProcessTracker | None = None,
 ) -> tuple[str, str]:
     """Run one ``claude`` create/resume call for the given model (no fallback).
 
@@ -458,6 +464,7 @@ def _invoke_claude_once(
         use_devnull_stdin=not input_via_stdin,
         cwd=str(cwd),
         remaining_timeout=remaining_timeout,
+        process_tracker=process_tracker,
     )
     return result.stdout, sid
 
@@ -471,6 +478,7 @@ def _run_tracked(
     use_devnull_stdin: bool,
     cwd: str,
     remaining_timeout: Callable[[], int] | None = None,
+    process_tracker: ProcessTracker | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run *cmd* like ``subprocess.run(check=True, timeout=...)`` but killable.
 
@@ -496,7 +504,8 @@ def _run_tracked(
         cwd=cwd,
         start_new_session=True,
     )
-    with subprocess_registry.track_process_group(proc.pid):
+    tracker = process_tracker or subprocess_registry.track_process_group
+    with tracker(proc.pid):
         try:
             if remaining_timeout is not None:
                 timeout = min(timeout, remaining_timeout())

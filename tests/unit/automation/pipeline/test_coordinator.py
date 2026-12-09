@@ -5542,3 +5542,94 @@ def _admission_parent_item(
     item.payload["decomposition_children"] = children
     item.state = "VERIFY"
     return item
+
+
+def test_agent_heartbeat_event_uses_current_pid_and_independent_cadence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A quiet agent emits its own event without an implementer checkpoint."""
+    from hephaestus.automation.pipeline.agent_heartbeat import AgentHeartbeatRegistry
+
+    coordinator, _pool, _gh = make_coordinator(tmp_path, monkeypatch)
+    clock = [100.0]
+    coordinator._agent_heartbeats = AgentHeartbeatRegistry(clock=lambda: clock[0])
+    record_event = MagicMock()
+    monkeypatch.setattr(coordinator, "_record_event", record_event)
+
+    with coordinator._agent_heartbeats.observe(
+        "org/repo-a#3871", "implementation", "claude"
+    ) as track:
+        with track(97531):
+            coordinator._observe_agent_heartbeats()
+            clock[0] += 59.0
+            coordinator._observe_agent_heartbeats()
+            clock[0] += 1.0
+            coordinator._observe_agent_heartbeats()
+
+    assert record_event.call_args_list == [
+        (
+            (
+                "agent_heartbeat",
+                "org/repo-a#3871",
+                {
+                    "stage": "implementation",
+                    "provider": "claude",
+                    "elapsed_s": 0.0,
+                    "pid": 97531,
+                },
+            ),
+            {},
+        ),
+        (
+            (
+                "agent_heartbeat",
+                "org/repo-a#3871",
+                {
+                    "stage": "implementation",
+                    "provider": "claude",
+                    "elapsed_s": 60.0,
+                    "pid": 97531,
+                },
+            ),
+            {},
+        ),
+    ]
+
+
+def test_coordinator_injects_heartbeat_registry_into_supporting_worker_factory(
+    tmp_path: Path,
+) -> None:
+    """The coordinator shares its clock-backed registry with a capable pool."""
+    from hephaestus.automation.pipeline.agent_heartbeat import AgentHeartbeatRegistry
+
+    captured: list[AgentHeartbeatRegistry] = []
+
+    def pool_factory(
+        *,
+        size: int,
+        shutdown: threading.Event,
+        completion_q: CompletionQueue,
+        agent_heartbeats: AgentHeartbeatRegistry | None = None,
+        **_kwargs: object,
+    ) -> FakeWorkerPool:
+        assert agent_heartbeats is not None
+        captured.append(agent_heartbeats)
+        return FakeWorkerPool(size=size, shutdown=shutdown, completion_q=completion_q)
+
+    auxiliary = FakeWorkerPool()
+    coordinator = Coordinator(
+        PipelineConfig(
+            org="org",
+            repos=[],
+            loops=1,
+            projects_dir=tmp_path,
+            rate_guard_enabled=False,
+        ),
+        github=FakeStageGitHub(),
+        pool_factory=pool_factory,
+        auxiliary_pool_factory=auxiliary.factory,
+        install_signals=False,
+    )
+
+    assert captured == [coordinator._agent_heartbeats]

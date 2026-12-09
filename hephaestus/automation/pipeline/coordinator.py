@@ -39,6 +39,7 @@ from hephaestus.automation.pipeline.work_item import (
 )
 from hephaestus.git.git_utils import issue_auto_impl_branch_name
 
+from .agent_heartbeat import AgentHeartbeatRegistry
 from .coordinator_dispatch import ImplementationDispatcher
 from .coordinator_execution import ExecutionCoordinator
 from .coordinator_issue_classification import IssueClassificationCoordinator
@@ -61,11 +62,15 @@ def _worker_runtime_options(
     worker_factory: Callable[..., MainWorker],
     run_identity: str,
     fleet_executor: FleetExecutor | None,
+    agent_heartbeats: AgentHeartbeatRegistry,
 ) -> dict[str, ct.Any]:
     """Pass optional runtime arguments without changing ordinary worker adapters."""
     options: dict[str, ct.Any] = {}
-    if "run_identity" in inspect.signature(worker_factory).parameters:
+    parameters = inspect.signature(worker_factory).parameters
+    if "run_identity" in parameters:
         options["run_identity"] = run_identity
+    if "agent_heartbeats" in parameters:
+        options["agent_heartbeats"] = agent_heartbeats
     if fleet_executor is not None:
         options["fleet_executor"] = fleet_executor
     return options
@@ -129,6 +134,7 @@ class Coordinator(
             raise ValueError("learning_queue_capacity must be positive")
         _require_percentage_threshold(config.alert_queue_depth_threshold)
         self._monotonic = monotonic or time.monotonic
+        self._agent_heartbeats = AgentHeartbeatRegistry(clock=self._monotonic)
         self._wall_time = wall_time or time.time
         self.shutdown = shutdown_event or threading.Event()
         self.shutdown_event = self.shutdown
@@ -206,7 +212,12 @@ class Coordinator(
                 ),
                 podman_machine=config.podman_machine,
                 git_lock_timeout=config.git_lock_timeout,
-                **_worker_runtime_options(WorkerPool, config.run_identity, fleet_executor),
+                **_worker_runtime_options(
+                    WorkerPool,
+                    config.run_identity,
+                    fleet_executor,
+                    self._agent_heartbeats,
+                ),
             )
             from hephaestus.automation.pipeline.auxiliary_worker_pool import AuxiliaryWorkerPool
 
@@ -223,7 +234,12 @@ class Coordinator(
                 size=work_window,
                 shutdown=self._worker_shutdown,
                 completion_q=self.completion_q,
-                **_worker_runtime_options(pool_factory, config.run_identity, None),
+                **_worker_runtime_options(
+                    pool_factory,
+                    config.run_identity,
+                    None,
+                    self._agent_heartbeats,
+                ),
             )
             auxiliary_pool = auxiliary_pool_factory(
                 size=config.learning_workers,

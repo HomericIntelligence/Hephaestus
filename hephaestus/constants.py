@@ -82,6 +82,8 @@ PRE_PR_TEST_TIMEOUT: int = 600
 # The value zero disables the checkpoint feature (kill switch). The default
 # is zero: an operator selects an interval to enable the feature.
 IMPLEMENTER_CHECKPOINT_INTERVAL_S: int = 0
+# Agent-phase liveness has a fixed cadence independent of optional checkpoints.
+AGENT_HEARTBEAT_INTERVAL_S: float = 60.0
 
 # Marker file that identifies the repo root in a dev checkout.
 _REPO_ROOT_MARKER = "pyproject.toml"

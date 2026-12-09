@@ -53,6 +53,7 @@ from hephaestus.agents.pyxis_artifact_io import (
 )
 from hephaestus.agents.runtime import (
     AgentExecutionError,
+    ProcessTracker,
     resolve_agent,
     resume_agent_session,
     run_agent_session,
@@ -80,6 +81,7 @@ from hephaestus.automation.host_capabilities import (
 )
 from hephaestus.automation.learn import compact_agent_session
 from hephaestus.automation.models import DEFAULT_STATE_DIR
+from hephaestus.automation.pipeline.agent_heartbeat import AgentHeartbeatRegistry
 from hephaestus.automation.pipeline.diagnostics import (
     _JOB_RESULT_ERROR_MAX as _ERR_MAX,
     _JOB_RESULT_TAIL as _TAIL,
@@ -539,6 +541,7 @@ class WorkerPool:
         run_identity: str = "unknown",
         git_lock_timeout: int = 7200,
         fleet_executor: FleetJobExecutor | None = None,
+        agent_heartbeats: AgentHeartbeatRegistry | None = None,
     ) -> None:
         """Initialize the pool.
 
@@ -569,6 +572,7 @@ class WorkerPool:
             run_identity: Bounded identity for holder diagnostics from this run.
             git_lock_timeout: Maximum passive wait for an ordinary Git job.
             fleet_executor: Explicit route for one admitted Fleet implementation turn.
+            agent_heartbeats: Shared registry for main-lane agent observations.
 
         """
         if podman_machine is not None:
@@ -580,6 +584,7 @@ class WorkerPool:
         self._run_identity = run_identity
         self._git_lock_timeout = git_lock_timeout
         self._fleet_executor = fleet_executor
+        self._agent_heartbeats = agent_heartbeats
         self._podman_machine = podman_machine
         self._executor = ThreadPoolExecutor(
             max_workers=size,
@@ -902,7 +907,19 @@ class WorkerPool:
             )
         else:
             try:
-                result = self._execute_job(job, start)
+                if isinstance(job, AgentJob) and self._agent_heartbeats is not None:
+                    with self._agent_heartbeats.observe(
+                        claim_key,
+                        claim_stage,
+                        job.agent,
+                    ) as process_tracker:
+                        result = self._execute_job(
+                            job,
+                            start,
+                            process_tracker=process_tracker,
+                        )
+                else:
+                    result = self._execute_job(job, start)
             except (KeyboardInterrupt, SystemExit, GeneratorExit) as exc:
                 # Preserve the executing worker identity for process-control
                 # escapes. The future callback may run outside the worker
@@ -952,15 +969,21 @@ class WorkerPool:
         | AthenaSkillJob
         | HostCapabilityJob,
         start: float,
+        *,
+        process_tracker: ProcessTracker | None = None,
     ) -> JobResult:
-        """Dispatch one job."""
+        """Dispatch one job with its optional agent-phase observation."""
         if isinstance(job, AthenaSkillJob):
             result = self._run_athena_skill(job)
         elif isinstance(job, AgentJob):
             deadline_s = start + job.timeout_s
             if job.deadline_s is not None:
                 deadline_s = min(deadline_s, job.deadline_s)
-            result = self._run_agent(job, deadline_s=deadline_s)
+            result = self._run_agent(
+                job,
+                deadline_s=deadline_s,
+                process_tracker=process_tracker,
+            )
         elif isinstance(job, BuildTestJob):
             result = self._run_build_test(job)
         elif isinstance(job, HostCapabilityJob):
@@ -1367,6 +1390,7 @@ class WorkerPool:
         job: AgentJob,
         *,
         deadline_s: float | None = None,
+        process_tracker: ProcessTracker | None = None,
     ) -> JobResult:
         """Run one agent job and return one result to the queue.
 
@@ -1408,6 +1432,7 @@ class WorkerPool:
                     cwd,
                     deadline_s=deadline_s,
                     remaining_timeout=remaining_timeout,
+                    process_tracker=process_tracker,
                     **({"source_fence": fleet_fence} if fleet_fence is not None else {}),
                 )
 
@@ -1475,6 +1500,7 @@ class WorkerPool:
         deadline_s: float,
         remaining_timeout: Callable[[], int],
         source_fence: FleetAttemptFence | None = None,
+        process_tracker: ProcessTracker | None = None,
     ) -> JobResult:
         """Execute one provider turn while the caller holds its source lease."""
         if self._fleet_executor is not None:
@@ -1550,6 +1576,9 @@ class WorkerPool:
                     scope = DEFAULT_TOOL_SCOPE
                 else:
                     scope = tool_scope_for(session_agent)
+                tracker_options: dict[str, Any] = (
+                    {"process_tracker": process_tracker} if process_tracker is not None else {}
+                )
                 stdout, claude_session_id = claude_invoke.invoke_claude_with_session(
                     repo=job.repo,
                     issue=job.issue,
@@ -1570,6 +1599,7 @@ class WorkerPool:
                         if job.execution_request is not None
                         else None
                     ),
+                    **tracker_options,
                 )
                 return stdout, claude_session_id, None, ()
             if job.resume_binding is not None:
@@ -1582,7 +1612,7 @@ class WorkerPool:
                     model=job.model,
                     sandbox=job.sandbox,
                     approval="never",
-                    process_tracker=subprocess_registry.track_process_group,
+                    process_tracker=process_tracker or subprocess_registry.track_process_group,
                     remaining_timeout=remaining_timeout,
                     execution_request=job.execution_request,
                     resume_binding=job.resume_binding,
@@ -1599,7 +1629,7 @@ class WorkerPool:
                     model=job.model,
                     sandbox=job.sandbox,
                     approval="never",
-                    process_tracker=subprocess_registry.track_process_group,
+                    process_tracker=process_tracker or subprocess_registry.track_process_group,
                     remaining_timeout=remaining_timeout,
                     execution_request=job.execution_request,
                     resume_binding=job.resume_binding,
@@ -1615,7 +1645,7 @@ class WorkerPool:
                     model=job.model,
                     sandbox=job.sandbox,
                     approval="never",
-                    process_tracker=subprocess_registry.track_process_group,
+                    process_tracker=process_tracker or subprocess_registry.track_process_group,
                     execution_request=job.execution_request,
                     resume_binding=job.resume_binding,
                     disable_pi_automation=job.disable_pi_automation,

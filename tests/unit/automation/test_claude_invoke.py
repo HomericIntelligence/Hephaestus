@@ -320,3 +320,73 @@ def test_durable_review_never_changes_its_recorded_model(
             session_lifecycle=lifecycle,
         )
     assert seen == ["Primary"]
+
+
+def test_run_tracked_uses_supplied_process_tracker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Claude subprocess shares the agent-phase PID observation."""
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    from hephaestus.agents import claude_invoke
+
+    process = MagicMock()
+    process.pid = 2468
+    process.returncode = 0
+    process.communicate.return_value = ("quiet output", "")
+    tracker = MagicMock(return_value=nullcontext())
+    monkeypatch.setattr(subprocess, "Popen", MagicMock(return_value=process))
+
+    result = claude_invoke._run_tracked(
+        ["claude", "--print"],
+        stdin_text=None,
+        timeout=10,
+        env={},
+        use_devnull_stdin=True,
+        cwd=".",
+        process_tracker=tracker,
+    )
+
+    assert result.stdout == "quiet output"
+    tracker.assert_called_once_with(2468)
+    process.communicate.assert_called_once_with(input=None, timeout=10)
+
+
+def test_model_fallback_forwards_the_same_process_tracker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Each model attempt receives the one outer agent-phase tracker."""
+    from unittest.mock import MagicMock
+
+    from hephaestus.agents import claude_invoke
+
+    tracker = MagicMock()
+    invoke = MagicMock(
+        side_effect=[
+            ('{"is_error":true,"result":"' + MODEL_CAP_MESSAGE + '"}', "first"),
+            ('{"result":"ok"}', "fallback"),
+        ]
+    )
+    monkeypatch.setattr(claude_invoke, "_invoke_claude_once", invoke)
+    monkeypatch.setattr(claude_invoke, "is_model_capped", lambda _model: False)
+    monkeypatch.setattr(claude_invoke, "_record_model_cap", lambda *_args: None)
+
+    stdout, session_id = claude_invoke.invoke_claude_with_session(
+        repo="org/repo",
+        issue=3871,
+        agent="implementer",
+        prompt="test",
+        model="primary",
+        fallback_model_value="fallback",
+        cwd=tmp_path,
+        output_format="json",
+        process_tracker=tracker,
+    )
+
+    assert stdout == '{"result":"ok"}'
+    assert session_id == "fallback"
+    assert invoke.call_count == 2
+    assert [call.kwargs["process_tracker"] for call in invoke.call_args_list] == [
+        tracker,
+        tracker,
+    ]

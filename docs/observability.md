@@ -78,6 +78,56 @@ are constructed only when a metrics port is configured.
   reports prospective removals without deleting them. Cleanup failures are
   warnings and never change pipeline routing or exit status.
 
+## Agent-phase heartbeats
+
+Event-log silence alone is not stall evidence. A provider can do work without
+writing a log record. The coordinator writes an `agent_heartbeat` event for
+each active main-lane agent job, independently of `implementer_progress`
+checkpoints and the existing `pipeline_stalled` alert. Those two existing
+signals keep their current meanings.
+
+The first heartbeat is due when agent execution starts. Later heartbeats use a
+fixed 60-second interval. Emission is best effort: a busy coordinator can write
+a heartbeat late. A delayed observation writes one current heartbeat and
+schedules the next interval from that observation. It does not write catch-up
+records. Event-log write failures do not change pipeline routing.
+
+Each record contains the item key and a payload with the stage, provider,
+elapsed agent-phase seconds, and current process ID. For example:
+
+```json
+{"ts": 1786040400.0, "event": "agent_heartbeat", "fields": ["org/repo#3871", {"stage": "implementation", "provider": "claude", "elapsed_s": 60.0, "pid": 4321}]}
+```
+
+The `pid` field is `null` before child-process creation and for external Codex
+adapter and Fleet execution. For an ordinary provider child,
+`hephaestus.utils.subprocess_registry.process_alive(pid)` supplies a separate
+process-existence check. It calls `os.kill(pid, 0)`. It returns `True` when the
+call succeeds or raises `PermissionError`, and `False` only for
+`ProcessLookupError`. It rejects a nonpositive PID before the call and
+propagates other `OSError` exceptions.
+
+Use this supervisor procedure when agent output is quiet:
+
+1. Find two or more `agent_heartbeat` records for the same item key across more
+   than one 60-second interval. Confirm that `elapsed_s` increases. Allow for
+   best-effort scheduling delays.
+2. Treat advancing heartbeats as evidence that the coordinator and agent phase
+   remain live. Do not treat quiet logs or missing `implementer_progress`
+   records as sufficient evidence for a restart or kill.
+3. When `pid` is an integer, use `process_alive(pid)` as an additional check.
+   When it is `null`, use the current heartbeats and the external executor's
+   own health information.
+4. If heartbeats stop across the expected intervals, inspect the coordinator,
+   worker, and event-log health before intervention. If heartbeats advance but
+   the item makes no useful progress, inspect its stage, provider output,
+   GitHub state, and pull-request state.
+
+A heartbeat does not prove useful work. A PID can be reused after process exit,
+and an unreaped zombie can pass `process_alive`. Use stage, GitHub, and
+pull-request evidence to assess progress. Do not use `process_alive` or a
+heartbeat as the only restart or termination signal.
+
 The alert queue-depth threshold is configurable via
 `PipelineConfig.alert_queue_depth_threshold` (default `100`). It is a percentage
 of each stage queue's bounded capacity, not an absolute count, so `100` alerts

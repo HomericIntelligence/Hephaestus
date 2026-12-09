@@ -226,3 +226,53 @@ def test_no_process_groups_platform_is_a_noop(monkeypatch: pytest.MonkeyPatch) -
     assert reg.terminate_all() == 0
     assert reg.escalate() == ()
     assert reg.force_kill() == ()
+
+
+@pytest.mark.parametrize("pid", [0, -1, -100])
+def test_process_alive_rejects_nonpositive_pid_before_signal(pid: int) -> None:
+    """A nonpositive pid cannot address a process group or the calling process."""
+    with pytest.raises(ValueError, match="positive"):
+        reg.process_alive(pid)
+
+
+def test_process_alive_maps_only_missing_process_to_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Signal permission and unexpected OS errors retain their distinct meanings."""
+    calls: list[tuple[int, int]] = []
+
+    def permitted(pid: int, sig: int) -> None:
+        calls.append((pid, sig))
+        raise PermissionError
+
+    monkeypatch.setattr(os, "kill", permitted)
+    assert reg.process_alive(123) is True
+    assert calls == [(123, 0)]
+
+    monkeypatch.setattr(os, "kill", lambda _pid, _sig: None)
+    assert reg.process_alive(123) is True
+
+    def missing(_pid: int, _sig: int) -> None:
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "kill", missing)
+    assert reg.process_alive(123) is False
+
+    def failed(_pid: int, _sig: int) -> None:
+        raise OSError("injected signal failure")
+
+    monkeypatch.setattr(os, "kill", failed)
+    with pytest.raises(OSError, match="injected signal failure"):
+        reg.process_alive(123)
+
+
+def test_process_alive_sleeping_child() -> None:
+    """A live child needs no output to pass the liveness predicate."""
+    proc = _spawn(_ACCEPTS_SIGTERM)
+    try:
+        assert reg.process_alive(proc.pid) is True
+        assert proc.poll() is None
+        assert reg.process_alive(proc.pid) is True
+    finally:
+        _stop(proc)
+    assert reg.process_alive(proc.pid) is False
