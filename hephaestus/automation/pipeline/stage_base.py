@@ -307,7 +307,7 @@ def stage_timeout(
     phase: str,
     fallback: Callable[[], int] | int,
 ) -> int:
-    """Return a positive typed phase timeout or its provider-aware default."""
+    """Return a positive typed phase timeout or the legacy fixed default."""
     value = getattr(ctx.config, f"{phase}_timeout", None)
     if value is None:
         value = fallback() if callable(fallback) else fallback

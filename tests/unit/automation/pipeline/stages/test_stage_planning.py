@@ -1281,54 +1281,31 @@ class TestPlanningStageStep:
         assert isinstance(result, JobRequest)
         assert result.job.timeout_s == 123
 
-    def test_requirements_recovery_omitted_opencode_timeout_is_7200(
+    def test_requirements_recovery_uses_resolved_opencode_timeout(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
-        """An omitted OpenCode planner budget resolves to 7200 seconds."""
+        """Recovery uses the OpenCode budget resolved by the CLI."""
         stage = PlanningStage()
         item = make_work_item(issue=1, state="REQUIREMENTS_RECOVERY_WAIT")
         item.payload["issue_title"] = "Retry bug"
         item.payload["issue_body"] = f"{PLAN_CANONICAL_MARKER}\nDerived"
 
-        result = stage.step(
-            item,
-            make_ctx(config_overrides={"planner_timeout": None, "planner_agent": "opencode"}),
-        )
+        result = stage.step(item, make_ctx(config_overrides={"planner_timeout": 7200}))
 
         assert isinstance(result, JobRequest)
         assert result.job.timeout_s == 7200
 
-    def test_requirements_recovery_opencode_default_agent_is_7200(
+    def test_requirements_recovery_omitted_timeout_uses_fallback(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
-        """The resolved planner agent decides the omitted budget."""
-        stage = PlanningStage()
-        item = make_work_item(issue=1, state="REQUIREMENTS_RECOVERY_WAIT")
-        item.payload["issue_title"] = "Retry bug"
-        item.payload["issue_body"] = f"{PLAN_CANONICAL_MARKER}\nDerived"
-
-        result = stage.step(
-            item,
-            make_ctx(config_overrides={"planner_timeout": None, "agent": "opencode"}),
-        )
-
-        assert isinstance(result, JobRequest)
-        assert result.job.timeout_s == 7200
-
-    def test_requirements_recovery_omitted_non_opencode_timeout_uses_fallback(
-        self, make_ctx: Any, make_work_item: Any
-    ) -> None:
-        """An omitted non-OpenCode budget uses the adaptive fallback ladder."""
+        """An omitted budget uses the adaptive fallback ladder."""
         stage = PlanningStage()
         item = make_work_item(issue=1, state="REQUIREMENTS_RECOVERY_WAIT")
         item.payload["issue_title"] = "Retry bug"
         item.payload["issue_body"] = f"{PLAN_CANONICAL_MARKER}\nDerived"
         item.attempts["plan"] = 1
 
-        result = stage.step(
-            item,
-            make_ctx(config_overrides={"planner_timeout": None, "planner_agent": "claude"}),
-        )
+        result = stage.step(item, make_ctx(config_overrides={"planner_timeout": None}))
 
         assert isinstance(result, JobRequest)
         assert result.job.timeout_s == 2700
