@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -18,6 +17,8 @@ from hephaestus.fleet.stage_contract import RESULT_SCHEMA, bind_result, digest, 
 from hephaestus.git.commit_paths import parse_porcelain_status
 from hephaestus.git.gh.client import _gh_call
 from hephaestus.git.git_utils import commit_if_changes, publish_branch_if_absent
+from hephaestus.utils.git import run_git
+from hephaestus.utils.helpers import SubprocessError, TimeoutExpired, run_subprocess
 
 if TYPE_CHECKING:
     from hephaestus.fleet.worker import FleetWorker
@@ -163,20 +164,24 @@ def _envelope(
 def _status(workspace: Path) -> list[str]:
     """Return the bounded repository-relative dirty path classification."""
     try:
-        output = subprocess.check_output(
-            ["git", "-C", str(workspace), "status", "--porcelain", "-z"], text=True
-        )
-    except (OSError, subprocess.SubprocessError) as error:
+        output = run_git(
+            ["git", "-C", str(workspace), "status", "--porcelain", "-z"],
+            env=os.environ.copy(),
+            timeout=None,
+        ).stdout
+    except (OSError, SubprocessError) as error:
         raise _StageError("workspace_unavailable") from error
     return [path for _status, path in parse_porcelain_status(output)]
 
 
 def _head(workspace: Path) -> str:
     try:
-        return subprocess.check_output(
-            ["git", "-C", str(workspace), "rev-parse", "HEAD"], text=True
-        ).strip()
-    except (OSError, subprocess.SubprocessError) as error:
+        return run_git(
+            ["git", "-C", str(workspace), "rev-parse", "HEAD"],
+            env=os.environ.copy(),
+            timeout=None,
+        ).stdout.strip()
+    except (OSError, SubprocessError) as error:
         raise _StageError("workspace_unavailable") from error
 
 
@@ -226,7 +231,7 @@ def _add_worktree(worker: FleetWorker, workspace: Path, base_revision: str) -> N
         base_revision,
     ]
     if not workspace.exists():
-        subprocess.run(arguments, check=True, capture_output=True, text=True)
+        run_git(arguments, env=os.environ.copy(), timeout=None)
         return
     runtime = workspace / ".fleet-runtime"
     with tempfile.TemporaryDirectory(
@@ -235,7 +240,7 @@ def _add_worktree(worker: FleetWorker, workspace: Path, base_revision: str) -> N
         preserved = Path(temporary) / "runtime"
         runtime.rename(preserved)
         try:
-            subprocess.run(arguments, check=True, capture_output=True, text=True)
+            run_git(arguments, env=os.environ.copy(), timeout=None)
         finally:
             preserved.rename(runtime)
 
@@ -271,7 +276,7 @@ def _prepare_workspace(worker: FleetWorker, command: dict[str, Any]) -> tuple[li
             paths = _status(workspace)
     except _StageError:
         raise
-    except (OSError, subprocess.SubprocessError) as error:
+    except (OSError, SubprocessError) as error:
         raise _StageError("workspace_unavailable") from error
     if len(paths) > 4096:
         raise _StageError("workspace_change_limit")
@@ -339,15 +344,14 @@ def _run_tests(
         "summaryDigest": digest(""),
     }
     try:
-        completed = subprocess.run(
+        completed = run_subprocess(
             test_command,
+            env=os.environ.copy(),
             cwd=workspace,
             check=False,
-            capture_output=True,
-            text=True,
             timeout=timeout,
         )
-    except subprocess.TimeoutExpired as error:
+    except TimeoutExpired as error:
         record.update(
             exitCode=124,
             durationSeconds=min(86_400, int(time.monotonic() - started)),
@@ -372,11 +376,12 @@ def _run_tests(
 def _changed_paths(workspace: Path, base_revision: str) -> list[str]:
     """Include committed and retained uncommitted paths relative to the admitted base."""
     try:
-        output = subprocess.check_output(
+        output = run_git(
             ["git", "-C", str(workspace), "diff", "--name-only", "-z", base_revision, "--"],
-            text=True,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
+            env=os.environ.copy(),
+            timeout=None,
+        ).stdout
+    except (OSError, SubprocessError) as error:
         raise _StageError("workspace_unavailable") from error
     committed = {path for path in output.split("\0") if path}
     return sorted(committed | set(_status(workspace)))
@@ -394,7 +399,7 @@ def _pull_request(command: dict[str, Any], deadline: float) -> dict[str, Any]:
             "--head",
             command["branch"],
             "--title",
-            f"Implement issue #{command['issue']}",
+            f"feat(fleet): implement issue #{command['issue']}",
             "--body",
             body,
         ],
@@ -430,15 +435,15 @@ def _publish_implementation(
     head_revision = committed if isinstance(committed, str) else _head(workspace)
     try:
         publish_branch_if_absent(command["branch"], head_revision, workspace)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, TimeoutExpired):
         raise
-    except (RuntimeError, subprocess.SubprocessError) as error:
+    except (RuntimeError, SubprocessError) as error:
         raise _StageError("push_rejected") from error
     try:
         pull_request = _pull_request(command, deadline)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, TimeoutExpired):
         raise
-    except (RuntimeError, subprocess.SubprocessError) as error:
+    except (RuntimeError, SubprocessError) as error:
         raise _StageError("pr_creation_rejected") from error
     return head_revision, pull_request
 
@@ -540,7 +545,7 @@ def run_stage(
         )
         worker.journal.complete(journal_command, result)
         return result
-    except (OSError, ProviderError, subprocess.TimeoutExpired):
+    except (OSError, ProviderError, TimeoutExpired):
         # A provider, containment, deadline, or transport failure can have an
         # unknown side effect. Keep
         # the intent without a terminal receipt so replay cannot repeat the turn.

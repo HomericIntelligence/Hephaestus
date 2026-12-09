@@ -20,7 +20,7 @@ from hephaestus.fleet.journal import WorkerJournal
 from hephaestus.fleet.provider import ProviderError
 from hephaestus.fleet.stage_contract import bind_result
 from hephaestus.fleet.worker import FleetWorker
-from hephaestus.fleet.worker_cli import _dispatch
+from scripts.check_conventional_commit import validate_subject
 
 pytestmark = pytest.mark.precommit
 PROMPT = "Implement the admitted stage without publishing this private prompt."
@@ -215,7 +215,11 @@ def test_fresh_workspace_runs_tests_publishes_and_replays(monkeypatch, harness) 
     assert calls["commits"][0][2]["disable_hooks"] is False
     assert calls["commits"][0][2]["claude_message_agent"] is None
     assert calls["pushes"][0][:2] == ("3853-stage", worker.base)
-    body = calls["pulls"][0][0][-1]
+    pull_request = calls["pulls"][0][0]
+    title = pull_request[pull_request.index("--title") + 1]
+    assert title == "feat(fleet): implement issue #3853"
+    assert validate_subject(title, allow_machinery=False) is None
+    body = pull_request[-1]
     assert "\nCloses #3853\n" in f"\n{body}\n"
     assert PROMPT.encode() not in (worker.journal.directory / "receipts.jsonl").read_bytes()
     assert (
@@ -566,7 +570,7 @@ def test_run_stage_cli_dispatch_keeps_the_private_message_together() -> None:
 
     worker = Worker()
     message = {"operation": "run-stage", "promptBody": PROMPT, "testCommand": TEST_COMMAND}
-    assert _dispatch(cast(FleetWorker, worker), message) == {"status": "completed"}
+    assert worker_cli._dispatch(cast(FleetWorker, worker), message) == {"status": "completed"}
     assert worker.message is message
 
 
