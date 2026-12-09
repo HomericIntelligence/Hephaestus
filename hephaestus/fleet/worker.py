@@ -327,6 +327,14 @@ class FleetWorker:
             self.journal.complete(command, result)
         return result
 
+    def run_stage(
+        self, message: dict[str, Any], *, prompt_body: str | None = None
+    ) -> dict[str, Any]:
+        """Run one admitted stage with its resolved prompt kept out of argv."""
+        from hephaestus.fleet.stage_runner import run_stage
+
+        return run_stage(self, message, prompt_body=prompt_body)
+
     def _execute(self, command: dict[str, Any]) -> dict[str, Any]:
         operation = command["operation"]
         if operation == "drain":

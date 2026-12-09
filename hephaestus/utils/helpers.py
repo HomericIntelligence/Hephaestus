@@ -30,6 +30,12 @@ logger = get_logger(__name__)
 METADATA_TIMEOUT: int = 10
 NETWORK_TIMEOUT: int = 120
 
+# Re-export the standard failure types at the process boundary. Callers can
+# classify failures without importing the process-execution module.
+CalledProcessError = subprocess.CalledProcessError
+SubprocessError = subprocess.SubprocessError
+TimeoutExpired = subprocess.TimeoutExpired
+
 
 class SubprocessOutputLimitExceeded(subprocess.SubprocessError):
     """Report that a subprocess exceeded its combined output limit."""
