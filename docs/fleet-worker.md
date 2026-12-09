@@ -263,6 +263,56 @@ the applicable cleanup is confirmed.
 Assignment fields can also appear in `payload` for an attached client. Duplicate
 fields must agree with the controller envelope. Conflicts fail before dispatch.
 
+### Worker-owned stage execution
+
+The private attachment accepts `run-stage` with a validated `hi/fleet/stage/v1`
+command and two private attachment fields. `promptBody` contains the resolved
+prompt. `testCommand` is the configured argument vector for the stage test. Keep
+both fields in the same private JSON message as the command. Do not put the prompt
+or test argument vector in command-line arguments, journal records, activity
+events, or result receipts. The command retains only their references or digests.
+
+Use the CLI with the JSON message on standard input:
+
+```sh
+hephaestus-fleet-worker run-stage --state-dir /srv/fleet/state < stage-message.json
+```
+
+The command requires one admitted, idle session with a live provider thread, the
+current worker generation, and the matching assignment, stage, issue, and
+workspace. It checks the current containment lease before the provider turn. The
+worker checks the SHA-256 digest of the resolved prompt before any provider,
+workspace, test, commit, push, or pull-request action. One command runs at most
+one provider turn.
+
+The worker creates a missing workspace with `git worktree add --detach` at the
+command's `baseRevision`. The trusted workspace root identifies the admitted
+source repository. The sidecar
+`workspace_root/.stage-receipts/<workspaceKey>.json` uses schema
+`hi/fleet/stage/workspace/v1` and records the workspace key, generation, and base
+revision. It stays outside the worktree and worker journal. Reattachment requires
+this record and the same generation and base revision. A clean worktree must also
+remain at the base revision. A dirty worktree keeps every edit. The worker
+classifies its paths and never resets or cleans it to make a command succeed.
+
+After the provider turn, the worker runs `testCommand` in the workspace with
+`budgets.testTimeoutSeconds`. It retains only the command digest, exit code,
+duration, and output digest. An implementation stage signs a commit when changes
+exist, runs the configured Git hooks, publishes the admitted branch with
+absent-ref force-with-lease protection, and creates a pull request whose body
+contains `Closes #<issue>` on its own line. Planning and review stages do not
+publish. Their terminal records use `plan_recorded` or `review_recorded` and the
+private result reference.
+
+The reply uses the common worker acknowledgment envelope. Its receipt is one
+validated `hi/fleet/stage-result/v1` record. A retained command ID returns the
+original result without another provider turn, test, push, or pull request.
+Provider, containment, deadline, or uncertain transport failure returns `blocked`
+and retains the intent for reconciliation. A repeated uncertain command returns
+`outcome_unknown`. Test failure, test timeout, push rejection, and pull-request
+rejection return `failed` with their reason codes. A dirty tree, a failed test,
+and a rejected publication never remove existing work.
+
 ### Private terminal job results
 
 The private attachment accepts `associate-job` and `job-result` with schema
