@@ -731,6 +731,30 @@ def test_retained_toolchain_cannot_add_an_agent_writable_path_entry(
         container_environment(TOOL_ENVIRONMENT, document)
 
 
+def test_retained_toolchain_rejects_parent_components_in_environment_and_inspection(
+    tmp_path: Path, trusted_toolchain_home: Path
+) -> None:
+    """Reject retained traversal before PATH mapping and retained-spec inspection."""
+    from hephaestus.fleet.containment import TOOL_ENVIRONMENT, ContainerSpec, container_environment
+
+    root = tmp_path / "toolchain"
+    toolchain_files(root)
+    outside = specification(tmp_path).workspace / "python3.13"
+    outside.write_text("#!/bin/sh\nexit 0\n")
+    outside.chmod(0o700)
+    document = {
+        "root": str(root),
+        "interpreter": str(root / "bin/../../workspace/python3.13"),
+    }
+    with pytest.raises(ValueError, match="invalid_toolchain_interpreter"):
+        container_environment(TOOL_ENVIRONMENT, document)
+
+    retained = specification(tmp_path).document()
+    retained["toolchain"] = document
+    with pytest.raises(ValueError, match="invalid_toolchain_interpreter"):
+        ContainerSpec.from_document(retained)
+
+
 @pytest.mark.parametrize("name", [".cache", "sessions", "history", "confidential"])
 def test_toolchain_rejects_private_descendant_paths(
     tmp_path: Path, trusted_toolchain_home: Path, name: str
@@ -743,6 +767,22 @@ def test_toolchain_rejects_private_descendant_paths(
     private = root / name / "state.json"
     private.parent.mkdir()
     private.write_text("{}")
+    with pytest.raises(ValueError, match="invalid_toolchain_root"):
+        ContainerToolchain(root=root, interpreter=Path("bin/python3.13"))
+
+
+@pytest.mark.parametrize("relative", ["cache/uv", ".codex/auth.json", "credentials.json"])
+def test_toolchain_rejects_undeclared_descendant_payloads(
+    tmp_path: Path, trusted_toolchain_home: Path, relative: str
+) -> None:
+    """Expose no payload beyond the declared interpreter, uv, and their parent directories."""
+    from hephaestus.fleet.containment import ContainerToolchain
+
+    root = tmp_path / "toolchain"
+    toolchain_files(root)
+    descendant = root / relative
+    descendant.parent.mkdir(parents=True, exist_ok=True)
+    descendant.write_text("synthetic credential or cached executable\n")
     with pytest.raises(ValueError, match="invalid_toolchain_root"):
         ContainerToolchain(root=root, interpreter=Path("bin/python3.13"))
 
@@ -820,6 +860,10 @@ def test_toolchain_rejects_a_symlink_root_and_workspace_overlap(
     other.mkdir()
     spec = specification(other)
     with pytest.raises(ValueError, match="toolchain_workspace_overlap"):
-        replace(spec, toolchain=make_toolchain(other))
-    with pytest.raises(ValueError, match="toolchain_workspace_overlap"):
         replace(spec, toolchain=make_toolchain(other / "workspace/toolchain"))
+
+    parent = tmp_path / "parent"
+    toolchain = make_toolchain(parent)
+    parent_spec = replace(specification(tmp_path), workspace=parent / "bin")
+    with pytest.raises(ValueError, match="toolchain_workspace_overlap"):
+        replace(parent_spec, toolchain=toolchain)

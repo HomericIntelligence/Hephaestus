@@ -132,14 +132,17 @@ home and all protected roots. The worker user must own this directory, and
 group and other users must not have write access. `interpreter` is a path
 relative to the root and names an executable final CPython 3.13 release. Put an
 executable `uv` beside the interpreter. The same ownership and write-access
-restrictions apply to both files. Do not use a colon, comma, or newline in the
-root or interpreter path. Every descendant must resolve inside the root. Do not
-put `.cache`, sessions, history, confidential, or home content in the toolchain
-root.
+restrictions apply to both files. Do not use a colon, comma, newline, or `..`
+path component in the root or interpreter path. The root can contain only the
+declared interpreter, its adjacent `uv`, and their parent directories. No other
+descendant is permitted, including `cache/uv`, `.codex/auth.json`,
+`credentials.json`, session, history, confidential, or home content. Every
+declared path must resolve inside the root.
 
-At startup, the runtime measures `uv --version` and queries the interpreter for
-structured implementation and version information with private environments and
-10-second limits. It mounts the root read-only at `/opt/toolchain` and prefixes
+At startup, the runtime requires a final numeric `uv X.Y.Z` version and queries
+the interpreter in isolated mode for structured implementation and version
+information. Both processes use private environments and 10-second limits. The
+runtime mounts the root read-only at `/opt/toolchain` and prefixes
 the container `PATH` with the interpreter's mapped bin directory. For this
 example, the prefix is `/opt/toolchain/bin`. Provider mounts cannot overlap or
 shadow `/opt/toolchain`. The container environment does not contain the host

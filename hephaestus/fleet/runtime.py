@@ -327,7 +327,12 @@ def _measure_toolchain(toolchain: ContainerToolchain, codex_home: Path) -> None:
         )
     except OSError as error:
         raise ValueError("toolchain_uv_unavailable") from error
-    if uv.returncode or uv.timed_out or uv.output_overflow:
+    if (
+        uv.returncode
+        or uv.timed_out
+        or uv.output_overflow
+        or re.fullmatch(r"uv [0-9]+\.[0-9]+\.[0-9]+", uv.stdout.strip()) is None
+    ):
         raise ValueError("toolchain_uv_unavailable")
     try:
         interpreter = run_bounded_command(

@@ -322,6 +322,29 @@ def test_toolchain_measurement_uses_adjacent_uv_and_private_bounded_processes(
         assert "AGAMEMNON_API_KEY" not in environment
 
 
+@pytest.mark.parametrize("output", ["", "python 3.13.12\n", "uv 0.12\n", "uv 0.12.7rc1\n"])
+def test_toolchain_measurement_rejects_unverified_uv_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trusted_toolchain_home: Path,
+    output: str,
+) -> None:
+    """Require the adjacent uv process to identify a final numeric uv version."""
+    toolchain = make_toolchain(tmp_path / "toolchain")
+    codex_home = tmp_path / "auth"
+    codex_home.mkdir(mode=0o700)
+    calls = []
+
+    def measure(argv, *, env, timeout):
+        calls.append(argv)
+        return ProcessResult(0, output, "")
+
+    monkeypatch.setattr(runtime, "run_bounded_command", measure, raising=False)
+    with pytest.raises(ValueError, match="toolchain_uv_unavailable"):
+        runtime._measure_toolchain(toolchain, codex_home)
+    assert calls == [(str(toolchain.uv), "--version")]
+
+
 @pytest.mark.parametrize(
     "failure,expected",
     [

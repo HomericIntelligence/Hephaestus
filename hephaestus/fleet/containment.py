@@ -93,8 +93,10 @@ def _reject_history_path(path: Path) -> None:
 
 
 def _reject_toolchain_delimiters(path: Path, error: str) -> None:
-    """Keep a toolchain path out of PATH and Podman mount grammar."""
-    if any(character in str(path) for character in _TOOLCHAIN_PATH_DELIMITERS):
+    """Keep toolchain paths out of PATH, mount grammar, and parent traversal."""
+    if ".." in path.parts or any(
+        character in str(path) for character in _TOOLCHAIN_PATH_DELIMITERS
+    ):
         raise ValueError(error)
 
 
@@ -106,8 +108,14 @@ def _reject_toolchain_private_path(path: Path, error: str = "invalid_toolchain_r
             raise ValueError(error)
 
 
-def _validate_toolchain_descendants(root: Path) -> None:
-    """Validate every real descendant and every link target below the root."""
+def _validate_toolchain_descendants(root: Path, interpreter: Path, uv: Path) -> None:
+    """Permit only the declared executables and their real parent directories."""
+    allowed_files = {interpreter, uv}
+    allowed_directories = {root}
+    for executable in allowed_files:
+        allowed_directories.update(
+            parent for parent in executable.parents if parent.is_relative_to(root)
+        )
 
     def raise_walk_error(error: OSError) -> None:
         raise error
@@ -116,13 +124,20 @@ def _validate_toolchain_descendants(root: Path) -> None:
         for current, directories, files in os.walk(
             root, topdown=True, onerror=raise_walk_error, followlinks=False
         ):
-            for name in (*directories, *files):
+            for name in directories:
                 descendant = Path(current) / name
-                resolved = descendant.resolve(strict=True)
-                if not resolved.is_relative_to(root):
+                if (
+                    descendant not in allowed_directories
+                    or descendant.resolve(strict=True) not in allowed_directories
+                ):
                     raise ValueError("invalid_toolchain_root")
-                _reject_toolchain_private_path(descendant.relative_to(root))
-                _reject_toolchain_private_path(resolved.relative_to(root))
+            for name in files:
+                descendant = Path(current) / name
+                if (
+                    descendant not in allowed_files
+                    or descendant.resolve(strict=True) not in allowed_files
+                ):
+                    raise ValueError("invalid_toolchain_root")
     except OSError as error:
         raise ValueError("invalid_toolchain_root") from error
 
@@ -142,7 +157,7 @@ def _container_destination(value: str) -> str:
         raise ValueError("invalid_container_destination")
     if any(character in value for character in (",", "\n", "\r")):
         raise ValueError("invalid_container_destination")
-    parts = PurePosixPath(value).parts
+    parts = value.split("/")
     if any(part in {"..", "."} for part in parts) or "//" in value:
         raise ValueError("invalid_container_destination")
     if value == "/" or value.endswith("/"):
@@ -485,7 +500,7 @@ class ContainerToolchain:
             raise ValueError("invalid_toolchain_uv")
         _reject_toolchain_delimiters(uv, "invalid_toolchain_uv")
         _reject_toolchain_private_path(uv, "invalid_toolchain_uv")
-        _validate_toolchain_descendants(root)
+        _validate_toolchain_descendants(root, interpreter, uv)
         _container_toolchain_bin(root, interpreter)
 
     @property

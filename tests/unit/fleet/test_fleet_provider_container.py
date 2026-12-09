@@ -150,6 +150,8 @@ def test_provider_spec_rejects_cross_agent_state_and_global_history(tmp_path: Pa
         ("/opt", "invalid_provider_mount_destination"),
         ("/opt/toolchain", "invalid_provider_mount_destination"),
         ("/opt/toolchain/bin/uv", "invalid_provider_mount_destination"),
+        ("/opt/.", "invalid_container_destination"),
+        ("/opt/./toolchain", "invalid_container_destination"),
     ],
 )
 def test_provider_mount_destinations_cannot_shadow_the_toolchain(
