@@ -216,7 +216,6 @@ class ExecutionCoordinator(_CoordinatorHost):
                 auth_status_timeout=self.config.auth_status_timeout,
                 pi_isolation_adapter=self.config.pi_isolation_adapter,
                 pi_dir=self.config.pi_dir,
-                fallback_model=self.config.fallback_model,
                 plugin_skills_dir=self.config.plugin_skills_dir,
             )
         elif isinstance(job, CompactJob):

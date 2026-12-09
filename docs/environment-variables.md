@@ -99,7 +99,7 @@ options use seconds. Neither option reduces the Git network-operation time.
 
 | Removed surface | Explicit replacement |
 | --- | --- |
-| Planner, implementer, reviewer, and fallback model variables | `--planner-model MODEL[:EFFORT]`, `--implementer-model MODEL[:EFFORT]`, `--reviewer-model MODEL[:EFFORT]`, and `--fallback-model MODEL[:EFFORT]`; role option → `--model` → fixed Claude or Codex role default, or configured OpenCode or Pi default |
+| Per-step agent and model selection | `--planner AGENT[:MODEL[:THINKING]]`, `--plan-reviewer AGENT[:MODEL[:THINKING]]`, `--implementer AGENT[:MODEL[:THINKING]]`, `--implementation-reviewer AGENT[:MODEL[:THINKING]]`, `--merge-wait AGENT[:MODEL[:THINKING]]`, `--drive-green AGENT[:MODEL[:THINKING]]`; loop categories `--plan-agent`, `--impl-agent`, `--cicd-agent`; global fallback `--agent AGENT[:MODEL[:THINKING]]` |
 | Advise and learn model variables | Retired without a CLI replacement: modern advise/learn work is deterministic, host-owned Mnemosyne execution and does not select an agent provider model |
 | Pi provider/model variables | `--pi-alias-config PATH` pointing to an owner-only, non-symlink, mode-`0600` TOML file with exactly `provider` and `model` |
 | Pi automation kill switch | `--disable-pi-automation` in the typed runtime policy |

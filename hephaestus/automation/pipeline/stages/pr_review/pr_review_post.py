@@ -96,8 +96,8 @@ class PrReviewPost(_PrReviewHost):
         job = AgentJob(
             repo=item.repo,
             issue=issue,
-            agent=agent_provider(ctx, "reviewer"),
-            model=stage_model(ctx, "reviewer", reviewer_model),
+            agent=agent_provider(ctx, "implementation-reviewer"),
+            model=stage_model(ctx, "implementation-reviewer", reviewer_model),
             prompt_builder=build_bounded_review_validation_prompt,
             cwd=workspace.cwd,
             timeout_s=stage_timeout(ctx, "reviewer", pr_reviewer_claude_timeout),

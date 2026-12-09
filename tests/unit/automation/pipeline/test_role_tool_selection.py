@@ -1,4 +1,4 @@
-"""Check independent tool and model selection for pipeline roles."""
+"""Check fully-specified agent selection for pipeline stage slots."""
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,22 +7,26 @@ from typing import cast
 from hephaestus.automation.pipeline.stage_base import StageContext, agent_provider, stage_model
 
 
-def test_role_tool_overrides_global_tool_without_changing_model() -> None:
-    """A role tool keeps the explicit global model."""
+def test_explicit_stage_selection_replaces_the_global_selection() -> None:
+    """A stage-specific selection replaces the global one outright."""
+    from hephaestus.agents.selection import AgentSpec
+
     context = cast(
         StageContext,
         SimpleNamespace(
             config=SimpleNamespace(
                 agent="codex",
-                reviewer_agent="claude",
-                model="gpt-6-astra:max",
-                reviewer_model="",
+                global_spec=AgentSpec(agent="codex", model="gpt-6-astra", thinking="max"),
+                planner_spec=AgentSpec(),
+                plan_reviewer_spec=AgentSpec(agent="claude"),
+                implementer_spec=AgentSpec(),
             )
         ),
     )
-    assert agent_provider(context, "reviewer") == "claude"
+    assert agent_provider(context, "plan-reviewer") == "claude"
     assert agent_provider(context, "planner") == "codex"
-    assert stage_model(context, "reviewer", lambda: "legacy") == "gpt-6-astra:max"
+    assert stage_model(context, "plan-reviewer", lambda: "legacy") == ""
+    assert stage_model(context, "planner", lambda: "legacy") == "gpt-6-astra:max"
 
 
 def test_role_admission_receives_only_that_roles_model() -> None:
@@ -33,17 +37,21 @@ def test_role_admission_receives_only_that_roles_model() -> None:
     from hephaestus.automation.role_selection import resolve_role_agents
 
     args = Namespace(
-        agent="codex",
-        model="Global:max",
-        reviewer_agent="claude",
-        reviewer_model="Review",
-        planner_model="Plan",
-        fallback_model="",
+        agent="codex:Global:max",
+        planner="codex:Plan",
+        plan_reviewer="claude:Review",
+        plan_agent=None,
+        impl_agent=None,
+        cicd_agent=None,
     )
     resolver = Mock(side_effect=lambda agent, **kwargs: agent)
-    agent, roles = resolve_role_agents(args, ("planner", "reviewer"), resolver=resolver)
-    assert agent == "codex"
-    assert roles == {"planner": "codex", "reviewer": "claude"}
+    global_spec, roles = resolve_role_agents(args, ("planner", "plan-reviewer"), resolver=resolver)
+    assert global_spec.agent == "codex"
+    assert global_spec.model == "Global"
+    assert roles["planner"].agent == "codex"
+    assert roles["planner"].model == "Plan"
+    assert roles["plan-reviewer"].agent == "claude"
+    assert roles["plan-reviewer"].model == "Review"
     assert resolver.call_args_list[0].kwargs["model_references"] == ("Plan",)
     assert resolver.call_args_list[1].kwargs["model_references"] == ("Review",)
 
@@ -100,23 +108,30 @@ def test_legacy_session_requires_selection_identity(tmp_path: Path) -> None:
 
 
 def test_all_role_overrides_do_not_detect_an_unused_global_tool() -> None:
-    """Explicit role tools do not require another installed tool."""
+    """Explicit role selections do not require another installed tool."""
     from argparse import Namespace
     from unittest.mock import Mock
 
+    from hephaestus.agents.selection import AgentSpec
     from hephaestus.automation.role_selection import resolve_role_agents
 
     args = Namespace(
         agent=None,
-        model="Shared",
-        planner_agent="codex",
-        reviewer_agent="opencode",
-        implementer_agent="pi",
+        planner="codex",
+        plan_reviewer="opencode",
+        implementer="pi",
+        plan_agent=None,
+        impl_agent=None,
+        cicd_agent=None,
     )
     resolver = Mock(side_effect=lambda agent, **kwargs: agent)
-    global_agent, roles = resolve_role_agents(
-        args, ("planner", "implementer", "reviewer"), resolver=resolver
+    global_spec, roles = resolve_role_agents(
+        args, ("planner", "implementer", "plan-reviewer"), resolver=resolver
     )
-    assert global_agent == ""
-    assert roles == {"planner": "codex", "implementer": "pi", "reviewer": "opencode"}
+    assert global_spec == AgentSpec()
+    assert roles == {
+        "planner": AgentSpec(agent="codex"),
+        "implementer": AgentSpec(agent="pi"),
+        "plan-reviewer": AgentSpec(agent="opencode"),
+    }
     assert all(call.args[0] is not None for call in resolver.call_args_list)

@@ -14,6 +14,7 @@ import pytest
 from hephaestus.agents.execution_policy import AgentRole, SessionLifecycle
 from hephaestus.agents.model_selection import AgentModelSelection
 from hephaestus.agents.pi_session import create_pi_binding
+from hephaestus.agents.selection import AgentSpec
 from hephaestus.agents.workspace import SourceLane
 from hephaestus.automation.learning_journal import LearningJournalStore
 from hephaestus.automation.pipeline.diagnostics import bounded_pipeline_diagnostic
@@ -566,7 +567,10 @@ class TestPlanReviewStageStep:
         ctx = make_ctx(
             github=github,
             plan_review_sessions=store,
-            config_overrides={"agent": "claude", "reviewer_model": ":provider-default"},
+            config_overrides={
+                "agent": "claude",
+                "plan_reviewer_spec": AgentSpec(agent="claude", thinking="provider-default"),
+            },
         )
         item = make_work_item(issue=642, state="ENTER")
         stage = PlanReviewStage()
@@ -602,7 +606,7 @@ class TestPlanReviewStageStep:
         ctx = make_ctx(
             github=github,
             plan_review_sessions=store,
-            config_overrides={"agent": provider, "reviewer_model": ""},
+            config_overrides={"agent": provider, "plan_reviewer_spec": AgentSpec(agent=provider)},
         )
         item = make_work_item(issue=640, state="ENTER")
         stage = PlanReviewStage()
@@ -628,7 +632,9 @@ class TestPlanReviewStageStep:
             plan_review_sessions=store,
             config_overrides={
                 "agent": provider,
-                "reviewer_model": "private/provider:model:future-effort",
+                "plan_reviewer_spec": AgentSpec(
+                    agent=provider, model="private/provider:model", thinking="future-effort"
+                ),
             },
         )
         item = make_work_item(issue=641, state="ENTER")
@@ -801,7 +807,10 @@ class TestPlanReviewStageStep:
         old_ctx = make_ctx(
             github=github,
             plan_review_sessions=store,
-            config_overrides={"agent": "pi", "reviewer_model": "old-model"},
+            config_overrides={
+                "agent": "pi",
+                "plan_reviewer_spec": AgentSpec(agent="pi", model="old-model"),
+            },
         )
         stage = PlanReviewStage()
         old_item = make_work_item(issue=3680, state="ENTER")
@@ -821,7 +830,7 @@ class TestPlanReviewStageStep:
             plan_review_sessions=store,
             config_overrides={
                 "agent": selected_provider,
-                "reviewer_model": selected_model,
+                "plan_reviewer_spec": AgentSpec(agent=selected_provider, model=selected_model),
             },
         )
         item = make_work_item(issue=3680, state="ENTER")
@@ -2580,7 +2589,7 @@ def test_amendment_without_planner_session_starts_new(
 ) -> None:
     """A seeded plan can be amended without a prior planner conversation."""
     stage = PlanReviewStage()
-    ctx = make_ctx(config_overrides={"planner_agent": provider})
+    ctx = make_ctx(config_overrides={"planner_spec": AgentSpec(agent=provider)})
     item = make_work_item(issue=10, state="AMEND_WAIT")
     result = stage.step(item, ctx)
     assert isinstance(result, JobRequest)
@@ -2680,8 +2689,7 @@ def test_provider_failure_uses_fallback_then_default_then_holds(
         github=github,
         plan_review_sessions=store,
         config_overrides={
-            "reviewer_model": "primary-model",
-            "fallback_model": "fallback-model",
+            "plan_reviewer_spec": AgentSpec(agent="claude", model="primary-model"),
         },
     )
     item = make_work_item(issue=2766, state="ENTER")
@@ -2696,23 +2704,12 @@ def test_provider_failure_uses_fallback_then_default_then_holds(
     first = stage.step(item, ctx)
     assert isinstance(first, StageOutcome)
     assert first.disposition is Disposition.RETRY
-    assert item.payload["review_model_override"] == "fallback-model"
-    assert item.payload["review_fallback_models"] == [""]
+    assert item.payload["review_model_override"] == ""
+    assert item.payload["review_fallback_models"] == []
     assert "review_error_retries" not in item.payload
     fallback_request = stage.step(item, ctx)
     assert isinstance(fallback_request, JobRequest)
-    assert fallback_request.job.model == "fallback-model"
-
-    stage.on_job_done(item, outage, ctx)
-    item.state = "EVAL"
-    second = stage.step(item, ctx)
-    assert isinstance(second, StageOutcome)
-    assert second.disposition is Disposition.RETRY
-    assert item.payload["review_model_override"] == ""
-    assert item.payload["review_fallback_models"] == []
-    default_request = stage.step(item, ctx)
-    assert isinstance(default_request, JobRequest)
-    assert default_request.job.model == ""
+    assert fallback_request.job.model == ""
 
     stage.on_job_done(item, outage, ctx)
     item.state = "EVAL"

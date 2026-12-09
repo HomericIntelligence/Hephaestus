@@ -78,6 +78,8 @@ def agent_default_timeout() -> int:
 AGENT_PLANNER = "planner"
 AGENT_PLAN_REVIEWER = "plan-reviewer"
 AGENT_IMPLEMENTER = "implementer"
+AGENT_MERGE_WAIT = "merge-wait"
+AGENT_DRIVE_GREEN = "drive-green"
 AGENT_PR_REVIEWER = "pr-reviewer"
 # Commit-message generation uses a separate session. It must not inherit or
 # change an implementation transcript.
@@ -88,6 +90,8 @@ _ALL_AGENTS = frozenset(
         AGENT_PLANNER,
         AGENT_PLAN_REVIEWER,
         AGENT_IMPLEMENTER,
+        AGENT_MERGE_WAIT,
+        AGENT_DRIVE_GREEN,
         AGENT_PR_REVIEWER,
         AGENT_COMMIT_MESSAGE,
     }
@@ -400,7 +404,9 @@ def resolve_session_jsonl_path(
 __all__ = [
     # Session naming
     "AGENT_COMMIT_MESSAGE",
+    "AGENT_DRIVE_GREEN",
     "AGENT_IMPLEMENTER",
+    "AGENT_MERGE_WAIT",
     "AGENT_PLANNER",
     "AGENT_PLAN_REVIEWER",
     "AGENT_PR_REVIEWER",

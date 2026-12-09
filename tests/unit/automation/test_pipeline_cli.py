@@ -198,12 +198,12 @@ def test_role_and_host_controls_reach_the_queue(tmp_path: Path) -> None:
         [
             "--agent",
             "codex",
-            "--planner-model",
-            "sol:high",
-            "--reviewer-model",
-            "terra:xhigh",
-            "--implementer-model",
-            "luna:medium",
+            "--planner",
+            "codex:sol:high",
+            "--implementation-reviewer",
+            "codex:terra:xhigh",
+            "--implementer",
+            "codex:luna:medium",
             "--planner-timeout",
             "11",
             "--reviewer-timeout",
@@ -226,11 +226,11 @@ def test_role_and_host_controls_reach_the_queue(tmp_path: Path) -> None:
 
     config = cli.build_config(args, "acme", ["widget"])
 
-    assert (config.planner_model, config.reviewer_model, config.implementer_model) == (
-        "sol:high",
-        "terra:xhigh",
-        "luna:medium",
-    )
+    assert (
+        config.planner_spec.model_reference(),
+        config.implementation_reviewer_spec.model_reference(),
+        config.implementer_spec.model_reference(),
+    ) == ("sol:high", "terra:xhigh", "luna:medium")
     assert (config.planner_timeout, config.reviewer_timeout, config.implementer_timeout) == (
         11,
         12,
@@ -322,12 +322,18 @@ def test_provider_owned_model_defaults_stay_empty(
     cli = _cli()
     args = cli.parse_args(["--agent", provider, "--projects-dir", str(tmp_path)], profile=profile)
     config = cli.build_config(args, "acme", ["widget"])
-    assert (
-        config.model,
-        config.planner_model,
-        config.implementer_model,
-        config.reviewer_model,
-    ) == ("", "", "", "")
+    assert all(
+        not (slot.model or slot.thinking)
+        for slot in (
+            config.global_spec,
+            config.planner_spec,
+            config.plan_reviewer_spec,
+            config.implementer_spec,
+            config.implementation_reviewer_spec,
+            config.merge_wait_spec,
+            config.drive_green_spec,
+        )
+    )
 
 
 @pytest.mark.parametrize("profile", ["full", "planning", "implementation", "review"])

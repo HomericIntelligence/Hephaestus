@@ -6,25 +6,30 @@ use a model that requires one.
 
 ## Tool and model selection
 
-Use `--agent` to select `claude`, `codex`, `pi`, or `opencode`. Use `--model`
-to supply the global model. The role options `--planner-agent`,
-`--implementer-agent`, and `--reviewer-agent` override the global tool.
-The corresponding role model option overrides the global model independently.
-If you change a role's tool, the role still inherits the global model unless
-you also supply its model option.
+Every agent-selectable flag uses the unified format `<agent>[:<model>[:<thinking>]]`.
+An agent-only value keeps the provider defaults. A model selection carries an
+optional free-form effort/thinking segment. Use `--agent` for the global
+selection and one of the stage-specific flags — `--planner`, `--plan-reviewer`,
+`--implementer`, `--implementation-reviewer`, `--merge-wait`, `--drive-green` —
+to name the agent behind one step. The loop-category flags `--plan-agent`
+(planner + plan-reviewer), `--impl-agent` (implementer + implementation-reviewer),
+and `--cicd-agent` (merge-wait + drive-green) assign one selection to a whole
+loop.
 
 ```text
---agent codex --model gpt-6-astra:max
---agent codex --model gpt-6-astra:max --reviewer-agent claude --reviewer-model My-Review-Model
---agent opencode --model IFM/K2-Horizon-0.9B:high
+--agent codex:gpt-6-astra:max
+--agent codex:gpt-6-astra:max --implementation-reviewer claude:My-Review-Model
+--agent opencode:IFM/K2-Horizon-0.9B:high
 ```
 
-If you omit the tool, Hephaestus uses its existing tool detection. Claude has
-preference when available. Pi requires explicit selection and admission.
-If you omit both global and role model options, the selected tool uses its
-configured model default. Supply `--fallback-model` to enable an explicit
-fallback model. The global model does not supply the fallback. Calls with a session lifecycle
-retain their recorded model and do not use quota fallback.
+A step's selection comes from the first non-unset flag in this hierarchy:
+its stage-specific flag, then its loop-category flag, then the global
+`--agent`, then the selected tool's defaults. If you omit all flags,
+Hephaestus uses its existing tool detection. Claude has preference when
+available. Pi requires explicit selection and admission. If you omit the
+model and thinking, the selected tool uses its configured model default.
+Calls with a session lifecycle retain their recorded model and do not use
+quota fallback.
 
 Model spelling and case are preserved after whitespace handling. The final
 nonempty colon segment in `MODEL[:EFFORT]` is the effort. Thus, a colon in a

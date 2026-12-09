@@ -65,7 +65,9 @@ from hephaestus.agents.workspace import (
     WorkspaceKind,
 )
 from hephaestus.automation.agent_config import (
+    AGENT_DRIVE_GREEN,
     AGENT_IMPLEMENTER,
+    AGENT_MERGE_WAIT,
     advise_claude_timeout,
     advise_model,
     git_message_agent_timeout,
@@ -208,9 +210,9 @@ class _CodexIsolationJobKwargs(TypedDict):
     codex_isolation_deployment_lock_sha256: str | None
 
 
-def _codex_isolation_job_kwargs(ctx: StageContext) -> _CodexIsolationJobKwargs:
-    """Return explicit Codex inputs only for the selected Codex provider."""
-    if not requires_codex_implementation_isolation(agent_provider(ctx, "implementer")):
+def _codex_isolation_job_kwargs(ctx: StageContext, slot: str) -> _CodexIsolationJobKwargs:
+    """Return explicit Codex inputs only for the selected slot's provider."""
+    if not requires_codex_implementation_isolation(agent_provider(ctx, slot)):
         return {
             "codex_isolation_adapter": None,
             "codex_isolation_deployment_lock": None,
@@ -223,6 +225,13 @@ def _codex_isolation_job_kwargs(ctx: StageContext) -> _CodexIsolationJobKwargs:
             ctx.config.codex_isolation_deployment_lock_sha256
         ),
     }
+
+
+def _rebase_agent_slot(item: WorkItem) -> str:
+    """Select the provider and durable session identity for a rebase agent."""
+    if item.payload.get("rebase_reason") == "review_conflict":
+        return AGENT_MERGE_WAIT
+    return AGENT_IMPLEMENTER
 
 
 _CODEX_PUBLICATION_SCOPE_KEY = "_codex_publication_scope"
@@ -1643,7 +1652,7 @@ class ImplementationStage(Stage):
                     "status": item.payload.get("dirty_status", ""),
                     "diff": item.payload.get("dirty_diff", ""),
                 },
-                **_codex_isolation_job_kwargs(ctx),
+                **_codex_isolation_job_kwargs(ctx, AGENT_IMPLEMENTER),
                 descr="dirty_direct_continuation",
             ),
             on_done_state=TEST_WAIT,
@@ -1887,7 +1896,7 @@ class ImplementationStage(Stage):
                 "status_text": item.payload.get("worktree_status", ""),
                 "diff_text": item.payload.get("worktree_diff", ""),
             },
-            **_codex_isolation_job_kwargs(ctx),
+            **_codex_isolation_job_kwargs(ctx, AGENT_IMPLEMENTER),
             workspace=workspace,
             source_operation=source_operation,
             descr="dirty_decision",
@@ -2615,12 +2624,13 @@ class ImplementationStage(Stage):
         except (KeyError, TypeError, ValueError):
             return StageOutcome(Disposition.FINISH_FAIL, "source_workspace_ownership_unavailable")
         item.payload[_REBASE_AGENT_INFLIGHT] = True
+        rebase_slot = _rebase_agent_slot(item)
         return JobRequest(
             AgentJob(
                 repo=item.repo,
                 issue=_issue_number(item),
-                agent=agent_provider(ctx, "implementer"),
-                model=stage_model(ctx, "implementer", implementer_model),
+                agent=agent_provider(ctx, rebase_slot),
+                model=stage_model(ctx, rebase_slot, implementer_model),
                 prompt_builder=build_rebase_preparation_prompt,
                 cwd=workspace.cwd,
                 workspace=workspace,
@@ -2628,12 +2638,13 @@ class ImplementationStage(Stage):
                 sandbox="read-only",
                 allowed_tools="Read,Glob,Grep",
                 session_agent=AGENT_IMPLEMENTER,
+                session_key=rebase_slot,
                 execution_request=ExecutionRequest(
                     AgentRole.IMPLEMENTER,
                     AgentOperation.IMPLEMENT,
                     SessionLifecycle.START_NEW,
                 ),
-                **_codex_isolation_job_kwargs(ctx),
+                **_codex_isolation_job_kwargs(ctx, rebase_slot),
                 descr="prepare_conflict_rebase",
             ),
             on_done_state=REBASE_AGENT_WAIT,
@@ -2793,7 +2804,7 @@ class ImplementationStage(Stage):
                 kind="advise",
                 repo=item.repo,
                 issue=issue,
-                agent=agent_provider(ctx, "implementer"),
+                agent=agent_provider(ctx),
                 model=stage_model(ctx, "advise", advise_model),
                 cwd=workspace.cwd,
                 timeout_s=stage_timeout(ctx, "advise", advise_claude_timeout),
@@ -2905,7 +2916,7 @@ class ImplementationStage(Stage):
                     "diff_text": str(item.payload.get("pr_diff", "")),
                     "scope_retraction_paths": scope_retraction_paths or (),
                 },
-                **_codex_isolation_job_kwargs(ctx),
+                **_codex_isolation_job_kwargs(ctx, AGENT_IMPLEMENTER),
                 descr="address_review",
             )
             _consume_plan_scope(item)
@@ -2955,7 +2966,7 @@ class ImplementationStage(Stage):
                 "resume_context": resume_context,
                 "plan_review_findings": item.payload.get("plan_review_findings", ""),
             },
-            **_codex_isolation_job_kwargs(ctx),
+            **_codex_isolation_job_kwargs(ctx, AGENT_IMPLEMENTER),
             descr="implement",
         )
         if checkpoint_interval > 0:
@@ -3024,29 +3035,31 @@ class ImplementationStage(Stage):
         logger.info("implementation:%d: requesting edit-only rebase resolution", issue)
         raw_hunks = item.payload.get("rebase_conflict_hunks")
         conflict_hunks = raw_hunks if isinstance(raw_hunks, dict) else {}
+        rebase_slot = _rebase_agent_slot(item)
         job = AgentJob(
             repo=item.repo,
             issue=issue,
-            agent=agent_provider(ctx, "implementer"),
-            model=stage_model(ctx, "implementer", implementer_model),
+            agent=agent_provider(ctx, rebase_slot),
+            model=stage_model(ctx, rebase_slot, implementer_model),
             prompt_builder=get_rebase_conflict_prompt,
             cwd=_worktree_path(item, ctx),
             timeout_s=stage_timeout(ctx, "implementer", implementer_claude_timeout()),
             allowed_tools="Read,Write,Edit,Glob,Grep",
             session_agent=AGENT_IMPLEMENTER,
-            resume_session_id=item.session_ids.get(AGENT_IMPLEMENTER),
+            session_key=rebase_slot,
+            resume_session_id=item.session_ids.get(rebase_slot),
             execution_request=ExecutionRequest(
                 AgentRole.IMPLEMENTER,
                 AgentOperation.REBASE_CONFLICT,
-                agent_session_lifecycle(item, AGENT_IMPLEMENTER),
+                agent_session_lifecycle(item, rebase_slot),
             ),
-            resume_binding=item.session_bindings.get(AGENT_IMPLEMENTER),
+            resume_binding=item.session_bindings.get(rebase_slot),
             prompt_kwargs={
                 "conflict_paths": tuple(item.payload.get("rebase_conflict_paths") or ()),
                 "conflict_hunks": dict(conflict_hunks),
                 "diagnosis": str(item.payload.get(_REBASE_CONFLICT_DIAGNOSIS_KEY) or ""),
             },
-            **_codex_isolation_job_kwargs(ctx),
+            **_codex_isolation_job_kwargs(ctx, rebase_slot),
             workspace=workspace,
             source_operation=source_operation,
             descr="resolve_rebase_conflict",
@@ -3143,10 +3156,8 @@ class ImplementationStage(Stage):
             item.payload.pop(_REBASE_CONFLICT_VALIDATION_KEY, None)
             if item.attempts.get("rebase_conflict", 0) >= ctx.budget("rebase_conflict"):
                 return StageOutcome(Disposition.FINISH_FAIL, "rebase_conflict_exhausted")
-            if (
-                AGENT_IMPLEMENTER not in item.session_ids
-                and AGENT_IMPLEMENTER not in item.session_bindings
-            ):
+            rebase_slot = _rebase_agent_slot(item)
+            if rebase_slot not in item.session_ids and rebase_slot not in item.session_bindings:
                 return StageOutcome(Disposition.FINISH_FAIL, "rebase_conflict_session_unavailable")
             return Continue(next_state=REBASE_CONFLICT_WAIT)
         if classification == "resolved_content":
@@ -3262,26 +3273,27 @@ class ImplementationStage(Stage):
         job = AgentJob(
             repo=item.repo,
             issue=issue,
-            agent=agent_provider(ctx, "implementer"),
-            model=stage_model(ctx, "implementer", implementer_model),
+            agent=agent_provider(ctx, "drive-green"),
+            model=stage_model(ctx, "drive-green", implementer_model),
             prompt_builder=build_test_fix_prompt,
             cwd=_worktree_path(item, ctx),
             timeout_s=stage_timeout(ctx, "implementer", implementer_claude_timeout()),
             allowed_tools="Read,Write,Edit,Glob,Grep,Bash",
             session_agent=AGENT_IMPLEMENTER,
-            resume_session_id=item.session_ids.get(AGENT_IMPLEMENTER),
+            session_key=AGENT_DRIVE_GREEN,
+            resume_session_id=item.session_ids.get(AGENT_DRIVE_GREEN),
             execution_request=ExecutionRequest(
                 AgentRole.IMPLEMENTER,
                 AgentOperation.TEST_FIX,
-                SessionLifecycle.RESUME_REQUIRED,
+                agent_session_lifecycle(item, AGENT_DRIVE_GREEN),
             ),
-            resume_binding=item.session_bindings.get(AGENT_IMPLEMENTER),
+            resume_binding=item.session_bindings.get(AGENT_DRIVE_GREEN),
             prompt_kwargs={
                 "issue_number": item.issue,
                 "prev_iteration": item.attempts.get("test_fix", 0),
                 "test_output": item.payload.get("test_output", ""),
             },
-            **_codex_isolation_job_kwargs(ctx),
+            **_codex_isolation_job_kwargs(ctx, AGENT_DRIVE_GREEN),
             **pretest_kwargs,
             descr="test_fix",
         )

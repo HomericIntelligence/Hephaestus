@@ -84,6 +84,7 @@ from uuid import uuid4 as uuid4
 from jinja2 import TemplateNotFound as TemplateNotFound
 
 import hephaestus.automation.pipeline.admission as _admission
+from hephaestus.agents.selection import AgentSpec
 from hephaestus.automation.event_log_io import EventLogCandidate, EventLogHandle
 from hephaestus.automation.issue_waves import WaveLease as WaveLease
 from hephaestus.automation.pipeline.host_verification_pyxis import (
@@ -289,14 +290,6 @@ class PipelineConfig:
     codex_isolation_adapter: str | None = None
     codex_isolation_deployment_lock: Path | None = None
     codex_isolation_deployment_lock_sha256: str | None = None
-    model: str = ""
-    planner_agent: str = ""
-    implementer_agent: str = ""
-    reviewer_agent: str = ""
-    planner_model: str = ""
-    reviewer_model: str = ""
-    implementer_model: str = ""
-    fallback_model: str = ""
     gh_extra_path_root: Path | None = None
     rate_guard_enabled: bool = True
     rate_guard_threshold: int = 200
@@ -395,6 +388,18 @@ class PipelineConfig:
         repr=False,
         compare=False,
     )
+    # Stage-scoped and loop-category agent selections. The global spec is the
+    # single per-flag fallback selected by ``--agent``; every other spec is
+    # the stage-specific or category-level selection with the global spec
+    # beneath it. Empty specs mean "inherit from lower slot" and let the
+    # stage fall back to the auto-detected provider. Keep new fields appended.
+    global_spec: AgentSpec = field(default_factory=AgentSpec)
+    planner_spec: AgentSpec = field(default_factory=AgentSpec)
+    plan_reviewer_spec: AgentSpec = field(default_factory=AgentSpec)
+    implementer_spec: AgentSpec = field(default_factory=AgentSpec)
+    implementation_reviewer_spec: AgentSpec = field(default_factory=AgentSpec)
+    merge_wait_spec: AgentSpec = field(default_factory=AgentSpec)
+    drive_green_spec: AgentSpec = field(default_factory=AgentSpec)
 
     @property
     def enable_advise(self) -> bool:

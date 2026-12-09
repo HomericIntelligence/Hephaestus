@@ -2672,13 +2672,20 @@ Provider argument construction and the bounded Codex retry are in
 [`runtime.py`](../hephaestus/agents/runtime.py). The loop option definitions
 are in [`pipeline_cli.py`](../hephaestus/automation/pipeline_cli.py).
 
-Tool selection and model selection are independent. `--planner-agent`,
-`--implementer-agent`, and `--reviewer-agent` override `--agent` for each role.
-Each role model overrides `--model`, even when the role selects a different
-tool. Omitted models use the selected tool's configured default. Model names
-are literal strings. Hephaestus has no model catalog, alias translation, or
-model-tier assignment. `--fallback-model` is explicit and does not inherit
-`--model`. See [ADR-0044](adr/0044-independent-tool-model-selection.md).
+Tool, model, and thinking selection are independent per step. Every
+agent-selectable flag uses the unified format `<agent>[:<model>[:<thinking>]]`.
+A step's selection comes from the first non-unset flag in this hierarchy: its
+stage-specific flag, then its loop-category flag, then the global `--agent`,
+then the selected tool's defaults. The six stage-specific flags name the agent
+behind one step: `--planner` (planning), `--plan-reviewer` (plan review),
+`--implementer` (implementation), `--implementation-reviewer` (PR review),
+`--merge-wait` (post-merge review-rebase conflict path), and `--drive-green`
+(test-fix phase). The three category flags assign one selection to a whole
+loop: `--plan-agent` (planner + plan-reviewer), `--impl-agent` (implementer +
+implementation-reviewer), and `--cicd-agent` (merge-wait + drive-green).
+Omitted models use the selected tool's configured default. Model names are
+literal strings. Hephaestus has no model catalog, alias translation, or
+model-tier assignment. See [ADR-0044](adr/0044-independent-tool-model-selection.md).
 
 When a Codex implementation adapter is selected, its private configuration
 supplies omitted model and effort defaults. It does not import ambient Codex
@@ -2690,8 +2697,8 @@ selection. See [ADR-0042](adr/0042-codex-implementation-process-boundary.md) and
 The default pipeline accepts `--loops`, `--parallel-repos`, and the staged
 `--issue-limit` selector, which advances 1 → 2 → 4 → 8 → all only after the
 repository checkpoint verifies the previous wave. It also accepts
-`--max-workers`, per-agent `--agent`, and the model options that this section
-describes.
+`--max-workers`, and the per-step and per-loop-category agent flags
+described in this section.
 
 - `--learning-workers N` controls host-learning concurrency (default `1`).
 - `--learning-queue-capacity N` bounds auxiliary backlog (default `1`).

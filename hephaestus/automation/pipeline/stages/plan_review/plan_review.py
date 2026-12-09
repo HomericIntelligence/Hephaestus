@@ -507,7 +507,7 @@ def _selected_reviewer_model(item: WorkItem, ctx: StageContext) -> str:
     """Return the active override or the configured reviewer model."""
     if "review_model_override" in item.payload:
         return str(item.payload["review_model_override"])
-    return stage_model(ctx, "reviewer", reviewer_model)
+    return stage_model(ctx, "plan-reviewer", reviewer_model)
 
 
 def _provider_failure_outcome(item: WorkItem, ctx: StageContext) -> StageOutcome:
@@ -519,21 +519,21 @@ def _provider_failure_outcome(item: WorkItem, ctx: StageContext) -> StageOutcome
         primary = _selected_reviewer_model(item, ctx)
         seen = {parse_model_selection(primary)}
         remaining = []
-        for candidate in (ctx.config.fallback_model, ""):
+        for candidate in ("",):
             selection = parse_model_selection(candidate)
             if selection not in seen:
                 seen.add(selection)
                 remaining.append(candidate)
     if not remaining:
         logger.error(
-            "plan_review:%s: reviewer provider unavailable after the fallback chain; "
+            "plan_review:%s: reviewer provider unavailable after the provider default; "
             "holding for operator recovery: %s",
             item.issue,
             cause,
         )
         return StageOutcome(
             Disposition.BLOCKED,
-            f"review provider unavailable after configured fallback and provider default: {cause}",
+            f"review provider unavailable after provider default: {cause}",
         )
 
     selected = remaining.pop(0)
@@ -917,7 +917,7 @@ def _restore_review_conversation(
                 item.issue,
             )
             reset = True
-        selected_provider = agent_provider(ctx, "reviewer")
+        selected_provider = agent_provider(ctx, "plan-reviewer")
         selected_model = _selected_reviewer_model(item, ctx)
         if active is not None and not reset:
             previous_model = _restore_reviewer_selection(
@@ -1551,7 +1551,7 @@ class PlanReviewStage(Stage):
             agent=(
                 review_session.provider
                 if review_session is not None
-                else agent_provider(ctx, "reviewer")
+                else agent_provider(ctx, "plan-reviewer")
             ),
             model=(
                 _restore_reviewer_selection(
@@ -2250,8 +2250,8 @@ class PlanReviewStage(Stage):
         job = AgentJob(
             repo=item.repo,
             issue=item.issue,
-            agent=agent_provider(ctx, "reviewer"),
-            model=stage_model(ctx, "reviewer", reviewer_model),
+            agent=agent_provider(ctx, "plan-reviewer"),
+            model=stage_model(ctx, "plan-reviewer", reviewer_model),
             prompt_builder=get_plan_decomposition_review_prompt,
             cwd=_review_job_cwd(item, ctx, workspace),
             timeout_s=stage_timeout(ctx, "reviewer", plan_reviewer_claude_timeout),

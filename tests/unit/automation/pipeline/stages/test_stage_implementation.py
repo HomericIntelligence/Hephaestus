@@ -21,6 +21,7 @@ import hephaestus.automation.pipeline.stages.implementation.implementation as im
 from hephaestus.agents.execution_policy import (
     SessionLifecycle,
 )
+from hephaestus.agents.selection import AgentSpec
 from hephaestus.agents.workspace import SourceLane, WorkspaceBinding
 from hephaestus.automation.agent_config import AGENT_IMPLEMENTER
 from hephaestus.automation.athena_jobs import AthenaSkillJob, AthenaSkillResult
@@ -912,9 +913,19 @@ class TestGate:
         )
         item = make_work_item(issue=1, pr=1001, state="REBASE_WAIT")
         item.payload.update(rebase_reason="review_conflict", reviewed_pr_head_sha="a" * 40)
+        item.session_ids[AGENT_IMPLEMENTER] = "implementer-session"
         _prepared_writer(item)
         stage = ImplementationStage()
-        ctx = make_ctx(github=github)
+        ctx = make_ctx(
+            github=github,
+            config_overrides={
+                "implementer_spec": AgentSpec(agent="claude", model="implementer-model"),
+                "merge_wait_spec": AgentSpec(agent="codex", model="merge-wait-model"),
+                "codex_isolation_adapter": "test-adapter",
+                "codex_isolation_deployment_lock": Path("/deployment/lock.json"),
+                "codex_isolation_deployment_lock_sha256": "a" * 64,
+            },
+        )
         _consume_rebase_discovery(stage, item, ctx)
 
         request = stage.step(item, ctx)
@@ -922,6 +933,17 @@ class TestGate:
         assert isinstance(request, JobRequest)
         assert isinstance(request.job, AgentJob)
         assert request.job.descr == "prepare_conflict_rebase"
+        assert request.job.agent == "codex"
+        assert request.job.model == "merge-wait-model"
+        assert request.job.session_agent == AGENT_IMPLEMENTER
+        assert request.job.session_key == "merge-wait"
+        assert request.job.resume_session_id is None
+        assert request.job.execution_request is not None
+        assert request.job.execution_request.lifecycle == SessionLifecycle.START_NEW
+        assert request.job.codex_isolation_adapter == "test-adapter"
+        assert request.job.codex_isolation_deployment_lock == Path("/deployment/lock.json")
+        assert request.job.codex_isolation_deployment_lock_sha256 == "a" * 64
+        assert item.session_ids[AGENT_IMPLEMENTER] == "implementer-session"
 
     def test_dependency_sync_does_not_authorize_rebase(
         self, make_ctx: Any, make_work_item: Any
@@ -1327,6 +1349,58 @@ class TestGate:
         prompt = request.job.prompt_builder(**request.job.prompt_kwargs)
         assert "hephaestus/example.py" in prompt
         assert "<<<<<<< HEAD" in prompt
+
+    def test_review_conflict_uses_merge_wait_session_and_isolation(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Review repair must not resume or overwrite the implementer session."""
+        stage = ImplementationStage()
+        ctx = make_ctx(
+            config_overrides={
+                "implementer_spec": AgentSpec(agent="claude", model="implementer-model"),
+                "merge_wait_spec": AgentSpec(agent="codex", model="merge-wait-model"),
+                "codex_isolation_adapter": "test-adapter",
+                "codex_isolation_deployment_lock": Path("/deployment/lock.json"),
+                "codex_isolation_deployment_lock_sha256": "a" * 64,
+            }
+        )
+        item = make_work_item(issue=1, pr=1001, state="REBASE_CONFLICT_WAIT")
+        _prepared_writer(item)
+        item.payload.update(
+            {
+                "rebase_reason": "review_conflict",
+                "rebase_conflict": True,
+                "rebase_conflict_paths": ("hephaestus/example.py",),
+                "rebase_content_snapshot": _DIRTY_CONTENT_SNAPSHOT,
+                "rebase_paused_head_sha": "c" * 40,
+                "rebase_conflict_context_version": 1,
+                "rebase_conflict_hunks": {
+                    "hephaestus/example.py": (
+                        "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> commit\n"
+                    )
+                },
+            }
+        )
+        item.session_ids[AGENT_IMPLEMENTER] = "implementer-session"
+        item.session_ids["merge-wait"] = "merge-wait-session"
+        merge_wait_binding = object()
+        item.session_bindings["merge-wait"] = merge_wait_binding
+
+        request = stage.step(item, ctx)
+
+        assert isinstance(request, JobRequest)
+        assert isinstance(request.job, AgentJob)
+        assert request.job.agent == "codex"
+        assert request.job.model == "merge-wait-model"
+        assert request.job.session_agent == AGENT_IMPLEMENTER
+        assert request.job.session_key == "merge-wait"
+        assert request.job.resume_session_id == "merge-wait-session"
+        assert request.job.resume_binding is merge_wait_binding
+        assert request.job.execution_request is not None
+        assert request.job.execution_request.lifecycle == SessionLifecycle.RESUME_REQUIRED
+        assert request.job.codex_isolation_adapter == "test-adapter"
+        assert request.job.codex_isolation_deployment_lock == Path("/deployment/lock.json")
+        assert request.job.codex_isolation_deployment_lock_sha256 == "a" * 64
 
     def test_rebase_conflict_attempts_are_bounded_independently(
         self, make_ctx: Any, make_work_item: Any
@@ -1968,6 +2042,20 @@ class TestGate:
         assert stage.step(item, ctx) == StageOutcome(
             Disposition.FINISH_FAIL, "rebase_conflict_session_unavailable"
         )
+
+    def test_retryable_review_conflict_uses_merge_wait_session_availability(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A saved merge-wait session authorizes a review-conflict retry."""
+        stage = ImplementationStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=1, pr=1001, state="REBASE_CONFLICT_VALIDATE_WAIT")
+        item.payload["rebase_reason"] = "review_conflict"
+        item.payload["rebase_conflict_validation_result"] = "no_edit"
+        item.attempts["rebase_conflict"] = 1
+        item.session_ids["merge-wait"] = "merge-wait-session"
+
+        assert stage.step(item, ctx) == Continue(next_state="REBASE_CONFLICT_WAIT")
 
     def test_host_completed_conflict_rebase_clears_receipt_and_requires_fresh_review(
         self, make_ctx: Any, make_work_item: Any
@@ -4248,6 +4336,28 @@ class TestWorktreeAndAdvise:
         assert item.payload["advise_findings"] == "prior learnings"
         assert item.payload["athena_advise_receipt"] == {"binding": "ok"}
 
+    def test_advise_uses_global_agent_selection(self, make_ctx: Any, make_work_item: Any) -> None:
+        """Advise keeps the global provider and model when implementer differs."""
+        stage = ImplementationStage()
+        ctx = make_ctx(
+            config_overrides={
+                "agent": "opencode",
+                "global_spec": AgentSpec(agent="opencode", model="Global", thinking="max"),
+                "implementer_spec": AgentSpec(
+                    agent="codex", model="Implementer", thinking="medium"
+                ),
+            }
+        )
+        item = make_work_item(issue=1, state="ADVISE_WAIT")
+        _prepared_writer(item)
+
+        result = stage.step(item, ctx)
+
+        assert isinstance(result, JobRequest)
+        assert isinstance(result.job, AthenaSkillJob)
+        assert result.job.request.agent == "opencode"
+        assert result.job.request.model == "Global:max"
+
 
 def test_implementation_summary_retains_safe_athena_failure_class(
     make_ctx: Any, make_work_item: Any
@@ -5434,21 +5544,40 @@ class TestTestsAndFix:
             "last pytest summary: 7 passed, 1 warning in 4.20s"
         )
 
-    def test_testfix_requests_resume_job(self, make_ctx: Any, make_work_item: Any) -> None:
-        """TESTFIX_WAIT submits the composed test-failure resume job."""
+    def test_testfix_requests_drive_green_job(self, make_ctx: Any, make_work_item: Any) -> None:
+        """The first test repair starts a drive-green session, not an implementer resume."""
         stage = ImplementationStage()
         ctx = make_ctx(
             github=_PlannedWriterGitHub(),
+            config_overrides={
+                "implementer_spec": AgentSpec(agent="claude", model="implementer-model"),
+                "drive_green_spec": AgentSpec(agent="codex", model="drive-green-model"),
+                "codex_isolation_adapter": "test-adapter",
+                "codex_isolation_deployment_lock": Path("/deployment/lock.json"),
+                "codex_isolation_deployment_lock_sha256": "a" * 64,
+            },
         )
         item = make_work_item(issue=1, state="TESTFIX_WAIT")
         _prepared_writer(item)
         item.payload["test_output"] = "FAILED test_y"
+        item.session_ids[AGENT_IMPLEMENTER] = "implementer-session"
 
         result = _step_after_plan_scope(stage, item, ctx)
 
         assert isinstance(result, JobRequest)
         assert isinstance(result.job, AgentJob)  # narrow the job union
         assert result.job.descr == "test_fix"
+        assert result.job.agent == "codex"
+        assert result.job.model == "drive-green-model"
+        assert result.job.session_agent == AGENT_IMPLEMENTER
+        assert result.job.session_key == "drive-green"
+        assert result.job.resume_session_id is None
+        assert result.job.resume_binding is None
+        assert result.job.execution_request is not None
+        assert result.job.execution_request.lifecycle == SessionLifecycle.START_NEW
+        assert result.job.codex_isolation_adapter == "test-adapter"
+        assert result.job.codex_isolation_deployment_lock == Path("/deployment/lock.json")
+        assert result.job.codex_isolation_deployment_lock_sha256 == "a" * 64
         assert result.job.prompt_builder is build_test_fix_prompt
         assert result.job.prompt_kwargs["test_output"] == "FAILED test_y"
         sandbox, codex_tools, workspace_write = _codex_implementation_grants(result.job)
@@ -5504,23 +5633,28 @@ class TestTestsAndFix:
         assert isinstance(commit_push.job, GitJob)
         assert commit_push.on_done_state == "PR_CREATE"
 
-    def test_testfix_resumes_the_saved_direct_implementer_session(
+    def test_testfix_resumes_the_saved_drive_green_session(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
-        """A test repair continues the implementation conversation."""
+        """A later test repair resumes only the drive-green conversation."""
         stage = ImplementationStage()
         ctx = make_ctx(github=_PlannedWriterGitHub(), config_overrides={"agent": "codex"})
         item = make_work_item(issue=1, state="TESTFIX_WAIT")
         _prepared_writer(item)
-        item.session_ids["implementer"] = "implement-session-id"
+        item.session_ids[AGENT_IMPLEMENTER] = "implementer-session"
+        item.session_ids["drive-green"] = "drive-green-session"
+        drive_green_binding = object()
+        item.session_bindings["drive-green"] = drive_green_binding
 
         result = _step_after_plan_scope(stage, item, ctx)
 
         assert isinstance(result, JobRequest)
         assert isinstance(result.job, AgentJob)
-        assert result.job.resume_session_id == "implement-session-id"
+        assert result.job.session_key == "drive-green"
+        assert result.job.resume_session_id == "drive-green-session"
+        assert result.job.resume_binding is drive_green_binding
         assert result.job.execution_request is not None
-        assert result.job.execution_request.lifecycle.value == "resume_required"
+        assert result.job.execution_request.lifecycle == SessionLifecycle.RESUME_REQUIRED
 
     def test_testfix_budget_exhaustion_finishes_failed(
         self, make_ctx: Any, make_work_item: Any
@@ -5609,18 +5743,24 @@ class TestCommitPushAndPrCreate:
         assert result.job.workspace == binding
         assert result.job.kwargs["pi_dir"] == "/tmp/operator-pi"
 
-    @pytest.mark.parametrize("role_model", ["", "Literal:medium"])
+    @pytest.mark.parametrize(
+        "implementer_spec",
+        [
+            AgentSpec(agent="opencode"),
+            AgentSpec(agent="opencode", model="Literal", thinking="medium"),
+        ],
+        ids=["default", "Literal:medium"],
+    )
     def test_commit_push_uses_implementation_tool_and_model(
-        self, make_ctx: Any, make_work_item: Any, role_model: str
+        self, make_ctx: Any, make_work_item: Any, implementer_spec: AgentSpec
     ) -> None:
-        """Commit messages use the role tool and inherit the global model."""
+        """Commit messages use the role tool and provider defaults."""
         stage = ImplementationStage()
         ctx = make_ctx(
             config_overrides={
                 "agent": "codex",
-                "model": "Global:max",
-                "implementer_agent": "opencode",
-                "implementer_model": role_model,
+                "global_spec": AgentSpec(agent="codex", model="Global", thinking="max"),
+                "implementer_spec": implementer_spec,
             }
         )
         item = make_work_item(issue=1, state="COMMIT_PUSH_WAIT")
@@ -5634,7 +5774,7 @@ class TestCommitPushAndPrCreate:
         assert isinstance(result.job, GitJob)
         assert result.job.workspace == binding
         assert result.job.kwargs["agent"] == "opencode"
-        assert result.job.kwargs["agent_model"] == (role_model or "Global:max")
+        assert result.job.kwargs["agent_model"] == implementer_spec.model_reference()
 
     def test_commit_push_uses_configured_codex_implementer_model(
         self, make_ctx: Any, make_work_item: Any
@@ -5644,7 +5784,7 @@ class TestCommitPushAndPrCreate:
         ctx = make_ctx(
             config_overrides={
                 "agent": "codex",
-                "implementer_model": "sol:medium",
+                "implementer_spec": AgentSpec(agent="codex", model="sol", thinking="medium"),
                 "codex_isolation_adapter": "test-adapter",
                 "codex_isolation_deployment_lock": Path("/deployment/lock.json"),
                 "codex_isolation_deployment_lock_sha256": "a" * 64,
