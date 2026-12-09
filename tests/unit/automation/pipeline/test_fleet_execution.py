@@ -193,7 +193,16 @@ class _PrivateWorker:
     """Supply the existing private protocol without a provider or engine."""
 
     def __init__(
-        self, session, manager, now, deadline, *, pending_only=False, lease_digest="c" * 64
+        self,
+        session,
+        manager,
+        now,
+        deadline,
+        *,
+        pending_only=False,
+        lease_digest="c" * 64,
+        provider_container=False,
+        mixed_lifecycle_evidence=False,
     ) -> None:
         self.session = session
         self.manager = manager
@@ -201,6 +210,8 @@ class _PrivateWorker:
         self.deadline = deadline
         self.pending_only = pending_only
         self.lease_digest = lease_digest
+        self.provider_container = provider_container
+        self.mixed_lifecycle_evidence = mixed_lifecycle_evidence
         self.association = None
         self.reads = 0
         self.calls: list[Any] = []
@@ -245,13 +256,33 @@ class _PrivateWorker:
                 "status": "pending",
                 "result": None,
             }
-        self.session.update(
-            activity="idle",
-            outcome="completed",
-            backgroundCleanup="confirmed_empty",
-            containmentDisposal={"leaseId": "lease-1", "digest": "d" * 64},
-            providerTurnId="turn-1",
-        )
+        if self.provider_container:
+            self.session.update(
+                activity="idle",
+                outcome="completed",
+                providerBackgroundCleanup="confirmed_empty",
+                backgroundCleanup="unconfirmed",
+                providerRetention={
+                    "leaseId": "lease-1",
+                    "digest": "d" * 64,
+                    "kind": "provider-container-retained",
+                },
+                providerTurnId="turn-1",
+            )
+            if self.mixed_lifecycle_evidence:
+                self.session["containmentDisposal"] = {
+                    "leaseId": "lease-1",
+                    "digest": "d" * 64,
+                }
+                self.session["backgroundCleanup"] = "confirmed_empty"
+        else:
+            self.session.update(
+                activity="idle",
+                outcome="completed",
+                backgroundCleanup="confirmed_empty",
+                containmentDisposal={"leaseId": "lease-1", "digest": "d" * 64},
+                providerTurnId="turn-1",
+            )
         self.terminal_sent = True
         answer = "The worker's actual final answer."
         result = {
@@ -272,8 +303,12 @@ class _PrivateWorker:
                 "sha256": hashlib.sha256(answer.encode()).hexdigest(),
             },
             "error": None,
-            "disposal": self.session["containmentDisposal"],
+            "disposal": self.session.get("containmentDisposal"),
         }
+        if self.mixed_lifecycle_evidence:
+            result["disposal"] = self.session["containmentDisposal"]
+        if self.provider_container:
+            result["providerRetention"] = self.session["providerRetention"]
         return {
             "schema": "hi/fleet/job/v1",
             "jobId": message["jobId"],
@@ -397,6 +432,8 @@ async def _protocol_case(
     lease_digest="c" * 64,
     turn_budget_s=20,
     assignment_stage="implementation",
+    provider_container=False,
+    mixed_lifecycle_evidence=False,
 ):
     executor_type = getattr(fleet_execution, "FleetExecutor", None)
     assert callable(executor_type), "the Fleet route needs its concrete private-result executor"
@@ -425,7 +462,14 @@ async def _protocol_case(
     now = [time.monotonic()]
     deadline = now[0] + turn_budget_s
     worker = _PrivateWorker(
-        session, manager, now, deadline, pending_only=pending_only, lease_digest=lease_digest
+        session,
+        manager,
+        now,
+        deadline,
+        pending_only=pending_only,
+        lease_digest=lease_digest,
+        provider_container=provider_container,
+        mixed_lifecycle_evidence=mixed_lifecycle_evidence,
     )
     record = {
         "schema": "hi/fleet/v1",
@@ -504,6 +548,35 @@ def test_private_result_follows_one_durable_input_and_pending_read(tmp_path):
     assert case.worker.terminal_sent
     assert list(case.files) == ["e" * 32 + ".json"]
     assert case.manager._read_receipt(265, SourceLane.IMPLEMENTATION).obligations == ()
+
+
+def test_private_result_accepts_a_retained_provider_container(tmp_path):
+    """A long-lived agent container is retained while its completed turn is accepted."""
+    case = asyncio.run(_protocol_case(tmp_path, provider_container=True))
+    assert case.result.ok is True
+    assert case.result.value == "The worker's actual final answer."
+    assert case.result.fleet_hold is None
+    assert case.worker.session["providerRetention"]["kind"] == "provider-container-retained"
+    assert "containmentDisposal" not in case.worker.session
+    assert case.worker.session["providerBackgroundCleanup"] == "confirmed_empty"
+    assert case.worker.session["backgroundCleanup"] != "confirmed_empty"
+    assert len(case.client.commands) == 1
+    assert case.worker.reads == 2
+    assert case.worker.terminal_sent
+    assert case.manager._read_receipt(265, SourceLane.IMPLEMENTATION).obligations == ()
+
+
+def test_private_result_rejects_mixed_retention_and_disposal_evidence(tmp_path):
+    """Retained provider evidence must not be paired with a claimed container disposal."""
+    case = asyncio.run(
+        _protocol_case(
+            tmp_path,
+            provider_container=True,
+            mixed_lifecycle_evidence=True,
+        )
+    )
+    assert case.result.ok is False
+    assert case.result.fleet_hold == "reconciliation_required"
 
 
 @pytest.mark.parametrize("stage", ["review", "planning"])

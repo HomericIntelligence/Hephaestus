@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 import threading
 import time
 import uuid
@@ -19,7 +21,25 @@ from hephaestus.fleet.journal import WorkerJournal
 
 # These paths belong to the container mount namespace, not host temporary storage.
 _CONTAINER_SCRATCH = str(PurePosixPath("/") / "tmp")
+CONTAINER_WORKSPACE = "/workspace"
+CONTAINER_CODEX_HOME = "/home/agent/.codex"
+CONTAINER_CODEX_BIN = "/opt/codex/bin"
+PROVIDER_APP_SERVER_ARGS = [
+    "app-server",
+    "--listen",
+    "stdio://",
+    "--disable",
+    "multi_agent",
+    "--disable",
+    "multi_agent_v2",
+    "-c",
+    "agents.enabled=false",
+    "-c",
+    'cli_auth_credentials_store="file"',
+]
 SELINUX_TOOL_TYPE = "container_userns_t"
+SINGLE_ID_CAPABILITIES = ("SYS_ADMIN", "SETUID", "SETGID", "SETFCAP")
+SINGLE_ID_SANDBOX_ARGS = ("--linux-sandbox-pid-namespace", "inherit")
 TOOL_ENVIRONMENT = {
     "HOME": "/workspace/.fleet-runtime/home",
     "XDG_CONFIG_HOME": "/workspace/.fleet-runtime/xdg/config",
@@ -33,6 +53,61 @@ TOOL_ENVIRONMENT = {
     "LANG": "C.UTF-8",
     "HOSTNAME": "fleet-tool",
 }
+AGENT_ENVIRONMENT = {
+    "HOME": "/workspace/.fleet-runtime/home",
+    "CODEX_HOME": CONTAINER_CODEX_HOME,
+    "XDG_CONFIG_HOME": "/workspace/.fleet-runtime/xdg/config",
+    "XDG_CACHE_HOME": "/workspace/.fleet-runtime/xdg/cache",
+    "XDG_DATA_HOME": "/workspace/.fleet-runtime/xdg/data",
+    "TMPDIR": _CONTAINER_SCRATCH,
+    "TMP": _CONTAINER_SCRATCH,
+    "TEMP": _CONTAINER_SCRATCH,
+    "PATH": "/usr/bin:/bin",
+    "SHELL": "/bin/sh",
+    "LANG": "C.UTF-8",
+    "HOSTNAME": "fleet-agent",
+}
+_HISTORY_NAMES = frozenset(
+    {
+        "sessions",
+        "history.jsonl",
+        "session_index.jsonl",
+        "shell_snapshots",
+        "thread-writer-locks",
+        "app-server-control",
+        "app-server-daemon",
+    }
+)
+_HISTORY_PREFIXES = ("state_", "logs_", "thread_history_", "goals_", "memories_", "queue_")
+
+
+def _reject_history_path(path: Path) -> None:
+    """Reject global session or history material from an agent mount."""
+    if any(name in _HISTORY_NAMES for name in path.parts):
+        raise ValueError("provider_history_mount_rejected")
+    if any(name.startswith(_HISTORY_PREFIXES) for name in (path.name,)):
+        raise ValueError("provider_history_mount_rejected")
+
+
+def provider_file_is_trusted(info: os.stat_result) -> bool:
+    """Accept an owner file that only the owner's primary group may write."""
+    return (
+        info.st_uid == os.getuid()
+        and info.st_mode & 0o002 == 0
+        and (info.st_mode & 0o020 == 0 or info.st_gid == os.getgid())
+    )
+
+
+def _container_destination(value: str) -> str:
+    """Return a canonical absolute container path without traversal."""
+    if not isinstance(value, str) or not value.startswith("/"):
+        raise ValueError("invalid_container_destination")
+    parts = PurePosixPath(value).parts
+    if any(part in {"..", "."} for part in parts) or "//" in value:
+        raise ValueError("invalid_container_destination")
+    if value == "/" or value.endswith("/"):
+        raise ValueError("invalid_container_destination")
+    return value
 
 
 def _private_selinux_label(value: Any, prefix: str) -> str:
@@ -61,8 +136,8 @@ def container_selinux_labels(snapshot: dict[str, Any], required: bool) -> tuple[
     return process, mount
 
 
-def _expected_environment(entries: Any) -> bool:
-    if not isinstance(entries, list) or len(entries) != len(TOOL_ENVIRONMENT):
+def _expected_environment(entries: Any, expected: dict[str, str]) -> bool:
+    if not isinstance(entries, list) or len(entries) != len(expected):
         return False
     values = {}
     for entry in entries:
@@ -72,7 +147,7 @@ def _expected_environment(entries: Any) -> bool:
         if name in values:
             return False
         values[name] = value
-    return values == TOOL_ENVIRONMENT
+    return values == expected
 
 
 def _expected_scratch(value: Any) -> bool:
@@ -89,8 +164,10 @@ def _expected_scratch(value: Any) -> bool:
     )
 
 
-def _expected_userns(host: dict[str, Any], config: dict[str, Any]) -> bool:
-    selected = "keep-id:uid=1000,gid=1000"
+def _expected_userns(host: dict[str, Any], config: dict[str, Any], profile: str) -> bool:
+    if profile.startswith("single-id-"):
+        return host.get("UsernsMode") == ""
+    selected = "keep-id"
     if host.get("UsernsMode") == selected:
         return True
     if (
@@ -99,22 +176,45 @@ def _expected_userns(host: dict[str, Any], config: dict[str, Any]) -> bool:
     ):
         return False
     mappings = host.get("IDMappings", {})
-    for name in ("UidMap", "GidMap"):
+    for name, identity in (("UidMap", os.getuid()), ("GidMap", os.getgid())):
         values = mappings.get(name)
         if (
             not isinstance(values, list)
             or len(values) != 3
-            or values[:2] != ["0:1:1000", "1000:0:1"]
+            or values[:2] != [f"0:1:{identity}", f"{identity}:0:1"]
             or not isinstance(values[2], str)
-            or re.fullmatch(r"1001:1001:[1-9][0-9]{0,9}", values[2]) is None
+            or re.fullmatch(rf"{identity + 1}:{identity + 1}:[1-9][0-9]{{0,9}}", values[2]) is None
         ):
             return False
     return True
 
 
-def _expected_capabilities(snapshot: dict[str, Any], host: dict[str, Any]) -> bool:
-    if snapshot.get("EffectiveCaps") == []:
-        return True
+def _expected_capabilities(snapshot: dict[str, Any], host: dict[str, Any], profile: str) -> bool:
+    """Accept no added capabilities normally and the measured nested-sandbox set in fallback."""
+    expected = (
+        {f"CAP_{name}" for name in SINGLE_ID_CAPABILITIES}
+        if profile.startswith("single-id-")
+        else set()
+    )
+    added = host.get("CapAdd")
+    normalized = (
+        {
+            value if value.startswith("CAP_") else f"CAP_{value}"
+            for value in added
+            if isinstance(value, str)
+        }
+        if isinstance(added, list)
+        else set()
+    )
+    if (
+        not isinstance(added, list)
+        or len(normalized) != len(added)
+        or not normalized.issubset(expected)
+    ):
+        return False
+    effective = snapshot.get("EffectiveCaps", [])
+    if isinstance(effective, list):
+        return not effective or set(effective) == expected
     # Podman can omit capability data even for running containers. This validates
     # the requested drop policy only; active attachment always needs kernel proof.
     dropped = host.get("CapDrop")
@@ -132,11 +232,134 @@ def _expected_capabilities(snapshot: dict[str, Any], host: dict[str, Any]) -> bo
         "CAP_SYS_CHROOT",
     }
     return (
-        snapshot.get("EffectiveCaps") is None
+        effective is None
         and isinstance(dropped, list)
         and all(isinstance(value, str) for value in dropped)
         and (dropped == ["ALL"] or set(dropped) == known_default_caps)
     )
+
+
+@dataclass(frozen=True)
+class ProviderMount:
+    """Bind one selected host file or directory read-only into the agent home."""
+
+    source: Path
+    destination: str
+
+    def __post_init__(self) -> None:
+        """Reject implicit, mutable, or history-bearing provider mounts."""
+        if not self.source.is_absolute():
+            raise ValueError("provider_mount_must_be_absolute")
+        if self.source.is_symlink():
+            raise ValueError("provider_mount_symlink")
+        resolved = self.source.resolve(strict=True)
+        if not resolved.is_file() and not resolved.is_dir():
+            raise ValueError("provider_mount_missing")
+        _reject_history_path(resolved)
+        if not provider_file_is_trusted(resolved.stat()):
+            raise ValueError("provider_mount_not_private")
+        object.__setattr__(self, "source", resolved)
+        object.__setattr__(self, "destination", _container_destination(self.destination))
+
+    def document(self) -> dict[str, Any]:
+        """Return one read-only mount with no writable selector."""
+        return {"source": str(self.source), "destination": self.destination}
+
+    @classmethod
+    def from_document(cls, value: Any) -> ProviderMount:
+        """Revalidate a retained read-only mount."""
+        if not isinstance(value, dict) or set(value) != {"source", "destination"}:
+            raise ValueError("invalid_provider_mount")
+        return cls(Path(value["source"]), value["destination"])
+
+
+@dataclass(frozen=True)
+class ContainerProvider:
+    """Bind one agent to its persistent Codex home and host installation."""
+
+    agent_id: str
+    state: Path
+    installation: Path
+    executable: str
+    mounts: tuple[ProviderMount, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Reject cross-agent state, writable configuration, and global history."""
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", self.agent_id):
+            raise ValueError("invalid_agent_identity")
+        if not self.state.is_absolute() or self.state.is_symlink():
+            raise ValueError("invalid_agent_state")
+        state = self.state.resolve(strict=True)
+        info = state.stat()
+        if (
+            self.state.name != self.agent_id
+            or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
+            raise ValueError("invalid_agent_state")
+        object.__setattr__(self, "state", state)
+        if not self.installation.is_absolute() or self.installation.is_symlink():
+            raise ValueError("invalid_provider_installation")
+        installation = self.installation.resolve(strict=True)
+        if not installation.is_dir():
+            raise ValueError("invalid_provider_installation")
+        object.__setattr__(self, "installation", installation)
+        executable = PurePosixPath(self.executable)
+        if (
+            executable.parent != PurePosixPath(CONTAINER_CODEX_BIN)
+            or not executable.name
+            or executable.name in {".", ".."}
+        ):
+            raise ValueError("invalid_provider_executable")
+        if state.is_relative_to(installation) or installation.is_relative_to(state):
+            raise ValueError("provider_state_overlap")
+        destinations: set[str] = set()
+        for mount in self.mounts:
+            if mount.destination in destinations:
+                raise ValueError("duplicate_provider_mount")
+            destinations.add(mount.destination)
+            if (
+                mount.destination
+                in {CONTAINER_CODEX_HOME, CONTAINER_CODEX_BIN, CONTAINER_WORKSPACE}
+                or mount.destination.startswith(CONTAINER_CODEX_BIN + "/")
+                or mount.destination.startswith(CONTAINER_WORKSPACE + "/")
+                or mount.source.is_relative_to(state)
+                or state.is_relative_to(mount.source)
+            ):
+                raise ValueError("invalid_provider_mount_destination")
+
+    def document(self) -> dict[str, Any]:
+        """Return bounded provider ownership metadata."""
+        return {
+            "agentId": self.agent_id,
+            "state": str(self.state),
+            "installation": str(self.installation),
+            "executable": self.executable,
+            "mounts": [mount.document() for mount in self.mounts],
+        }
+
+    @classmethod
+    def from_document(cls, value: Any) -> ContainerProvider:
+        """Revalidate a retained provider identity before an engine operation."""
+        if not isinstance(value, dict) or set(value) != {
+            "agentId",
+            "state",
+            "installation",
+            "executable",
+            "mounts",
+        }:
+            raise ValueError("invalid_provider_document")
+        mounts = value["mounts"]
+        if not isinstance(mounts, list):
+            raise ValueError("invalid_provider_document")
+        return cls(
+            agent_id=value["agentId"],
+            state=Path(value["state"]),
+            installation=Path(value["installation"]),
+            executable=value["executable"],
+            mounts=tuple(ProviderMount.from_document(mount) for mount in mounts),
+        )
 
 
 @dataclass(frozen=True)
@@ -152,6 +375,7 @@ class ContainerSpec:
     cpus: int
     memory_bytes: int
     pids_limit: int
+    provider: ContainerProvider | None = None
 
     def __post_init__(self) -> None:
         """Reject ambiguous owners, image tags, and unbounded resource requests."""
@@ -170,11 +394,22 @@ class ContainerSpec:
             raise ValueError("immutable_container_image_required")
         if self.workspace.is_symlink() or not self.workspace.is_dir():
             raise ValueError("invalid_container_workspace")
-        object.__setattr__(self, "workspace", self.workspace.resolve(strict=True))
+        workspace = self.workspace.resolve(strict=True)
+        object.__setattr__(self, "workspace", workspace)
+        if self.provider is not None and any(
+            path.is_relative_to(workspace) or workspace.is_relative_to(path)
+            for path in (self.provider.state, self.provider.installation)
+        ):
+            raise ValueError("provider_workspace_overlap")
+
+    @property
+    def agent_id(self) -> str | None:
+        """Return the selected agent identity for a provider container."""
+        return None if self.provider is None else self.provider.agent_id
 
     def document(self) -> dict[str, Any]:
         """Return bounded ownership metadata for private durable storage."""
-        return {
+        value = {
             "workerId": self.worker_id,
             "sessionId": self.session_id,
             "executionId": self.execution_id,
@@ -185,10 +420,14 @@ class ContainerSpec:
             "memoryBytes": self.memory_bytes,
             "pidsLimit": self.pids_limit,
         }
+        if self.provider is not None:
+            value["provider"] = self.provider.document()
+        return value
 
     @classmethod
     def from_document(cls, value: dict[str, Any]) -> ContainerSpec:
         """Revalidate retained ownership before an engine operation."""
+        provider = value.get("provider")
         return cls(
             worker_id=value["workerId"],
             session_id=value["sessionId"],
@@ -199,7 +438,95 @@ class ContainerSpec:
             cpus=value["cpus"],
             memory_bytes=value["memoryBytes"],
             pids_limit=value["pidsLimit"],
+            provider=None if provider is None else ContainerProvider.from_document(provider),
         )
+
+
+def _expected_mounts(spec: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return every mount the selected topology requires and nothing else."""
+    mounts = [
+        {
+            "Type": "bind",
+            "Source": spec["workspace"],
+            "Destination": CONTAINER_WORKSPACE,
+            "RW": True,
+        }
+    ]
+    provider = spec.get("provider")
+    if provider is None:
+        return mounts
+    mounts.append(
+        {
+            "Type": "bind",
+            "Source": provider["state"],
+            "Destination": CONTAINER_CODEX_HOME,
+            "RW": True,
+        }
+    )
+    mounts.append(
+        {
+            "Type": "bind",
+            "Source": provider["installation"],
+            "Destination": CONTAINER_CODEX_BIN,
+            "RW": False,
+        }
+    )
+    mounts.extend(
+        {
+            "Type": "bind",
+            "Source": mount["source"],
+            "Destination": mount["destination"],
+            "RW": False,
+        }
+        for mount in provider["mounts"]
+    )
+    return mounts
+
+
+def _mounts_match(actual: Any, expected: list[dict[str, Any]]) -> bool:
+    if not isinstance(actual, list) or len(actual) != len(expected):
+        return False
+
+    def identity(mount: Any) -> tuple[Any, Any, Any, bool] | None:
+        if not isinstance(mount, dict):
+            return None
+        return (
+            mount.get("Type"),
+            mount.get("Source"),
+            mount.get("Destination"),
+            mount.get("RW") is True,
+        )
+
+    actual_values = [identity(mount) for mount in actual]
+    expected_values = [identity(mount) for mount in expected]
+    return (
+        None not in actual_values
+        and None not in expected_values
+        and set(actual_values) == set(expected_values)
+    )
+
+
+def _provider_configuration(
+    spec: dict[str, Any], profile: str = "keep-id-cgroups"
+) -> tuple[list[str], list[str], dict[str, str], str]:
+    """Return the entrypoint, arguments, environment, and hostname for one spec."""
+    provider = spec.get("provider")
+    if provider is None:
+        command = ["exec-server", "--listen", "stdio"]
+        if profile.startswith("single-id-"):
+            command.extend(SINGLE_ID_SANDBOX_ARGS)
+        return (
+            ["/opt/codex-bin/codex"],
+            command,
+            TOOL_ENVIRONMENT,
+            TOOL_ENVIRONMENT["HOSTNAME"],
+        )
+    return (
+        [provider["executable"]],
+        list(PROVIDER_APP_SERVER_ARGS),
+        AGENT_ENVIRONMENT,
+        AGENT_ENVIRONMENT["HOSTNAME"],
+    )
 
 
 def validate_container(snapshot: dict[str, Any], lease: dict[str, Any]) -> None:
@@ -208,6 +535,14 @@ def validate_container(snapshot: dict[str, Any], lease: dict[str, Any]) -> None:
     config = snapshot.get("Config", {})
     host = snapshot.get("HostConfig", {})
     selinux_type = lease["engine"].get("selinuxType")
+    profile = lease["engine"].get("executionProfile", "keep-id-cgroups")
+    if profile not in {
+        "keep-id-cgroups",
+        "keep-id-no-cgroups",
+        "single-id-cgroups",
+        "single-id-no-cgroups",
+    }:
+        raise ValueError("container_policy_mismatch")
     if selinux_type not in (None, SELINUX_TOOL_TYPE):
         raise ValueError("container_policy_mismatch")
     container_selinux_labels(snapshot, selinux_type is not None)
@@ -218,47 +553,45 @@ def validate_container(snapshot: dict[str, Any], lease: dict[str, Any]) -> None:
     expected = {
         "ReadonlyRootfs": True,
         "Privileged": False,
-        "NetworkMode": "none",
+        "NetworkMode": "slirp4netns",
         "PidMode": "private",
         "IpcMode": "private",
         "CgroupMode": "private",
-        "Memory": spec["memoryBytes"],
-        "MemorySwap": spec["memoryBytes"],
-        "NanoCpus": spec["cpus"] * 10**9,
-        "PidsLimit": spec["pidsLimit"],
     }
-    mounts = snapshot.get("Mounts", [])
+    if profile in {"keep-id-cgroups", "single-id-cgroups"}:
+        expected.update(
+            Memory=spec["memoryBytes"],
+            MemorySwap=spec["memoryBytes"],
+            NanoCpus=spec["cpus"] * 10**9,
+            PidsLimit=spec["pidsLimit"],
+        )
+    else:
+        expected.update(Memory=0, MemorySwap=0, NanoCpus=0, PidsLimit=0)
+    entrypoint, command, environment, hostname = _provider_configuration(spec, profile)
     checks = [
         all(host.get(key) == value for key, value in expected.items()),
-        _expected_userns(host, config),
+        _expected_userns(host, config, profile),
         snapshot.get("Id") == lease["containerId"],
         snapshot.get("Image") in (spec["imageDigest"], spec["imageDigest"].removeprefix("sha256:")),
-        config.get("User") == "1000:1000",
-        config.get("Hostname") == TOOL_ENVIRONMENT["HOSTNAME"],
-        config.get("Entrypoint") in (["/opt/codex-bin/codex"], "/opt/codex-bin/codex"),
-        config.get("Cmd") == ["exec-server", "--listen", "stdio"],
+        config.get("User")
+        == (f"{os.getuid()}:{os.getgid()}" if profile.startswith("keep-id-") else "0:0"),
+        config.get("Hostname") == hostname,
+        config.get("Entrypoint") in (entrypoint, entrypoint[0]),
+        config.get("Cmd") == command,
         config.get("Labels", {}).get("hi.fleet.lease") == lease["leaseId"],
         isinstance(security_options, list)
         and len(security_options) == len(expected_security_options)
         and all(isinstance(value, str) for value in security_options)
         and set(security_options) == expected_security_options,
-        not host.get("CapAdd"),
-        _expected_capabilities(snapshot, host),
+        _expected_capabilities(snapshot, host, profile),
         not host.get("Devices"),
         not host.get("PortBindings"),
+        host.get("PublishAllPorts") is not True,
         host.get("RestartPolicy", {}).get("Name") == "no",
-        _expected_environment(config.get("Env")),
+        _expected_environment(config.get("Env"), environment),
         _expected_scratch(host.get("Tmpfs")),
-        len(mounts) == 1,
+        _mounts_match(snapshot.get("Mounts", []), _expected_mounts(spec)),
     ]
-    if len(mounts) == 1:
-        mount = mounts[0]
-        checks.append(
-            mount.get("Type") == "bind"
-            and mount.get("Source") == spec["workspace"]
-            and mount.get("Destination") == "/workspace"
-            and mount.get("RW") is True
-        )
     if not all(checks):
         raise ValueError("container_policy_mismatch")
 
@@ -338,19 +671,43 @@ class ContainedExecSupervisor:
         return [self.inspect(lease_id) for lease_id in self.leases]
 
     def _check_context(self, lease: dict[str, Any]) -> None:
-        if self.engine.identity() != lease["engine"]:
+        # Leases written before execution profiles existed used the original
+        # keep-id/cgroup boundary. Compare that meaning without changing the
+        # retained identity or any attachment binding derived from it.
+        retained_engine = {
+            **lease["engine"],
+            "executionProfile": lease["engine"].get("executionProfile", "keep-id-cgroups"),
+        }
+        current_identity = self.engine.identity()
+        current_engine = {
+            **current_identity,
+            "executionProfile": current_identity.get("executionProfile", "keep-id-cgroups"),
+        }
+        if current_engine != retained_engine:
             raise ValueError("engine_context_changed")
 
     def _capture(self, lease: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
         spec = ContainerSpec.from_document(lease["spec"])
-        value = self.kernel.capture(lease["containerId"], snapshot, spec)
+        value = self.kernel.capture(
+            lease["containerId"],
+            snapshot,
+            spec,
+            lease["engine"].get("executionProfile", "keep-id-cgroups"),
+        )
         if (
             not isinstance(value, dict)
             or value.get("containerId") != lease["containerId"]
             or not isinstance(value.get("bootId"), str)
             or not value["bootId"]
             or not isinstance(value.get("cgroupPath"), str)
-            or f"libpod-{lease['containerId']}.scope" not in Path(value["cgroupPath"]).parts
+            or (
+                value["cgroupPath"] == ""
+                and not lease["engine"].get("executionProfile", "").endswith("-no-cgroups")
+            )
+            or (
+                value["cgroupPath"] != ""
+                and f"libpod-{lease['containerId']}.scope" not in Path(value["cgroupPath"]).parts
+            )
             or not isinstance(value.get("processes"), list)
             or not 1 <= len(value["processes"]) <= 4096
         ):

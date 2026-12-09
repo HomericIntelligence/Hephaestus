@@ -125,6 +125,7 @@ def probe(root: Path, executable: Path) -> dict:
         observed = {}
         try:
             provider.start()
+            provider_version = provider.version
             with tempfile.TemporaryDirectory(prefix="fleet-peer-", dir="/tmp") as scratch:
                 arguments: list[str] = []
                 for name, directory in (
@@ -187,7 +188,7 @@ def probe(root: Path, executable: Path) -> dict:
         failures = [key for key, value in required.items() if observed.get(key) != value]
         return {
             "schema": "hi/fleet/linux-probe/v1",
-            "providerVersion": "0.153.4",
+            "providerVersion": provider_version,
             "executableSha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
             "observations": observed,
             "passed": not failures,

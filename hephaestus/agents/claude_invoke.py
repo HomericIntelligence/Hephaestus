@@ -299,6 +299,7 @@ def resume_claude_session(
     session_id: str,
     prompt: str,
     cwd: Path,
+    model: str = "",
     timeout: int | None = None,
     remaining_timeout: Callable[[], int] | None = None,
     shutdown: threading.Event | None = None,
@@ -313,6 +314,7 @@ def resume_claude_session(
         session_id: Opaque identifier of an existing Claude session.
         prompt: Text sent to the resumed session as its next turn.
         cwd: Project directory that holds the session transcript.
+        model: ``MODEL[:EFFORT]`` value. Claude uses only the base model.
         timeout: Subprocess timeout in seconds. The shared library default
             applies when this value is omitted.
         remaining_timeout: Optional operation deadline and cancellation check.
@@ -333,14 +335,11 @@ def resume_claude_session(
     if "\x00" in session_id:
         raise ValueError("session id must not contain a NUL byte")
     effective_timeout = agent_default_timeout() if timeout is None else timeout
-    cmd = [
-        "claude",
-        "--resume",
-        session_id,
-        "--output-format",
-        "text",
-        "--print",
-    ]
+    model = parse_model_selection(model).model
+    cmd = ["claude", "--resume", session_id]
+    if model:
+        cmd.extend(["--model", model])
+    cmd.extend(["--output-format", "text", "--print"])
     try:
         result = run_subprocess(
             cmd,

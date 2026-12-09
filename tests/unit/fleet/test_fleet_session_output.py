@@ -41,6 +41,7 @@ def worker(tmp_path: Path):
         capacity=1,
         allocation_id="allocation-one",
     )
+    value.journal.append("provider", {"name": "codex", "version": "0.172.0"})
     value.journal.append(
         "session",
         {
@@ -109,6 +110,7 @@ def test_completed_command_retains_private_output_after_disposal(worker, tmp_pat
     assert item["output"]["captureTruncated"] is False
     assert bundle["capture"]["complete"] is False
     assert bundle["identity"]["allocationId"] == "allocation-one"
+    assert bundle["provider"] == {"name": "codex", "version": "0.172.0"}
     assert (
         receipt["receiptDigest"]
         == hashlib.sha256((tmp_path.resolve() / "result.json").read_bytes()).hexdigest()
@@ -382,6 +384,12 @@ def test_export_rejects_unsafe_or_malformed_retained_files(worker, tmp_path, mod
     with pytest.raises((ValueError, OSError)):
         export(worker, tmp_path.resolve() / "result.json")
     assert not (tmp_path.resolve() / "result.json").exists()
+
+
+def test_export_refuses_a_missing_provider_version(tmp_path):
+    """Never substitute a pinned version when the startup receipt is absent."""
+    with pytest.raises(ValueError, match="provider_version_unavailable"):
+        session_output._retained_provider(tmp_path, b'{"kind":"session","value":{}}\n')
 
 
 def test_export_cli_reads_retained_data_without_socket_or_provider(

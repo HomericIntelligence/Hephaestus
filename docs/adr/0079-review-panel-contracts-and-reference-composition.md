@@ -1,4 +1,4 @@
-# ADR-0075: Review panels use versioned contracts across compositions
+# ADR-0079: Review panels use versioned contracts across compositions
 
 - Status: Accepted
 - Date: 2026-12-04

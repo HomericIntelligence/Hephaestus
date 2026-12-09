@@ -60,7 +60,11 @@ class RuntimeEngine:
         self.acquired = False
 
     def identity(self) -> dict[str, str]:
-        return {"socket": "fixture-engine", "home": "fixture-private-home"}
+        return {
+            "socket": "fixture-engine",
+            "home": "fixture-private-home",
+            "executionProfile": "keep-id-cgroups",
+        }
 
     def create(self, spec: Any, lease_id: str) -> str:
         if self.fail_create and self.children:
@@ -285,7 +289,7 @@ def test_contained_runtime_admits_one_fresh_session(contained_session) -> None:
     assert lease["runtime"]["containerId"] == lease["containerId"]
     assert requests[0][1]["config"]["permissions"]["fleet"] == {
         "filesystem": {":minimal": "read", "/workspace": "write"},
-        "network": {"enabled": False},
+        "network": {"enabled": True},
     }
     result = worker.handle(command("input", number=2, payload={"text": "approval"}))
     assert result["status"] == "completed", result
@@ -707,6 +711,23 @@ def test_restart_reuses_created_leases_and_exact_registry(
     assert observed[0] == observed[1]
     assert {item["phase"] for item in observed[1]} == {"created"}
     assert (root / "auth" / "environments.toml").read_bytes() == registry
+
+
+def test_restart_migrates_legacy_engine_identity_before_reuse(
+    runtime_setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retained pre-profile lease inherits the original keep-id cgroup boundary."""
+    root, _config, _path, arguments, engine, providers = runtime_setup
+    monkeypatch.setattr(worker_cli, "serve", lambda _: None)
+    assert worker_cli.main(arguments) == 0
+    receipts = root / "supervisor" / "receipts.jsonl"
+    records = [json.loads(line) for line in receipts.read_text().splitlines()]
+    for record in records:
+        if record["kind"] == "containment":
+            record["value"]["engine"].pop("executionProfile", None)
+    receipts.write_text("".join(json.dumps(record) + "\n" for record in records))
+    assert worker_cli.main(arguments) == 0
+    assert len(providers) == 2 and len(engine.children) == 2
 
 
 def test_endpoint_listen_failure_removes_only_its_owned_socket(

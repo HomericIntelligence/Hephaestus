@@ -642,13 +642,32 @@ class FleetExecutor:
         _require(isinstance(turn, str) and 0 < len(turn) <= 1024, "fleet_result_turn_invalid")
         session = self._session(deadline, shutdown)
         disposal = result.get("disposal")
-        _require(
-            isinstance(disposal, dict)
+        retention = result.get("providerRetention")
+        retained_provider = retention is not None
+        retained_fields_valid = (
+            disposal is None
+            and isinstance(retention, dict)
+            and set(retention) == {"leaseId", "digest", "kind"}
+            and retention.get("kind") == "provider-container-retained"
+            and session.get("providerRetention") == retention
+            and "containmentDisposal" not in session
+            and session.get("providerBackgroundCleanup") == "confirmed_empty"
+            and session.get("backgroundCleanup") != "confirmed_empty"
+        )
+        disposed_fields_valid = (
+            retention is None
+            and isinstance(disposal, dict)
             and set(disposal) == {"leaseId", "digest"}
-            and disposal.get("leaseId") == attempt.lease_id
-            and _sha(disposal.get("digest"))
             and session.get("containmentDisposal") == disposal
+            and "providerRetention" not in session
             and session.get("backgroundCleanup") == "confirmed_empty"
+        )
+        evidence = retention if retained_provider else disposal
+        _require(
+            isinstance(evidence, dict)
+            and evidence.get("leaseId") == attempt.lease_id
+            and _sha(evidence.get("digest"))
+            and (retained_fields_valid if retained_provider else disposed_fields_valid)
             and session.get("providerTurnId") == turn
             and session.get("activity") == "idle"
             and session.get("outcome") == status,

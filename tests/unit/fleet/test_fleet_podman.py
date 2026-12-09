@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -54,6 +55,7 @@ def engine_process(monkeypatch, tmp_path: Path):
             monkeypatch.setenv("CONTAINER_HOST", "unix:///untrusted.sock")
             monkeypatch.setenv("AGAMEMNON_API_KEY", "synthetic-only")
             monkeypatch.setenv("HTTP_PROXY", "http://synthetic.invalid")
+            monkeypatch.setattr(podman, "_execution_profile", lambda: "keep-id-cgroups")
             engine = podman.PodmanEngine(executable, socket_path, home)
             yield engine, private
             engine.close()
@@ -77,8 +79,9 @@ def test_explicit_engine_context_and_finite_container_environment(engine_process
     args, environment = call["argv"], call["env"]
     assert args[:3] == ["--remote", "--url", "unix://" + str(private / "engine.sock")]
     assert "--unsetenv-all" in args and "--http-proxy=false" in args
-    assert "--pull=never" in args and "--network=none" in args
-    assert "--userns=keep-id:uid=1000,gid=1000" in args
+    assert "--pull=never" in args and "--network=slirp4netns" in args
+    assert "--userns=keep-id" in args
+    assert f"--user={os.getuid()}:{os.getgid()}" in args
     assert "--cap-drop=ALL" in args and "--read-only" in args
     assert "--security-opt=no-new-privileges" in args
     assert "--memory-swap=" + str(spec.memory_bytes) in args
@@ -97,6 +100,110 @@ def test_explicit_engine_context_and_finite_container_environment(engine_process
     }
     assert environment["HOME"] == str((private / "home").resolve())
     assert "--mount" in args and str(spec.workspace) in args[args.index("--mount") + 1]
+
+
+def test_single_id_no_cgroup_profile_is_explicit_and_disables_budget_flags(
+    engine_process, tmp_path: Path, monkeypatch
+):
+    """Support a user-namespace-only engine without claiming cgroup resource enforcement."""
+    engine, private = engine_process
+    monkeypatch.setattr(podman, "_execution_profile", lambda: "single-id-no-cgroups")
+
+    assert engine.create(specification(tmp_path), "c" * 32) == "b" * 64
+    arguments = json.loads((private / "calls.jsonl").read_text().splitlines()[0])["argv"]
+    assert "--user=0:0" in arguments
+    assert "--userns=keep-id" not in arguments
+    assert "--cgroups=disabled" in arguments
+    assert not any(
+        argument.startswith(("--cpus=", "--memory=", "--pids-limit=")) for argument in arguments
+    )
+    assert [argument for argument in arguments if argument.startswith("--cap-add=")] == [
+        "--cap-add=SYS_ADMIN",
+        "--cap-add=SETUID",
+        "--cap-add=SETGID",
+        "--cap-add=SETFCAP",
+    ]
+    assert arguments[-2:] == ["--linux-sandbox-pid-namespace", "inherit"]
+    assert engine.identity()["executionProfile"] == "single-id-no-cgroups"
+
+
+def _provider_spec(tmp_path: Path):
+    """Use a per-agent state directory and selected read-only provider files."""
+    from dataclasses import replace
+
+    from hephaestus.fleet.containment import ContainerProvider, ProviderMount
+
+    spec = specification(tmp_path)
+    state = tmp_path / "agent-1"
+    state.mkdir(mode=0o700)
+    installation = tmp_path / "codex-install"
+    installation.mkdir()
+    executable = installation / "codex"
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o700)
+    config = tmp_path / "config.toml"
+    config.write_text('model_provider = "comet"\n')
+    config.chmod(0o600)
+    auth = tmp_path / "auth.json"
+    auth.write_text("{}\n")
+    auth.chmod(0o600)
+    provider = ContainerProvider(
+        agent_id="agent-1",
+        state=state,
+        installation=installation,
+        executable="/opt/codex/bin/codex",
+        mounts=(
+            ProviderMount(config, "/home/agent/.codex/config.toml"),
+            ProviderMount(auth, "/home/agent/.codex/auth.json"),
+        ),
+    )
+    return replace(spec, provider=provider)
+
+
+def test_provider_container_uses_read_only_config_and_writable_agent_state(
+    engine_process, tmp_path: Path
+):
+    """Run the host installation in one agent container with outbound networking."""
+    from hephaestus.fleet.containment import AGENT_ENVIRONMENT, PROVIDER_APP_SERVER_ARGS
+
+    engine, private = engine_process
+    spec = _provider_spec(tmp_path)
+    assert engine.create(spec, "c" * 32) == "b" * 64
+    arguments = json.loads((private / "calls.jsonl").read_text().splitlines()[0])["argv"]
+    assert "--network=slirp4netns" in arguments
+    assert "--network=none" not in arguments
+    assert f"--user={os.getuid()}:{os.getgid()}" in arguments
+    assert "--userns=keep-id" in arguments
+    assert "--entrypoint=/opt/codex/bin/codex" in arguments
+    assert arguments[-len(PROVIDER_APP_SERVER_ARGS) :] == PROVIDER_APP_SERVER_ARGS
+    assert "exec-server" not in arguments
+    mounts = [arguments[index + 1] for index, value in enumerate(arguments) if value == "--mount"]
+    state_mount = next(
+        mount
+        for mount in mounts
+        if f"src={spec.provider.state}" in mount and "dst=/home/agent/.codex," in mount
+    )
+    assert ",rw," in state_mount and "relabel=private" in state_mount
+    installation_mount = next(
+        mount
+        for mount in mounts
+        if f"src={spec.provider.installation}" in mount and "dst=/opt/codex/bin" in mount
+    )
+    assert ",ro," in installation_mount
+    config_mount = next(mount for mount in mounts if "dst=/home/agent/.codex/config.toml" in mount)
+    credential_mount = next(
+        mount for mount in mounts if "dst=/home/agent/.codex/auth.json" in mount
+    )
+    assert ",ro," in config_mount and ",ro," in credential_mount
+    actual_environment = dict(
+        arguments[index + 1].split("=", 1)
+        for index, value in enumerate(arguments)
+        if value == "--env"
+    )
+    assert actual_environment == AGENT_ENVIRONMENT
+    assert "--publish" not in arguments and not any(
+        argument.startswith("--publish=") for argument in arguments
+    )
 
 
 def test_engine_attachment_uses_the_owned_full_id_and_real_stdio(engine_process):
@@ -290,6 +397,85 @@ def test_kernel_observation_binds_limits_namespaces_and_original_processes(kerne
     assert kernel.absent(before) is True
     (proc / "sys/kernel/random/boot_id").write_text("different-boot")
     assert kernel.absent(before) is False
+
+
+def test_kernel_no_cgroup_observation_uses_pid_namespace(kernel_files):
+    """Without delegated cgroups, retain process cleanup proof and disclose missing budgets."""
+    kernel, proc, _scope, snapshot, spec = kernel_files
+    snapshot["State"]["CgroupPath"] = ""
+
+    before = kernel.capture("b" * 64, snapshot, spec)
+    assert before["cgroupPath"] == ""
+    assert before["limitsEnforced"] is False
+    assert before["processes"] == [
+        {"pid": 123, "startTimeTicks": "1230"},
+        {"pid": 456, "startTimeTicks": "4560"},
+    ]
+    assert kernel.absent(before) is False
+    import shutil
+
+    for pid in (123, 456):
+        shutil.rmtree(proc / str(pid))
+    assert kernel.absent(before) is True
+
+
+def test_kernel_no_cgroup_rejects_unreadable_owned_processes(kernel_files, monkeypatch):
+    """An owned process with an ambiguous namespace read must fail observation closed."""
+    kernel, proc, _scope, snapshot, spec = kernel_files
+    snapshot["State"]["CgroupPath"] = ""
+    real_readlink = podman.os.readlink
+
+    def guarded_readlink(path):
+        if path == proc / "456/ns/pid":
+            raise PermissionError("hidepid-owned")
+        return real_readlink(path)
+
+    monkeypatch.setattr(podman.os, "readlink", guarded_readlink)
+    with pytest.raises(ValueError, match="kernel_boundary_unconfirmed"):
+        kernel.capture("b" * 64, snapshot, spec)
+
+
+def test_kernel_single_id_requires_exact_nested_sandbox_capabilities(kernel_files):
+    """The fallback kernel boundary permits only its four measured capabilities."""
+    kernel, proc, _scope, snapshot, spec = kernel_files
+    snapshot["State"]["CgroupPath"] = ""
+    mask = (1 << 31) | (1 << 21) | (1 << 7) | (1 << 6)
+    for pid in (123, 456):
+        (proc / str(pid) / "status").write_text(f"NoNewPrivs:\t1\nCapEff:\t{mask:016x}\n")
+
+    before = kernel.capture("b" * 64, snapshot, spec, execution_profile="single-id-no-cgroups")
+    assert before["limitsEnforced"] is False
+    (proc / "123/status").write_text("NoNewPrivs:\t1\nCapEff:\t0000000000000000\n")
+    with pytest.raises(ValueError, match="kernel_boundary_unconfirmed"):
+        kernel.capture("b" * 64, snapshot, spec, execution_profile="single-id-no-cgroups")
+
+
+def test_kernel_no_cgroup_skips_unreadable_unrelated_processes(kernel_files, monkeypatch):
+    """Hidepid on unrelated host processes must not hide the container namespace."""
+    kernel, proc, _scope, snapshot, spec = kernel_files
+    snapshot["State"]["CgroupPath"] = ""
+    unreadable = proc / "999/ns"
+    unreadable.mkdir(parents=True)
+    (unreadable / "pid").symlink_to("pid:[999]")
+    real_readlink = podman.os.readlink
+
+    def guarded_readlink(path):
+        if path == unreadable / "pid":
+            raise PermissionError("hidepid")
+        return real_readlink(path)
+
+    real_stat = podman.Path.stat
+
+    def unrelated_owner(path, *args, **kwargs):
+        if path == proc / "999":
+            return SimpleNamespace(st_uid=podman.os.getuid() + 1)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(podman.os, "readlink", guarded_readlink)
+    monkeypatch.setattr(podman.Path, "stat", unrelated_owner)
+
+    before = kernel.capture("b" * 64, snapshot, spec)
+    assert [process["pid"] for process in before["processes"]] == [123, 456]
 
 
 @pytest.mark.parametrize(

@@ -11,7 +11,7 @@ import json
 import os
 import re
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -152,13 +152,14 @@ class EnvironmentRegistry:
         self.path = home / "environments.toml"
         self._contents = self._serialize()
 
-    def _serialize(self) -> bytes:
+    def _serialize(self, leases: Iterable[EnvironmentLease] | None = None) -> bytes:
+        selected = self._leases if leases is None else tuple(leases)
         bindings = json.dumps(
-            [asdict(item) for item in self._leases], default=str, sort_keys=True
+            [asdict(item) for item in selected], default=str, sort_keys=True
         ).encode()
         digest = hashlib.sha256(bindings).hexdigest()
         lines = [f"# fleetLeaseDigest = {digest}", "include_local = false", 'default = "none"']
-        for lease in self._leases:
+        for lease in selected:
             _validate_attachment(lease)
             values = {
                 "id": lease.environment_id,
@@ -199,12 +200,39 @@ class EnvironmentRegistry:
             os.close(directory)
         return self.path
 
+    def _configuration_variants(self) -> tuple[bytes, ...]:
+        """Accept only the legacy spelling of the original execution profile."""
+        variants = [self._contents]
+        for explicit in (False, True):
+            leases = []
+            for lease in self._leases:
+                document = json.loads(lease.binding_document or "{}")
+                profile = document.get("engine", {}).get("executionProfile")
+                if profile not in {None, "keep-id-cgroups"}:
+                    continue
+                if explicit:
+                    document["engine"]["executionProfile"] = "keep-id-cgroups"
+                else:
+                    document["engine"].pop("executionProfile", None)
+                serialized = json.dumps(document, sort_keys=True)
+                leases.append(
+                    replace(
+                        lease,
+                        binding_digest=binding_digest(document),
+                        binding_document=serialized,
+                    )
+                )
+            candidate = self._serialize(leases)
+            if candidate not in variants:
+                variants.append(candidate)
+        return tuple(variants)
+
     def _verify_configuration(self) -> None:
         if (
             self.path.is_symlink()
             or not self.path.is_file()
             or self.path.stat().st_mode & 0o077
-            or self.path.read_bytes() != self._contents
+            or self.path.read_bytes() not in self._configuration_variants()
         ):
             raise ValueError("environment_configuration_changed")
 

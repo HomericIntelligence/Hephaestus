@@ -913,9 +913,19 @@ class TestGate:
         )
         item = make_work_item(issue=1, pr=1001, state="REBASE_WAIT")
         item.payload.update(rebase_reason="review_conflict", reviewed_pr_head_sha="a" * 40)
+        item.session_ids[AGENT_IMPLEMENTER] = "implementer-session"
         _prepared_writer(item)
         stage = ImplementationStage()
-        ctx = make_ctx(github=github)
+        ctx = make_ctx(
+            github=github,
+            config_overrides={
+                "implementer_spec": AgentSpec(agent="claude", model="implementer-model"),
+                "merge_wait_spec": AgentSpec(agent="codex", model="merge-wait-model"),
+                "codex_isolation_adapter": "test-adapter",
+                "codex_isolation_deployment_lock": Path("/deployment/lock.json"),
+                "codex_isolation_deployment_lock_sha256": "a" * 64,
+            },
+        )
         _consume_rebase_discovery(stage, item, ctx)
 
         request = stage.step(item, ctx)
@@ -923,6 +933,17 @@ class TestGate:
         assert isinstance(request, JobRequest)
         assert isinstance(request.job, AgentJob)
         assert request.job.descr == "prepare_conflict_rebase"
+        assert request.job.agent == "codex"
+        assert request.job.model == "merge-wait-model"
+        assert request.job.session_agent == AGENT_IMPLEMENTER
+        assert request.job.session_key == "merge-wait"
+        assert request.job.resume_session_id is None
+        assert request.job.execution_request is not None
+        assert request.job.execution_request.lifecycle == SessionLifecycle.START_NEW
+        assert request.job.codex_isolation_adapter == "test-adapter"
+        assert request.job.codex_isolation_deployment_lock == Path("/deployment/lock.json")
+        assert request.job.codex_isolation_deployment_lock_sha256 == "a" * 64
+        assert item.session_ids[AGENT_IMPLEMENTER] == "implementer-session"
 
     def test_dependency_sync_does_not_authorize_rebase(
         self, make_ctx: Any, make_work_item: Any
@@ -1328,6 +1349,58 @@ class TestGate:
         prompt = request.job.prompt_builder(**request.job.prompt_kwargs)
         assert "hephaestus/example.py" in prompt
         assert "<<<<<<< HEAD" in prompt
+
+    def test_review_conflict_uses_merge_wait_session_and_isolation(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Review repair must not resume or overwrite the implementer session."""
+        stage = ImplementationStage()
+        ctx = make_ctx(
+            config_overrides={
+                "implementer_spec": AgentSpec(agent="claude", model="implementer-model"),
+                "merge_wait_spec": AgentSpec(agent="codex", model="merge-wait-model"),
+                "codex_isolation_adapter": "test-adapter",
+                "codex_isolation_deployment_lock": Path("/deployment/lock.json"),
+                "codex_isolation_deployment_lock_sha256": "a" * 64,
+            }
+        )
+        item = make_work_item(issue=1, pr=1001, state="REBASE_CONFLICT_WAIT")
+        _prepared_writer(item)
+        item.payload.update(
+            {
+                "rebase_reason": "review_conflict",
+                "rebase_conflict": True,
+                "rebase_conflict_paths": ("hephaestus/example.py",),
+                "rebase_content_snapshot": _DIRTY_CONTENT_SNAPSHOT,
+                "rebase_paused_head_sha": "c" * 40,
+                "rebase_conflict_context_version": 1,
+                "rebase_conflict_hunks": {
+                    "hephaestus/example.py": (
+                        "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> commit\n"
+                    )
+                },
+            }
+        )
+        item.session_ids[AGENT_IMPLEMENTER] = "implementer-session"
+        item.session_ids["merge-wait"] = "merge-wait-session"
+        merge_wait_binding = object()
+        item.session_bindings["merge-wait"] = merge_wait_binding
+
+        request = stage.step(item, ctx)
+
+        assert isinstance(request, JobRequest)
+        assert isinstance(request.job, AgentJob)
+        assert request.job.agent == "codex"
+        assert request.job.model == "merge-wait-model"
+        assert request.job.session_agent == AGENT_IMPLEMENTER
+        assert request.job.session_key == "merge-wait"
+        assert request.job.resume_session_id == "merge-wait-session"
+        assert request.job.resume_binding is merge_wait_binding
+        assert request.job.execution_request is not None
+        assert request.job.execution_request.lifecycle == SessionLifecycle.RESUME_REQUIRED
+        assert request.job.codex_isolation_adapter == "test-adapter"
+        assert request.job.codex_isolation_deployment_lock == Path("/deployment/lock.json")
+        assert request.job.codex_isolation_deployment_lock_sha256 == "a" * 64
 
     def test_rebase_conflict_attempts_are_bounded_independently(
         self, make_ctx: Any, make_work_item: Any
@@ -1969,6 +2042,20 @@ class TestGate:
         assert stage.step(item, ctx) == StageOutcome(
             Disposition.FINISH_FAIL, "rebase_conflict_session_unavailable"
         )
+
+    def test_retryable_review_conflict_uses_merge_wait_session_availability(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A saved merge-wait session authorizes a review-conflict retry."""
+        stage = ImplementationStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=1, pr=1001, state="REBASE_CONFLICT_VALIDATE_WAIT")
+        item.payload["rebase_reason"] = "review_conflict"
+        item.payload["rebase_conflict_validation_result"] = "no_edit"
+        item.attempts["rebase_conflict"] = 1
+        item.session_ids["merge-wait"] = "merge-wait-session"
+
+        assert stage.step(item, ctx) == Continue(next_state="REBASE_CONFLICT_WAIT")
 
     def test_host_completed_conflict_rebase_clears_receipt_and_requires_fresh_review(
         self, make_ctx: Any, make_work_item: Any
@@ -4249,6 +4336,28 @@ class TestWorktreeAndAdvise:
         assert item.payload["advise_findings"] == "prior learnings"
         assert item.payload["athena_advise_receipt"] == {"binding": "ok"}
 
+    def test_advise_uses_global_agent_selection(self, make_ctx: Any, make_work_item: Any) -> None:
+        """Advise keeps the global provider and model when implementer differs."""
+        stage = ImplementationStage()
+        ctx = make_ctx(
+            config_overrides={
+                "agent": "opencode",
+                "global_spec": AgentSpec(agent="opencode", model="Global", thinking="max"),
+                "implementer_spec": AgentSpec(
+                    agent="codex", model="Implementer", thinking="medium"
+                ),
+            }
+        )
+        item = make_work_item(issue=1, state="ADVISE_WAIT")
+        _prepared_writer(item)
+
+        result = stage.step(item, ctx)
+
+        assert isinstance(result, JobRequest)
+        assert isinstance(result.job, AthenaSkillJob)
+        assert result.job.request.agent == "opencode"
+        assert result.job.request.model == "Global:max"
+
 
 def test_implementation_summary_retains_safe_athena_failure_class(
     make_ctx: Any, make_work_item: Any
@@ -5435,21 +5544,40 @@ class TestTestsAndFix:
             "last pytest summary: 7 passed, 1 warning in 4.20s"
         )
 
-    def test_testfix_requests_resume_job(self, make_ctx: Any, make_work_item: Any) -> None:
-        """TESTFIX_WAIT submits the composed test-failure resume job."""
+    def test_testfix_requests_drive_green_job(self, make_ctx: Any, make_work_item: Any) -> None:
+        """The first test repair starts a drive-green session, not an implementer resume."""
         stage = ImplementationStage()
         ctx = make_ctx(
             github=_PlannedWriterGitHub(),
+            config_overrides={
+                "implementer_spec": AgentSpec(agent="claude", model="implementer-model"),
+                "drive_green_spec": AgentSpec(agent="codex", model="drive-green-model"),
+                "codex_isolation_adapter": "test-adapter",
+                "codex_isolation_deployment_lock": Path("/deployment/lock.json"),
+                "codex_isolation_deployment_lock_sha256": "a" * 64,
+            },
         )
         item = make_work_item(issue=1, state="TESTFIX_WAIT")
         _prepared_writer(item)
         item.payload["test_output"] = "FAILED test_y"
+        item.session_ids[AGENT_IMPLEMENTER] = "implementer-session"
 
         result = _step_after_plan_scope(stage, item, ctx)
 
         assert isinstance(result, JobRequest)
         assert isinstance(result.job, AgentJob)  # narrow the job union
         assert result.job.descr == "test_fix"
+        assert result.job.agent == "codex"
+        assert result.job.model == "drive-green-model"
+        assert result.job.session_agent == AGENT_IMPLEMENTER
+        assert result.job.session_key == "drive-green"
+        assert result.job.resume_session_id is None
+        assert result.job.resume_binding is None
+        assert result.job.execution_request is not None
+        assert result.job.execution_request.lifecycle == SessionLifecycle.START_NEW
+        assert result.job.codex_isolation_adapter == "test-adapter"
+        assert result.job.codex_isolation_deployment_lock == Path("/deployment/lock.json")
+        assert result.job.codex_isolation_deployment_lock_sha256 == "a" * 64
         assert result.job.prompt_builder is build_test_fix_prompt
         assert result.job.prompt_kwargs["test_output"] == "FAILED test_y"
         sandbox, codex_tools, workspace_write = _codex_implementation_grants(result.job)
@@ -5505,23 +5633,28 @@ class TestTestsAndFix:
         assert isinstance(commit_push.job, GitJob)
         assert commit_push.on_done_state == "PR_CREATE"
 
-    def test_testfix_resumes_the_saved_direct_implementer_session(
+    def test_testfix_resumes_the_saved_drive_green_session(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
-        """A test repair continues the implementation conversation."""
+        """A later test repair resumes only the drive-green conversation."""
         stage = ImplementationStage()
         ctx = make_ctx(github=_PlannedWriterGitHub(), config_overrides={"agent": "codex"})
         item = make_work_item(issue=1, state="TESTFIX_WAIT")
         _prepared_writer(item)
-        item.session_ids["implementer"] = "implement-session-id"
+        item.session_ids[AGENT_IMPLEMENTER] = "implementer-session"
+        item.session_ids["drive-green"] = "drive-green-session"
+        drive_green_binding = object()
+        item.session_bindings["drive-green"] = drive_green_binding
 
         result = _step_after_plan_scope(stage, item, ctx)
 
         assert isinstance(result, JobRequest)
         assert isinstance(result.job, AgentJob)
-        assert result.job.resume_session_id == "implement-session-id"
+        assert result.job.session_key == "drive-green"
+        assert result.job.resume_session_id == "drive-green-session"
+        assert result.job.resume_binding is drive_green_binding
         assert result.job.execution_request is not None
-        assert result.job.execution_request.lifecycle.value == "resume_required"
+        assert result.job.execution_request.lifecycle == SessionLifecycle.RESUME_REQUIRED
 
     def test_testfix_budget_exhaustion_finishes_failed(
         self, make_ctx: Any, make_work_item: Any
@@ -6928,6 +7061,182 @@ class TestWriterPublicationRefresh:
         assert "_commit_push_refresh" not in item.payload
         assert "git_error" not in item.payload
         assert item.payload["_worktree_cleanup_head_sha"] == "b" * 40
+
+    def test_push_landed_after_ownership_failure_routes_onward(
+        self, make_ctx: Any, make_work_item: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A push that landed after an ownership failure is treated as published."""
+        stage = ImplementationStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=9, state="COMMIT_PUSH_WAIT")
+        item.branch = "9-auto-impl"
+        item.worktree = "/tmp/wt"
+        _prepared_writer(item)
+        with caplog.at_level("INFO", logger=implementation_module.__name__):
+            stage.on_job_done(
+                item,
+                JobResult(
+                    ok=False,
+                    error="source_workspace_ownership_unavailable: publication binding invalid",
+                    value={
+                        "ownership_probe": {
+                            "local_head_sha": "b" * 40,
+                            "remote_head_sha": "b" * 40,
+                        }
+                    },
+                ),
+                ctx,
+            )
+        assert "_commit_push_terminal" not in item.payload
+        assert "_commit_push_refresh" not in item.payload
+        assert item.payload["_worktree_cleanup_head_sha"] == "b" * 40
+        assert any(
+            "push landed after ownership failure" in message
+            and "implementation:9:" in message
+            and "b" * 40 in message
+            for message in caplog.messages
+        )
+        item.state = "PR_CREATE"
+        outcome = stage.step(item, ctx)
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition is Disposition.ADVANCE
+        assert item.pr == 1001
+
+    def test_push_absent_after_ownership_failure_stays_terminal(
+        self, make_ctx: Any, make_work_item: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A confirmed absent remote stays terminal at commit_push_refresh_invalid."""
+        stage = ImplementationStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=9, state="COMMIT_PUSH_WAIT")
+        item.branch = "9-auto-impl"
+        item.worktree = "/tmp/wt"
+        _prepared_writer(item)
+        with caplog.at_level("WARNING", logger=implementation_module.__name__):
+            stage.on_job_done(
+                item,
+                JobResult(
+                    ok=False,
+                    error="source_workspace_ownership_unavailable: publication binding invalid",
+                    value={
+                        "ownership_probe": {
+                            "local_head_sha": "b" * 40,
+                            "remote_head_sha": None,
+                        }
+                    },
+                ),
+                ctx,
+            )
+        assert item.payload["_commit_push_terminal"] == "commit_push_refresh_invalid"
+        assert "_worktree_cleanup_head_sha" not in item.payload
+        assert any("ownership failure did not land" in message for message in caplog.messages)
+        item.state = "PR_CREATE"
+        assert stage.step(item, ctx) == StageOutcome(
+            Disposition.FINISH_FAIL, "commit_push_refresh_invalid"
+        )
+        assert ctx.github.mutation_log == []
+
+    def test_push_mismatch_after_ownership_failure_stays_terminal(
+        self, make_ctx: Any, make_work_item: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A confirmed different remote head stays terminal."""
+        stage = ImplementationStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=9, state="COMMIT_PUSH_WAIT")
+        item.branch = "9-auto-impl"
+        item.worktree = "/tmp/wt"
+        _prepared_writer(item)
+        with caplog.at_level("WARNING", logger=implementation_module.__name__):
+            stage.on_job_done(
+                item,
+                JobResult(
+                    ok=False,
+                    error="source_workspace_ownership_unavailable: publication binding invalid",
+                    value={
+                        "ownership_probe": {
+                            "local_head_sha": "b" * 40,
+                            "remote_head_sha": "c" * 40,
+                        }
+                    },
+                ),
+                ctx,
+            )
+        assert item.payload["_commit_push_terminal"] == "commit_push_refresh_invalid"
+        assert "_worktree_cleanup_head_sha" not in item.payload
+        assert any("ownership failure did not land" in message for message in caplog.messages)
+        item.state = "PR_CREATE"
+        assert stage.step(item, ctx) == StageOutcome(
+            Disposition.FINISH_FAIL, "commit_push_refresh_invalid"
+        )
+        assert ctx.github.mutation_log == []
+
+    def test_push_probe_unavailable_after_ownership_failure_stays_terminal(
+        self, make_ctx: Any, make_work_item: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An unavailable probe stays terminal."""
+        stage = ImplementationStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=9, state="COMMIT_PUSH_WAIT")
+        item.branch = "9-auto-impl"
+        item.worktree = "/tmp/wt"
+        _prepared_writer(item)
+        with caplog.at_level("WARNING", logger=implementation_module.__name__):
+            stage.on_job_done(
+                item,
+                JobResult(
+                    ok=False,
+                    error="source_workspace_ownership_unavailable: publication binding invalid",
+                    value={"ownership_probe": None},
+                ),
+                ctx,
+            )
+        assert item.payload["_commit_push_terminal"] == "commit_push_refresh_invalid"
+        assert "_worktree_cleanup_head_sha" not in item.payload
+        assert any("ownership failure did not land" in message for message in caplog.messages)
+        item.state = "PR_CREATE"
+        assert stage.step(item, ctx) == StageOutcome(
+            Disposition.FINISH_FAIL, "commit_push_refresh_invalid"
+        )
+        assert ctx.github.mutation_log == []
+
+    def test_landed_probe_with_pending_refresh_stays_terminal(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A pending refresh is never synthesized into a published receipt."""
+        stage = ImplementationStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=9, state="COMMIT_PUSH_WAIT")
+        item.branch = "9-auto-impl"
+        item.worktree = "/tmp/wt"
+        _prepared_writer(item)
+        item.payload["_commit_push_refresh"] = {
+            "phase": "rebase",
+            "source_sha": "b" * 40,
+            "expected_remote_sha": "a" * 40,
+        }
+        stage.on_job_done(
+            item,
+            JobResult(
+                ok=False,
+                error="source_workspace_ownership_unavailable: publication binding invalid",
+                value={
+                    "ownership_probe": {
+                        "local_head_sha": "b" * 40,
+                        "remote_head_sha": "b" * 40,
+                    }
+                },
+            ),
+            ctx,
+        )
+        assert item.payload["_commit_push_terminal"] == "commit_push_refresh_invalid"
+        assert "_worktree_cleanup_head_sha" not in item.payload
+        assert "_commit_push_refresh" in item.payload
+        item.state = "PR_CREATE"
+        assert stage.step(item, ctx) == StageOutcome(
+            Disposition.FINISH_FAIL, "commit_push_refresh_invalid"
+        )
+        assert "_commit_push_refresh" not in item.payload
+        assert ctx.github.mutation_log == []
 
     def test_second_remote_advance_is_terminal_before_pr_creation(
         self, make_ctx: Any, make_work_item: Any

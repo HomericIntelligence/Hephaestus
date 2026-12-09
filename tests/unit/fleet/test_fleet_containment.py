@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -56,15 +57,20 @@ def test_process_cleanup_oserror_retains_uncertain_lease(tmp_path: Path) -> None
 class Engine:
     """Substitute only the external container engine and preserve its call order."""
 
-    def __init__(self) -> None:
+    def __init__(self, profile="keep-id-cgroups") -> None:
         self.calls: list[str] = []
         self.snapshot = None
         self.present = False
         self.fail_remove = False
+        self.profile = profile
         self.mutate = lambda snapshot: None
 
     def identity(self):
-        return {"socket": "/run/user/1000/podman/podman.sock", "ownerUid": 1000}
+        return {
+            "socket": "/run/user/1000/podman/podman.sock",
+            "ownerUid": 1000,
+            "executionProfile": self.profile,
+        }
 
     def create(self, spec, lease_id):
         self.calls.append("create")
@@ -73,7 +79,7 @@ class Engine:
             "Id": "b" * 64,
             "Image": spec.image_digest,
             "Config": {
-                "User": "1000:1000",
+                "User": f"{os.getuid()}:{os.getgid()}",
                 "Hostname": "fleet-tool",
                 "Entrypoint": ["/opt/codex-bin/codex"],
                 "Cmd": ["exec-server", "--listen", "stdio"],
@@ -95,10 +101,10 @@ class Engine:
             "HostConfig": {
                 "ReadonlyRootfs": True,
                 "Privileged": False,
-                "NetworkMode": "none",
+                "NetworkMode": "slirp4netns",
                 "PidMode": "private",
                 "IpcMode": "private",
-                "UsernsMode": "keep-id:uid=1000,gid=1000",
+                "UsernsMode": "keep-id",
                 "CgroupMode": "private",
                 "Tmpfs": {"/tmp": "rw,nosuid,nodev,noexec,size=64m,mode=1777"},
                 "SecurityOpt": ["no-new-privileges"],
@@ -128,6 +134,29 @@ class Engine:
                 "StartedAt": "0001-01-01T00:00:00Z",
             },
         }
+        if self.profile == "single-id-no-cgroups":
+            self.snapshot["Config"]["User"] = "0:0"
+            self.snapshot["Config"]["Cmd"] = [
+                "exec-server",
+                "--listen",
+                "stdio",
+                "--linux-sandbox-pid-namespace",
+                "inherit",
+            ]
+            self.snapshot["HostConfig"].update(
+                UsernsMode="",
+                Memory=0,
+                MemorySwap=0,
+                NanoCpus=0,
+                PidsLimit=0,
+                CapAdd=["SYS_ADMIN", "SETUID", "SETGID", "SETFCAP"],
+            )
+            self.snapshot["EffectiveCaps"] = [
+                "CAP_SYS_ADMIN",
+                "CAP_SETUID",
+                "CAP_SETGID",
+                "CAP_SETFCAP",
+            ]
         self.mutate(self.snapshot)
         return self.snapshot["Id"]
 
@@ -164,7 +193,7 @@ class Kernel:
         self.fail_capture = False
         self.boot = "boot-1"
 
-    def capture(self, container_id, snapshot, spec):
+    def capture(self, container_id, snapshot, spec, execution_profile="keep-id-cgroups"):
         self.engine.calls.append("capture")
         if self.fail_capture:
             raise OSError("synthetic kernel unavailable")
@@ -312,6 +341,19 @@ def test_uncertain_disposal_retains_lease_and_does_not_claim_empty(tmp_path, fai
         assert result.get("disposal", {}).get("confirmed") is not True
         assert owner.inspect(lease["leaseId"])["containerId"] == "b" * 64
         assert "synthetic" not in json.dumps(result)
+    finally:
+        owner.close()
+
+
+def test_single_id_no_cgroup_profile_accepts_only_its_explicit_boundary(tmp_path):
+    """Accept root mapped to the launcher and zero cgroup budgets only in fallback mode."""
+    owner = supervisor(tmp_path, Engine("single-id-no-cgroups"))
+    try:
+        lease = owner.create(specification(tmp_path))
+        assert lease["phase"] == "created"
+        owner.engine.snapshot["HostConfig"]["Memory"] = 1024
+        with pytest.raises(ValueError, match="container_policy_mismatch"):
+            owner.start(lease["leaseId"])
     finally:
         owner.close()
 

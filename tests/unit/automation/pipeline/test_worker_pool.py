@@ -17140,6 +17140,168 @@ class TestGitOps:
             "Git source operation does not match its workspace"
         )
 
+    def test_ownership_probe_reports_landed_push(
+        self,
+        pool: WorkerPool,
+        completion_q: CompletionQueue,
+        tmp_path: Path,
+    ) -> None:
+        """Both reads succeed and agree: the probe reports the shared head."""
+        _manager, binding = _prepared_publication_writer(tmp_path, issue_number=5, branch="5-auto")
+        job = GitJob(
+            repo="test/repo",
+            op="commit_push",
+            workspace=binding,
+            timeout_s=60,
+            kwargs={
+                "source_lane": "impl",
+                "repo_root": str(binding.reusable_root),
+                "issue_number": 5,
+                "worktree_path": binding.cwd,
+                "branch": "5-auto",
+            },
+        )
+        mock_manager = MagicMock(spec=SourceWorkspaceManager)
+        mock_manager.implementation_local_commit.side_effect = SourceWorkspaceError(
+            "implementation publication binding changed"
+        )
+        with (
+            patch.object(pool, "_authenticated_remote_git_configuration", return_value=({}, ())),
+            patch.object(pool, "_source_git_manager", return_value=(mock_manager, binding)),
+            patch.object(pool, "_read_publish_head", return_value="b" * 40),
+            patch.object(pool, "_read_remote_branch_state", return_value="b" * 40),
+        ):
+            pool.submit(job, StageName.PR_REVIEW)
+            _, result = completion_q.get(timeout=10)
+
+        assert result.ok is False
+        assert result.error == "source_workspace_ownership_unavailable: publication binding invalid"
+        assert result.value == {
+            "ownership_probe": {"local_head_sha": "b" * 40, "remote_head_sha": "b" * 40}
+        }
+
+    def test_ownership_probe_reports_absent_remote(
+        self,
+        pool: WorkerPool,
+        completion_q: CompletionQueue,
+        tmp_path: Path,
+    ) -> None:
+        """A confirmed absent remote keeps the local head with a None remote."""
+        _manager, binding = _prepared_publication_writer(tmp_path, issue_number=5, branch="5-auto")
+        job = GitJob(
+            repo="test/repo",
+            op="commit_push",
+            workspace=binding,
+            timeout_s=60,
+            kwargs={
+                "source_lane": "impl",
+                "repo_root": str(binding.reusable_root),
+                "issue_number": 5,
+                "worktree_path": binding.cwd,
+                "branch": "5-auto",
+            },
+        )
+        mock_manager = MagicMock(spec=SourceWorkspaceManager)
+        mock_manager.implementation_local_commit.side_effect = SourceWorkspaceError(
+            "implementation publication binding changed"
+        )
+        with (
+            patch.object(pool, "_authenticated_remote_git_configuration", return_value=({}, ())),
+            patch.object(pool, "_source_git_manager", return_value=(mock_manager, binding)),
+            patch.object(pool, "_read_publish_head", return_value="b" * 40),
+            patch.object(pool, "_read_remote_branch_state", return_value=None),
+        ):
+            pool.submit(job, StageName.PR_REVIEW)
+            _, result = completion_q.get(timeout=10)
+
+        assert result.ok is False
+        assert result.error == "source_workspace_ownership_unavailable: publication binding invalid"
+        assert result.value == {
+            "ownership_probe": {"local_head_sha": "b" * 40, "remote_head_sha": None}
+        }
+
+    def test_ownership_probe_reports_mismatch(
+        self,
+        pool: WorkerPool,
+        completion_q: CompletionQueue,
+        tmp_path: Path,
+    ) -> None:
+        """Both heads read but disagree: the probe reports both facts."""
+        _manager, binding = _prepared_publication_writer(tmp_path, issue_number=5, branch="5-auto")
+        job = GitJob(
+            repo="test/repo",
+            op="commit_push",
+            workspace=binding,
+            timeout_s=60,
+            kwargs={
+                "source_lane": "impl",
+                "repo_root": str(binding.reusable_root),
+                "issue_number": 5,
+                "worktree_path": binding.cwd,
+                "branch": "5-auto",
+            },
+        )
+        mock_manager = MagicMock(spec=SourceWorkspaceManager)
+        mock_manager.implementation_local_commit.side_effect = SourceWorkspaceError(
+            "implementation publication binding changed"
+        )
+        with (
+            patch.object(pool, "_authenticated_remote_git_configuration", return_value=({}, ())),
+            patch.object(pool, "_source_git_manager", return_value=(mock_manager, binding)),
+            patch.object(pool, "_read_publish_head", return_value="b" * 40),
+            patch.object(pool, "_read_remote_branch_state", return_value="c" * 40),
+        ):
+            pool.submit(job, StageName.PR_REVIEW)
+            _, result = completion_q.get(timeout=10)
+
+        assert result.ok is False
+        assert result.error == "source_workspace_ownership_unavailable: publication binding invalid"
+        assert result.value == {
+            "ownership_probe": {"local_head_sha": "b" * 40, "remote_head_sha": "c" * 40}
+        }
+
+    def test_ownership_probe_absent_when_local_read_fails(
+        self,
+        pool: WorkerPool,
+        completion_q: CompletionQueue,
+        tmp_path: Path,
+    ) -> None:
+        """An unavailable local read yields a None probe, never a failure."""
+        _manager, binding = _prepared_publication_writer(tmp_path, issue_number=5, branch="5-auto")
+        job = GitJob(
+            repo="test/repo",
+            op="commit_push",
+            workspace=binding,
+            timeout_s=60,
+            kwargs={
+                "source_lane": "impl",
+                "repo_root": str(binding.reusable_root),
+                "issue_number": 5,
+                "worktree_path": binding.cwd,
+                "branch": "5-auto",
+            },
+        )
+        mock_manager = MagicMock(spec=SourceWorkspaceManager)
+        mock_manager.implementation_local_commit.side_effect = SourceWorkspaceError(
+            "implementation publication binding changed"
+        )
+        with (
+            patch.object(pool, "_authenticated_remote_git_configuration", return_value=({}, ())),
+            patch.object(pool, "_source_git_manager", return_value=(mock_manager, binding)),
+            patch.object(
+                pool,
+                "_read_publish_head",
+                return_value=JobResult(ok=False, error="cannot bind implementation publish head"),
+            ),
+            patch.object(pool, "_read_remote_branch_state", return_value="b" * 40),
+        ):
+            pool.submit(job, StageName.PR_REVIEW)
+            _, result = completion_q.get(timeout=10)
+
+        assert result.ok is False
+        assert result.error == "source_workspace_ownership_unavailable: publication binding invalid"
+        assert result.value == {"ownership_probe": None}
+
     def test_clone_dispatch_threads_timeout(
         self,
         pool: WorkerPool,

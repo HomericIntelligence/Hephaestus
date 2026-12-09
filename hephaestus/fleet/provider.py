@@ -1,4 +1,4 @@
-"""Connect one pinned Codex app-server through its private stdio transport."""
+"""Connect one Codex app-server through its private stdio transport."""
 
 from __future__ import annotations
 
@@ -6,18 +6,22 @@ import contextlib
 import fcntl
 import json
 import os
+import platform
 import queue
+import re
 import select
+import shutil
 import signal
 import subprocess
 import threading
 import time
 from concurrent.futures import Future
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeGuard
 
-from hephaestus.agents.codex_isolation import is_supported_codex_version_output
 from hephaestus.agents.pi_plugins import run_bounded_command
+from hephaestus.config.child_environments import read_approved_parent_env
 from hephaestus.fleet.isolation import provider_environment
 
 LIVE_ACTIVITY_METHODS = frozenset(
@@ -93,7 +97,7 @@ class ProviderError(RuntimeError):
 
 
 def read_provider_version(command: tuple[str, ...], *, env: dict[str, str], timeout: float) -> str:
-    """Return the supported provider version through a bounded process boundary."""
+    """Return the installed provider version through a bounded process boundary."""
     result = run_bounded_command((*command, "--version"), env=env, timeout=timeout)
     if result.timed_out:
         raise ProviderError("provider_version_timeout")
@@ -102,19 +106,145 @@ def read_provider_version(command: tuple[str, ...], *, env: dict[str, str], time
     if result.returncode != 0:
         raise ProviderError("provider_version_command_failed")
     version = result.stdout.strip()
-    if not is_supported_codex_version_output(version):
+    if re.fullmatch(r"codex-cli [0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", version) is None:
         raise ProviderError("provider_version_mismatch")
     return version
+
+
+def provider_version_number(version_output: str) -> str:
+    """Return the concrete version from a validated Codex version line."""
+    if (
+        re.fullmatch(r"codex-cli [0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", version_output)
+        is None
+    ):
+        raise ProviderError("provider_version_mismatch")
+    return version_output.removeprefix("codex-cli ")
+
+
+def _approved_host_path() -> str:
+    """Return the same normalized host PATH used for provider discovery."""
+    return read_approved_parent_env().get("PATH", os.defpath)
+
+
+def resolve_provider_command(  # noqa: C901 - launcher forms fail closed one at a time
+    command: tuple[str, ...] | list[str],
+) -> tuple[str, ...]:
+    """Resolve a launcher through the approved host PATH and an explicit interpreter.
+
+    A Node launcher carries ``#!/usr/bin/env node``. Provider subprocesses use a
+    sanitized PATH, so an absolute launcher can still fail to find its
+    interpreter. Resolve the interpreter now and pass it explicitly.
+    """
+    if not command or any(not isinstance(part, str) or not part for part in command):
+        raise ProviderError("invalid_provider_command")
+    path = _approved_host_path()
+    executable = command[0]
+    if "/" not in executable:
+        located = shutil.which(executable, path=path)
+        if located is None:
+            raise ProviderError("provider_executable_not_found")
+        executable = located
+    target = Path(executable)
+    if not target.is_absolute():
+        raise ProviderError("provider_executable_must_be_absolute")
+    try:
+        target = target.resolve(strict=True)
+        with target.open("rb") as stream:
+            first_line = stream.readline(4096)
+    except OSError as error:
+        raise ProviderError("provider_executable_not_found") from error
+    if first_line.startswith(b"#!"):
+        try:
+            interpreter = first_line[2:].decode("utf-8").strip().split()
+        except UnicodeError as error:
+            raise ProviderError("invalid_provider_interpreter") from error
+        if not interpreter:
+            raise ProviderError("invalid_provider_interpreter")
+        if Path(interpreter[0]).name == "env":
+            if len(interpreter) < 2:
+                raise ProviderError("invalid_provider_interpreter")
+            located = shutil.which(interpreter[1], path=path)
+            if located is None:
+                raise ProviderError("provider_interpreter_not_found")
+            return (str(Path(located).resolve()), str(target), *command[1:])
+        if Path(interpreter[0]).is_absolute():
+            return (str(Path(interpreter[0]).resolve()), str(target), *command[1:])
+        raise ProviderError("invalid_provider_interpreter")
+    return (str(target), *command[1:])
+
+
+def _is_executable_file(path: Path) -> bool:
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    return path.is_file() and os.access(path, os.X_OK) and info.st_size > 0
+
+
+@dataclass(frozen=True)
+class CodexInstallation:
+    """Bind the host launcher to the native executable mounted for a container."""
+
+    command: tuple[str, ...]
+    executable: Path
+    directory: Path
+
+
+def resolve_codex_installation(
+    command: tuple[str, ...] | list[str],
+) -> CodexInstallation:
+    """Resolve the native Codex executable from the installed host launcher.
+
+    The Node launcher resolves a platform package at run time. A container must
+    receive that native executable and its sibling tools, not the host's Node
+    runtime, so the launcher is inspected once on the host.
+    """
+    resolved = resolve_provider_command(command)
+    first = Path(resolved[0])
+    script = Path(resolved[1]) if len(resolved) >= 2 else None
+    if script is not None and script.name == "codex.js":
+        package_root = script.parent.parent
+        machine = platform.machine()
+        fragments = ["x86_64", "aarch64"] if machine == "x86_64" else [machine]
+        for fragment in fragments:
+            candidates = sorted(
+                package_root.glob(f"node_modules/@openai/codex-*/vendor/*{fragment}*/bin/codex")
+            )
+            for candidate in candidates:
+                if _is_executable_file(candidate):
+                    return CodexInstallation(
+                        resolved, candidate.resolve(strict=True), candidate.parent
+                    )
+        raise ProviderError("provider_installation_unresolved")
+    candidate = script if script is not None and _is_executable_file(script) else first
+    if not _is_executable_file(candidate):
+        raise ProviderError("provider_installation_unresolved")
+    return CodexInstallation(resolved, candidate, candidate.parent)
 
 
 class CodexAppServer:
     """Own one provider process and route responses independently of notifications."""
 
-    def __init__(self, command: list[str], codex_home: Path, *, timeout: float = 30) -> None:
-        """Prepare a bounded connection with a private authentication owner."""
+    def __init__(
+        self,
+        command: list[str],
+        codex_home: Path,
+        *,
+        timeout: float = 30,
+        transport: bool = False,
+        version: str | None = None,
+    ) -> None:
+        """Prepare a bounded connection with a private authentication owner.
+
+        ``transport`` starts an already configured app-server relay instead of
+        the host Codex binary. The relay carries the private attachment
+        handshake and forwards the container provider's stdio.
+        """
         self.command = command
         self.codex_home = codex_home
         self.timeout = timeout
+        self.transport = transport
+        self.version = version
         self.events: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=_LIFECYCLE_MAX_RECORDS)
         self._event_bytes = 0
         self._observation_bytes = 0
@@ -131,7 +261,7 @@ class CodexAppServer:
         self._cleanup_confirmed = True
 
     def start(self) -> None:
-        """Check the pinned binary before starting its stdio service."""
+        """Check the installed host binary before starting its stdio service."""
         owner_fd = os.open(
             self.codex_home / "fleet-owner.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
         )
@@ -142,10 +272,21 @@ class CodexAppServer:
             raise RuntimeError("another authentication owner is active") from error
         self._owner_fd = owner_fd
         env = provider_environment(self.codex_home)
-        read_provider_version(tuple(self.command), env=env, timeout=10)
-        self.process = subprocess.Popen(
-            [
-                *self.command,
+        if self.transport:
+            if (
+                self.version is None
+                or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", self.version) is None
+            ):
+                self._release_owner()
+                raise ProviderError("provider_version_unavailable")
+            argv = list(self.command)
+        else:
+            command = resolve_provider_command(tuple(self.command))
+            self.version = provider_version_number(
+                read_provider_version(command, env=env, timeout=10)
+            )
+            argv = [
+                *command,
                 "app-server",
                 "--listen",
                 "stdio://",
@@ -157,7 +298,9 @@ class CodexAppServer:
                 "agents.enabled=false",
                 "-c",
                 'cli_auth_credentials_store="file"',
-            ],
+            ]
+        self.process = subprocess.Popen(
+            argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

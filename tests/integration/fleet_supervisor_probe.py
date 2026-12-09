@@ -153,7 +153,12 @@ def run_probe(root: Path, executable: Path, socket_path: Path, image: str) -> di
                 parent_exited = observed.get("exitCode") == 0
                 break
             after = observed["nextSeq"]
-        before = kernel.capture(lease["containerId"], engine.inspect(lease["containerId"]), spec)
+        before = kernel.capture(
+            lease["containerId"],
+            engine.inspect(lease["containerId"]),
+            spec,
+            execution_profile=lease["engine"].get("executionProfile", "keep-id-cgroups"),
+        )
         children = [
             process
             for process in before["processes"]

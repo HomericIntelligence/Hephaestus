@@ -637,6 +637,7 @@ class FakeSourceWorkspaceManager:
         *,
         branch: str | None = None,
         deadline: _PreparationDeadline | None = None,
+        git_lock_timeout_s: float | None = None,
     ) -> WorkspaceBinding:
         """Return a complete binding without Git or provider execution."""
         return WorkspaceBinding.source(

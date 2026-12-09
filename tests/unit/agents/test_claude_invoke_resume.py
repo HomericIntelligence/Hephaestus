@@ -54,6 +54,29 @@ def test_resume_passes_exact_session_id_and_prompt(tmp_path: Path) -> None:
     env.assert_called_once_with()
 
 
+def test_resume_forwards_base_model_without_effort(tmp_path: Path) -> None:
+    """Claude receives the selected base model and ignores the effort selector."""
+    with patch.object(claude_invoke, "run_subprocess", return_value=_completed()) as run:
+        resume_claude_session(
+            session_id="sid",
+            prompt=_PROMPT,
+            cwd=tmp_path,
+            model="sonnet:high",
+        )
+
+    assert run.call_args.args[0] == [
+        "claude",
+        "--resume",
+        "sid",
+        "--model",
+        "sonnet",
+        "--output-format",
+        "text",
+        "--print",
+    ]
+    assert "high" not in run.call_args.args[0]
+
+
 def test_resume_uses_library_default_timeout(tmp_path: Path) -> None:
     """An omitted timeout uses the shared library default."""
     with (

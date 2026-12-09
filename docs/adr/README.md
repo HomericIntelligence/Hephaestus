@@ -55,7 +55,7 @@ confirm all three.
 | [0039](0039-policy-selected-server-merge-route.md) | Policy-selected server merge route | Accepted |
 | [0040](0040-detached-default-branch-planning-source.md) | Detached default-branch source for planning | Accepted |
 | [0041](0041-versioned-recovery-comment-identity.md) | Versioned recovery-comment identity | Accepted |
-| [0042](0042-codex-implementation-process-boundary.md) | Fail-closed Codex implementation adapter | Mandatory selection superseded by 0043 |
+| [0042](0042-codex-implementation-process-boundary.md) | Fail-closed Codex implementation adapter | Mandatory selection superseded by 0043; guest topology and release-acceptance clause superseded in part by 0075 |
 | [0043](0043-optional-codex-adapter-until-production-ready.md) | Optional Codex adapter until production readiness | Accepted |
 | [0044](0044-independent-tool-model-selection.md) | Independent tool and model selection | Accepted |
 | [0045](0045-one-use-dirty-direct-writer-continuation.md) | One-use dirty direct-writer continuation | Draft |
@@ -88,4 +88,8 @@ confirm all three.
 | [0072](0072-codex-admission-artifact-identity.md) | Codex admission keeps one reviewed artifact manifest and one unsigned-tree digest | Accepted |
 | [0073](0073-github-throttle-waits-on-the-reported-budget.md) | The GitHub throttle waits on the reported budget | Accepted |
 | [0074](0074-worker-pool-leaves-own-patch-seams.md) | Worker pool leaves own patch seams and one-way dependencies | Accepted |
-| [0075](0075-review-panel-contracts-and-reference-composition.md) | Review panels use versioned contracts across compositions | Accepted |
+| [0075](0075-podman-codex-isolation-backend.md) | Podman codex isolation backend | Accepted |
+| [0076](0076-linux-podman-codex-adapter.md) | Linux x86_64 Podman Codex adapter | Accepted |
+| [0077](0077-review-exchange-carrier-reconciliation-retired.md) | Review-exchange carrier reconciliation is retired | Accepted |
+| [0078](0078-worker-owned-stage-execution.md) | A Fleet stage belongs to the worker that runs it | Proposed |
+| [0079](0079-review-panel-contracts-and-reference-composition.md) | Review panels use versioned contracts across compositions | Accepted |

@@ -379,6 +379,7 @@ def source_workspace_binding(
         target,
         branch=branch,
         deadline=deadline,
+        git_lock_timeout_s=ctx.config.git_lock_timeout,
     )
     if lane is SourceLane.IMPLEMENTATION:
         item.payload["_impl_source_revision"] = binding.revision

@@ -1315,6 +1315,7 @@ class WorkerPool:
                     executable = stage_linux_executable(
                         Path(admission.lock.extracted_elf_path),
                         job_root,
+                        executable_target=admission.lock.codex_target,
                     )
                     try:
                         with plugin_skills_context(job.plugin_skills_dir):
@@ -9206,6 +9207,37 @@ class WorkerPool:
         receipt["cause"] = ""
         return JobResult(ok=True, value=receipt)
 
+    def _ownership_probe(
+        self, job: GitJob, path: Path | str, branch: str
+    ) -> dict[str, str | None] | None:
+        """Read local and remote writer heads read-only for an ownership failure.
+
+        Returns ``None`` when the probe cannot run. Never raises; interruption propagates.
+        """
+        worktree = Path(path)
+        try:
+            local_head = self._read_publish_head(worktree, timeout=job.timeout_s)
+            if isinstance(local_head, JobResult) or not _is_full_commit_sha(local_head):
+                return None
+            remote_head = self._read_remote_branch_state(
+                worktree,
+                remote="origin",
+                branch=branch,
+                expected_repo=job.transport_repository,
+                timeout=job.timeout_s,
+            )
+            if isinstance(remote_head, JobResult):
+                return None
+            if remote_head is None:
+                return {"local_head_sha": local_head, "remote_head_sha": None}
+            if not _is_full_commit_sha(remote_head):
+                return None
+            return {"local_head_sha": local_head, "remote_head_sha": remote_head}
+        except InterruptedError:
+            raise
+        except Exception:
+            return None
+
     def _git_commit_push(self, job: GitJob) -> JobResult:
         """Commit and publish while private recovery metadata remains live."""
         with ExitStack() as recovery_stack:
@@ -9301,9 +9333,12 @@ class WorkerPool:
                 OSError,
                 subprocess.SubprocessError,
             ):
-                return JobResult(
-                    ok=False,
-                    error="source_workspace_ownership_unavailable: publication binding invalid",
+                return replace(
+                    JobResult(
+                        ok=False,
+                        error="source_workspace_ownership_unavailable: publication binding invalid",
+                    ),
+                    value={"ownership_probe": self._ownership_probe(job, Path(path), branch)},
                 )
 
     def _git_commit_owned_ordinary_writer(

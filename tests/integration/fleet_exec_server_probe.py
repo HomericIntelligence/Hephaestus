@@ -269,7 +269,6 @@ def run_probe(executable: Path, workspace: Path, forbidden: list[Path]) -> dict:
         and observations.get("stdioShutdownObserved") is True
         and observations.get("detachedParentExit") == 0
         and observations.get("detachedAfterParentExit", 0) > 0
-        and version == "codex-cli 0.153.4"
         and bool(forbidden)
         and not any(observations.get("forbiddenMarkerReads", [True])),
         "authorizesAdmission": False,
