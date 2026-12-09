@@ -1199,6 +1199,13 @@ An ordinary implementation with no commits is incomplete work. The host logs
 a warning and retries the implementation within the implement budget. It writes
 no label and no comment.
 
+The no-commit retry has one exception. The agent can commit, push, and open its
+PR before the host examines the result. The host binds that PR only when it is
+open on `main`, its head branch matches the work item, its head is writable, and
+any usable local head matches the PR head. The host applies the external
+auto-merge gate and advances the verified PR to review. An absent or ineligible
+PR retains the bounded retry.
+
 For an unchanged direct writer, the host releases the unused remote branch
 reservation once. It verifies the local worktree and ownership receipt without
 requiring the deleted remote ref. A real publication still requires matching

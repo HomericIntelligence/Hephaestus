@@ -4672,12 +4672,42 @@ class ImplementationStage(Stage):
             if dependency_reason is not None:
                 return _dependency_retry(item, dependency_reason)
             _clear_dependency_retry(item)
+            # The agent can commit, push, and open its PR before the host
+            # examines the result. Bind that PR only when its identity matches
+            # this work item; genuine no-work results keep the bounded retry.
+            adopted_pr = False
+            if item.pr is None:
+                candidate = ctx.github.find_pr_for_issue(item.issue)
+                pr_state = ctx.github.gh_pr_state(candidate) if candidate is not None else None
+                local_head = item.payload.get("_worktree_cleanup_head_sha")
+                if (
+                    candidate is not None
+                    and isinstance(pr_state, dict)
+                    and pr_state.get("state") == "OPEN"
+                    and pr_state.get("baseRefName") == "main"
+                    and ctx.github.get_pr_head_branch(candidate) == item.branch
+                    and ctx.github.pr_head_is_writable(candidate)
+                    and (
+                        not is_full_commit_sha(local_head)
+                        or pr_state.get("headRefOid") == local_head
+                    )
+                ):
+                    item.pr = candidate
+                    adopted_pr = True
             # Preserve the external ownership gate for retained PRs. An empty
             # implementation does not prove that the issue is complete.
             if item.pr is not None:
                 external_arm = self._external_arm_gate(item.pr, ctx)
                 if external_arm is not None:
                     return external_arm
+                if adopted_pr:
+                    item.payload.pop("no_commits", None)
+                    logger.info(
+                        "implementation:%d: agent-opened PR #%d ready for review",
+                        item.issue,
+                        item.pr,
+                    )
+                    return StageOutcome(Disposition.ADVANCE, f"PR #{item.pr} ready for review")
             return self._retry_no_commit(item)
         lock_failure = item.payload.pop("git_lock_failure", None)
         if lock_failure in _TERMINAL_GIT_LOCK_FAILURES:
