@@ -23,12 +23,19 @@ from typing import Any, cast
 import pytest
 
 import hephaestus.fleet.worker as worker_module
+from hephaestus.agents.pi_plugins import ProcessResult
 from hephaestus.errors import ExitCode
 from hephaestus.fleet import podman, runtime, worker, worker_cli
+from hephaestus.fleet.containment import ContainerSpec
 from hephaestus.fleet.journal import WorkerJournal
 from hephaestus.fleet.provider import CodexAppServer
 from tests.unit.fleet.test_fleet_attachment import PipeEngine
-from tests.unit.fleet.test_fleet_containment import Kernel
+from tests.unit.fleet.test_fleet_containment import (
+    Kernel,
+    add_toolchain_snapshot,
+    make_toolchain,
+    trusted_toolchain_home_fixture,  # noqa: F401 - pytest fixture
+)
 from tests.unit.fleet.test_fleet_worker import command
 
 FIXTURE = Path(__file__).parents[2] / "fixtures" / "fleet_provider.py"
@@ -71,6 +78,8 @@ class RuntimeEngine:
             raise RuntimeError("fixture_second_create_failure")
         child = PipeEngine()
         child.create(spec, lease_id)
+        if spec.toolchain is not None:
+            add_toolchain_snapshot(cast(dict[str, Any], child.snapshot), spec)
         container_id = f"{len(self.children) + 1:064x}"
         cast(dict[str, Any], child.snapshot)["Id"] = container_id
         self.children[container_id] = child
@@ -188,6 +197,248 @@ def runtime_setup(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureReques
         engine.close()
         for value in providers:
             value.close()
+
+
+def load_runtime_configuration(
+    root: Path, path: Path, *, capacity: int = 2
+) -> runtime.RuntimeConfiguration:
+    """Load a private runtime document and release its worker journal."""
+    worker_instance = worker_module.FleetWorker(
+        state_dir=root / "worker",
+        workspace_root=root / "work",
+        codex_home=root / "auth",
+        worker_id="worker-a",
+        pool_id="pool-a",
+        host_id="host-a",
+        generation=1,
+        capacity=capacity,
+    )
+    try:
+        return runtime.RuntimeConfiguration.load(path, worker_instance)
+    finally:
+        worker_instance.close()
+
+
+def test_runtime_loads_one_top_level_toolchain_into_each_retained_spec(
+    runtime_setup, trusted_toolchain_home: Path
+) -> None:
+    """Declare the host toolchain once in a v1 runtime document."""
+    root, value, path, _arguments, _engine, _providers = runtime_setup
+    toolchain = make_toolchain(root / "toolchain")
+    value["toolchain"] = {"root": str(toolchain.root), "interpreter": "bin/python3.13"}
+    path.write_text(json.dumps(value))
+    configuration = load_runtime_configuration(root, path)
+
+    assert configuration.toolchain == toolchain
+    assert [spec.toolchain for _identity, spec in configuration.environments] == [
+        toolchain,
+        toolchain,
+    ]
+    for _identity, spec in configuration.environments:
+        assert spec.document()["toolchain"] == toolchain.document()
+        assert ContainerSpec.from_document(spec.document()) == spec
+
+
+def test_runtime_without_toolchain_retains_the_original_spec_documents(runtime_setup) -> None:
+    """Keep the absent-key rollback shape byte-for-byte compatible."""
+    root, value, path, _arguments, _engine, _providers = runtime_setup
+    configuration = load_runtime_configuration(root, path)
+
+    assert configuration.toolchain is None
+    assert [spec.document() for _identity, spec in configuration.environments] == [
+        entry["spec"] for entry in value["environments"]
+    ]
+
+
+def test_toolchain_measurement_uses_adjacent_uv_and_private_bounded_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_toolchain_home: Path
+) -> None:
+    """Measure only the declared executables with a private environment and time bound."""
+    toolchain = make_toolchain(tmp_path / "toolchain")
+    codex_home = tmp_path / "auth"
+    codex_home.mkdir(mode=0o700)
+    monkeypatch.setenv("AGAMEMNON_API_KEY", "synthetic-only")
+    calls = []
+
+    def measure(argv, *, env, timeout):
+        calls.append((argv, env, timeout))
+        output = "3.13.12\n" if argv[0] == str(toolchain.uv) else "Python 3.13.12\n"
+        return ProcessResult(0, output, "")
+
+    monkeypatch.setattr(runtime, "run_bounded_command", measure, raising=False)
+    runtime._measure_toolchain(toolchain, codex_home)
+
+    assert [call[0] for call in calls] == [
+        (str(toolchain.uv), "--version"),
+        (str(toolchain.interpreter), "--version"),
+    ]
+    assert all(call[2] == 10 for call in calls)
+    for _argv, environment, _timeout in calls:
+        assert environment["HOME"] == str(codex_home / "fleet-runtime" / "home")
+        assert "AGAMEMNON_API_KEY" not in environment
+
+
+@pytest.mark.parametrize(
+    "failure,expected",
+    [
+        ("uv-exit", "toolchain_uv_unavailable"),
+        ("uv-timeout", "toolchain_uv_unavailable"),
+        ("uv-overflow", "toolchain_uv_unavailable"),
+        ("uv-os-error", "toolchain_uv_unavailable"),
+        ("interpreter-exit", "toolchain_interpreter_unavailable"),
+        ("interpreter-timeout", "toolchain_interpreter_unavailable"),
+        ("interpreter-overflow", "toolchain_interpreter_unavailable"),
+        ("interpreter-os-error", "toolchain_interpreter_unavailable"),
+        ("wrong-version", "toolchain_interpreter_version_mismatch"),
+        ("malformed-version", "toolchain_interpreter_version_mismatch"),
+    ],
+)
+def test_toolchain_measurement_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trusted_toolchain_home: Path,
+    failure: str,
+    expected: str,
+) -> None:
+    """Stop startup on an unavailable tool or an unsupported interpreter."""
+    toolchain = make_toolchain(tmp_path / "toolchain")
+    codex_home = tmp_path / "auth"
+    codex_home.mkdir(mode=0o700)
+
+    def measure(argv, *, env, timeout):
+        assert timeout == 10
+        if failure.endswith("os-error") and (
+            failure.startswith("uv") == (argv[0] == str(toolchain.uv))
+        ):
+            raise OSError("synthetic execution failure")
+        if argv[0] == str(toolchain.uv):
+            return ProcessResult(
+                int(failure == "uv-exit"),
+                "uv 0.12.7\n",
+                "",
+                timed_out=failure == "uv-timeout",
+                output_overflow=failure == "uv-overflow",
+            )
+        output = {
+            "wrong-version": "Python 3.12.9\n",
+            "malformed-version": "not a Python version\n",
+        }.get(failure, "Python 3.13.12\n")
+        return ProcessResult(
+            int(failure == "interpreter-exit"),
+            output,
+            "",
+            timed_out=failure == "interpreter-timeout",
+            output_overflow=failure == "interpreter-overflow",
+        )
+
+    monkeypatch.setattr(runtime, "run_bounded_command", measure)
+    with pytest.raises(ValueError, match=expected):
+        runtime._measure_toolchain(toolchain, codex_home)
+
+
+@pytest.mark.parametrize("declaration", [None, {}, {"root": "unused"}])
+def test_runtime_rejects_malformed_toolchain_documents(runtime_setup, declaration: object) -> None:
+    """Reject missing or wrongly shaped top-level toolchain declarations."""
+    root, value, path, _arguments, _engine, _providers = runtime_setup
+    value["toolchain"] = declaration
+    path.write_text(json.dumps(value))
+    with pytest.raises(ValueError, match="invalid_toolchain_document"):
+        load_runtime_configuration(root, path)
+
+
+def test_runtime_toolchain_declaration_requires_a_relative_interpreter(
+    runtime_setup, trusted_toolchain_home: Path
+) -> None:
+    """Reserve absolute interpreter paths for retained spec documents."""
+    root, value, path, _arguments, _engine, _providers = runtime_setup
+    toolchain = make_toolchain(root / "toolchain")
+    value["toolchain"] = toolchain.document()
+    path.write_text(json.dumps(value))
+    with pytest.raises(ValueError, match="invalid_toolchain_document"):
+        load_runtime_configuration(root, path)
+
+
+def test_runtime_rejects_toolchain_overlap_with_a_protected_root(
+    runtime_setup, trusted_toolchain_home: Path
+) -> None:
+    """Keep the read-only toolchain outside every writable engine authority."""
+    root, value, path, _arguments, _engine, _providers = runtime_setup
+    toolchain = make_toolchain(root / "engine")
+    value["toolchain"] = {"root": str(toolchain.root), "interpreter": "bin/python3.13"}
+    path.write_text(json.dumps(value))
+    with pytest.raises(ValueError, match="runtime_authority_overlap"):
+        load_runtime_configuration(root, path)
+
+
+def runtime_worker(root: Path) -> worker.FleetWorker:
+    """Construct the two-environment worker used by runtime startup tests."""
+    return worker.FleetWorker(
+        state_dir=root / "worker",
+        workspace_root=root / "work",
+        codex_home=root / "auth",
+        worker_id="worker-a",
+        pool_id="pool-a",
+        host_id="host-a",
+        generation=1,
+        capacity=2,
+    )
+
+
+def test_runtime_measures_toolchain_before_engine_and_injects_worker(
+    runtime_setup, monkeypatch: pytest.MonkeyPatch, trusted_toolchain_home: Path
+) -> None:
+    """Measure once, then retain the same declaration in every lease and worker."""
+    root, value, path, _arguments, engine, _providers = runtime_setup
+    toolchain = make_toolchain(root / "toolchain")
+    value["toolchain"] = {"root": str(toolchain.root), "interpreter": "bin/python3.13"}
+    path.write_text(json.dumps(value))
+    worker_instance = runtime_worker(root)
+    measurements = []
+
+    def measure(selected, codex_home):
+        measurements.append((selected, codex_home, engine.acquired, worker_instance.toolchain))
+
+    monkeypatch.setattr(runtime, "_measure_toolchain", measure)
+    contained = runtime.ContainedRuntime(worker_instance, path)
+    try:
+        contained.start()
+        assert measurements == [(toolchain, root / "auth", False, None)]
+        assert engine.acquired is True
+        assert worker_instance.toolchain == toolchain
+        assert contained.supervisor is not None
+        assert [lease["spec"]["toolchain"] for lease in contained.supervisor.inventory()] == [
+            toolchain.document(),
+            toolchain.document(),
+        ]
+    finally:
+        contained.close()
+
+
+def test_toolchain_measurement_failure_precedes_engine_and_worker_startup(
+    runtime_setup, monkeypatch: pytest.MonkeyPatch, trusted_toolchain_home: Path
+) -> None:
+    """Do not acquire an engine or start a provider after a failed measurement."""
+    root, value, path, _arguments, engine, _providers = runtime_setup
+    toolchain = make_toolchain(root / "toolchain")
+    value["toolchain"] = {"root": str(toolchain.root), "interpreter": "bin/python3.13"}
+    path.write_text(json.dumps(value))
+    worker_instance = runtime_worker(root)
+    started = []
+
+    def fail_measurement(_toolchain, _codex_home):
+        raise ValueError("toolchain_uv_unavailable")
+
+    monkeypatch.setattr(runtime, "_measure_toolchain", fail_measurement)
+    monkeypatch.setattr(worker_instance, "start", lambda: started.append(True))
+    contained = runtime.ContainedRuntime(worker_instance, path)
+    try:
+        with pytest.raises(ValueError, match="toolchain_uv_unavailable"):
+            contained.start()
+        assert engine.acquired is False
+        assert started == []
+        assert worker_instance.toolchain is None
+    finally:
+        contained.close()
 
 
 @pytest.fixture

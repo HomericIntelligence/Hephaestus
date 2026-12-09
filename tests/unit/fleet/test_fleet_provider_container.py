@@ -27,7 +27,11 @@ from hephaestus.fleet.containment import (
     validate_container,
 )
 from hephaestus.fleet.worker import FleetWorker
-from tests.unit.fleet.test_fleet_containment import Kernel
+from tests.unit.fleet.test_fleet_containment import (
+    Kernel,
+    make_toolchain,
+    trusted_toolchain_home_fixture,  # noqa: F401 - pytest fixture
+)
 from tests.unit.fleet.test_fleet_runtime import private_attachment_program
 
 pytestmark = pytest.mark.precommit
@@ -342,6 +346,27 @@ def _prepare_runtime_root(root: Path) -> None:
         (root / name).mkdir(mode=0o700, exist_ok=True)
 
 
+def test_v2_runtime_loads_top_level_toolchain_into_provider_specs(
+    tmp_path: Path, trusted_toolchain_home: Path
+) -> None:
+    """Use the same top-level declaration for v2 provider containers."""
+    root = tmp_path.resolve()
+    _prepare_runtime_root(root)
+    value = _runtime_configuration(root)
+    toolchain = make_toolchain(root / "toolchain")
+    value["toolchain"] = {"root": str(toolchain.root), "interpreter": "bin/python3.13"}
+    path = _write_runtime_configuration(root, value)
+    instance = _runtime_worker(root)
+    try:
+        configuration = runtime.RuntimeConfiguration.load(path, instance)
+    finally:
+        instance.close()
+
+    assert configuration.toolchain == toolchain
+    assert [spec.toolchain for _identity, spec in configuration.environments] == [toolchain]
+    assert configuration.environments[0][1].document()["toolchain"] == toolchain.document()
+
+
 def test_runtime_v2_creates_one_private_agent_state_and_read_only_mounts(
     tmp_path: Path,
 ) -> None:
@@ -543,6 +568,26 @@ def test_provider_container_thread_parameters_use_outbound_network(
     assert parameters["runtimeWorkspaceRoots"] == ["/workspace"]
     assert parameters["config"]["permissions"]["fleet"]["network"] == {"enabled": True}
     assert parameters["config"]["shell_environment_policy"]["set"] == AGENT_ENVIRONMENT
+
+
+def test_toolchain_provider_thread_parameters_prefix_agent_path(
+    tmp_path: Path, trusted_toolchain_home: Path
+) -> None:
+    """Prefix the container toolchain bin directory for provider worker sessions."""
+    instance = _runtime_worker(tmp_path)
+    toolchain = make_toolchain(tmp_path / "toolchain")
+    try:
+        instance.toolchain = toolchain
+        instance.provider_container = True
+        parameters = instance._thread_parameters({"workspace": str(instance.workspace_root)})
+    finally:
+        instance.close()
+
+    assert parameters["config"]["shell_environment_policy"]["set"] == {
+        **AGENT_ENVIRONMENT,
+        "PATH": f"{toolchain.container_bin}:{AGENT_ENVIRONMENT['PATH']}",
+    }
+    assert AGENT_ENVIRONMENT["PATH"] == "/usr/bin:/bin"
 
 
 class ProviderRuntimeEngine:

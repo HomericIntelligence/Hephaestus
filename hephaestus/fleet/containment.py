@@ -22,6 +22,7 @@ from hephaestus.fleet.journal import WorkerJournal
 # These paths belong to the container mount namespace, not host temporary storage.
 _CONTAINER_SCRATCH = str(PurePosixPath("/") / "tmp")
 CONTAINER_WORKSPACE = "/workspace"
+CONTAINER_TOOLCHAIN_ROOT = "/opt/toolchain"
 CONTAINER_CODEX_HOME = "/home/agent/.codex"
 CONTAINER_CODEX_BIN = "/opt/codex/bin"
 PROVIDER_APP_SERVER_ARGS = [
@@ -362,6 +363,124 @@ class ContainerProvider:
         )
 
 
+def _container_toolchain_bin(root: Path, interpreter: Path) -> str:
+    """Map the resolved interpreter directory into the fixed toolchain mount."""
+    return str(PurePosixPath(CONTAINER_TOOLCHAIN_ROOT) / interpreter.relative_to(root).parent)
+
+
+@dataclass(frozen=True)
+class ContainerToolchain:
+    """Expose one trusted host Python interpreter and adjacent uv read-only."""
+
+    root: Path
+    interpreter: Path
+
+    def __post_init__(self) -> None:
+        """Resolve and validate every executable below a non-home root."""
+        if not self.root.is_absolute() or self.root.is_symlink():
+            raise ValueError("invalid_toolchain_root")
+        try:
+            root = self.root.resolve(strict=True)
+            info = root.stat()
+        except OSError as error:
+            raise ValueError("invalid_toolchain_root") from error
+        home = Path.home().resolve(strict=True)
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o022
+            or root.is_relative_to(home)
+            or home.is_relative_to(root)
+        ):
+            raise ValueError("invalid_toolchain_root")
+        try:
+            _reject_history_path(root)
+        except ValueError as error:
+            raise ValueError("invalid_toolchain_root") from error
+        object.__setattr__(self, "root", root)
+
+        candidate = self.interpreter if self.interpreter.is_absolute() else root / self.interpreter
+        try:
+            interpreter = candidate.resolve(strict=True)
+            info = interpreter.stat()
+        except OSError as error:
+            raise ValueError("invalid_toolchain_interpreter") from error
+        if (
+            interpreter.name != "python3.13"
+            or not interpreter.is_relative_to(root)
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o022
+            or not os.access(interpreter, os.X_OK)
+        ):
+            raise ValueError("invalid_toolchain_interpreter")
+        try:
+            _reject_history_path(interpreter)
+        except ValueError as error:
+            raise ValueError("invalid_toolchain_interpreter") from error
+        object.__setattr__(self, "interpreter", interpreter)
+
+        try:
+            uv = self.uv.resolve(strict=True)
+            info = uv.stat()
+        except OSError as error:
+            raise ValueError("invalid_toolchain_uv") from error
+        if (
+            not uv.is_relative_to(root)
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o022
+            or not os.access(uv, os.X_OK)
+        ):
+            raise ValueError("invalid_toolchain_uv")
+        try:
+            _reject_history_path(uv)
+        except ValueError as error:
+            raise ValueError("invalid_toolchain_uv") from error
+
+    @property
+    def uv(self) -> Path:
+        """Return uv beside the resolved interpreter."""
+        return self.interpreter.parent / "uv"
+
+    @property
+    def container_bin(self) -> str:
+        """Return the container directory that exposes both executables."""
+        return _container_toolchain_bin(self.root, self.interpreter)
+
+    def document(self) -> dict[str, str]:
+        """Serialize the resolved host paths for retained-lease validation."""
+        return {"root": str(self.root), "interpreter": str(self.interpreter)}
+
+    @classmethod
+    def from_document(cls, value: Any) -> ContainerToolchain:
+        """Parse and revalidate one retained toolchain document."""
+        if (
+            not isinstance(value, dict)
+            or set(value) != {"root", "interpreter"}
+            or not isinstance(value["root"], str)
+            or not isinstance(value["interpreter"], str)
+        ):
+            raise ValueError("invalid_toolchain_document")
+        return cls(Path(value["root"]), Path(value["interpreter"]))
+
+
+def container_environment(
+    base: dict[str, str], toolchain: ContainerToolchain | dict[str, Any] | None
+) -> dict[str, str]:
+    """Return an independent finite environment with an optional toolchain PATH."""
+    environment = dict(base)
+    if toolchain is None:
+        return environment
+    container_bin = (
+        toolchain.container_bin
+        if isinstance(toolchain, ContainerToolchain)
+        else _container_toolchain_bin(Path(toolchain["root"]), Path(toolchain["interpreter"]))
+    )
+    environment["PATH"] = container_bin + ":" + environment["PATH"]
+    return environment
+
+
 @dataclass(frozen=True)
 class ContainerSpec:
     """Bind an execution to one source mount and a fixed resource budget."""
@@ -376,6 +495,7 @@ class ContainerSpec:
     memory_bytes: int
     pids_limit: int
     provider: ContainerProvider | None = None
+    toolchain: ContainerToolchain | None = None
 
     def __post_init__(self) -> None:
         """Reject ambiguous owners, image tags, and unbounded resource requests."""
@@ -401,6 +521,11 @@ class ContainerSpec:
             for path in (self.provider.state, self.provider.installation)
         ):
             raise ValueError("provider_workspace_overlap")
+        if self.toolchain is not None and (
+            self.toolchain.root.is_relative_to(workspace)
+            or workspace.is_relative_to(self.toolchain.root)
+        ):
+            raise ValueError("toolchain_workspace_overlap")
 
     @property
     def agent_id(self) -> str | None:
@@ -422,12 +547,15 @@ class ContainerSpec:
         }
         if self.provider is not None:
             value["provider"] = self.provider.document()
+        if self.toolchain is not None:
+            value["toolchain"] = self.toolchain.document()
         return value
 
     @classmethod
     def from_document(cls, value: dict[str, Any]) -> ContainerSpec:
         """Revalidate retained ownership before an engine operation."""
         provider = value.get("provider")
+        toolchain = value.get("toolchain")
         return cls(
             worker_id=value["workerId"],
             session_id=value["sessionId"],
@@ -439,6 +567,7 @@ class ContainerSpec:
             memory_bytes=value["memoryBytes"],
             pids_limit=value["pidsLimit"],
             provider=None if provider is None else ContainerProvider.from_document(provider),
+            toolchain=None if toolchain is None else ContainerToolchain.from_document(toolchain),
         )
 
 
@@ -452,6 +581,16 @@ def _expected_mounts(spec: dict[str, Any]) -> list[dict[str, Any]]:
             "RW": True,
         }
     ]
+    toolchain = spec.get("toolchain")
+    if toolchain is not None:
+        mounts.append(
+            {
+                "Type": "bind",
+                "Source": toolchain["root"],
+                "Destination": CONTAINER_TOOLCHAIN_ROOT,
+                "RW": False,
+            }
+        )
     provider = spec.get("provider")
     if provider is None:
         return mounts
@@ -511,6 +650,8 @@ def _provider_configuration(
 ) -> tuple[list[str], list[str], dict[str, str], str]:
     """Return the entrypoint, arguments, environment, and hostname for one spec."""
     provider = spec.get("provider")
+    base = TOOL_ENVIRONMENT if provider is None else AGENT_ENVIRONMENT
+    environment = container_environment(base, spec.get("toolchain"))
     if provider is None:
         command = ["exec-server", "--listen", "stdio"]
         if profile.startswith("single-id-"):
@@ -518,14 +659,14 @@ def _provider_configuration(
         return (
             ["/opt/codex-bin/codex"],
             command,
-            TOOL_ENVIRONMENT,
-            TOOL_ENVIRONMENT["HOSTNAME"],
+            environment,
+            base["HOSTNAME"],
         )
     return (
         [provider["executable"]],
         list(PROVIDER_APP_SERVER_ARGS),
-        AGENT_ENVIRONMENT,
-        AGENT_ENVIRONMENT["HOSTNAME"],
+        environment,
+        base["HOSTNAME"],
     )
 
 

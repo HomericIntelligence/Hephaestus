@@ -14,7 +14,11 @@ from types import SimpleNamespace
 import pytest
 
 from hephaestus.fleet import podman
-from tests.unit.fleet.test_fleet_containment import specification
+from tests.unit.fleet.test_fleet_containment import (
+    make_toolchain,
+    specification,
+    trusted_toolchain_home_fixture,  # noqa: F401 - pytest fixture
+)
 
 pytestmark = pytest.mark.precommit
 
@@ -100,6 +104,36 @@ def test_explicit_engine_context_and_finite_container_environment(engine_process
     }
     assert environment["HOME"] == str((private / "home").resolve())
     assert "--mount" in args and str(spec.workspace) in args[args.index("--mount") + 1]
+
+
+def test_toolchain_container_mounts_root_read_only_and_prefixes_path(
+    engine_process, tmp_path: Path, trusted_toolchain_home: Path
+) -> None:
+    """Expose the trusted host toolchain without changing the finite base environment."""
+    from dataclasses import replace
+
+    from hephaestus.fleet.containment import TOOL_ENVIRONMENT
+
+    engine, private = engine_process
+    toolchain = make_toolchain(tmp_path / "toolchain")
+    spec = replace(specification(tmp_path), toolchain=toolchain)
+
+    assert engine.create(spec, "c" * 32) == "b" * 64
+    arguments = json.loads((private / "calls.jsonl").read_text().splitlines()[0])["argv"]
+    mounts = [arguments[index + 1] for index, value in enumerate(arguments) if value == "--mount"]
+    assert mounts == [
+        f"type=bind,src={spec.workspace},dst=/workspace,rw,bind-propagation=rprivate,relabel=private",
+        f"type=bind,src={toolchain.root},dst=/opt/toolchain,ro,bind-propagation=rprivate",
+    ]
+    environment = dict(
+        arguments[index + 1].split("=", 1)
+        for index, value in enumerate(arguments)
+        if value == "--env"
+    )
+    assert environment == {
+        **TOOL_ENVIRONMENT,
+        "PATH": f"{toolchain.container_bin}:{TOOL_ENVIRONMENT['PATH']}",
+    }
 
 
 def test_single_id_no_cgroup_profile_is_explicit_and_disables_budget_flags(
@@ -203,6 +237,35 @@ def test_provider_container_uses_read_only_config_and_writable_agent_state(
     assert actual_environment == AGENT_ENVIRONMENT
     assert "--publish" not in arguments and not any(
         argument.startswith("--publish=") for argument in arguments
+    )
+
+
+def test_toolchain_provider_container_prefixes_agent_path(
+    engine_process, tmp_path: Path, trusted_toolchain_home: Path
+) -> None:
+    """Keep provider credentials finite while exposing the declared toolchain."""
+    from dataclasses import replace
+
+    from hephaestus.fleet.containment import AGENT_ENVIRONMENT
+
+    engine, private = engine_process
+    toolchain = make_toolchain(tmp_path / "toolchain")
+    spec = replace(_provider_spec(tmp_path), toolchain=toolchain)
+    assert engine.create(spec, "c" * 32) == "b" * 64
+    arguments = json.loads((private / "calls.jsonl").read_text().splitlines()[0])["argv"]
+    environment = dict(
+        arguments[index + 1].split("=", 1)
+        for index, value in enumerate(arguments)
+        if value == "--env"
+    )
+    assert environment == {
+        **AGENT_ENVIRONMENT,
+        "PATH": f"{toolchain.container_bin}:{AGENT_ENVIRONMENT['PATH']}",
+    }
+    assert AGENT_ENVIRONMENT["PATH"] == "/usr/bin:/bin"
+    mounts = [arguments[index + 1] for index, value in enumerate(arguments) if value == "--mount"]
+    assert (
+        f"type=bind,src={toolchain.root},dst=/opt/toolchain,ro,bind-propagation=rprivate" in mounts
     )
 
 
