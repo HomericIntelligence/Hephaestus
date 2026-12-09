@@ -38,7 +38,7 @@ from hephaestus.automation.pipeline.stages.plan_review import (
 )
 from hephaestus.automation.plan_review_session import PlanReviewSessionStore
 from hephaestus.automation.prompts._shared import get_untrusted_notice
-from hephaestus.automation.prompts.planning import get_plan_prompt
+from hephaestus.automation.prompts.planning import get_plan_loop_review_prompt, get_plan_prompt
 from hephaestus.automation.protocol import (
     PLAN_CANONICAL_MARKER,
     PLAN_COMMENT_MARKER,
@@ -2863,6 +2863,60 @@ def _submit_reviewer_output(
     return stage.step(item, ctx)
 
 
+def test_clarification_prompt_renders_for_older_generation_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pre-counter caller renders the same first clarification as a new caller."""
+    template_name = "planning/plan_loop_review.j2"
+    captured: dict[str, Any] = {}
+    real_render = PromptCatalog.render
+
+    def capture_context(catalog: PromptCatalog, requested_template: str, /, **context: Any) -> str:
+        if requested_template == template_name:
+            captured.update(context)
+            return ""
+        return real_render(catalog, requested_template, **context)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PromptCatalog, "render", capture_context)
+        get_plan_loop_review_prompt(
+            issue_number=3823,
+            issue_title="Bounded clarification",
+            issue_body="Render an older queued job.",
+            plan_text="Plan",
+            learnings="",
+            iteration=0,
+            prior_review=None,
+            review_transcript="Review without a verdict.",
+            verdict_followup=True,
+        )
+
+    # A caller loaded before #3846 supplied none of these clarification keys.
+    for key in (
+        "verdict_followup_attempt",
+        "verdict_followup_attempts",
+        "invalid_review_block",
+    ):
+        assert captured.pop(key, None) is not None
+
+    catalog = PromptCatalog()
+    legacy_render = catalog.render(template_name, **captured)
+    explicit_first_render = catalog.render(
+        template_name,
+        **captured,
+        verdict_followup_attempt=1,
+        verdict_followup_attempts=3,
+    )
+
+    assert legacy_render == explicit_first_render
+    assert explicit_first_render != catalog.render(
+        template_name,
+        **captured,
+        verdict_followup_attempt=2,
+        verdict_followup_attempts=3,
+    )
+
+
 def test_prose_review_requests_a_strict_format_clarification(
     make_ctx: Any,
     make_work_item: Any,
@@ -2998,10 +3052,11 @@ def test_second_prose_clarification_keeps_the_first_review_body(
         assert item.payload["prior_review"] == accepted.verdict.raw
 
 
+@pytest.mark.parametrize("legacy_payload", [False, True], ids=["current", "legacy-marker"])
 def test_three_prose_reviews_end_as_malformed_output(
-    make_ctx: Any, make_work_item: Any, tmp_path: Path
+    legacy_payload: bool, make_ctx: Any, make_work_item: Any, tmp_path: Path
 ) -> None:
-    """Three prose reviews exhaust clarification and never report plan_no_go (#3823)."""
+    """Current and legacy payloads exhaust three clarifications without plan_no_go (#3823)."""
     github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
     _seed_canonical_plan(github, 3823, "Plan v1")
     ctx = make_ctx(github=github, plan_review_sessions=PlanReviewSessionStore(lambda: tmp_path))
@@ -3010,6 +3065,10 @@ def test_three_prose_reviews_end_as_malformed_output(
     assert stage.on_enter(item, ctx) is None
     item.state = "REVIEW_WAIT"
     assert isinstance(stage.step(item, ctx), JobRequest)
+    if legacy_payload:
+        # The pre-counter generation persisted only this one-shot marker.
+        item.payload["review_verdict_followup_attempted"] = True
+        assert "review_verdict_followup_attempt" not in item.payload
 
     outcomes = []
     for attempt in range(1, plan_review.REVIEW_VERDICT_CLARIFICATION_ATTEMPTS + 2):

@@ -51,11 +51,11 @@ Cite plan sections and file paths for each finding. Do not include diffs.
 # Verdict clarification
 
 Your previous response did not end with a plan-review state label. This is
-clarification attempt {{ verdict_followup_attempt }} of at most
-{{ verdict_followup_attempts }}. Do not write a new review.
+clarification attempt {{ verdict_followup_attempt | default(1) }} of at most
+{{ verdict_followup_attempts | default(3) }}. Do not write a new review.
 
 **Invalid previous response (untrusted) — do not repeat its shape:**
-{{ invalid_review_block }}
+{{ invalid_review_block | default(review_transcript_block) }}
 
 Is this review a GO or NOGO? Answer GO only if the review says so.
 Then end with exactly one JSON object on its own final line, as the last
