@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.27.0,<2"]
+build-backend = "hatchling.build"
 
 [project]
 name = "hephaestus-codex-podman-adapter"
@@ -13,8 +13,5 @@ dependencies = []
 codex-podman = "codex_podman_adapter.lifecycle:factory"
 codex-podman-applehv = "codex_podman_adapter.applehv:factory"
 
-[tool.setuptools]
-package-dir = {"" = "src"}
-
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.hatch.build.targets.wheel]
+packages = ["src/codex_podman_adapter"]
