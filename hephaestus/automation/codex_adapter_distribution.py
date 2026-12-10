@@ -1618,23 +1618,15 @@ def install_adapter(
 ) -> InstallStateRecord:
     """Install and activate one verified release inside a recorded transaction."""
     install_state.initialize()
+    digest = _mapping_digest(manifest)
     current = install_state.load_active()
-    if current is not None:
+    if current is not None and current.release_manifest_sha256 == digest:
         return current
-    record = InstallStateRecord(
-        schema_version=1,
-        release_id=manifest.release_id,
-        release_manifest_sha256=_mapping_digest(manifest),
-        machine_name=f"hephaestus-codex-{_mapping_digest(manifest)}",
-        podman_ownership=OWNERSHIP_RELEASE_OWNED,
-        release_directory=str(install_root / "releases" / manifest.release_id),
-    )
     paths = podman_paths(install_root, catalog.machine_image.asset)
     release_root = install_root / "releases" / manifest.release_id
     package_path = release_root / "packages" / catalog.podman.installer_asset
     wheel_path = release_root / manifest.adapter_wheel_asset
     archive_path = release_root / manifest.oci_archive_asset
-    digest = _mapping_digest(manifest)
     name = f"hephaestus-codex-{digest}"
     install_state.append_journal("manifest-before-write", manifest.release_id)
     install_state.append_journal("candidate-package", name)
@@ -1663,6 +1655,14 @@ def install_adapter(
                 paths.adapter_marker,
                 timeout=timeout,
             )
+        record = InstallStateRecord(
+            schema_version=1,
+            release_id=manifest.release_id,
+            release_manifest_sha256=digest,
+            machine_name=name,
+            podman_ownership=ownership,
+            release_directory=str(release_root),
+        )
         create_candidate_machine(catalog, manifest, paths, seams, operator_home, timeout=timeout)
         _start_and_verify_machine(digest, paths, install_state, seams, timeout=timeout)
         install_state.append_journal("image-health", name)
@@ -1738,7 +1738,7 @@ def _deployment_mapping(
         "podman_executable_sha256": manifest.podman_installer_sha256,
         "podman_package_receipt": _PODMAN_PACKAGE_ID,
         "podman_signing_identity": catalog.podman.signing_identity,
-        "podman_ownership": OWNERSHIP_RELEASE_OWNED,
+        "podman_ownership": record.podman_ownership,
         "install_state_path": str(state / "active.json"),
         "install_state_sha256": _mapping_digest(record),
         "install_root": record.release_directory,
@@ -1773,18 +1773,56 @@ def upgrade_adapter(
     seams: PodmanSeams,
     operator_home: Path,
     *,
+    image_loader: Callable[..., Any] | None = None,
     timeout: float = 300.0,
 ) -> InstallStateRecord:
-    """Install a candidate while preserving the prior active record on failure."""
-    return install_adapter(
-        catalog,
-        manifest,
-        install_root,
-        install_state,
-        seams,
-        operator_home,
-        timeout=timeout,
+    """Install a candidate and restore a retained package after an explicit failure."""
+    prior = install_state.load_active() or install_state.load_prior_active()
+    prior_executable_digest = (
+        seams.file_sha256(Path("/usr/local/bin/podman"))
+        if prior is not None and seams.exists(Path("/usr/local/bin/podman"))
+        else catalog.podman.installer_sha256
     )
+    try:
+        return install_adapter(
+            catalog,
+            manifest,
+            install_root,
+            install_state,
+            seams,
+            operator_home,
+            image_loader=image_loader,
+            timeout=timeout,
+        )
+    except PodmanProvisioningError:
+        if prior is None:
+            raise
+        journal = install_state.read_journal()
+        if not any(entry.phase == "podman-package-installed" for entry in journal):
+            raise
+        paths = podman_paths(install_root, catalog.machine_image.asset)
+        package_path = Path(prior.release_directory) / "packages" / catalog.podman.installer_asset
+        receipt = PackageReceipt(
+            package_id=_PODMAN_PACKAGE_ID,
+            version=catalog.podman.version,
+            signing_identity=catalog.podman.signing_identity,
+            installer_sha256=manifest.podman_installer_sha256,
+        )
+        restore_release_package(
+            package_path,
+            receipt,
+            paths,
+            catalog,
+            manifest,
+            install_state,
+            seams,
+            ownership=prior.podman_ownership,
+            machine_name=prior.machine_name,
+            explicit_failure=True,
+            prior_executable_sha256=prior_executable_digest,
+        )
+        rollback_adapter(install_state)
+        raise
 
 
 def diagnose_install_state(install_state: InstallStateStore) -> InstallStateDiagnostic:

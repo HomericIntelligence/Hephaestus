@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from pathlib import Path
@@ -69,7 +70,8 @@ def run_codex_adapter_command(
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the installed adapter command with the production host seams."""
     try:
-        print(run_codex_adapter_command(argv or [], seams=default_podman_seams()))
+        arguments = sys.argv[1:] if argv is None else list(argv)
+        print(run_codex_adapter_command(arguments, seams=default_podman_seams()))
     except Exception as exc:
         print(json.dumps({"error": str(exc)}, sort_keys=True, separators=(",", ":")))
         return 1

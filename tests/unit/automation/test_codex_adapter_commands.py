@@ -21,6 +21,7 @@ from hephaestus.automation.codex_adapter_distribution import (
     podman_paths,
     remove_adapter,
     rollback_adapter,
+    upgrade_adapter,
 )
 from tests.unit.automation.test_codex_adapter_provisioning import (
     FakeSeams,
@@ -261,3 +262,100 @@ def test_diagnose_command_does_not_require_a_release_manifest(tmp_path: Path) ->
     )
 
     assert json.loads(output)["degraded"] is False
+
+
+def test_install_is_idempotent_only_for_the_same_release(tmp_path: Path) -> None:
+    """A repeated exact release does not create a second machine."""
+    catalog, manifest = _models()
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    store = InstallStateStore(root, lock_timeout_seconds=0.01)
+    store.initialize()
+    seams = _seams(catalog, manifest, root).seams()
+
+    first = install_adapter(
+        catalog=catalog,
+        manifest=manifest,
+        install_root=root,
+        install_state=store,
+        seams=seams,
+        operator_home=tmp_path / "home",
+    )
+    initial_journal = len(store.read_journal())
+    second = install_adapter(
+        catalog=catalog,
+        manifest=manifest,
+        install_root=root,
+        install_state=store,
+        seams=seams,
+        operator_home=tmp_path / "home",
+    )
+
+    assert second == first
+    assert len(store.read_journal()) == initial_journal
+
+
+def test_failed_upgrade_restores_retained_package_and_active_record(tmp_path: Path) -> None:
+    """An explicit upgrade failure restores only the release-owned prior package."""
+    catalog, manifest = _models()
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    store = InstallStateStore(root, lock_timeout_seconds=0.01)
+    store.initialize()
+    prior = InstallStateRecord(
+        schema_version=1,
+        release_id="release-a",
+        release_manifest_sha256="a" * 64,
+        machine_name="hephaestus-codex-" + "a" * 64,
+        podman_ownership="release-owned",
+        release_directory=str(root / "releases" / "release-a"),
+    )
+    store.write_active(prior)
+    fake_seams = _seams(catalog, manifest, root)
+    paths = podman_paths(root, catalog.machine_image.asset)
+    fake_seams.files.discard(paths.executable)
+    fake_seams.files.discard(paths.package_receipt)
+    fake_seams.hashes[paths.executable] = manifest.podman_installer_sha256
+    old_package = root / "releases" / "release-a" / "packages" / catalog.podman.installer_asset
+    fake_seams.files.add(old_package)
+    fake_seams.hashes[old_package] = manifest.podman_installer_sha256
+    fake_seams.respond(
+        ["/usr/bin/codesign", "-dv", "--verbose=4", "/usr/local/bin/podman"],
+        f"Authority={catalog.podman.signing_identity}",
+    )
+    for package in (
+        root / "releases" / manifest.release_id / "packages" / catalog.podman.installer_asset,
+        old_package,
+    ):
+        fake_seams.respond(
+            ["/usr/sbin/pkgutil", "--check-signature", str(package)],
+            "Authority=" + catalog.podman.signing_identity,
+        )
+    fake_seams.respond(
+        ["podman", "machine", "list", "--format", "json"],
+        "[]",
+    )
+    fake_seams.respond(
+        ["podman", "machine", "inspect", prior.machine_name, "--format", "json"],
+        '[{"State":"running"}]',
+    )
+
+    def fail_image_load(*_args: object, **_kwargs: object) -> None:
+        raise PodmanProvisioningError("image failed")
+
+    with pytest.raises(PodmanProvisioningError):
+        upgrade_adapter(
+            catalog,
+            manifest,
+            root,
+            store,
+            fake_seams.seams(),
+            tmp_path / "home",
+            image_loader=fail_image_load,
+        )
+
+    assert store.load_active() == prior
+    assert any(
+        command[:2] == ["/usr/bin/sudo", "/usr/sbin/installer"] for command in fake_seams.commands
+    )
+    assert any(entry.phase == "podman-package-restored" for entry in store.read_journal())
