@@ -111,6 +111,21 @@ def _load_conftest() -> ModuleType:
             },
             ("adapter-state-absent",),
         ),
+        (
+            {
+                "system": "darwin",
+                "machine": "arm64",
+                "supported_build": True,
+                "podman_executable": None,
+                "manifest_present": True,
+                "install_root_specified": True,
+                "active_state_present": False,
+                "podman_receipts": ("io.podman.podman",),
+                "machine_config_paths": ("/tmp/containers.conf",),
+                "adapter_paths": ("/opt/hephaestus-codex",),
+            },
+            ("podman-package-receipt", "podman-machine-state", "adapter-install-state"),
+        ),
     ],
 )
 def test_codex_host_missing_requirements_table(
@@ -144,6 +159,19 @@ def test_codex_artifact_missing_requirements_table(
     """The artifact gate names each missing released artifact."""
     conftest = _load_conftest()
     assert conftest.codex_artifact_missing_requirements(**facts) == expected
+
+
+def test_supported_build_fails_closed_when_sw_vers_is_absent(tmp_path: Path) -> None:
+    """A non-macOS host without sw_vers fails the supported-build check."""
+    conftest = _load_conftest()
+    manifest = tmp_path / "release.json"
+    manifest.write_text('{"host":{"supported_builds":["25A999"]}}', encoding="utf-8")
+
+    def missing_command(*_args: object, **_kwargs: object) -> object:
+        raise FileNotFoundError("/usr/bin/sw_vers")
+
+    conftest.subprocess.run = missing_command
+    assert conftest._codex_supported_build(manifest) is False
 
 
 @pytest.mark.parametrize(

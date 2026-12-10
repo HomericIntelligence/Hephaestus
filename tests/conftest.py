@@ -205,6 +205,9 @@ def codex_host_missing_requirements(
     manifest_present: bool,
     install_root_specified: bool,
     active_state_present: bool,
+    podman_receipts: tuple[str, ...] = (),
+    machine_config_paths: tuple[str, ...] = (),
+    adapter_paths: tuple[str, ...] = (),
 ) -> tuple[str, ...]:
     """Return stable names for every violation of the clean-host contract."""
     missing: list[str] = []
@@ -222,6 +225,12 @@ def codex_host_missing_requirements(
         missing.append("install-root")
     if active_state_present:
         missing.append("adapter-state-absent")
+    if podman_receipts:
+        missing.append("podman-package-receipt")
+    if machine_config_paths:
+        missing.append("podman-machine-state")
+    if adapter_paths:
+        missing.append("adapter-install-state")
     return tuple(missing)
 
 
@@ -260,6 +269,20 @@ def _apply_codex_gate(missing: tuple[str, ...], *, required: bool, lane: str) ->
     pytest.skip(f"{detail}; pass --require-codex-podman-host to require the lane")
 
 
+def _host_output_if_available(argv: list[str]) -> str:
+    """Return one host query's output, or an empty result on an unsupported host."""
+    try:
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30.0,
+        ).stdout
+    except FileNotFoundError:
+        return ""
+
+
 def _codex_supported_build(manifest: Path) -> bool:
     """Return whether this host build is listed in the signed manifest."""
     try:
@@ -269,13 +292,16 @@ def _codex_supported_build(manifest: Path) -> bool:
         return False
     if not isinstance(supported, list) or not supported:
         return False
-    build = subprocess.run(
-        ["/usr/bin/sw_vers", "-buildVersion"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30.0,
-    )
+    try:
+        build = subprocess.run(
+            ["/usr/bin/sw_vers", "-buildVersion"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30.0,
+        )
+    except FileNotFoundError:
+        return False
     return build.returncode == 0 and build.stdout.strip() in supported
 
 
@@ -384,6 +410,29 @@ def codex_podman_host_gate(
         "manifest_present": codex_adapter_release_manifest.is_file(),
         "install_root_specified": codex_adapter_install_root.is_absolute(),
         "active_state_present": (codex_adapter_install_root / "state" / "active.json").is_file(),
+        "podman_receipts": tuple(
+            line.strip()
+            for line in _host_output_if_available(["/usr/sbin/pkgutil", "--pkgs"]).splitlines()
+            if "podman" in line.lower()
+        ),
+        "machine_config_paths": tuple(
+            str(path)
+            for path in (
+                Path.home() / ".config" / "containers",
+                Path.home() / ".local" / "share" / "containers" / "podman",
+            )
+            if path.exists() or path.is_symlink()
+        ),
+        "adapter_paths": tuple(
+            str(path)
+            for path in (
+                codex_adapter_install_root,
+                Path.home() / ".codex",
+                Path.home() / ".config" / "codex",
+                Path("/tmp/hephaestus-codex"),
+            )
+            if path.exists() or path.is_symlink()
+        ),
     }
     missing = codex_host_missing_requirements(**facts)
     _apply_codex_gate(missing, required=codex_podman_required, lane="Codex Podman host")

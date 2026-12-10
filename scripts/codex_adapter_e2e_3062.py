@@ -308,30 +308,31 @@ def _run_command(argv: tuple[str, ...], *, cwd: Path, timeout: float) -> Command
     return CommandResult(argv, completed.returncode, completed.stdout, completed.stderr)
 
 
+def _host_command(argv: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+    """Run one bounded host fact query without a shell or a missing-host crash."""
+    try:
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+            shell=False,
+        )
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(argv, 127, "", "host command unavailable")
+
+
 def _observed_host_facts(
     *, install_root: Path, manifest: Path
 ) -> tuple[HostProbe, tuple[tuple[str, str], ...]]:
     """Collect host facts from fixed commands and filesystem checks."""
     observations: list[tuple[str, str]] = []
-    sw_vers = subprocess.run(
-        ["/usr/bin/sw_vers", "-buildVersion"],
-        capture_output=True,
-        text=True,
-        timeout=30.0,
-        check=False,
-        shell=False,
-    )
+    sw_vers = _host_command(("/usr/bin/sw_vers", "-buildVersion"))
     build_version = sw_vers.stdout.strip()
     observations.append(("sw_vers_build_version", sw_vers.stdout))
 
-    pkgutil = subprocess.run(
-        ["/usr/sbin/pkgutil", "--pkgs"],
-        capture_output=True,
-        text=True,
-        timeout=30.0,
-        check=False,
-        shell=False,
-    )
+    pkgutil = _host_command(("/usr/sbin/pkgutil", "--pkgs"))
     observations.append(("pkgutil_pkgs", pkgutil.stdout))
     receipts = tuple(line for line in pkgutil.stdout.splitlines() if "podman" in line.lower())
 
