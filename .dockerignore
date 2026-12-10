@@ -10,3 +10,5 @@ ci/*
 !ci/Containerfile
 !hephaestus/
 !hephaestus/**
+!packages/
+!packages/**
