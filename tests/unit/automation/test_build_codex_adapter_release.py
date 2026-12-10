@@ -29,6 +29,7 @@ from hephaestus.automation.codex_adapter_distribution import (
 _SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "build_codex_adapter_release.py"
 _WHEEL = b"wheel-bytes-produced-by-uv"
 _OCI = b"oci-archive-bytes-produced-by-podman"
+ELF_AARCH64 = b"\x7fELF" + bytes([2, 1]) + b"\x00" * 12 + b"\xb7\x00" + b"\x00" * 46
 _WHEEL_NAME = "hephaestus_codex_podman_adapter-1.0.0-py3-none-any.whl"
 _REVISION = "a" * 40
 _RELEASE_ID = "codex-adapter-3062-test"
@@ -383,6 +384,80 @@ def test_missing_containerfile_is_rejected_before_publication(tmp_path: Path, mo
     with pytest.raises(module.BuildReleaseError, match="Containerfile"):
         _build(module, fixture)
     assert fixture["runner"].calls == []
+
+
+def _resolved_inputs(fixture: dict[str, Any]) -> dict[str, Any]:
+    """Return explicit measured inputs for the tracked placeholder catalog."""
+    codex = fixture["repo_root"] / "codex-aarch64-unknown-linux-musl"
+    fixture["fs"].files[codex] = ELF_AARCH64
+    return {
+        "supported_build": "25A999",
+        "codex_binary": codex,
+        "codex_release_tag": "rust-v0.172.0",
+        "relay_endpoint": "https://api.openai.com/v1",
+        "base_image_digest": "6" * 64,
+        "podman_signing_identity": "DeveloperIDInstaller-Observed-Publisher",
+    }
+
+
+def test_explicit_identity_bindings_resolve_the_locked_catalog(tmp_path: Path, module: Any) -> None:
+    """Explicit host evidence binds every released identity without a placeholder."""
+    fixture = _fixture(tmp_path, module)
+    raw = load_release_catalog().to_mapping()
+    inputs = _resolved_inputs(fixture)
+    containerfile = fixture["containerfile"]
+    fixture["fs"].files[containerfile] = (
+        "FROM docker.io/library/python:3.13-slim@sha256:" + "6" * 64 + "\n"
+    ).encode()
+    fixture["fs"].files[fixture["catalog_path"]] = canonical_json(raw)
+    result = _build(module, fixture, **inputs)
+    catalog = result.manifest
+    assert catalog.codex_artifact_sha256 == hashlib.sha256(ELF_AARCH64).hexdigest()
+    assert catalog.catalog_sha256 != hashlib.sha256(canonical_json(raw)).hexdigest()
+    assert result.manifest.oci_archive_sha256 == catalog.oci_archive_sha256
+    assert not any("PLACEHOLDER" in str(value) for value in result.manifest.to_mapping().values())
+
+
+def test_unresolved_input_still_fails_closed(tmp_path: Path, module: Any) -> None:
+    """A missing measured Codex identity still blocks the release."""
+    fixture = _fixture(tmp_path, module)
+    fixture["fs"].files[fixture["catalog_path"]] = canonical_json(
+        load_release_catalog().to_mapping()
+    )
+    with pytest.raises(module.BuildReleaseError, match="PLACEHOLDER"):
+        _build(module, fixture, codex_release_tag="rust-v0.172.0")
+    assert fixture["runner"].calls == []
+
+
+def test_unsupported_relay_endpoint_is_rejected(tmp_path: Path, module: Any) -> None:
+    """Relay endpoints must be explicit HTTPS destinations, never a guessed provider."""
+    fixture = _fixture(tmp_path, module)
+    with pytest.raises(module.BuildReleaseError, match="HTTPS"):
+        _build(module, fixture, relay_endpoint="http://provider.example/v1")
+
+
+def test_base_image_digest_must_match_containerfile(tmp_path: Path, module: Any) -> None:
+    """A caller cannot claim a digest that disagrees with the pinned base image."""
+    fixture = _fixture(tmp_path, module)
+    base_image_digest = "6" * 64
+    fixture["fs"].files[fixture["containerfile"]] = (
+        "FROM python:3.13-slim@sha256:" + "7" * 64 + "\n"
+    ).encode()
+    with pytest.raises(module.BuildReleaseError, match="does not match"):
+        _build(module, fixture, base_image_digest=base_image_digest)
+
+
+def test_non_linux_codex_binary_is_rejected(tmp_path: Path, module: Any) -> None:
+    """A host ELF identity is required before binding a Codex binary."""
+    fixture = _fixture(tmp_path, module)
+    fixture["fs"].files[tmp_path / "codex.fake"] = b"not-an-elf"
+    with pytest.raises(module.BuildReleaseError, match="Linux ELF"):
+        _build(
+            module,
+            fixture,
+            codex_binary=tmp_path / "codex.fake",
+            codex_release_tag="rust-v0.172.0",
+        )
 
 
 def test_release_catalog_placeholder_values_stay_unresolved_at_base() -> None:
