@@ -4024,6 +4024,112 @@ def test_worker_rejects_uncertain_local_publication_receipt(tmp_path: Path, fail
     )
 
 
+def test_dirty_claim_binding_error_is_a_deterministic_receipt(tmp_path: Path) -> None:
+    """A malformed nested binding becomes safe field-level receipt evidence."""
+    from hephaestus.git.worktree_receipt import WorktreeReceiptDiagnostic
+
+    repo, first, _second = _repository(tmp_path)
+    manager = SourceWorkspaceManager(repo, repository="example/project")
+    manager.prepare(9, SourceLane.IMPLEMENTATION, first, branch="old-writer-branch")
+    receipt = manager._read_receipt(9, SourceLane.IMPLEMENTATION)
+    assert receipt is not None
+    payload = receipt.to_dict()
+    payload["schema_version"] = 2
+    payload["dirty_claim"] = {
+        "branch": f"9-auto-impl-direct-{'a' * 32}",
+        "reservation_base_sha": "a" * 40,
+        "plan_revision": 1,
+        "plan_fingerprint": "b" * 64,
+        "review_fingerprint": "c" * 64,
+        "allowed_paths": [],
+        "index_sha256": "d" * 64,
+        "worktree_sha256": "e" * 64,
+        "untracked_sha256": "f" * 64,
+        "nonce": "a" * 32,
+        "state": "malformed",
+    }
+
+    with pytest.raises(SourceWorkspaceError) as captured:
+        source_worktree.SourceWorkspaceReceipt.from_dict(payload)
+
+    assert captured.value.disposition is WorktreeReceiptDisposition.DETERMINISTIC
+    assert captured.value.diagnostic == WorktreeReceiptDiagnostic(
+        "receipt.dirty_claim", "valid_record", "invalid"
+    )
+
+
+def test_receipt_field_conversion_failure_names_the_field(tmp_path: Path) -> None:
+    """A malformed generation value names its field instead of generic content."""
+    from hephaestus.git.worktree_receipt import WorktreeReceiptDiagnostic
+
+    repo, first, _second = _repository(tmp_path)
+    manager = SourceWorkspaceManager(repo, repository="example/project")
+    manager.prepare(9, SourceLane.IMPLEMENTATION, first, branch="old-writer-branch")
+    receipt = manager._read_receipt(9, SourceLane.IMPLEMENTATION)
+    assert receipt is not None
+    payload = receipt.to_dict()
+    payload["generation"] = "zero"
+
+    with pytest.raises(SourceWorkspaceError) as captured:
+        source_worktree.SourceWorkspaceReceipt.from_dict(payload)
+
+    assert captured.value.disposition is WorktreeReceiptDisposition.DETERMINISTIC
+    assert captured.value.diagnostic == WorktreeReceiptDiagnostic(
+        "receipt.generation", "positive_integer", "invalid"
+    )
+
+
+def test_source_handoff_preserves_typed_error_and_missing_handoff_is_deterministic(
+    tmp_path: Path,
+) -> None:
+    """Source authority wrappers retain metadata and classify missing handoffs."""
+    from hephaestus.git.worktree_receipt import WorktreeReceiptDiagnostic
+
+    repo, _first, _second = _repository(tmp_path)
+    manager = SourceWorkspaceManager(repo, repository="example/project")
+    diagnostic = WorktreeReceiptDiagnostic("transition.journal", "present", "missing")
+    handoff = MagicMock(spec=implementation_writer.ImplementationWriterHandoff)
+    handoff._validate.side_effect = SourceWorkspaceError(
+        "private journal detail",
+        disposition=WorktreeReceiptDisposition.DETERMINISTIC,
+        diagnostic=diagnostic,
+    )
+
+    with pytest.raises(SourceWorkspaceError) as captured:
+        manager.claim_implementation_writer(
+            9,
+            branch="writer-branch",
+            path=manager._implementation_path(9),
+            handoff=handoff,
+        )
+    assert captured.value.disposition is WorktreeReceiptDisposition.DETERMINISTIC
+    assert captured.value.diagnostic == diagnostic
+
+    with pytest.raises(SourceWorkspaceError) as missing:
+        manager.claim_implementation_writer(
+            9,
+            branch="writer-branch",
+            path=manager._implementation_path(9),
+            handoff=None,
+        )
+    assert missing.value.disposition is WorktreeReceiptDisposition.DETERMINISTIC
+    assert missing.value.diagnostic == WorktreeReceiptDiagnostic(
+        "writer.handoff", "present", "missing"
+    )
+
+    with pytest.raises(WorktreeCreationReceiptError) as manager_missing:
+        WorktreeManager(repo_root=repo, base_dir=repo / "worktrees").create_worktree(
+            issue_number=9,
+            branch_name="9-auto-impl",
+            source_lane="impl",
+            implementation_writer_handoff=None,
+        )
+    assert manager_missing.value.disposition is WorktreeReceiptDisposition.DETERMINISTIC
+    assert manager_missing.value.diagnostic == WorktreeReceiptDiagnostic(
+        "writer.handoff", "present", "missing"
+    )
+
+
 @pytest.mark.parametrize("deterministic", [True, False])
 def test_handoff_preserves_typed_receipt_failure(tmp_path: Path, deterministic: bool) -> None:
     """A mixed writer wrapper preserves typed metadata and defaults legacy errors."""
@@ -5080,8 +5186,11 @@ def test_stale_dirty_claim_translation_is_claim_scoped(tmp_path: Path) -> None:
     assert captured.value.cause is SourceWorkspacePreparationCause.DIRTY_CLAIM_STALE
     assert isinstance(captured.value.__cause__, WorkspaceBindingError)
 
-    with pytest.raises(WorkspaceBindingError):
+    with pytest.raises(SourceWorkspaceError) as receipt_error:
         manager._read_receipt(9, SourceLane.IMPLEMENTATION)
+    assert receipt_error.value.disposition is WorktreeReceiptDisposition.DETERMINISTIC
+    assert receipt_error.value.diagnostic is not None
+    assert receipt_error.value.diagnostic.field == "receipt.dirty_claim"
 
     # Non-binding failures are not translated by the claim-scoped reader.
     receipt_path.write_text("not-json\n")

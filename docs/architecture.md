@@ -1252,10 +1252,10 @@ an identity, authority, reservation, ownership, configuration, adoption, path,
 file-type, or evidence-size invariant is deterministic. This includes a symlink
 or noncanonical parent, a non-regular evidence file, and initial or accumulated
 evidence above the size limit. A deterministic failure stops after one creation
-attempt. Its terminal reason contains only safe field, expected-value, and
-actual-value tokens. The worktree, receipt, reservation, and materialization
-evidence remain available. A validated recovery keeps its ownership route and
-manual action.
+attempt. Its terminal reason contains only producer-owned fields and expected
+values with closed safe actual values, bounded to 500 characters. The worktree,
+receipt, reservation, and materialization evidence remain available. A validated
+recovery keeps its ownership route and manual action.
 
 Unavailable secure-read support, an incomplete path resolution or operating-
 system operation, and an identity change during a read leave the state unknown.

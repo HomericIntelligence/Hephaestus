@@ -182,6 +182,7 @@ class SourceWorkspaceError(RuntimeError):
         super().__init__(message)
         self.recovery = recovery
         self.legacy_migration = legacy_migration
+        self.worktree_materialized = False
         self.disposition, self.diagnostic = normalize_worktree_receipt_metadata(
             disposition, diagnostic
         )
@@ -660,37 +661,61 @@ class SourceWorkspaceReceipt:
                     "valid_record",
                     "invalid",
                 ) from exc
-            except (TypeError, ValueError) as exc:
+            except (WorkspaceBindingError, TypeError, ValueError) as exc:
                 raise _deterministic_source_error(
                     "invalid source workspace receipt",
                     "receipt.dirty_claim",
                     "valid_record",
                     "invalid",
                 ) from exc
-        try:
-            branch = payload["branch"]
-            receipt = cls(
-                schema_version=int(payload["schema_version"]),
-                repository=str(payload["repository"]),
-                repository_identity=str(payload["repository_identity"]),
-                ownership_key=str(payload["ownership_key"]),
-                item_number=int(payload["item_number"]),
-                lane=SourceLane(payload["lane"]),
-                path=Path(str(payload["path"])),
-                revision=str(payload["revision"]),
-                generation=int(payload["generation"]),
-                detached=bool(payload["detached"]),
-                branch=str(branch) if branch is not None else None,
-                obligations=tuple(str(value) for value in payload["obligations"]),
-                dirty_claim=dirty_claim,
-            )
-        except (TypeError, ValueError) as exc:
-            raise _deterministic_source_error(
-                "invalid source workspace receipt",
-                "receipt.content",
-                "valid_record",
-                "invalid",
-            ) from exc
+
+        def convert(field: str, expected: str, converter: Callable[[], Any]) -> Any:
+            try:
+                return converter()
+            except (TypeError, ValueError) as exc:
+                raise _deterministic_source_error(
+                    "invalid source workspace receipt",
+                    field,
+                    expected,
+                    "invalid",
+                ) from exc
+
+        branch = payload["branch"]
+        receipt = cls(
+            schema_version=convert(
+                "receipt.schema_version", "integer", lambda: int(payload["schema_version"])
+            ),
+            repository=convert("receipt.repository", "string", lambda: str(payload["repository"])),
+            repository_identity=convert(
+                "receipt.repository_identity",
+                "string",
+                lambda: str(payload["repository_identity"]),
+            ),
+            ownership_key=convert(
+                "receipt.ownership_key", "string", lambda: str(payload["ownership_key"])
+            ),
+            item_number=convert(
+                "receipt.item_number", "integer", lambda: int(payload["item_number"])
+            ),
+            lane=convert("receipt.lane", "source_lane", lambda: SourceLane(payload["lane"])),
+            path=convert("receipt.path", "path", lambda: Path(str(payload["path"]))),
+            revision=convert("receipt.revision", "string", lambda: str(payload["revision"])),
+            generation=convert(
+                "receipt.generation", "positive_integer", lambda: int(payload["generation"])
+            ),
+            detached=convert("receipt.detached", "boolean", lambda: bool(payload["detached"])),
+            branch=convert(
+                "receipt.branch",
+                "optional_branch",
+                lambda: str(branch) if branch is not None else None,
+            ),
+            obligations=convert(
+                "receipt.obligations",
+                "string_sequence",
+                lambda: tuple(str(value) for value in payload["obligations"]),
+            ),
+            dirty_claim=dirty_claim,
+        )
         if receipt.schema_version not in (1, 2):
             raise _deterministic_source_error(
                 "unsupported source workspace receipt",
@@ -1537,14 +1562,19 @@ class SourceWorkspaceManager:
         lane = SourceLane.IMPLEMENTATION
         expected_path = self._implementation_path(item_number)
         if handoff is None:
-            raise SourceWorkspaceError("implementation writer handoff is missing")
+            raise _deterministic_source_error(
+                "implementation writer handoff is missing",
+                "writer.handoff",
+                "present",
+                "missing",
+            )
         try:
             handoff._validate(
                 self.repo_root,
                 item_number,
                 self._lane_lock_path(item_number, SourceLane.IMPLEMENTATION),
             )
-        except WorktreeCreationReceiptError:
+        except (SourceWorkspaceError, WorktreeCreationReceiptError):
             raise
         except RuntimeError as exc:
             raise SourceWorkspaceError(str(exc)) from exc
@@ -1605,7 +1635,7 @@ class SourceWorkspaceManager:
                 path=expected_path,
                 revision=revision,
             )
-        except WorktreeCreationReceiptError:
+        except (SourceWorkspaceError, WorktreeCreationReceiptError):
             raise
         except RuntimeError as exc:
             raise SourceWorkspaceError(
@@ -1628,7 +1658,7 @@ class SourceWorkspaceManager:
                     journal_digest=transition.journal_digest,
                 )
                 handoff._mark_transition_phase("receipt_pending")
-            except WorktreeCreationReceiptError:
+            except (SourceWorkspaceError, WorktreeCreationReceiptError):
                 raise
             except RuntimeError as exc:
                 raise SourceWorkspaceError(str(exc)) from exc
@@ -1642,7 +1672,7 @@ class SourceWorkspaceManager:
                     predecessor_branch=(None if old.detached else f"refs/heads/{old.branch}"),
                     branch=branch,
                 )
-            except WorktreeCreationReceiptError:
+            except (SourceWorkspaceError, WorktreeCreationReceiptError):
                 raise
             except RuntimeError as exc:
                 raise SourceWorkspaceError("incompatible source workspace receipt") from exc
@@ -1655,7 +1685,7 @@ class SourceWorkspaceManager:
         if transition is not None:
             try:
                 handoff._complete_writer_transition()
-            except WorktreeCreationReceiptError:
+            except (SourceWorkspaceError, WorktreeCreationReceiptError):
                 raise
             except RuntimeError as exc:
                 raise SourceWorkspaceError(str(exc)) from exc
@@ -4467,6 +4497,13 @@ class SourceWorkspaceManager:
         """
         try:
             return self._read_receipt(item_number, lane)
+        except SourceWorkspaceError as exc:
+            if exc.diagnostic is None or exc.diagnostic.field != "receipt.dirty_claim":
+                raise
+            cause = exc.__cause__ if isinstance(exc.__cause__, WorkspaceBindingError) else exc
+            raise SourceWorkspacePreparationError(
+                SourceWorkspacePreparationCause.DIRTY_CLAIM_STALE, "stale dirty claim record"
+            ) from cause
         except WorkspaceBindingError as exc:
             raise SourceWorkspacePreparationError(
                 SourceWorkspacePreparationCause.DIRTY_CLAIM_STALE, "stale dirty claim record"

@@ -22368,6 +22368,139 @@ def test_receipt_diagnostic_rejects_unsafe_values(pool: WorkerPool, tmp_path: Pa
     TestGitOps().test_receipt_diagnostic_rejects_unsafe_values(pool, tmp_path)
 
 
+def test_adopted_head_receipt_metadata_reaches_deterministic_stage_route(tmp_path: Path) -> None:
+    """Adopted-head reconstruction retains safe deterministic routing metadata."""
+    from hephaestus.automation.pipeline.routing import Disposition
+    from hephaestus.automation.pipeline.stages import StageOutcome
+    from hephaestus.automation.pipeline.stages.implementation import ImplementationStage
+
+    diagnostic = WorktreeReceiptDiagnostic("adoption.head", "match", "mismatch")
+    manager = MagicMock()
+    manager.fetch_adopted_implementation_head.side_effect = WorktreeCreationReceiptError(
+        "private adopted-head detail",
+        disposition=WorktreeReceiptDisposition.DETERMINISTIC,
+        diagnostic=diagnostic,
+    )
+    result = WorkerPool._fetch_adopted_head(
+        manager,
+        branch_name="9-auto-impl",
+        expected_head="a" * 40,
+        timeout_s=60,
+    )
+    assert result is not None and result.value["receipt_disposition"] == "deterministic"
+    assert result.value["receipt_diagnostic"] == {
+        "field": "adoption.head",
+        "expected": "match",
+        "actual": "mismatch",
+    }
+
+    item = WorkItem(
+        repo="repo",
+        kind=ItemKind.ISSUE,
+        issue=9,
+        stage=StageName.IMPLEMENTATION,
+        state="WORKTREE_WAIT",
+        branch="9-auto-impl",
+    )
+    stage = ImplementationStage()
+    context = cast(Any, SimpleNamespace(org="test"))
+    stage.on_job_done(item, result, context)
+    item.state = "DIRTY_DECISION_WAIT"
+    outcome = stage.step(item, context)
+
+    assert isinstance(outcome, StageOutcome)
+    assert outcome.disposition is Disposition.FINISH_FAIL
+    assert outcome.note == "writer_receipt: adoption.head; expected match; actual mismatch"
+    assert "adopted_head_failure" not in item.payload
+    assert "git_error_retries" not in item.payload
+
+
+def test_receipt_reconstruction_preserves_materialization_through_finished(
+    pool: WorkerPool, tmp_path: Path
+) -> None:
+    """A physical failed writer remains visible to terminal preservation."""
+    from hephaestus.automation.pipeline.routing import Disposition
+    from hephaestus.automation.pipeline.stages import StageOutcome
+    from hephaestus.automation.pipeline.stages.finished import FinishedStage
+    from hephaestus.automation.pipeline.stages.implementation import ImplementationStage
+    from hephaestus.automation.pipeline.work_item import ItemResult
+
+    writer = tmp_path / "build" / ".worktrees" / "auto-9-impl"
+    writer.mkdir(parents=True)
+    source = MagicMock()
+    source.path_for.return_value = writer
+    diagnostic = WorktreeReceiptDiagnostic("receipt.content", "utf8_json_object", "invalid")
+    failure = JobResult(
+        ok=False,
+        error="worktree creation failed: writer_receipt",
+        value={
+            "source_workspace_creation_failure": "writer_receipt",
+            "path": str(writer),
+            WORKTREE_MATERIALIZED_KEY: True,
+            "receipt_disposition": "deterministic",
+            "receipt_diagnostic": {
+                "field": diagnostic.field,
+                "expected": diagnostic.expected,
+                "actual": diagnostic.actual,
+            },
+            "direct_scope_reservation": {
+                "branch": "9-auto-impl",
+                "base_sha": "a" * 40,
+                "created_by_this_attempt": False,
+            },
+        },
+    )
+    job = GitJob(
+        repo="test/repo",
+        op="create_worktree",
+        timeout_s=60,
+        kwargs={
+            "issue_number": 9,
+            "repo_root": str(tmp_path),
+            "source_lane": "impl",
+            "branch_name": "9-auto-impl",
+            "base_sha": "a" * 40,
+        },
+    )
+    with (
+        patch(f"{_WP}.SourceWorkspaceManager", return_value=source),
+        patch.object(pool, "_create_or_recover_implementation_writer", return_value=failure),
+    ):
+        result = pool._git_create_worktree(job)
+
+    assert result.value[WORKTREE_MATERIALIZED_KEY] is True
+    item = WorkItem(
+        repo="repo",
+        kind=ItemKind.ISSUE,
+        issue=9,
+        stage=StageName.IMPLEMENTATION,
+        state="WORKTREE_WAIT",
+        branch="9-auto-impl",
+        worktree="/previous",
+    )
+    item.payload["_direct_scope_base_sha"] = "a" * 40
+    context = cast(Any, SimpleNamespace(org="test", paths=SimpleNamespace(repo_root=tmp_path)))
+    stage = ImplementationStage()
+    stage.on_job_done(item, result, context)
+    item.state = "DIRTY_DECISION_WAIT"
+    outcome = stage.step(item, context)
+
+    assert isinstance(outcome, StageOutcome)
+    assert outcome.disposition is Disposition.FINISH_FAIL
+    assert item.worktree == str(writer)
+    assert item.payload[WORKTREE_MATERIALIZED_KEY] is True
+    item.stage = StageName.FINISHED
+    item.state = "CLEANUP"
+    item.result = ItemResult(
+        passed=False,
+        reason=outcome.note or "writer receipt failed",
+        final_stage=StageName.IMPLEMENTATION,
+    )
+    preserved: list[tuple[str, int, str]] = []
+    FinishedStage([], preserved, []).step(item, context)
+    assert preserved == [("repo", 9, str(writer))]
+
+
 def test_base_sha_handoff_rejects_foreign_source_workspace_owner(
     pool: WorkerPool, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

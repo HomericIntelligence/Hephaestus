@@ -61,6 +61,9 @@ def test_deterministic_receipt_error_retains_safe_metadata(expected: str, actual
         WorktreeReceiptDiagnostic("writer.branch", "https://example.invalid", "mismatch"),
         WorktreeReceiptDiagnostic("writer.branch", "match", "raw agent output"),
         WorktreeReceiptDiagnostic("writer.branch", "match", "secret:value"),
+        WorktreeReceiptDiagnostic("receipt.content", "private_key", "secret_token"),
+        WorktreeReceiptDiagnostic("writer.branch", "feature/.hidden", "mismatch"),
+        WorktreeReceiptDiagnostic("writer.branch", "match", "feature/.hidden"),
     ],
 )
 def test_receipt_diagnostic_rejects_unsafe_values(

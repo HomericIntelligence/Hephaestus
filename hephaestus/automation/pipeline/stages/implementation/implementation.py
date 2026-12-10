@@ -1798,9 +1798,9 @@ class ImplementationStage(Stage):
                 )
                 if receipt_reason is not None:
                     reason = f"{reason}; {receipt_reason}"
-                return StageOutcome(Disposition.FINISH_FAIL, reason)
+                return StageOutcome(Disposition.FINISH_FAIL, reason[:500])
             if receipt_reason is not None:
-                return StageOutcome(Disposition.FINISH_FAIL, receipt_reason)
+                return StageOutcome(Disposition.FINISH_FAIL, receipt_reason[:500])
             return StageOutcome(Disposition.FINISH_FAIL, "source_workspace_ownership_unavailable")
         if (ownership := item.payload.get("branch_worktree_owner")) is not None:
             branch = ownership.get("branch") if isinstance(ownership, dict) else None
@@ -4009,6 +4009,7 @@ class ImplementationStage(Stage):
             if (
                 result_value.get("failure_kind") == "adopted_head_fetch"
                 and result.error in ADOPTED_HEAD_FAILURES
+                and _validated_receipt_metadata(result_value)[1] is None
             ):
                 item.payload["adopted_head_failure"] = result.error
                 item.payload.pop("git_error", None)
@@ -4048,7 +4049,11 @@ class ImplementationStage(Stage):
             receipt_failure = result_value.get("source_workspace_creation_failure") in {
                 "writer_receipt",
                 "writer_transition",
-            } or result_value.get("failure_kind") in {"writer_receipt", "writer_transition"}
+            } or result_value.get("failure_kind") in {
+                "writer_receipt",
+                "writer_transition",
+                "adopted_head_fetch",
+            }
             deterministic_receipt = receipt_diagnostic is not None and receipt_failure
             if deterministic_receipt and receipt_diagnostic is not None:
                 item.payload["source_workspace_ownership_unavailable"] = True

@@ -685,7 +685,12 @@ class WorktreeManager:
             if source_lane == "impl":
                 try:
                     if not isinstance(implementation_writer_handoff, ImplementationWriterHandoff):
-                        raise RuntimeError("implementation writer handoff is missing")
+                        raise _deterministic_receipt_error(
+                            "implementation writer handoff is missing",
+                            field="writer.handoff",
+                            expected="present",
+                            actual="missing",
+                        )
                     implementation_writer_handoff._validate(
                         self.repo_root,
                         issue_number,

@@ -2616,6 +2616,48 @@ class TestGitErrorRetryCap:
         assert item.payload["source_workspace_recovery"]["manual_action"] == action
         assert item.payload[WORKTREE_MATERIALIZED_KEY] is True
 
+    def test_receipt_terminal_note_is_bounded_with_valid_metadata(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Valid metadata and recovery text cannot exceed the terminal note bound."""
+        stage = ImplementationStage()
+        item = make_work_item(issue=1, state="WORKTREE_WAIT")
+        stage.on_job_done(
+            item,
+            JobResult(
+                ok=False,
+                error="worktree creation failed: writer_receipt",
+                value={
+                    "failure_kind": "writer_receipt",
+                    "path": "/tmp/auto-1-impl",
+                    WORKTREE_MATERIALIZED_KEY: True,
+                    "receipt_disposition": "deterministic",
+                    "receipt_diagnostic": {
+                        "field": "writer.branch",
+                        "expected": "a" * 40,
+                        "actual": "feature/" + "b" * 240,
+                    },
+                    "source_workspace_recovery": {
+                        "kind": "dirty_worktree",
+                        "item_number": 1,
+                        "path": "/tmp/auto-1-impl",
+                        "receipt_path": "/tmp/receipts/1-impl.json",
+                        "manual_action": "x" * 500,
+                    },
+                },
+            ),
+            make_ctx(),
+        )
+        item.state = "DIRTY_DECISION_WAIT"
+
+        outcome = stage.step(item, make_ctx())
+
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition is Disposition.FINISH_FAIL
+        assert outcome.note is not None
+        assert len(outcome.note) <= 500
+        assert outcome.note.startswith("source_workspace_ownership:dirty_worktree: ")
+
     def test_operational_receipt_recovery_does_not_arm_ownership_terminal(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
@@ -6549,12 +6591,15 @@ class TestCommitPushAndPrCreate:
         )
         item.state = "PR_CREATE"
 
-        result = stage.step(item, make_ctx(github=github))
+        with patch.object(stage, "_worktree_wait") as worktree_wait:
+            result = stage.step(item, make_ctx(github=github))
 
         assert result == StageOutcome(
             Disposition.FINISH_FAIL,
             f"no_commit: {expected_status}",
         )
+        worktree_wait.assert_not_called()
+        assert item.attempts["implement"] == 1
         assert item.state == "PR_CREATE"
         assert item.payload["no_commits"] is True
         assert "git_error_retries" not in item.payload

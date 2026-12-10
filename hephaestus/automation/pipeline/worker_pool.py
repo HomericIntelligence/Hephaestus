@@ -7695,6 +7695,7 @@ class WorkerPool:
             diagnostic=diagnostic,
         )
         failure.path = source_manager.path_for(item_number, SourceLane.IMPLEMENTATION)
+        failure.worktree_materialized = value.get(WORKTREE_MATERIALIZED_KEY) is True
         return failure
 
     def _validate_created_implementation_writer(
@@ -7763,6 +7764,8 @@ class WorkerPool:
             "path": str(exc.path) if exc.path is not None else "",
             **_receipt_result_fields(disposition, diagnostic),
         }
+        if exc.worktree_materialized or (exc.path is not None and exc.path.exists()):
+            value[WORKTREE_MATERIALIZED_KEY] = True
         recovery = exc.recovery
         if isinstance(recovery, (SourceWorkspaceRecovery, dict)):
             if exc.legacy_migration or diagnostic is not None:
@@ -7877,7 +7880,7 @@ class WorkerPool:
                     )
                 ):
                     disposition, diagnostic = _result_receipt_metadata(value)
-                    raise SourceWorkspaceCreationError(
+                    failure = SourceWorkspaceCreationError(
                         f"writer creation failed: {result.error or 'unknown failure'}",
                         recovery=value.get("source_workspace_recovery"),
                         disposition=disposition,
@@ -7896,6 +7899,8 @@ class WorkerPool:
                             and reservation.get("created_by_this_attempt") is True
                         ),
                     )
+                    failure.worktree_materialized = value.get(WORKTREE_MATERIALIZED_KEY) is True
+                    raise failure
                 return result
         except SourceWorkspaceCreationError as exc:
             return WorkerPool._source_workspace_creation_error_result(
@@ -8052,6 +8057,7 @@ class WorkerPool:
                 failure.path = source_manager.path_for(
                     cast(int, kwargs["issue_number"]), SourceLane.IMPLEMENTATION
                 )
+                failure.worktree_materialized = failure.path.exists()
                 raise failure from exc
         created_or_failure = self._create_managed_worktree(
             manager=manager,
@@ -8108,7 +8114,7 @@ class WorkerPool:
         if not result.ok and base_sha is not None and implementation_writer_handoff is not None:
             result_value = result.value if isinstance(result.value, dict) else {}
             disposition, diagnostic = _result_receipt_metadata(result_value)
-            raise SourceWorkspaceCreationError(
+            failure = SourceWorkspaceCreationError(
                 f"writer preparation failed: {result.error or 'unknown failure'}",
                 recovery=result_value.get("source_workspace_recovery"),
                 disposition=disposition,
@@ -8120,6 +8126,8 @@ class WorkerPool:
                 ),
                 requested_reservation_created=reservation_created,
             )
+            failure.worktree_materialized = result_value.get(WORKTREE_MATERIALIZED_KEY) is True
+            raise failure
         if (
             job.kwargs.get("record_initial_creation") is True
             and result.ok
@@ -8134,14 +8142,17 @@ class WorkerPool:
         manager: WorktreeManager, *, branch_name: str, expected_head: str, timeout_s: int
     ) -> JobResult | None:
         """Verify the remote prerequisite before a writer transition starts."""
+        receipt_fields: dict[str, Any] = {}
         try:
             manager.fetch_adopted_implementation_head(
                 branch_name=branch_name, expected_head=expected_head, timeout=timeout_s
             )
         except InterruptedError:
             raise
-        except WorktreeCreationReceiptError:
+        except WorktreeCreationReceiptError as exc:
             error = ADOPTED_HEAD_VALIDATION_FAILED
+            disposition, diagnostic = _exception_receipt_metadata(exc)
+            receipt_fields = _receipt_result_fields(disposition, diagnostic)
         except (OSError, subprocess.SubprocessError, RemoteGitRefreshError):
             error = ADOPTED_HEAD_TRANSPORT_FAILED
         else:
@@ -8154,6 +8165,7 @@ class WorkerPool:
                 "source_workspace_creation_failure": (
                     SourceWorkspaceCreationFailure.REMOTE_REFRESH.value
                 ),
+                **receipt_fields,
             },
         )
 
@@ -8605,7 +8617,7 @@ class WorkerPool:
         except Exception as exc:
             if base_sha is not None and implementation_writer_handoff is not None:
                 disposition, diagnostic = _exception_receipt_metadata(exc)
-                raise SourceWorkspaceCreationError(
+                failure = SourceWorkspaceCreationError(
                     "worktree post-create preparation failed",
                     recovery=exc.recovery if isinstance(exc, SourceWorkspaceError) else None,
                     legacy_migration=(
@@ -8617,7 +8629,9 @@ class WorkerPool:
                     requested_base_sha=base_sha,
                     creation_failure=_post_create_failure_category(exc),
                     requested_reservation_created=reservation_created,
-                ) from exc
+                )
+                failure.worktree_materialized = worktree_path.exists()
+                raise failure from exc
             if isinstance(exc, (SourceWorkspaceError, WorktreeCreationReceiptError)):
                 return self._creation_receipt_failure(
                     base_dir=worktree_path.parent,
