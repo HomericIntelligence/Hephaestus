@@ -30,6 +30,7 @@ from hephaestus.git.git_utils import (
     is_clean_working_tree,
     issue_auto_impl_branch_name,
     push_branch,
+    push_branch_if_observed_remote_matches,
     push_branch_if_remote_matches,
     push_head_to_branch,
     rebase_worktree_onto,
@@ -473,8 +474,74 @@ class TestPushBranch:
         )
 
 
+def _observed_remote_git(path: Path, *args: str) -> str:
+    """Run Git for an observed-remote publication regression."""
+    return subprocess.run(
+        ["git", *args],
+        cwd=path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _observed_remote_history(tmp_path: Path, *, divergent: bool) -> tuple[Path, str, str, str]:
+    """Build B, observed remote R, and local source S in a real Git repository."""
+    repo = tmp_path / "repository"
+    repo.mkdir()
+    _observed_remote_git(repo, "init", "-b", "main")
+    _observed_remote_git(repo, "config", "user.email", "test@example.invalid")
+    _observed_remote_git(repo, "config", "user.name", "Test User")
+    _observed_remote_git(repo, "commit", "--allow-empty", "--no-gpg-sign", "-m", "base")
+    base = _observed_remote_git(repo, "rev-parse", "HEAD")
+    origin = tmp_path / "origin.git"
+    _observed_remote_git(tmp_path, "init", "--bare", "--quiet", str(origin))
+    _observed_remote_git(repo, "remote", "add", "origin", str(origin))
+    _observed_remote_git(repo, "switch", "-c", "writer")
+    if divergent:
+        _observed_remote_git(repo, "commit", "--allow-empty", "--no-gpg-sign", "-m", "local")
+        source = _observed_remote_git(repo, "rev-parse", "HEAD")
+        remote_writer = tmp_path / "remote-writer"
+        _observed_remote_git(repo, "worktree", "add", "--detach", str(remote_writer), base)
+        _observed_remote_git(
+            remote_writer, "commit", "--allow-empty", "--no-gpg-sign", "-m", "remote"
+        )
+        remote = _observed_remote_git(remote_writer, "rev-parse", "HEAD")
+        _observed_remote_git(remote_writer, "push", "origin", "HEAD:refs/heads/writer")
+    else:
+        _observed_remote_git(repo, "commit", "--allow-empty", "--no-gpg-sign", "-m", "remote")
+        remote = _observed_remote_git(repo, "rev-parse", "HEAD")
+        _observed_remote_git(repo, "push", "origin", "HEAD:refs/heads/writer")
+        _observed_remote_git(repo, "commit", "--allow-empty", "--no-gpg-sign", "-m", "local")
+        source = _observed_remote_git(repo, "rev-parse", "HEAD")
+    return repo, base, remote, source
+
+
 class TestDirectScopeBranchReservation:
     """Atomic server-side ownership checks for direct-scope implementation branches."""
+
+    def test_observed_remote_descendant_can_be_leased_and_published(self, tmp_path: Path) -> None:
+        """A source that contains the observed remote head remains publishable."""
+        repo, base, remote, source = _observed_remote_history(tmp_path, divergent=False)
+
+        push_branch_if_observed_remote_matches(
+            "writer", base, remote, repo, source_sha=source, timeout=42
+        )
+
+        published = _observed_remote_git(repo, "ls-remote", "origin", "refs/heads/writer")
+        assert published.split()[0] == source
+
+    def test_divergent_observed_remote_is_never_force_replaced(self, tmp_path: Path) -> None:
+        """A matching lease does not authorize replacement of divergent remote work."""
+        repo, base, remote, source = _observed_remote_history(tmp_path, divergent=True)
+
+        with pytest.raises(RuntimeError, match="observed remote head is not an ancestor"):
+            push_branch_if_observed_remote_matches(
+                "writer", base, remote, repo, source_sha=source, timeout=42
+            )
+
+        published = _observed_remote_git(repo, "ls-remote", "origin", "refs/heads/writer")
+        assert published.split()[0] == remote
 
     def test_reserve_requires_remote_branch_to_be_absent_and_disables_hooks(
         self, git_utils_mocks: Any, tmp_path: Path

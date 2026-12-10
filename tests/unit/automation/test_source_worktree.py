@@ -3933,6 +3933,46 @@ def test_controlled_local_commit_records_unpublished_writer(
         assert no_op(head).generation == updated.generation
 
 
+def _claim_local_writer(tmp_path: Path) -> tuple[SourceWorkspaceManager, Path, str, str]:
+    """Create one implementation writer ahead of the repository base."""
+    repo, first, second = _repository(tmp_path)
+    manager = SourceWorkspaceManager(repo, repository="example/project")
+    worktrees = WorktreeManager(repo_root=repo, base_dir=manager.base_dir, base_branch=second)
+    with manager.implementation_writer_handoff(9) as handoff:
+        writer = worktrees.create_worktree(
+            9, "writer-branch", source_lane="impl", implementation_writer_handoff=handoff
+        )
+        manager.claim_implementation_writer(
+            9,
+            branch="writer-branch",
+            path=writer,
+            authority=worktrees.implementation_writer_authority(writer),
+            handoff=handoff,
+        )
+    return manager, writer, first, second
+
+
+def test_local_commit_entry_accepts_descendant_agent_head(tmp_path: Path) -> None:
+    """An agent-committed descendant head is accepted without a receipt rewrite."""
+    manager, writer, _first, _second = _claim_local_writer(tmp_path)
+    (writer / "tracked.txt").write_text("agent change\n", encoding="utf-8")
+    _git(writer, "commit", "-a", "-S", "-s", "-m", "agent change")
+    receipt = manager._require_receipt(9, SourceLane.IMPLEMENTATION)
+    assert _git(writer, "rev-parse", "HEAD") != receipt.revision
+    with manager.implementation_local_commit(9, branch="writer-branch", path=writer):
+        pass
+    assert manager._require_receipt(9, SourceLane.IMPLEMENTATION) == receipt
+
+
+def test_local_commit_entry_rejects_unrelated_head(tmp_path: Path) -> None:
+    """A head that is not a descendant of the receipt revision is rejected."""
+    manager, writer, first, _second = _claim_local_writer(tmp_path)
+    _git(writer, "reset", "--hard", first)
+    with pytest.raises(SourceWorkspaceError, match="implementation publication binding changed"):
+        with manager.implementation_local_commit(9, branch="writer-branch", path=writer):
+            pass
+
+
 @pytest.mark.parametrize(
     "failure", ["baseline", "observed", "phase", "pushed", "write", "readback"]
 )

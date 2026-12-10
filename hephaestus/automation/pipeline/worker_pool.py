@@ -484,6 +484,13 @@ from .worker_pool_verification import (
 
 logger = logging.getLogger(__name__)
 
+_DCO_SIGNOFF_RE = re.compile(r"^Signed-off-by: .+ <[^<>@\s]+@[^<>@\s]+>$")
+
+
+def _has_valid_dco_signoff(raw_commit: str) -> bool:
+    """Return whether raw commit metadata contains a well-formed DCO line."""
+    return any(_DCO_SIGNOFF_RE.fullmatch(line.strip()) for line in raw_commit.splitlines())
+
 
 def _make_operation_deadline(
     *,
@@ -6677,7 +6684,7 @@ class WorkerPool:
                 cwd=cwd,
                 timeout=timeout,
             ).stdout
-            if "\ngpgsig " not in f"\n{raw_commit}" or "Signed-off-by:" not in raw_commit:
+            if "\ngpgsig " not in f"\n{raw_commit}" or not _has_valid_dco_signoff(raw_commit):
                 return JobResult(ok=False, error="completed rebase commit metadata invalid")
         return None
 
@@ -9371,7 +9378,7 @@ class WorkerPool:
                 if (
                     parent != pre_action_head
                     or "\ngpgsig " not in f"\n{raw_commit}"
-                    or "Signed-off-by:" not in raw_commit
+                    or not _has_valid_dco_signoff(raw_commit)
                 ):
                     return fail(
                         "commit_metadata_invalid",
@@ -9766,28 +9773,57 @@ class WorkerPool:
             allowed_paths = tuple(
                 sorted(set(allowed_paths).union(job.kwargs["scope_retraction_paths"]))
             )
-        # ``commit_if_changes`` returns False for a clean worktree.  An agent
-        # is instructed to leave its edits uncommitted, but a defensive
-        # recovery still recognizes a clean branch that is ahead of its
-        # remote tracking ref: the coordinator, not the agent, publishes that
-        # already-created commit so every subsequent review binds to the new
-        # remote head.
-        commit_args = (
-            int(issue_number),
-            worktree,
-            str(job.kwargs.get("agent", "claude")),
-        )
-        agent_model = job.kwargs.get("agent_model")
-        git_message_timeout = int(job.kwargs.get("git_message_timeout", 1200))
-        changed = self._commit_if_changes_with_controlled_signing(
-            job,
-            commit_args,
-            None,
-            agent_model,
-            git_message_timeout,
-        )
-        if isinstance(changed, JobResult):
-            return changed
+        base_sha = job.kwargs.get("expected_remote_sha")
+        if isinstance(base_sha, str):
+            # Direct scope: the agent already owns its work. Its commit is
+            # validated first — every commit ahead of the reserved base must be
+            # signed, and uncommitted edits are refused with instructions to
+            # commit or clean them up — then the branch is published against
+            # the remote head actually observed at publication time.
+            if not _is_full_commit_sha(base_sha):
+                return JobResult(ok=False, error="direct scope base pin invalid")
+            dirty_state = self._uncommitted_edits(worktree)
+            if isinstance(dirty_state, JobResult):
+                return dirty_state
+            if dirty_state:
+                return JobResult(
+                    ok=False,
+                    error=(
+                        "commit_push requires the agent to commit its edits "
+                        "(git commit -S -s) or clean them up (git restore / git clean) "
+                        "before publication"
+                    ),
+                )
+            re_sign = self._re_sign_unsigned_agent_commits(
+                worktree, base_sha, timeout=job.timeout_s
+            )
+            if isinstance(re_sign, JobResult):
+                return re_sign
+            changed = False
+        else:
+            # ``commit_if_changes`` returns False for a clean worktree.  An agent
+            # is instructed to leave its edits uncommitted, but a defensive
+            # recovery still recognizes a clean branch that is ahead of its
+            # remote tracking ref: the coordinator, not the agent, publishes that
+            # already-created commit so every subsequent review binds to the new
+            # remote head.
+            commit_args = (
+                int(issue_number),
+                worktree,
+                str(job.kwargs.get("agent", "claude")),
+            )
+            agent_model = job.kwargs.get("agent_model")
+            git_message_timeout = int(job.kwargs.get("git_message_timeout", 1200))
+            commit_result = self._commit_if_changes_with_controlled_signing(
+                job,
+                commit_args,
+                None,
+                agent_model,
+                git_message_timeout,
+            )
+            if isinstance(commit_result, JobResult):
+                return commit_result
+            changed = bool(commit_result)
         if not changed:
             publish_state = self._commit_push_requires_publish(
                 job=job,
@@ -9863,8 +9899,232 @@ class WorkerPool:
             parents == [parent]
             and trees == [tree]
             and any(line.startswith(signature_header) for line in raw.splitlines())
-            and "Signed-off-by:" in raw
+            and _has_valid_dco_signoff(raw)
         )
+
+    @staticmethod
+    def _commit_signature_is_present(
+        worktree: Path,
+        commit: str,
+        *,
+        timeout: int,
+        git_env: dict[str, str] | None = None,
+    ) -> bool:
+        """Return whether a commit has a signature header and a valid DCO line.
+
+        Header presence does not prove cryptographic validity. GitHub verifies
+        the cryptographic signature for the pull request.
+        """
+        try:
+            raw = git_utils.run(
+                ["git", "cat-file", "-p", commit],
+                cwd=worktree,
+                timeout=timeout,
+                env=git_env or _isolated_checkout_git_env(),
+            ).stdout
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return False
+        signature_header = "gpgsig-sha256 " if len(commit) == 64 else "gpgsig "
+        return any(
+            line.startswith(signature_header) for line in raw.splitlines()
+        ) and _has_valid_dco_signoff(raw)
+
+    def _uncommitted_edits(self, worktree: Path) -> bool | JobResult:
+        """Return the direct-scope worktree's dirty state, or a refusal.
+
+        The receipt-cleanliness probe is the same definition the direct-scope
+        entry validation uses, so an agent-left edit is surfaced as a refusal
+        instead of being silently committed by the coordinator.
+        """
+        try:
+            return SourceWorkspaceManager._is_dirty(worktree)
+        except SourceWorkspaceError as exc:
+            return JobResult(ok=False, error=f"cannot inspect direct-scope worktree: {exc}")
+
+    def _restore_direct_scope_head(
+        self, worktree: Path, original_head: str, *, timeout: int
+    ) -> JobResult | None:
+        """Restore the exact pre-rebase head and clear interrupted rebase state."""
+        abort_succeeded = False
+        try:
+            abort = git_utils.run(
+                ["git", "rebase", "--abort"],
+                cwd=worktree,
+                check=False,
+                timeout=timeout,
+            )
+            abort_succeeded = abort.returncode == 0
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            logger.warning(
+                "Direct-scope rebase abort failed; restoring the original head",
+                exc_info=True,
+            )
+        if not abort_succeeded:
+            try:
+                git_utils.run(
+                    ["git", "rebase", "--quit"],
+                    cwd=worktree,
+                    check=False,
+                    timeout=timeout,
+                )
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                logger.warning("Direct-scope rebase cleanup failed", exc_info=True)
+        try:
+            git_utils.run(
+                ["git", "reset", "--hard", original_head],
+                cwd=worktree,
+                timeout=timeout,
+            )
+            restored_head = git_utils.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=worktree,
+                timeout=timeout,
+            ).stdout.strip()
+            for name in ("rebase-merge", "rebase-apply"):
+                raw_path = git_utils.run(
+                    ["git", "rev-parse", "--git-path", name],
+                    cwd=worktree,
+                    timeout=timeout,
+                ).stdout.strip()
+                if not raw_path:
+                    raise RuntimeError("cannot inspect rebase metadata")
+                try:
+                    (worktree / raw_path).lstat()
+                except FileNotFoundError:
+                    continue
+                raise RuntimeError("cannot clear the interrupted rebase state")
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            return JobResult(
+                ok=False,
+                error=f"cannot restore direct-scope head after re-sign failure: {exc}",
+            )
+        if restored_head != original_head:
+            return JobResult(
+                ok=False,
+                error="cannot restore direct-scope head after re-sign failure",
+            )
+        return None
+
+    def _commits_since(
+        self, worktree: Path, base_sha: str, *, timeout: int
+    ) -> list[str] | JobResult:
+        """Return the commits ahead of ``base_sha``, newest first."""
+        try:
+            rev_list = git_utils.run(
+                ["git", "rev-list", f"{base_sha}..HEAD"],
+                cwd=worktree,
+                capture_output=True,
+                timeout=timeout,
+            ).stdout
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return JobResult(ok=False, error="cannot inspect direct-scope commits")
+        return [line.strip() for line in rev_list.splitlines() if line.strip()]
+
+    def _all_commits_signed(self, worktree: Path, commits: list[str], *, timeout: int) -> bool:
+        """Return whether every commit carries a signature and a DCO line."""
+        return all(
+            self._commit_signature_is_present(worktree, commit, timeout=timeout)
+            for commit in commits
+        )
+
+    def _re_sign_anchor(
+        self, worktree: Path, commits: list[str], *, timeout: int
+    ) -> str | JobResult | None:
+        """Return the parent of the oldest unsigned commit, or None when signed."""
+        unsigned = [
+            commit
+            for commit in commits
+            if not self._commit_signature_is_present(worktree, commit, timeout=timeout)
+        ]
+        if not unsigned:
+            return None
+        try:
+            parent = git_utils.run(
+                ["git", "rev-parse", f"{unsigned[-1]}^"],
+                cwd=worktree,
+                capture_output=True,
+                timeout=timeout,
+            ).stdout.strip()
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return JobResult(ok=False, error="cannot resolve direct-scope re-sign anchor")
+        if not _is_full_commit_sha(parent):
+            return JobResult(ok=False, error="cannot resolve direct-scope re-sign anchor")
+        return parent
+
+    def _run_re_sign_rebase(
+        self, worktree: Path, parent: str, signing_env: dict[str, str], *, timeout: int
+    ) -> JobResult | None:
+        """Replay the branch onto the anchor parent and re-sign each commit."""
+        try:
+            rebase = git_utils.run(
+                [
+                    "git",
+                    "rebase",
+                    "--force-rebase",
+                    parent,
+                    "--exec",
+                    "git commit --amend --no-edit -S -s",
+                ],
+                cwd=worktree,
+                capture_output=True,
+                timeout=timeout,
+                env=signing_env,
+                check=False,
+            )
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return JobResult(ok=False, error="cannot re-sign direct-scope commits")
+        if rebase.returncode != 0:
+            return JobResult(ok=False, error="cannot re-sign direct-scope commits")
+        return None
+
+    def _re_sign_unsigned_agent_commits(
+        self, worktree: Path, base_sha: str, *, timeout: int
+    ) -> JobResult | None:
+        """Re-sign unsigned agent commits ahead of the reserved base.
+
+        Every commit in ``{base_sha}..HEAD`` must carry an SSH signature and a
+        ``Signed-off-by:`` line. The oldest unsigned commit anchors the re-sign;
+        the branch is rebased onto its parent, re-signing each replayed commit
+        with the host signing provider while preserving the agent authorship.
+        Returns None on success — or when nothing is unsigned — and a refusal
+        when the worktree's commits cannot be validated or re-signed.
+        """
+        commits = self._commits_since(worktree, base_sha, timeout=timeout)
+        if isinstance(commits, JobResult):
+            return commits
+        if not commits or self._all_commits_signed(worktree, commits, timeout=timeout):
+            return None
+        anchor_parent = self._re_sign_anchor(worktree, commits, timeout=timeout)
+        if isinstance(anchor_parent, JobResult):
+            return anchor_parent
+        if anchor_parent is None:
+            return None
+        signing_env = self._signing_environment(worktree, timeout=timeout)
+        if isinstance(signing_env, JobResult):
+            return signing_env
+        try:
+            original_head = git_utils.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=worktree,
+                capture_output=True,
+                timeout=timeout,
+            ).stdout.strip()
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return JobResult(ok=False, error="cannot inspect direct-scope head before re-signing")
+        if not _is_full_commit_sha(original_head):
+            return JobResult(ok=False, error="cannot inspect direct-scope head before re-signing")
+
+        failure = self._run_re_sign_rebase(worktree, anchor_parent, signing_env, timeout=timeout)
+        if failure is None:
+            after = self._commits_since(worktree, base_sha, timeout=timeout)
+            if isinstance(after, JobResult):
+                failure = after
+            elif not self._all_commits_signed(worktree, after, timeout=timeout):
+                failure = JobResult(ok=False, error="cannot re-sign direct-scope commits")
+        if failure is not None:
+            restored = self._restore_direct_scope_head(worktree, original_head, timeout=timeout)
+            return restored or failure
+        return None
 
     @staticmethod
     def _verify_implementation_edit_scope(
@@ -10163,31 +10423,16 @@ class WorkerPool:
         )
         remote_env, remote_config = revalidate_remote()
         if isinstance(expected_remote_sha, str):
-            strict_push_kwargs: dict[str, Any] = {
-                "timeout": job.timeout_s,
-                "env": remote_env,
-                "remote_config": remote_config,
-                "source_sha": source_sha,
-            }
-            try:
-                git_utils.push_branch_if_remote_matches(
-                    branch,
-                    expected_remote_sha,
-                    worktree_path,
-                    **strict_push_kwargs,
-                )
-            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                return self._writer_publication_failure(
-                    job,
-                    worktree_path,
-                    branch,
-                    source_sha,
-                    expected_remote_sha,
-                    failure=exc,
-                    refresh_phase=None,
-                    direct_reservation=True,
-                )
-        elif publication_bound:
+            return self._publish_direct_scope_writer(
+                job,
+                branch,
+                worktree_path,
+                source_sha,
+                expected_remote_sha,
+                remote_env,
+                remote_config,
+            )
+        if publication_bound:
             git_utils.push_branch(
                 branch,
                 worktree_path,
@@ -10199,6 +10444,65 @@ class WorkerPool:
         else:
             return self._publish_ordinary_writer(
                 job, branch, worktree_path, source_sha, remote_env, remote_config
+            )
+        return JobResult(ok=True, value={"pushed": True, "head_sha": source_sha})
+
+    def _publish_direct_scope_writer(
+        self,
+        job: GitJob,
+        branch: str,
+        worktree_path: Path,
+        source_sha: str,
+        expected_remote_sha: str,
+        remote_env: dict[str, str],
+        remote_config: tuple[str, ...],
+    ) -> JobResult:
+        """Publish a direct-scope branch, skipping a push the agent already made."""
+        # The agent may already have published its branch: skip the push
+        # entirely when the remote head matches the source commit rather than
+        # re-pushing a stale reservation SHA.
+        remote_head = self._read_remote_branch_head(
+            worktree_path,
+            remote="origin",
+            branch=branch,
+            expected_repo=job.transport_repository,
+            timeout=job.timeout_s,
+        )
+        if isinstance(remote_head, JobResult):
+            return self._writer_publication_failure(
+                job,
+                worktree_path,
+                branch,
+                source_sha,
+                expected_remote_sha,
+                failure=RuntimeError(remote_head.error or "remote probe failed"),
+                refresh_phase=None,
+                direct_reservation=True,
+                probe_failure=remote_head,
+            )
+        if remote_head == source_sha:
+            return JobResult(ok=True, value={"pushed": True, "head_sha": source_sha})
+        try:
+            git_utils.push_branch_if_observed_remote_matches(
+                branch,
+                expected_remote_sha,
+                remote_head,
+                worktree_path,
+                timeout=job.timeout_s,
+                env=remote_env,
+                remote_config=remote_config,
+                source_sha=source_sha,
+            )
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            return self._writer_publication_failure(
+                job,
+                worktree_path,
+                branch,
+                source_sha,
+                expected_remote_sha,
+                failure=exc,
+                refresh_phase=None,
+                direct_reservation=True,
             )
         return JobResult(ok=True, value={"pushed": True, "head_sha": source_sha})
 
@@ -10436,7 +10740,7 @@ class WorkerPool:
             cwd=record.workspace.cwd,
             timeout=job.timeout_s,
         ).stdout
-        if "\ngpgsig " not in f"\n{raw}" or "Signed-off-by:" not in raw:
+        if "\ngpgsig " not in f"\n{raw}" or not _has_valid_dco_signoff(raw):
             raise ValueError("The first-publication signing metadata is unavailable.")
         return record
 
@@ -10834,6 +11138,33 @@ class WorkerPool:
             },
         )
 
+    def _read_writer_publication_remote(
+        self,
+        job: GitJob,
+        worktree: Path,
+        branch: str,
+        baseline: str | None,
+        *,
+        refresh_phase: str | None,
+        direct_reservation: bool,
+        probe_failure: JobResult | None,
+    ) -> str | JobResult | None:
+        """Return the retained probe failure or read the current remote state."""
+        if probe_failure is not None:
+            return probe_failure
+        reader = (
+            self._read_remote_branch_state
+            if baseline is None and refresh_phase is None and not direct_reservation
+            else self._read_remote_branch_head
+        )
+        return reader(
+            worktree,
+            remote="origin",
+            branch=branch,
+            expected_repo=job.transport_repository,
+            timeout=job.timeout_s,
+        )
+
     def _writer_publication_failure(
         self,
         job: GitJob,
@@ -10845,8 +11176,9 @@ class WorkerPool:
         failure: BaseException,
         refresh_phase: str | None,
         direct_reservation: bool = False,
+        probe_failure: JobResult | None = None,
     ) -> JobResult:
-        """Classify a failed push from an authoritative remote read."""
+        """Classify a failed push or retain a failed direct remote probe."""
         push_returncode, push_exception_class, push_stdout, push_stderr = (
             _git_exception_diagnostics(failure)
         )
@@ -10855,17 +11187,14 @@ class WorkerPool:
             returncode=push_returncode,
         )
         try:
-            reader = (
-                self._read_remote_branch_state
-                if baseline is None and refresh_phase is None and not direct_reservation
-                else self._read_remote_branch_head
-            )
-            observed = reader(
+            observed = self._read_writer_publication_remote(
+                job,
                 worktree,
-                remote="origin",
-                branch=branch,
-                expected_repo=job.transport_repository,
-                timeout=job.timeout_s,
+                branch,
+                baseline,
+                refresh_phase=refresh_phase,
+                direct_reservation=direct_reservation,
+                probe_failure=probe_failure,
             )
         except InterruptedError:
             raise

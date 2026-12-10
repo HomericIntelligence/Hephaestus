@@ -1728,8 +1728,12 @@ class SourceWorkspaceManager:
         """Hold one writer lease and optionally record its new clean head.
 
         The expected binding fixes the source receipt for a queued host job.
-        A paused rebase also requires its exact head and active branch. The
-        returned callback records local state and does not prove publication.
+        A paused rebase also requires its exact head and active branch. Outside
+        that exact-head case, the physical HEAD may legitimately descend from
+        the recorded receipt revision: the agent commits its work in this
+        worktree. Descendent heads are accepted when Git proves the receipt is
+        the recorded ancestor; unrelated heads are not. The returned callback
+        records local state and does not prove publication.
         """
         lane = SourceLane.IMPLEMENTATION
         if deadline is None:
@@ -1758,6 +1762,13 @@ class SourceWorkspaceManager:
                     raise SourceWorkspaceError("implementation paused rebase binding changed")
                 expected_head = paused_head_sha
                 expected_branch = None
+            physical_head = self._head_revision(path, deadline=deadline)
+            if paused_head_sha is not None:
+                head_matches = physical_head == expected_head
+            else:
+                head_matches = physical_head == expected_head or self._has_legitimate_descent(
+                    path, expected_head, physical_head, deadline=deadline
+                )
             if (
                 original.detached
                 or (expected_binding is not None and self._binding(original) != expected_binding)
@@ -1767,7 +1778,7 @@ class SourceWorkspaceManager:
                 or path.is_symlink()
                 or not self._path_is_registered_to_repository(path, deadline=deadline)
                 or self._head_branch(path, deadline=deadline) != expected_branch
-                or self._head_revision(path, deadline=deadline) != expected_head
+                or not head_matches
             ):
                 raise SourceWorkspaceError("implementation publication binding changed")
             active = True
