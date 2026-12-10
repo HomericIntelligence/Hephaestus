@@ -145,6 +145,31 @@ network.
 
 ### Install and activation output
 
+Build the signed release only after measuring every identity. The builder
+rejects any remaining placeholder. The operator supplies the configured
+signer and the explicit HTTPS relay endpoint; no example value in this runbook
+is a substitute for real evidence.
+
+```bash
+uv run python scripts/build_codex_adapter_release.py \
+  --repo-root . \
+  --output-root build/codex-adapter-release \
+  --release-id codex-adapter-3062 \
+  --source-revision "$(git rev-parse HEAD)" \
+  --supported-build "$(sw_vers -buildVersion)" \
+  --codex-binary /usr/local/bin/codex \
+  --codex-release-tag rust-vX.Y.Z \
+  --relay-endpoint https://api.openai.com/v1 \
+  --base-image-digest <digest-from-the-pinned-Containerfile> \
+  --podman-signing-identity <observed-package-signing-identity> \
+  --signer /absolute/path/to/signer
+```
+
+The output is confined under `build/codex-adapter-release`. The manifest,
+OCI archive, checksums, SBOM, and provenance carry those measured identities.
+If no explicit signer is supplied, the builder records unsigned status and
+must not be used as signed-release evidence.
+
 After a signed release, download the release assets and call the installer:
 
 ```bash
