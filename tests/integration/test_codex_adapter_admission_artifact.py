@@ -249,6 +249,9 @@ def _configure_production_host(
 
     monkeypatch.setattr(socket, "create_connection", _deny_network)
     monkeypatch.setattr(socket.socket, "connect", _deny_network)
+    # The darwin patch would otherwise send proxy discovery to the host stdlib.
+    # Offline admission never needs a proxy, so keep this hermetic on every host.
+    monkeypatch.setattr("urllib.request.getproxies", dict)
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(platform, "machine", lambda: "arm64")
     monkeypatch.setattr(admission, "_virtualization_framework_available", lambda: True)

@@ -205,6 +205,7 @@ def test_restored_direct_scope_learning_uses_captured_bootstrap_revision(
             *,
             branch: str | None = None,
             deadline: Any,
+            git_lock_timeout_s: float | None = None,
         ) -> Any:
             assert deadline.shutdown is not None
             assert deadline.remaining() > 0
