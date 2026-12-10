@@ -68,7 +68,7 @@ def _install(
 
 def _active_lock(install_root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     """Read the active install record and its version-2 deployment lock."""
-    active = json.loads((install_root / "active.json").read_text(encoding="utf-8"))
+    active = json.loads((install_root / "state" / "active.json").read_text(encoding="utf-8"))
     release_dir = Path(active["release_directory"])
     candidates = sorted(release_dir.glob("*.json"))
     locks = []
@@ -155,9 +155,9 @@ def test_reinstall_is_idempotent(
 ) -> None:
     """Reinstalling the same release does not change the active deployment."""
     _install(codex_host_command, codex_adapter_release_manifest, codex_adapter_install_root)
-    before = (codex_adapter_install_root / "active.json").read_bytes()
+    before = (codex_adapter_install_root / "state" / "active.json").read_bytes()
     _install(codex_host_command, codex_adapter_release_manifest, codex_adapter_install_root)
-    assert (codex_adapter_install_root / "active.json").read_bytes() == before
+    assert (codex_adapter_install_root / "state" / "active.json").read_bytes() == before
 
 
 def test_candidate_failure_leaves_prior_active(
@@ -168,7 +168,7 @@ def test_candidate_failure_leaves_prior_active(
 ) -> None:
     """A tampered release manifest fails before the active deployment changes."""
     _install(codex_host_command, codex_adapter_release_manifest, codex_adapter_install_root)
-    before = (codex_adapter_install_root / "active.json").read_bytes()
+    before = (codex_adapter_install_root / "state" / "active.json").read_bytes()
     payload = json.loads(codex_adapter_release_manifest.read_text(encoding="utf-8"))
     payload["release_id"] = f"{payload['release_id']}-tampered"
     tampered = tmp_path / "tampered-manifest.json"
@@ -186,7 +186,7 @@ def test_candidate_failure_leaves_prior_active(
         timeout=300.0,
     )
     assert result.returncode != 0
-    assert (codex_adapter_install_root / "active.json").read_bytes() == before
+    assert (codex_adapter_install_root / "state" / "active.json").read_bytes() == before
 
 
 def test_interrupted_upgrade_recovers_prior_deployment(
@@ -231,7 +231,9 @@ def test_rollback_restores_retained_predecessor(
         codex_host_command,
         [_INSTALLER, "rollback", "--install-root", str(codex_adapter_install_root)],
     )
-    active = json.loads((codex_adapter_install_root / "active.json").read_text(encoding="utf-8"))
+    active = json.loads(
+        (codex_adapter_install_root / "state" / "active.json").read_text(encoding="utf-8")
+    )
     assert active["schema_version"] == 1
     assert active["release_id"]
 

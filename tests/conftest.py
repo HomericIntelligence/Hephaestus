@@ -383,7 +383,7 @@ def codex_podman_host_gate(
         "podman_executable": shutil.which("podman"),
         "manifest_present": codex_adapter_release_manifest.is_file(),
         "install_root_specified": codex_adapter_install_root.is_absolute(),
-        "active_state_present": (codex_adapter_install_root / "active.json").is_file(),
+        "active_state_present": (codex_adapter_install_root / "state" / "active.json").is_file(),
     }
     missing = codex_host_missing_requirements(**facts)
     _apply_codex_gate(missing, required=codex_podman_required, lane="Codex Podman host")

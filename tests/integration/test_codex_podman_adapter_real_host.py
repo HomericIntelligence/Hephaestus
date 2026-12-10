@@ -61,7 +61,9 @@ def runtime_container(
         ],
         timeout=600.0,
     )
-    active = json.loads((codex_adapter_install_root / "active.json").read_text(encoding="utf-8"))
+    active = json.loads(
+        (codex_adapter_install_root / "state" / "active.json").read_text(encoding="utf-8")
+    )
     release_dir = Path(active["release_directory"])
     locks = [
         document
@@ -197,7 +199,9 @@ def test_timeout_and_cancellation_cleanup(
 ) -> None:
     """A cancelled command leaves no descendant after bounded cleanup."""
     machine, _ = runtime_container
-    active = json.loads((codex_adapter_install_root / "active.json").read_text(encoding="utf-8"))
+    active = json.loads(
+        (codex_adapter_install_root / "state" / "active.json").read_text(encoding="utf-8")
+    )
     release_dir = Path(active["release_directory"])
     locks = [
         document
@@ -324,7 +328,9 @@ def test_failed_preparation_and_invocation_are_reported(
     """A bad image and a failing command are reported by the real host."""
     machine, container = runtime_container
     assert container
-    active = json.loads((codex_adapter_install_root / "active.json").read_text(encoding="utf-8"))
+    active = json.loads(
+        (codex_adapter_install_root / "state" / "active.json").read_text(encoding="utf-8")
+    )
     release_dir = Path(active["release_directory"])
     locks = [
         document

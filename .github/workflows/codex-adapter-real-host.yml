@@ -136,17 +136,6 @@ jobs:
     needs: clean-preflight
     runs-on: [self-hosted, macOS, ARM64, hephaestus-codex-realhost]
     timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix:
-        criterion:
-          - install-complete-backend
-          - install-lifecycle
-          - bound-job-data
-          - exact-bound-identity
-          - guarantees
-          - real-host-matrix
-          - clean-host-workflow
     env:
       RELEASE_TAG: ${{ inputs.release_tag }}
       RELEASE_MANIFEST: ${{ inputs.release_manifest }}
@@ -177,11 +166,10 @@ jobs:
           set -eu
           mkdir -p build/release-assets
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern "$RELEASE_MANIFEST" --dir build/release-assets --clobber
+            --dir build/release-assets --clobber
           mv "build/release-assets/$RELEASE_MANIFEST" "$CODEX_ADAPTER_RELEASE_MANIFEST"
 
       - name: Criterion 1 - clean host installs the complete backend
-        if: matrix.criterion == 'install-complete-backend'
         run: >
           uv run pytest
           tests/integration/test_codex_adapter_install_lifecycle.py::test_clean_host_installs_complete_backend_and_runs_prepare_invoke_destroy
@@ -190,8 +178,14 @@ jobs:
           --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
           --override-ini="addopts=" -v --strict-markers
 
+      - name: Remove release-owned state before the next criterion
+        if: always()
+        run: >
+          uv run hephaestus-install-codex-podman-adapter remove
+          --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
+          --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+
       - name: Criterion 2 - install lifecycle, recovery, rollback, and removal
-        if: matrix.criterion == 'install-lifecycle'
         run: >
           uv run pytest tests/integration/test_codex_adapter_install_lifecycle.py
           --require-codex-podman-host
@@ -199,8 +193,14 @@ jobs:
           --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
           --override-ini="addopts=" -v --strict-markers
 
+      - name: Remove release-owned state before the next criterion
+        if: always()
+        run: >
+          uv run hephaestus-install-codex-podman-adapter remove
+          --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
+          --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+
       - name: Criterion 3 - only bound job data reaches the runtime
-        if: matrix.criterion == 'bound-job-data'
         run: >
           uv run pytest
           tests/integration/test_codex_podman_adapter_real_host.py::test_runtime_receives_only_bound_job_data
@@ -209,8 +209,14 @@ jobs:
           --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
           --override-ini="addopts=" -v --strict-markers
 
+      - name: Remove release-owned state before the next criterion
+        if: always()
+        run: >
+          uv run hephaestus-install-codex-podman-adapter remove
+          --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
+          --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+
       - name: Criterion 4 - exact session binding and accepted remediation resume
-        if: matrix.criterion == 'exact-bound-identity'
         run: >
           uv run pytest
           tests/integration/test_codex_podman_adapter_real_host.py::test_start_and_resume_require_exact_bound_identity
@@ -219,8 +225,14 @@ jobs:
           --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
           --override-ini="addopts=" -v --strict-markers
 
+      - name: Remove release-owned state before the next criterion
+        if: always()
+        run: >
+          uv run hephaestus-install-codex-podman-adapter remove
+          --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
+          --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+
       - name: Criterion 5 - filesystem, network, process, timeout, and publication guarantees
-        if: matrix.criterion == 'guarantees'
         run: >
           uv run pytest tests/integration/test_codex_podman_adapter_real_host.py
           -k "filesystem or network or process_lifetime or timeout or cleanup or git_boundary or publication"
@@ -229,8 +241,14 @@ jobs:
           --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
           --override-ini="addopts=" -v --strict-markers
 
+      - name: Remove release-owned state before the next criterion
+        if: always()
+        run: >
+          uv run hephaestus-install-codex-podman-adapter remove
+          --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
+          --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+
       - name: Criterion 6 - real-host success, resume, failure, and cleanup matrix
-        if: matrix.criterion == 'real-host-matrix'
         run: >
           uv run pytest tests/integration/test_codex_podman_adapter_real_host.py
           -m codex_podman_host
@@ -239,8 +257,14 @@ jobs:
           --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
           --override-ini="addopts=" -v --strict-markers
 
+      - name: Remove release-owned state before the full workflow
+        if: always()
+        run: >
+          uv run hephaestus-install-codex-podman-adapter remove
+          --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
+          --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+
       - name: Criterion 7 - full clean-host workflow evidence
-        if: matrix.criterion == 'clean-host-workflow'
         run: >
           uv run python scripts/codex_adapter_e2e_3062.py run --require-clean-host
           --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
@@ -253,7 +277,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: codex-adapter-evidence-${{ matrix.criterion }}
+          name: codex-adapter-evidence
           path: build/evidence/codex-adapter-3062/
           if-no-files-found: warn
           retention-days: 90

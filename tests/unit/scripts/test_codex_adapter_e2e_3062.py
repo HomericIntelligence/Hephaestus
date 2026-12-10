@@ -156,7 +156,7 @@ def test_run_workflow_records_observed_output_and_stops_on_failure(tmp_path: Pat
     )
     assert report.outcome == "failed"
     assert report.failure["step"] == "review"
-    assert not any("remove" in call for call in calls)
+    assert any("remove" in call for call in calls), "failed runs must still clean state"
     steps = json.loads((evidence_root / "run.json").read_text(encoding="utf-8"))["steps"]
     review = next(step for step in steps if step["name"] == "review")
     assert review["stdout"] == "review refused"
@@ -239,6 +239,44 @@ def test_run_workflow_refuses_to_run_without_clean_host_requirement(tmp_path: Pa
             host_probe=lambda **_: _clean_probe(),
             require_clean_host=False,
         )
+
+
+def test_host_probe_observes_local_machine_and_adapter_state(tmp_path: Path, monkeypatch) -> None:
+    """The default probe detects every local Podman and adapter state location."""
+    runner = _load_runner()
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps({"host": {"supported_builds": ["test-host-build"]}}), encoding="utf-8"
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
+    state_paths = (
+        tmp_path / ".config" / "containers" / "podman" / "machine",
+        tmp_path / ".local" / "share" / "containers" / "podman",
+        tmp_path / ".codex",
+    )
+    for path in state_paths:
+        path.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(runner.platform, "machine", lambda: "arm64", raising=False)
+
+    class ObservedCommand:
+        def __init__(self, text: str) -> None:
+            self.stdout = text
+            self.stderr = ""
+            self.returncode = 0
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> Any:
+        output = "test-host-build" if "buildVersion" in argv[-1] else ""
+        return ObservedCommand(output)
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+
+    probe = runner.observe_host(install_root=tmp_path / "install", manifest=manifest)
+
+    assert probe.supported_build is True
+    assert any("podman/machine" in path for path in probe.machine_config_paths)
+    assert probe.machine_config_paths[-1].endswith("/.local/share/containers/podman")
+    assert any(path.endswith("/.codex") for path in probe.adapter_paths)
+    assert probe.unclean_findings
 
 
 def test_build_parser_accepts_the_documented_run_command() -> None:

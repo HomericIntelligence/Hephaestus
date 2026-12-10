@@ -336,16 +336,27 @@ def _observed_host_facts(
     receipts = tuple(line for line in pkgutil.stdout.splitlines() if "podman" in line.lower())
 
     config_root = Path.home() / ".config" / "containers"
+    data_root = Path.home() / ".local" / "share" / "containers"
     machine_paths = tuple(
         str(path)
         for path in (
+            config_root,
+            config_root / "podman",
             config_root / "podman" / "machine",
             config_root / "containers.conf",
+            data_root,
+            data_root / "podman",
         )
-        if path.exists()
+        if path.exists() or path.is_symlink()
+    )
+    adapter_candidates = (
+        install_root,
+        Path.home() / ".codex",
+        Path.home() / ".config" / "codex",
+        Path("/tmp/hephaestus-codex"),
     )
     adapter_paths = tuple(
-        str(path) for path in (install_root,) if path.exists() or path.is_symlink()
+        str(path) for path in adapter_candidates if path.exists() or path.is_symlink()
     )
 
     try:
@@ -485,6 +496,28 @@ def run_workflow(
         if result.returncode != 0:
             failure = {"step": template.name, "returncode": result.returncode}
             break
+
+    if failure is not None:
+        for template in templates:
+            if template.name != "cleanup" or any(
+                record.name == template.name for record in records
+            ):
+                continue
+            result = command_runner(
+                render_step_argv(template.argv, values), cwd=repo_root, timeout=timeout
+            )
+            records.append(
+                StepRecord(
+                    name=template.name,
+                    argv=render_step_argv(template.argv, values),
+                    returncode=result.returncode,
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                    artifact_identities=extract_artifact_identities(result.stdout),
+                    session_identity=extract_session_id(result.stdout),
+                    publication_receipt=extract_publication_receipt(result.stdout),
+                )
+            )
 
     report = WorkflowReport(
         outcome="failed" if failure else "complete",
