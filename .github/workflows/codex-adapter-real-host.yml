@@ -1,0 +1,259 @@
+name: Codex Adapter Real-Host Evidence
+
+# Post-release evidence lane. Dispatch by hand after each signed adapter
+# release. The runner is a reimaged bare-metal Apple Silicon host that the
+# repository CI operator owns and enrolls under hephaestus-codex-realhost.
+# This lane never runs on public ubuntu runners and does not clean a host.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Signed Hephaestus release tag that carries the adapter assets
+        required: true
+        type: string
+      release_manifest:
+        description: Signed release manifest asset name in that release
+        required: true
+        type: string
+      install_root:
+        description: Owner-only install root on the reimaged host
+        required: true
+        type: string
+      fixture_repository:
+        description: Absolute path of the fixture repository on the runner
+        required: true
+        type: string
+      fixture_issue:
+        description: Fixture issue number for the plan-implement-review workflow
+        required: true
+        type: number
+        default: 3062
+
+concurrency:
+  group: codex-adapter-realhost-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  clean-preflight:
+    name: Fail-closed host identity preflight
+    runs-on: [self-hosted, macOS, ARM64, hephaestus-codex-realhost]
+    timeout-minutes: 20
+    steps:
+      - name: Assert Apple Silicon hardware and locked macOS build
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_MANIFEST: ${{ inputs.release_manifest }}
+        run: |
+          set -eu
+          test "$(uname -m)" = "arm64"
+          test -n "$RELEASE_TAG"
+          test -n "$RELEASE_MANIFEST"
+          mkdir -p build/evidence/codex-adapter-3062/preflight
+          /usr/bin/sw_vers | tee build/evidence/codex-adapter-3062/preflight/sw_vers.txt
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$RELEASE_MANIFEST" --dir build/evidence/codex-adapter-3062/preflight --clobber
+          python3 - "$RELEASE_MANIFEST" <<'PY'
+          import json
+          import pathlib
+          import subprocess
+          import sys
+
+          manifest = pathlib.Path("build/evidence/codex-adapter-3062/preflight") / sys.argv[1]
+          supported = json.loads(manifest.read_text())["host"]["supported_builds"]
+          build = subprocess.run(
+              ["/usr/bin/sw_vers", "-buildVersion"],
+              capture_output=True,
+              text=True,
+              check=True,
+          ).stdout.strip()
+          if build not in supported:
+              raise SystemExit(f"macOS build {build} is not in the signed manifest")
+          PY
+
+      - name: Assert no Podman executable, receipt, configuration, or machine state
+        run: |
+          set -eu
+          if command -v podman >/dev/null 2>&1; then
+            echo 'podman executable is present on a clean host' >&2
+            exit 1
+          fi
+          if /usr/sbin/pkgutil --pkgs | grep -i podman; then
+            echo 'podman package receipt is present on a clean host' >&2
+            exit 1
+          fi
+          for path in "$HOME/.config/containers" "$HOME/.local/share/containers/podman"; do
+            if test -e "$path"; then
+              echo "podman state is present on a clean host: $path" >&2
+              exit 1
+            fi
+          done
+
+      - name: Assert no adapter install root
+        env:
+          INSTALL_ROOT: ${{ inputs.install_root }}
+        run: |
+          set -eu
+          test -n "$INSTALL_ROOT"
+          case "$INSTALL_ROOT" in
+            /*) ;;
+            *) echo 'install root must be absolute' >&2; exit 1 ;;
+          esac
+          if test -e "$INSTALL_ROOT"; then
+            echo 'adapter install root is present on a clean host' >&2
+            exit 1
+          fi
+
+      - name: Record host identity attestation
+        env:
+          RUNNER: ${{ runner.name }}
+        run: |
+          set -eu
+          attestation=build/evidence/codex-adapter-3062/preflight/host-identity.txt
+          {
+            printf 'runner_name=%s\n' "$RUNNER"
+            printf 'hostname=%s\n' "$(hostname)"
+            printf 'machine=%s\n' "$(uname -m)"
+            serial=$(ioreg -rd1 -c IOPlatformExpertDevice | awk -F'"' '/IOPlatformSerialNumber/ {print $4}')
+            printf 'hardware_serial_sha256=%s\n' "$(printf '%s' "$serial" | shasum -a 256 | awk '{print $1}')"
+          } > "$attestation"
+          shasum -a 256 "$attestation" > "$attestation.sha256"
+          chmod 0444 "$attestation" "$attestation.sha256"
+
+      - name: Upload host identity attestation
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: host-identity-attestation
+          path: build/evidence/codex-adapter-3062/preflight/
+          if-no-files-found: error
+          retention-days: 90
+
+  real-host-evidence:
+    name: Acceptance criteria 1-7 on the released backend
+    needs: clean-preflight
+    runs-on: [self-hosted, macOS, ARM64, hephaestus-codex-realhost]
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        criterion:
+          - install-complete-backend
+          - install-lifecycle
+          - bound-job-data
+          - exact-bound-identity
+          - guarantees
+          - real-host-matrix
+          - clean-host-workflow
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      RELEASE_MANIFEST: ${{ inputs.release_manifest }}
+      INSTALL_ROOT: ${{ inputs.install_root }}
+      FIXTURE_REPOSITORY: ${{ inputs.fixture_repository }}
+      FIXTURE_ISSUE: ${{ inputs.fixture_issue }}
+      CODEX_ADAPTER_RELEASE_MANIFEST: build/release-assets/release-manifest.json
+      CODEX_ADAPTER_INSTALL_ROOT: ${{ inputs.install_root }}
+    steps:
+      - name: Check out the signed release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install uv and the locked project environment
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          enable-cache: false
+          python-version: "3.13"
+
+      - name: Install locked dependencies
+        run: uv sync --all-groups --all-extras --locked
+
+      - name: Download the exact signed release assets
+        run: |
+          set -eu
+          mkdir -p build/release-assets
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$RELEASE_MANIFEST" --dir build/release-assets --clobber
+          mv "build/release-assets/$RELEASE_MANIFEST" "$CODEX_ADAPTER_RELEASE_MANIFEST"
+
+      - name: Criterion 1 - clean host installs the complete backend
+        if: matrix.criterion == 'install-complete-backend'
+        run: >
+          uv run pytest
+          tests/integration/test_codex_adapter_install_lifecycle.py::test_clean_host_installs_complete_backend_and_runs_prepare_invoke_destroy
+          --require-codex-podman-host
+          --codex-adapter-release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
+          --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --override-ini="addopts=" -v --strict-markers
+
+      - name: Criterion 2 - install lifecycle, recovery, rollback, and removal
+        if: matrix.criterion == 'install-lifecycle'
+        run: >
+          uv run pytest tests/integration/test_codex_adapter_install_lifecycle.py
+          --require-codex-podman-host
+          --codex-adapter-release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
+          --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --override-ini="addopts=" -v --strict-markers
+
+      - name: Criterion 3 - only bound job data reaches the runtime
+        if: matrix.criterion == 'bound-job-data'
+        run: >
+          uv run pytest
+          tests/integration/test_codex_podman_adapter_real_host.py::test_runtime_receives_only_bound_job_data
+          --require-codex-podman-host
+          --codex-adapter-release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
+          --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --override-ini="addopts=" -v --strict-markers
+
+      - name: Criterion 4 - exact session binding and accepted remediation resume
+        if: matrix.criterion == 'exact-bound-identity'
+        run: >
+          uv run pytest
+          tests/integration/test_codex_podman_adapter_real_host.py::test_start_and_resume_require_exact_bound_identity
+          --require-codex-podman-host
+          --codex-adapter-release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
+          --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --override-ini="addopts=" -v --strict-markers
+
+      - name: Criterion 5 - filesystem, network, process, timeout, and publication guarantees
+        if: matrix.criterion == 'guarantees'
+        run: >
+          uv run pytest tests/integration/test_codex_podman_adapter_real_host.py
+          -k "filesystem or network or process_lifetime or timeout or cleanup or git_boundary or publication"
+          --require-codex-podman-host
+          --codex-adapter-release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
+          --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --override-ini="addopts=" -v --strict-markers
+
+      - name: Criterion 6 - real-host success, resume, failure, and cleanup matrix
+        if: matrix.criterion == 'real-host-matrix'
+        run: >
+          uv run pytest tests/integration/test_codex_podman_adapter_real_host.py
+          -m codex_podman_host
+          --require-codex-podman-host
+          --codex-adapter-release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
+          --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --override-ini="addopts=" -v --strict-markers
+
+      - name: Criterion 7 - full clean-host workflow evidence
+        if: matrix.criterion == 'clean-host-workflow'
+        run: >
+          uv run python scripts/codex_adapter_e2e_3062.py run --require-clean-host
+          --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
+          --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --fixture-repository "$FIXTURE_REPOSITORY"
+          --fixture-issue "$FIXTURE_ISSUE"
+          --evidence-root build/evidence/codex-adapter-3062
+
+      - name: Upload verbatim evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: codex-adapter-evidence-${{ matrix.criterion }}
+          path: build/evidence/codex-adapter-3062/
+          if-no-files-found: warn
+          retention-days: 90
