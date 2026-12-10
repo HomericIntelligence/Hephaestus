@@ -751,6 +751,278 @@ def validate_result(
         _fail("codex_adapter_result_invalid")
 
 
+# The version-2 contracts bind one darwin/arm64 AppleHV Podman deployment.
+# They carry no credential field: temporary authentication stays in the relay.
+CODEX_MACOS_V2_HOST: tuple[str, str, str] = ("darwin", "arm64", "applehv")
+_CODEX_MACOS_V2_RESOURCE_BOUNDS: tuple[tuple[int, int], ...] = (
+    (1, 64),
+    (1024, 262144),
+    (1, 4096),
+)
+
+
+def _require_schema_version_v2(value: object) -> None:
+    if not _is_exact_int(value) or value != 2:
+        raise TypeError("schema_version must be integer 2")
+
+
+def _require_supported_host_v2(value: object) -> None:
+    if type(value) is not tuple or value != CODEX_MACOS_V2_HOST:
+        raise ValueError("supported_host must be (darwin, arm64, applehv)")
+
+
+def _require_resources_v2(value: object) -> None:
+    if type(value) is not tuple or len(value) != len(_CODEX_MACOS_V2_RESOURCE_BOUNDS):
+        raise TypeError("resources must be an immutable triple")
+    for item, (low, high) in zip(
+        cast(tuple[object, ...], value), _CODEX_MACOS_V2_RESOURCE_BOUNDS, strict=True
+    ):
+        if not _is_exact_int(item) or not low <= cast(int, item) <= high:
+            raise ValueError("resources are out of range")
+
+
+@dataclass(frozen=True, slots=True)
+class CodexIsolationRequestV2:
+    """Bind the accepted version-2 macOS Podman request field set."""
+
+    schema_version: int
+    run_nonce: str
+    entry_point_name: str
+    adapter_api_version: int
+    package_version: str
+    release_manifest_digest: str
+    deployment_lock_digest: str
+    machine_identity: str
+    machine_image_digest: str
+    oci_archive_digest: str
+    relay_policy_digest: str
+    supported_host: tuple[str, str, str]
+    resources: tuple[int, int, int]
+    wheel_digest: str
+    installed_tree_digest: str
+    binding_digest: str
+    command: tuple[str, ...]
+    command_digest: str
+    environment: StringPairs
+    environment_digest: str
+    prompt: str
+    prompt_digest: str
+    worktree_path: str
+    private_profile_path: str
+    repository: str
+    issue: int
+    role: str
+    worktree_identity: str
+    model: str
+    session: str
+    session_identity_digest: str
+    monotonic_deadline: float
+
+    def __post_init__(self) -> None:
+        """Validate the accepted version-2 request."""
+        _require_schema_version_v2(self.schema_version)
+        _require_nonce(self.run_nonce, "run_nonce")
+        _require_entry_point_name(self.entry_point_name)
+        if not _is_exact_int(self.adapter_api_version) or self.adapter_api_version != 1:
+            raise TypeError("adapter_api_version must be integer 1")
+        _require_string(self.package_version, "package_version")
+        _require_string(self.machine_identity, "machine_identity")
+        for name in (
+            "release_manifest_digest",
+            "deployment_lock_digest",
+            "machine_image_digest",
+            "oci_archive_digest",
+            "relay_policy_digest",
+            "wheel_digest",
+            "installed_tree_digest",
+            "binding_digest",
+            "command_digest",
+            "environment_digest",
+            "prompt_digest",
+            "session_identity_digest",
+        ):
+            _require_digest(getattr(self, name), name)
+        bindings = (
+            self.release_manifest_digest,
+            self.deployment_lock_digest,
+            self.machine_identity,
+            self.machine_image_digest,
+            self.oci_archive_digest,
+            self.relay_policy_digest,
+            self.supported_host,
+            self.resources,
+            self.wheel_digest,
+            self.installed_tree_digest,
+        )
+        _require_supported_host_v2(self.supported_host)
+        _require_resources_v2(self.resources)
+        if canonical_sha256(bindings) != self.binding_digest:
+            raise ValueError("binding_digest does not match the bound objects")
+        _require_string_tuple(self.command, "command")
+        if not self.command:
+            raise ValueError("command must not be empty")
+        if canonical_sha256(self.command) != self.command_digest:
+            raise ValueError("command_digest does not match command")
+        _require_string_pairs(self.environment, "environment")
+        if canonical_sha256(self.environment) != self.environment_digest:
+            raise ValueError("environment_digest does not match environment")
+        _require_string(self.prompt, "prompt", allow_empty=True)
+        if canonical_sha256(self.prompt) != self.prompt_digest:
+            raise ValueError("prompt_digest does not match prompt")
+        _require_absolute_path(self.worktree_path, "worktree_path")
+        _require_absolute_path(self.private_profile_path, "private_profile_path")
+        _require_string(self.repository, "repository")
+        if not _is_exact_int(self.issue) or self.issue <= 0:
+            raise TypeError("issue must be a positive integer")
+        if self.role != "implementer":
+            raise ValueError("role must be implementer")
+        _require_absolute_path(self.worktree_identity, "worktree_identity")
+        _require_string(self.model, "model", allow_empty=True)
+        _require_string(self.session, "session")
+        identity = (
+            self.repository,
+            self.issue,
+            self.role,
+            self.worktree_identity,
+            self.model,
+            self.session,
+        )
+        if canonical_sha256(identity) != self.session_identity_digest:
+            raise ValueError("session_identity_digest does not match the bound identity")
+        if not _is_number(self.monotonic_deadline) or float(self.monotonic_deadline) <= 0:
+            raise TypeError("monotonic_deadline must be a positive finite number")
+
+
+@dataclass(frozen=True, slots=True)
+class CodexIsolationPreparedV2:
+    """Describe the accepted version-2 prepared record."""
+
+    schema_version: int
+    request_nonce: str
+    request_digest: str
+    machine_identity: str
+    machine_image_digest: str
+    oci_archive_digest: str
+    guest_boot_nonce: str
+    adapter_package_digest: str
+    invocation_token: str
+    preparation_deadline: float
+
+    def __post_init__(self) -> None:
+        """Validate the accepted version-2 prepared record."""
+        _require_schema_version_v2(self.schema_version)
+        _require_nonce(self.request_nonce, "request_nonce")
+        _require_digest(self.request_digest, "request_digest")
+        _require_string(self.machine_identity, "machine_identity")
+        for name in ("machine_image_digest", "oci_archive_digest", "adapter_package_digest"):
+            _require_digest(getattr(self, name), name)
+        _require_nonce(self.guest_boot_nonce, "guest_boot_nonce")
+        _require_nonce(self.invocation_token, "invocation_token")
+        if not _is_number(self.preparation_deadline) or float(self.preparation_deadline) <= 0:
+            raise TypeError("preparation_deadline must be a positive finite number")
+
+
+@dataclass(frozen=True, slots=True)
+class CodexIsolationResultV2:
+    """Describe the accepted version-2 final result."""
+
+    schema_version: int
+    adapter_identity: str
+    adapter_version: str
+    request_nonce: str
+    request_digest: str
+    prepared_record_digest: str
+    release_manifest_digest: str
+    deployment_lock_digest: str
+    machine_identity: str
+    relay_policy_digest: str
+    exit_status: int
+    output: str
+    error_code: str | None
+    policy_digest: str
+    executable_digest: str
+
+    def __post_init__(self) -> None:
+        """Validate the accepted version-2 final result."""
+        _require_schema_version_v2(self.schema_version)
+        _require_string(self.adapter_identity, "adapter_identity")
+        _require_string(self.adapter_version, "adapter_version")
+        _require_nonce(self.request_nonce, "request_nonce")
+        _require_string(self.machine_identity, "machine_identity")
+        for name in (
+            "request_digest",
+            "prepared_record_digest",
+            "release_manifest_digest",
+            "deployment_lock_digest",
+            "relay_policy_digest",
+            "policy_digest",
+            "executable_digest",
+        ):
+            _require_digest(getattr(self, name), name)
+        if not _is_exact_int(self.exit_status) or not -255 <= self.exit_status <= 255:
+            raise TypeError("exit_status must be a bounded integer")
+        _require_string(self.output, "output", allow_empty=True)
+        if self.error_code is not None and self.error_code not in STABLE_ERROR_CODES:
+            raise ValueError("error_code is not a stable code")
+
+
+def validate_prepared_v2(
+    request: CodexIsolationRequestV2,
+    prepared: CodexIsolationPreparedV2,
+) -> None:
+    """Validate one accepted version-2 prepared record."""
+    if (
+        type(request) is not CodexIsolationRequestV2
+        or type(prepared) is not CodexIsolationPreparedV2
+    ):
+        _fail("codex_adapter_protocol_mismatch")
+    expected = (
+        (prepared.request_nonce, request.run_nonce),
+        (prepared.request_digest, canonical_sha256(request)),
+        (prepared.machine_identity, request.machine_identity),
+        (prepared.machine_image_digest, request.machine_image_digest),
+        (prepared.oci_archive_digest, request.oci_archive_digest),
+        (prepared.adapter_package_digest, request.wheel_digest),
+    )
+    if any(actual != required for actual, required in expected):
+        _fail("codex_adapter_request_mismatch")
+    if prepared.preparation_deadline > request.monotonic_deadline:
+        _fail("codex_adapter_request_mismatch")
+
+
+def validate_result_v2(
+    request: CodexIsolationRequestV2,
+    prepared: CodexIsolationPreparedV2,
+    result: CodexIsolationResultV2,
+) -> None:
+    """Validate the version-2 evidence and require a successful provider exit."""
+    if (
+        type(request) is not CodexIsolationRequestV2
+        or type(prepared) is not CodexIsolationPreparedV2
+        or type(result) is not CodexIsolationResultV2
+    ):
+        _fail("codex_adapter_protocol_mismatch")
+    expected = (
+        (result.adapter_identity, request.entry_point_name),
+        (result.adapter_version, request.package_version),
+        (result.request_nonce, request.run_nonce),
+        (result.request_digest, canonical_sha256(request)),
+        (result.prepared_record_digest, canonical_sha256(prepared)),
+        (result.release_manifest_digest, request.release_manifest_digest),
+        (result.deployment_lock_digest, request.deployment_lock_digest),
+        (result.machine_identity, request.machine_identity),
+        (result.relay_policy_digest, request.relay_policy_digest),
+        (result.policy_digest, request.binding_digest),
+        (result.executable_digest, request.wheel_digest),
+    )
+    if any(actual != required for actual, required in expected):
+        _fail("codex_adapter_request_mismatch")
+    if result.error_code is not None:
+        _fail(result.error_code)
+    if result.exit_status != 0:
+        _fail("codex_adapter_result_invalid")
+
+
 @dataclass(frozen=True, slots=True)
 class StagedLinuxExecutable:
     """Describe descriptor-copied Linux executable bytes."""
@@ -1017,6 +1289,7 @@ __all__ = [
     "CODEX_ISOLATION_API_VERSION",
     "CODEX_LINUX_TARGET",
     "CODEX_LINUX_X86_64_TARGET",
+    "CODEX_MACOS_V2_HOST",
     "STABLE_ERROR_CODES",
     "CodexDescendantInventoryV1",
     "CodexExecutionPolicyV1",
@@ -1024,8 +1297,11 @@ __all__ = [
     "CodexIsolationAdapterV1",
     "CodexIsolationError",
     "CodexIsolationPreparedV1",
+    "CodexIsolationPreparedV2",
     "CodexIsolationRequestV1",
+    "CodexIsolationRequestV2",
     "CodexIsolationResultV1",
+    "CodexIsolationResultV2",
     "StagedLinuxExecutable",
     "canonical_bytes",
     "canonical_sha256",
@@ -1037,6 +1313,8 @@ __all__ = [
     "stage_linux_executable",
     "validate_adapter",
     "validate_prepared",
+    "validate_prepared_v2",
     "validate_result",
     "validate_result_evidence",
+    "validate_result_v2",
 ]
