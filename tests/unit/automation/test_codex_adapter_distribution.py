@@ -129,7 +129,7 @@ def _manifest_dict(catalog: dict[str, Any]) -> dict[str, Any]:
         "machine_image_sha256": catalog["machine_image"]["sha256"],
         "oci_base_image_digest": catalog["oci"]["base_image_digest"],
         "codex_artifact_sha256": catalog["codex"]["artifact_sha256"],
-        "relay_policy_sha256": _PLACEHOLDER,
+        "relay_policy_sha256": hashlib.sha256(canonical_json(catalog["relay"])).hexdigest(),
         "host": deepcopy(catalog["host"]),
         "resources": deepcopy(catalog["resources"]),
         "signature": {

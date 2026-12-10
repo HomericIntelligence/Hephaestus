@@ -591,6 +591,7 @@ def validate_manifest_against_catalog(manifest: ReleaseManifest, catalog: Releas
         (manifest.oci_archive_sha256, catalog.oci.archive_sha256),
         (manifest.oci_base_image_digest, catalog.oci.base_image_digest),
         (manifest.codex_artifact_sha256, catalog.codex.artifact_sha256),
+        (manifest.relay_policy_sha256, _mapping_digest(catalog.relay)),
     )
     if any(left != right for left, right in bound_pairs):
         raise CodexAdapterDistributionError("release manifest identity does not match the catalog")
@@ -1306,6 +1307,7 @@ def install_locked_package(
         release_manifest_sha256=_mapping_digest(manifest),
         package_receipt=receipt,
     )
+    install_state.append_journal("package-marker-before", receipt.package_id)
     seams.write_bytes(marker_path, canonical_json(marker.to_mapping()))
     install_state.append_journal("podman-package-installed", receipt.package_id)
     return receipt
@@ -1362,13 +1364,13 @@ def classify_podman_ownership(
         raise PodmanProvisioningError("Podman state is ambiguous")
     expected = _mapping_digest(manifest)
     if observation.adapter_release_digest is not None:
-        if (
-            observation.adapter_release_digest != expected
-            or observation.active_ownership != OWNERSHIP_RELEASE_OWNED
-        ):
+        if observation.active_ownership != OWNERSHIP_RELEASE_OWNED:
             raise PodmanProvisioningError(
                 "adapter Podman ownership does not match the active release"
             )
+        # A different digest is a supported upgrade of a release-owned package.
+        if observation.adapter_release_digest != expected:
+            return OWNERSHIP_RELEASE_OWNED
         return OWNERSHIP_RELEASE_OWNED
     if (
         observation.version == catalog.podman.version
@@ -1471,14 +1473,16 @@ def remove_incomplete_candidate(
     candidate_name: str,
     candidate_paths: tuple[Path, ...],
     install_root: Path,
-    manifest: ReleaseManifest,
+    manifest: ReleaseManifest | None,
     install_state: InstallStateStore,
     seams: PodmanSeams,
     *,
     timeout: float = 120.0,
-) -> None:
+) -> bool:
     """Remove one incomplete candidate without changing the prior deployment."""
-    expected = f"hephaestus-codex-{_mapping_digest(manifest)}"
+    expected = (
+        f"hephaestus-codex-{_mapping_digest(manifest)}" if manifest is not None else candidate_name
+    )
     if candidate_name != expected:
         raise PodmanProvisioningError(
             "refusing to remove a machine that is not this release candidate"
@@ -1504,7 +1508,8 @@ def remove_incomplete_candidate(
             "Podman machine list failed",
         ).stdout
     )
-    if any(machine.get("Name") == candidate_name for machine in machines):
+    removed = any(machine.get("Name") == candidate_name for machine in machines)
+    if removed:
         _require_success(
             seams.run(["podman", "machine", "rm", "--force", candidate_name], timeout),
             "candidate machine removal failed",
@@ -1512,9 +1517,11 @@ def remove_incomplete_candidate(
     for candidate in candidate_paths:
         if seams.exists(candidate):
             seams.remove(candidate)
+            removed = True
     if install_state.load_active() != prior:
         raise PodmanProvisioningError("active deployment changed during candidate cleanup")
     install_state.append_journal("candidate-cleanup-complete", candidate_name)
+    return removed
 
 
 def restore_release_package(
@@ -1599,6 +1606,9 @@ def _start_and_verify_machine(
     )
     if len(inspected) != 1 or str(inspected[0].get("State", "")).lower() != "running":
         raise PodmanProvisioningError("candidate machine is not healthy")
+    machine_image = inspected[0].get("Image")
+    if not isinstance(machine_image, str) or Path(machine_image).name != paths.machine_image.name:
+        raise PodmanProvisioningError("candidate machine image identity does not match the release")
     _require_success(
         seams.run(["podman", "--connection", name, "info"], timeout),
         "candidate machine health check failed",
@@ -1619,23 +1629,22 @@ def install_adapter(
     """Install and activate one verified release inside a recorded transaction."""
     install_state.initialize()
     digest = _mapping_digest(manifest)
-    current = install_state.load_active()
-    if current is not None and current.release_manifest_sha256 == digest:
-        return current
     paths = podman_paths(install_root, catalog.machine_image.asset)
     release_root = install_root / "releases" / manifest.release_id
     package_path = release_root / "packages" / catalog.podman.installer_asset
     wheel_path = release_root / manifest.adapter_wheel_asset
     archive_path = release_root / manifest.oci_archive_asset
     name = f"hephaestus-codex-{digest}"
-    install_state.append_journal("manifest-before-write", manifest.release_id)
-    install_state.append_journal("candidate-package", name)
+    machine_created = False
     try:
         for path, expected, label in (
             (paths.machine_image, manifest.machine_image_sha256, "machine image"),
             (package_path, manifest.podman_installer_sha256, "Podman installer"),
             (wheel_path, manifest.adapter_wheel_sha256, "adapter wheel"),
             (archive_path, manifest.oci_archive_sha256, "OCI archive"),
+            (release_root / manifest.sbom_asset, manifest.sbom_sha256, "SBOM"),
+            (release_root / manifest.provenance_asset, manifest.provenance_sha256, "provenance"),
+            (release_root / manifest.checksums_asset, manifest.checksums_sha256, "checksums"),
         ):
             _verify_artifact(path, expected, label, seams)
         validate_manifest_against_catalog(manifest, catalog)
@@ -1643,6 +1652,17 @@ def install_adapter(
         ownership = classify_podman_ownership(observation, catalog, manifest)
         if ownership == OWNERSHIP_OPERATOR_INCOMPATIBLE:
             raise PodmanProvisioningError("incompatible operator-owned Podman installation")
+        current = install_state.load_active()
+        if current is not None and current.release_manifest_sha256 == digest:
+            if current.machine_name != name or current.podman_ownership != ownership:
+                raise PodmanProvisioningError("active state does not bind the selected release")
+            lock = parse_deployment_lock_v2(
+                seams.read_bytes(release_root / "deployment-lock-v2.json")
+            )
+            validate_lock_against_release(lock, manifest, catalog)
+            return current
+        install_state.append_journal("manifest-before-write", manifest.release_id)
+        install_state.append_journal("candidate-package", name)
         install_state.append_journal("ownership-classified", ownership)
         if ownership == OWNERSHIP_ABSENT:
             install_state.append_journal("package-install-before", _PODMAN_PACKAGE_ID)
@@ -1663,20 +1683,51 @@ def install_adapter(
             podman_ownership=ownership,
             release_directory=str(release_root),
         )
+        install_state.append_journal("machine-init-before", name)
         create_candidate_machine(catalog, manifest, paths, seams, operator_home, timeout=timeout)
+        machine_created = True
+        install_state.append_journal("machine-created", name)
+        install_state.append_journal("machine-start-before", name)
         _start_and_verify_machine(digest, paths, install_state, seams, timeout=timeout)
         install_state.append_journal("image-health", name)
         install_state.append_journal("image-load-before", manifest.oci_archive_sha256)
         if image_loader is None:
             _require_success(
-                seams.run(["podman", "image", "load", "--input", str(archive_path)], timeout),
+                seams.run(
+                    ["podman", "--connection", name, "image", "load", "--input", str(archive_path)],
+                    timeout,
+                ),
                 "OCI archive load failed",
             )
         else:
             image_loader(archive_path, seams, timeout=timeout)
+        inspected_image = _decode_documents(
+            _require_success(
+                seams.run(
+                    [
+                        "podman",
+                        "--connection",
+                        name,
+                        "image",
+                        "inspect",
+                        manifest.oci_archive_sha256,
+                        "--format",
+                        "json",
+                    ],
+                    timeout,
+                ),
+                "loaded OCI image inspection failed",
+            ).stdout
+        )
+        if len(inspected_image) != 1 or inspected_image[0].get("Id", "").removeprefix(
+            "sha256:"
+        ) != (manifest.oci_archive_sha256):
+            raise PodmanProvisioningError("loaded OCI image identity does not match the release")
         install_state.append_journal("image-loaded", manifest.oci_archive_sha256)
         environment = release_root / "venv"
+        install_state.append_journal("venv-before", name)
         _require_success(seams.run(["uv", "venv", str(environment)], timeout), "Python venv failed")
+        install_state.append_journal("wheel-install-before", manifest.adapter_wheel_sha256)
         _require_success(
             seams.run(
                 [
@@ -1696,22 +1747,32 @@ def install_adapter(
         install_state.append_journal("deployment-lock-before", manifest.release_id)
         lock = DeploymentLockV2.from_mapping(
             _deployment_mapping(
-                manifest, catalog, record, install_root, paths, archive_path, wheel_path
+                manifest,
+                catalog,
+                record,
+                install_root,
+                paths,
+                archive_path,
+                wheel_path,
+                inspected_image[0]["Id"].removeprefix("sha256:"),
+                seams.file_sha256(paths.executable),
             )
         )
         validate_lock_against_release(lock, manifest, catalog)
         seams.write_bytes(lock_path, canonical_json(lock.to_mapping()))
+        install_state.append_journal("deployment-lock-written", manifest.release_id)
         install_state.write_active(record)
     except Exception:
-        remove_incomplete_candidate(
-            name,
-            (release_root,),
-            install_root,
-            manifest,
-            install_state,
-            seams,
-            timeout=timeout,
-        )
+        if machine_created:
+            remove_incomplete_candidate(
+                name,
+                (release_root,),
+                install_root,
+                manifest,
+                install_state,
+                seams,
+                timeout=timeout,
+            )
         install_state.append_journal("transaction-degraded", manifest.release_id)
         raise
     return record
@@ -1725,6 +1786,8 @@ def _deployment_mapping(
     paths: PodmanPaths,
     archive_path: Path,
     wheel_path: Path,
+    oci_loaded_digest: str,
+    podman_executable_digest: str,
 ) -> dict[str, Any]:
     """Bind the deployed objects in a strict deployment-lock V2 mapping."""
     state = install_root / "state"
@@ -1735,7 +1798,7 @@ def _deployment_mapping(
         "release_id": manifest.release_id,
         "podman_version": catalog.podman.version,
         "podman_executable_path": str(paths.executable),
-        "podman_executable_sha256": manifest.podman_installer_sha256,
+        "podman_executable_sha256": podman_executable_digest,
         "podman_package_receipt": _PODMAN_PACKAGE_ID,
         "podman_signing_identity": catalog.podman.signing_identity,
         "podman_ownership": record.podman_ownership,
@@ -1752,7 +1815,7 @@ def _deployment_mapping(
         "machine_os_repository": catalog.machine_image.release_repository,
         "oci_archive_path": str(archive_path),
         "oci_archive_sha256": manifest.oci_archive_sha256,
-        "oci_loaded_digest": manifest.oci_archive_sha256,
+        "oci_loaded_digest": oci_loaded_digest,
         "oci_base_image_digest": manifest.oci_base_image_digest,
         "relay_policy_sha256": manifest.relay_policy_sha256,
         "codex_release_tag": catalog.codex.release_tag,
@@ -1777,12 +1840,12 @@ def upgrade_adapter(
     timeout: float = 300.0,
 ) -> InstallStateRecord:
     """Install a candidate and restore a retained package after an explicit failure."""
+    journal_start = len(install_state.read_journal())
     prior = install_state.load_active() or install_state.load_prior_active()
-    prior_executable_digest = (
-        seams.file_sha256(Path("/usr/local/bin/podman"))
-        if prior is not None and seams.exists(Path("/usr/local/bin/podman"))
-        else catalog.podman.installer_sha256
-    )
+    if prior is None:
+        prior_executable_digest = catalog.podman.installer_sha256
+    else:
+        prior_executable_digest = seams.file_sha256(Path("/usr/local/bin/podman"))
     try:
         return install_adapter(
             catalog,
@@ -1794,11 +1857,11 @@ def upgrade_adapter(
             image_loader=image_loader,
             timeout=timeout,
         )
-    except PodmanProvisioningError:
+    except Exception as error:
         if prior is None:
             raise
-        journal = install_state.read_journal()
-        if not any(entry.phase == "podman-package-installed" for entry in journal):
+        journal = install_state.read_journal()[journal_start:]
+        if not any(entry.phase == "package-install-before" for entry in journal):
             raise
         paths = podman_paths(install_root, catalog.machine_image.asset)
         package_path = Path(prior.release_directory) / "packages" / catalog.podman.installer_asset
@@ -1808,20 +1871,25 @@ def upgrade_adapter(
             signing_identity=catalog.podman.signing_identity,
             installer_sha256=manifest.podman_installer_sha256,
         )
-        restore_release_package(
-            package_path,
-            receipt,
-            paths,
-            catalog,
-            manifest,
-            install_state,
-            seams,
-            ownership=prior.podman_ownership,
-            machine_name=prior.machine_name,
-            explicit_failure=True,
-            prior_executable_sha256=prior_executable_digest,
-        )
-        rollback_adapter(install_state)
+        try:
+            restore_release_package(
+                package_path,
+                receipt,
+                paths,
+                catalog,
+                manifest,
+                install_state,
+                seams,
+                ownership=prior.podman_ownership,
+                machine_name=prior.machine_name,
+                explicit_failure=True,
+                prior_executable_sha256=prior_executable_digest,
+            )
+            rollback_adapter(install_state)
+        except Exception as recovery_error:
+            raise PodmanProvisioningError(
+                f"upgrade failed: {error}; retained-package restore failed: {recovery_error}"
+            ) from error
         raise
 
 
@@ -1841,32 +1909,44 @@ def rollback_adapter(install_state: InstallStateStore) -> InstallStateRecord:
 
 
 def remove_adapter(
-    catalog: ReleaseCatalog,
-    manifest: ReleaseManifest,
+    catalog: ReleaseCatalog | None,
+    manifest: ReleaseManifest | None,
     install_root: Path,
     install_state: InstallStateStore,
     seams: PodmanSeams,
     *,
     timeout: float = 120.0,
 ) -> str:
-    """Remove only this release candidate and retain any unrecorded machine."""
-    name = f"hephaestus-codex-{_mapping_digest(manifest)}"
+    """Remove only the recorded release-owned deployment, never an arbitrary manifest target."""
+    del catalog
+    record = install_state.load_active() or install_state.load_prior_active()
+    if record is None:
+        return canonical_json({"removed": False, "operator_owned_preserved": True}).decode("utf-8")
+    if record.podman_ownership != OWNERSHIP_RELEASE_OWNED:
+        raise PodmanProvisioningError("refusing to remove operator-owned Podman state")
+    if manifest is not None:
+        if record.release_manifest_sha256 != _mapping_digest(manifest):
+            raise PodmanProvisioningError("refusing to remove an unrecorded release")
+        if record.release_id != manifest.release_id:
+            raise PodmanProvisioningError("refusing to remove an unrecorded release")
     remove_incomplete_candidate(
-        name,
-        (install_root / "releases" / manifest.release_id,),
+        record.machine_name,
+        (Path(record.release_directory),),
         install_root,
         manifest,
         install_state,
         seams,
         timeout=timeout,
     )
+    install_state.append_journal("remove-active", record.release_id)
     active = install_state.active_path
     if active.exists():
         seams.remove(active)
     prior = install_state.prior_active_path
     if prior.exists():
         seams.remove(prior)
-    result = {"removed": False, "machine": name, "operator_owned_preserved": True}
+    install_state.append_journal("remove-complete", record.release_id)
+    result = {"removed": True, "machine": record.machine_name, "operator_owned_preserved": True}
     return canonical_json(result).decode("utf-8")
 
 

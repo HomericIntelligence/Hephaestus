@@ -3240,7 +3240,10 @@ def _admit_macos_v2_bytes(
     )
 
     # Ownership and machine state must stay inside the reviewed AppleHV boundary.
-    _require_macos_v2(lock.podman_ownership == "release-owned", "codex_adapter_ownership_unsafe")
+    _require_macos_v2(
+        lock.podman_ownership in {"release-owned", "operator-owned-compatible"},
+        "codex_adapter_ownership_unsafe",
+    )
     _require_macos_v2(lock.machine_provider == "applehv", "codex_adapter_machine_provider")
     _require_macos_v2(lock.machine_rootful is False, "codex_adapter_machine_rootless")
     _require_macos_v2(

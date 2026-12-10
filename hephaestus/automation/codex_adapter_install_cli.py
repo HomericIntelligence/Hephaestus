@@ -31,7 +31,7 @@ _DEFAULT_ROOT = Path("/opt/hephaestus-codex")
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="hephaestus-install-codex-podman-adapter")
     parser.add_argument("command", choices=("install", "diagnose", "upgrade", "rollback", "remove"))
-    parser.add_argument("--release-manifest", type=Path, required=True)
+    parser.add_argument("--release-manifest", type=Path)
     parser.add_argument("--catalog", type=Path)
     parser.add_argument("--install-root", type=Path, default=_DEFAULT_ROOT)
     parser.add_argument("--operator-home", type=Path, default=Path.home())
@@ -49,12 +49,14 @@ def run_codex_adapter_command(
     store = InstallStateStore(args.install_root)
     if args.command == "diagnose":
         return canonical_json(asdict(diagnose_install_state(store))).decode("utf-8")
-    catalog = catalog_loader(args.catalog)
-    manifest = parse_release_manifest(args.release_manifest.read_bytes())
     if args.command == "rollback":
         return adapter_command_json(args.command, rollback_adapter(store))
     if args.command == "remove":
-        return remove_adapter(catalog, manifest, args.install_root, store, seams)
+        return remove_adapter(None, None, args.install_root, store, seams)
+    if args.release_manifest is None:
+        raise ValueError("--release-manifest is required for install and upgrade")
+    catalog = catalog_loader(args.catalog)
+    manifest = parse_release_manifest(args.release_manifest.read_bytes())
     installer = upgrade_adapter if args.command == "upgrade" else install_adapter
     record = installer(
         catalog=catalog,
