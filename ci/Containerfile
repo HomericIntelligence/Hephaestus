@@ -225,6 +225,7 @@ COPY --from=git-source /usr/local/ /usr/local/
 WORKDIR /opt/hephaestus-build
 COPY uv.lock pyproject.toml .pre-commit-config.yaml README.md ./
 COPY hephaestus/ hephaestus/
+COPY packages/ packages/
 
 # Layer 2: Install the locked dependency set (all groups + extras) plus the
 # project itself into the venv, exactly as CI does.
