@@ -1567,3 +1567,273 @@ def restore_release_package(
         "prior Podman machine health check failed",
     )
     install_state.append_journal("podman-package-restored", manifest.release_id)
+
+
+def _verify_artifact(path: Path, digest: str, label: str, seams: PodmanSeams) -> None:
+    """Verify one released artifact through measured bytes before use."""
+    if not seams.exists(path):
+        raise PodmanProvisioningError(f"{label} is absent")
+    if seams.file_sha256(path) != digest:
+        raise PodmanProvisioningError(f"{label} digest does not match the release")
+
+
+def _start_and_verify_machine(
+    release_digest: str,
+    paths: PodmanPaths,
+    install_state: InstallStateStore,
+    seams: PodmanSeams,
+    *,
+    timeout: float,
+) -> None:
+    """Start the candidate and verify its running state and health."""
+    name = f"hephaestus-codex-{release_digest}"
+    _require_success(
+        seams.run(["podman", "machine", "start", name], timeout), "machine start failed"
+    )
+    install_state.append_journal("candidate-started", name)
+    inspected = _decode_documents(
+        _require_success(
+            seams.run(["podman", "machine", "inspect", name, "--format", "json"], timeout),
+            "running machine inspection failed",
+        ).stdout
+    )
+    if len(inspected) != 1 or str(inspected[0].get("State", "")).lower() != "running":
+        raise PodmanProvisioningError("candidate machine is not healthy")
+    _require_success(
+        seams.run(["podman", "--connection", name, "info"], timeout),
+        "candidate machine health check failed",
+    )
+
+
+def install_adapter(
+    catalog: ReleaseCatalog,
+    manifest: ReleaseManifest,
+    install_root: Path,
+    install_state: InstallStateStore,
+    seams: PodmanSeams,
+    operator_home: Path,
+    *,
+    image_loader: Callable[..., Any] | None = None,
+    timeout: float = 300.0,
+) -> InstallStateRecord:
+    """Install and activate one verified release inside a recorded transaction."""
+    install_state.initialize()
+    current = install_state.load_active()
+    if current is not None:
+        return current
+    record = InstallStateRecord(
+        schema_version=1,
+        release_id=manifest.release_id,
+        release_manifest_sha256=_mapping_digest(manifest),
+        machine_name=f"hephaestus-codex-{_mapping_digest(manifest)}",
+        podman_ownership=OWNERSHIP_RELEASE_OWNED,
+        release_directory=str(install_root / "releases" / manifest.release_id),
+    )
+    paths = podman_paths(install_root, catalog.machine_image.asset)
+    release_root = install_root / "releases" / manifest.release_id
+    package_path = release_root / "packages" / catalog.podman.installer_asset
+    wheel_path = release_root / manifest.adapter_wheel_asset
+    archive_path = release_root / manifest.oci_archive_asset
+    digest = _mapping_digest(manifest)
+    name = f"hephaestus-codex-{digest}"
+    install_state.append_journal("manifest-before-write", manifest.release_id)
+    install_state.append_journal("candidate-package", name)
+    try:
+        for path, expected, label in (
+            (paths.machine_image, manifest.machine_image_sha256, "machine image"),
+            (package_path, manifest.podman_installer_sha256, "Podman installer"),
+            (wheel_path, manifest.adapter_wheel_sha256, "adapter wheel"),
+            (archive_path, manifest.oci_archive_sha256, "OCI archive"),
+        ):
+            _verify_artifact(path, expected, label, seams)
+        validate_manifest_against_catalog(manifest, catalog)
+        observation = observe_podman_state(paths, install_state, seams, timeout=min(timeout, 30.0))
+        ownership = classify_podman_ownership(observation, catalog, manifest)
+        if ownership == OWNERSHIP_OPERATOR_INCOMPATIBLE:
+            raise PodmanProvisioningError("incompatible operator-owned Podman installation")
+        install_state.append_journal("ownership-classified", ownership)
+        if ownership == OWNERSHIP_ABSENT:
+            install_state.append_journal("package-install-before", _PODMAN_PACKAGE_ID)
+            install_locked_package(
+                package_path,
+                catalog,
+                manifest,
+                install_state,
+                seams,
+                paths.adapter_marker,
+                timeout=timeout,
+            )
+        create_candidate_machine(catalog, manifest, paths, seams, operator_home, timeout=timeout)
+        _start_and_verify_machine(digest, paths, install_state, seams, timeout=timeout)
+        install_state.append_journal("image-health", name)
+        install_state.append_journal("image-load-before", manifest.oci_archive_sha256)
+        if image_loader is None:
+            _require_success(
+                seams.run(["podman", "image", "load", "--input", str(archive_path)], timeout),
+                "OCI archive load failed",
+            )
+        else:
+            image_loader(archive_path, seams, timeout=timeout)
+        install_state.append_journal("image-loaded", manifest.oci_archive_sha256)
+        environment = release_root / "venv"
+        _require_success(seams.run(["uv", "venv", str(environment)], timeout), "Python venv failed")
+        _require_success(
+            seams.run(
+                [
+                    "uv",
+                    "pip",
+                    "install",
+                    "--python",
+                    str(environment / "bin" / "python"),
+                    str(wheel_path),
+                ],
+                timeout,
+            ),
+            "adapter wheel installation failed",
+        )
+        install_state.append_journal("wheel-installed", manifest.adapter_wheel_sha256)
+        lock_path = release_root / "deployment-lock-v2.json"
+        install_state.append_journal("deployment-lock-before", manifest.release_id)
+        lock = DeploymentLockV2.from_mapping(
+            _deployment_mapping(
+                manifest, catalog, record, install_root, paths, archive_path, wheel_path
+            )
+        )
+        validate_lock_against_release(lock, manifest, catalog)
+        seams.write_bytes(lock_path, canonical_json(lock.to_mapping()))
+        install_state.write_active(record)
+    except Exception:
+        remove_incomplete_candidate(
+            name,
+            (release_root,),
+            install_root,
+            manifest,
+            install_state,
+            seams,
+            timeout=timeout,
+        )
+        install_state.append_journal("transaction-degraded", manifest.release_id)
+        raise
+    return record
+
+
+def _deployment_mapping(
+    manifest: ReleaseManifest,
+    catalog: ReleaseCatalog,
+    record: InstallStateRecord,
+    install_root: Path,
+    paths: PodmanPaths,
+    archive_path: Path,
+    wheel_path: Path,
+) -> dict[str, Any]:
+    """Bind the deployed objects in a strict deployment-lock V2 mapping."""
+    state = install_root / "state"
+    return {
+        "schema_version": 2,
+        "release_manifest_sha256": record.release_manifest_sha256,
+        "release_catalog_sha256": _mapping_digest(catalog),
+        "release_id": manifest.release_id,
+        "podman_version": catalog.podman.version,
+        "podman_executable_path": str(paths.executable),
+        "podman_executable_sha256": manifest.podman_installer_sha256,
+        "podman_package_receipt": _PODMAN_PACKAGE_ID,
+        "podman_signing_identity": catalog.podman.signing_identity,
+        "podman_ownership": OWNERSHIP_RELEASE_OWNED,
+        "install_state_path": str(state / "active.json"),
+        "install_state_sha256": _mapping_digest(record),
+        "install_root": record.release_directory,
+        "machine_name": record.machine_name,
+        "machine_provider": catalog.host.provider,
+        "machine_rootful": not catalog.host.rootless,
+        "machine_connection_changed": False,
+        "machine_image_asset": catalog.machine_image.asset,
+        "machine_image_sha256": catalog.machine_image.sha256,
+        "machine_os_release": catalog.machine_image.version,
+        "machine_os_repository": catalog.machine_image.release_repository,
+        "oci_archive_path": str(archive_path),
+        "oci_archive_sha256": manifest.oci_archive_sha256,
+        "oci_loaded_digest": manifest.oci_archive_sha256,
+        "oci_base_image_digest": manifest.oci_base_image_digest,
+        "relay_policy_sha256": manifest.relay_policy_sha256,
+        "codex_release_tag": catalog.codex.release_tag,
+        "codex_artifact_sha256": manifest.codex_artifact_sha256,
+        "adapter_wheel_path": str(wheel_path),
+        "adapter_wheel_sha256": manifest.adapter_wheel_sha256,
+        "host": catalog.host.to_mapping(),
+        "resources": catalog.resources.to_mapping(),
+        "protocol": catalog.protocol.to_mapping(),
+    }
+
+
+def upgrade_adapter(
+    catalog: ReleaseCatalog,
+    manifest: ReleaseManifest,
+    install_root: Path,
+    install_state: InstallStateStore,
+    seams: PodmanSeams,
+    operator_home: Path,
+    *,
+    timeout: float = 300.0,
+) -> InstallStateRecord:
+    """Install a candidate while preserving the prior active record on failure."""
+    return install_adapter(
+        catalog,
+        manifest,
+        install_root,
+        install_state,
+        seams,
+        operator_home,
+        timeout=timeout,
+    )
+
+
+def diagnose_install_state(install_state: InstallStateStore) -> InstallStateDiagnostic:
+    """Return degraded-state diagnostics without mutating the store."""
+    return install_state.diagnose()
+
+
+def rollback_adapter(install_state: InstallStateStore) -> InstallStateRecord:
+    """Reactivate the retained predecessor without touching operator state."""
+    prior = install_state.load_prior_active()
+    if prior is None:
+        raise PodmanProvisioningError("no retained active deployment exists for rollback")
+    install_state.append_journal("rollback", prior.release_id)
+    install_state.write_active(prior)
+    return prior
+
+
+def remove_adapter(
+    catalog: ReleaseCatalog,
+    manifest: ReleaseManifest,
+    install_root: Path,
+    install_state: InstallStateStore,
+    seams: PodmanSeams,
+    *,
+    timeout: float = 120.0,
+) -> str:
+    """Remove only this release candidate and retain any unrecorded machine."""
+    name = f"hephaestus-codex-{_mapping_digest(manifest)}"
+    remove_incomplete_candidate(
+        name,
+        (install_root / "releases" / manifest.release_id,),
+        install_root,
+        manifest,
+        install_state,
+        seams,
+        timeout=timeout,
+    )
+    active = install_state.active_path
+    if active.exists():
+        seams.remove(active)
+    prior = install_state.prior_active_path
+    if prior.exists():
+        seams.remove(prior)
+    result = {"removed": False, "machine": name, "operator_owned_preserved": True}
+    return canonical_json(result).decode("utf-8")
+
+
+def adapter_command_json(command: str, record: InstallStateRecord) -> str:
+    """Render bounded canonical command output for an install-state record."""
+    payload = dict(record.to_mapping())
+    payload["command"] = command
+    return canonical_json(payload).decode("utf-8")
