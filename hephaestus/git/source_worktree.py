@@ -46,6 +46,12 @@ from hephaestus.git.worktree_manager import (
     WorktreeManager,
     consume_implementation_writer_authority,
 )
+from hephaestus.git.worktree_receipt import (
+    WorktreeCreationReceiptError,
+    WorktreeReceiptDiagnostic,
+    WorktreeReceiptDisposition,
+    normalize_worktree_receipt_metadata,
+)
 from hephaestus.git.writer import (
     ImplementationWriterHandoff,
     implementation_writer_handoff,
@@ -169,11 +175,34 @@ class SourceWorkspaceError(RuntimeError):
         *,
         recovery: SourceWorkspaceRecovery | None = None,
         legacy_migration: bool = False,
+        disposition: WorktreeReceiptDisposition = WorktreeReceiptDisposition.OPERATIONAL,
+        diagnostic: WorktreeReceiptDiagnostic | None = None,
     ) -> None:
         """Initialize the error and its optional operator recovery record."""
         super().__init__(message)
         self.recovery = recovery
         self.legacy_migration = legacy_migration
+        self.worktree_materialized = False
+        self.disposition, self.diagnostic = normalize_worktree_receipt_metadata(
+            disposition, diagnostic
+        )
+
+
+def _deterministic_source_error(
+    message: str,
+    field: str,
+    expected: str,
+    actual: str,
+    *,
+    recovery: SourceWorkspaceRecovery | None = None,
+) -> SourceWorkspaceError:
+    """Build a terminal source-evidence failure with safe field diagnostics."""
+    return SourceWorkspaceError(
+        message,
+        recovery=recovery,
+        disposition=WorktreeReceiptDisposition.DETERMINISTIC,
+        diagnostic=WorktreeReceiptDiagnostic(field, expected, actual),
+    )
 
 
 class FleetAttemptFence:
@@ -306,9 +335,17 @@ class SourceWorkspaceCreationError(SourceWorkspaceError):
         creation_failure: SourceWorkspaceCreationFailure = SourceWorkspaceCreationFailure.UNKNOWN,
         requested_reservation_created: bool = False,
         legacy_migration: bool = False,
+        disposition: WorktreeReceiptDisposition = WorktreeReceiptDisposition.OPERATIONAL,
+        diagnostic: WorktreeReceiptDiagnostic | None = None,
     ) -> None:
         """Keep request details for a later lane-locked recovery attempt."""
-        super().__init__(message, recovery=recovery, legacy_migration=legacy_migration)
+        super().__init__(
+            message,
+            recovery=recovery,
+            legacy_migration=legacy_migration,
+            disposition=disposition,
+            diagnostic=diagnostic,
+        )
         self.requested_branch = requested_branch
         self.requested_base_sha = requested_base_sha
         self.requested_reservation_created = requested_reservation_created
@@ -378,6 +415,18 @@ _SOURCE_EVIDENCE_MAX_BYTES = 64 * 1024
 
 
 def _terminal_read_bytes(path: Path) -> bytes:
+    """Read bounded evidence and classify operating-system failures as operational."""
+    try:
+        return _terminal_read_bytes_unchecked(path)
+    except (SourceWorkspaceError, FileNotFoundError):
+        raise
+    except OSError as exc:
+        raise SourceWorkspaceError(
+            f"cannot securely read source workspace evidence: {path}"
+        ) from exc
+
+
+def _terminal_read_bytes_unchecked(path: Path) -> bytes:
     """Read one bounded regular file without following links."""
     nofollow = getattr(os, "O_NOFOLLOW", None)
     nonblock = getattr(os, "O_NONBLOCK", None)
@@ -388,13 +437,37 @@ def _terminal_read_bytes(path: Path) -> bytes:
         or not nonblock
     ):
         raise SourceWorkspaceError("secure source workspace evidence reads are unavailable")
-    if path.parent.is_symlink() or path.parent.resolve() != path.parent:
-        raise SourceWorkspaceError("source workspace evidence directory is invalid")
+    if path.parent.is_symlink():
+        raise _deterministic_source_error(
+            "source workspace evidence directory is invalid",
+            "evidence.parent_type",
+            "directory",
+            "symlink",
+        )
+    if path.parent.resolve() != path.parent:
+        raise _deterministic_source_error(
+            "source workspace evidence directory is invalid",
+            "evidence.parent_path",
+            "canonical",
+            "mismatch",
+        )
     descriptor = os.open(path, os.O_RDONLY | nofollow | nonblock)
     try:
         before = os.fstat(descriptor)
-        if not stat.S_ISREG(before.st_mode) or before.st_size > _SOURCE_EVIDENCE_MAX_BYTES:
-            raise SourceWorkspaceError("source workspace evidence file is invalid")
+        if not stat.S_ISREG(before.st_mode):
+            raise _deterministic_source_error(
+                "source workspace evidence file is invalid",
+                "evidence.file_type",
+                "regular_file",
+                "non_regular",
+            )
+        if before.st_size > _SOURCE_EVIDENCE_MAX_BYTES:
+            raise _deterministic_source_error(
+                "source workspace evidence is too large",
+                "evidence.size",
+                "within_limit",
+                "exceeds_limit",
+            )
         chunks: list[bytes] = []
         size = 0
         while True:
@@ -403,7 +476,12 @@ def _terminal_read_bytes(path: Path) -> bytes:
                 break
             size += len(chunk)
             if size > _SOURCE_EVIDENCE_MAX_BYTES:
-                raise SourceWorkspaceError("source workspace evidence is too large")
+                raise _deterministic_source_error(
+                    "source workspace evidence is too large",
+                    "evidence.size",
+                    "within_limit",
+                    "exceeds_limit",
+                )
             chunks.append(chunk)
         after = os.fstat(descriptor)
         current = path.lstat()
@@ -564,32 +642,94 @@ class SourceWorkspaceReceipt:
         if payload.get("schema_version") == 2:
             fields.add("dirty_claim")
         if set(payload) != fields:
-            raise SourceWorkspaceError("source workspace receipt schema mismatch")
-        try:
-            branch = payload["branch"]
-            receipt = cls(
-                schema_version=int(payload["schema_version"]),
-                repository=str(payload["repository"]),
-                repository_identity=str(payload["repository_identity"]),
-                ownership_key=str(payload["ownership_key"]),
-                item_number=int(payload["item_number"]),
-                lane=SourceLane(payload["lane"]),
-                path=Path(str(payload["path"])),
-                revision=str(payload["revision"]),
-                generation=int(payload["generation"]),
-                detached=bool(payload["detached"]),
-                branch=str(branch) if branch is not None else None,
-                obligations=tuple(str(value) for value in payload["obligations"]),
-                dirty_claim=(
-                    DirtyDirectClaim.from_dict(payload["dirty_claim"])
-                    if payload["schema_version"] == 2
-                    else None
-                ),
+            raise _deterministic_source_error(
+                "source workspace receipt schema mismatch",
+                "receipt.schema",
+                "closed_schema",
+                "mismatch",
             )
-        except (TypeError, ValueError) as exc:
-            raise SourceWorkspaceError(f"invalid source workspace receipt: {exc}") from exc
-        if receipt.schema_version not in (1, 2) or receipt.generation < 1:
-            raise SourceWorkspaceError("unsupported source workspace receipt")
+        dirty_claim = None
+        if payload["schema_version"] == 2:
+            try:
+                dirty_claim = DirtyDirectClaim.from_dict(payload["dirty_claim"])
+            except SourceWorkspaceError as exc:
+                if exc.diagnostic is not None:
+                    raise
+                raise _deterministic_source_error(
+                    "invalid source workspace receipt",
+                    "receipt.dirty_claim",
+                    "valid_record",
+                    "invalid",
+                ) from exc
+            except (WorkspaceBindingError, TypeError, ValueError) as exc:
+                raise _deterministic_source_error(
+                    "invalid source workspace receipt",
+                    "receipt.dirty_claim",
+                    "valid_record",
+                    "invalid",
+                ) from exc
+
+        def convert(field: str, expected: str, converter: Callable[[], Any]) -> Any:
+            try:
+                return converter()
+            except (TypeError, ValueError) as exc:
+                raise _deterministic_source_error(
+                    "invalid source workspace receipt",
+                    field,
+                    expected,
+                    "invalid",
+                ) from exc
+
+        branch = payload["branch"]
+        receipt = cls(
+            schema_version=convert(
+                "receipt.schema_version", "integer", lambda: int(payload["schema_version"])
+            ),
+            repository=convert("receipt.repository", "string", lambda: str(payload["repository"])),
+            repository_identity=convert(
+                "receipt.repository_identity",
+                "string",
+                lambda: str(payload["repository_identity"]),
+            ),
+            ownership_key=convert(
+                "receipt.ownership_key", "string", lambda: str(payload["ownership_key"])
+            ),
+            item_number=convert(
+                "receipt.item_number", "integer", lambda: int(payload["item_number"])
+            ),
+            lane=convert("receipt.lane", "source_lane", lambda: SourceLane(payload["lane"])),
+            path=convert("receipt.path", "path", lambda: Path(str(payload["path"]))),
+            revision=convert("receipt.revision", "string", lambda: str(payload["revision"])),
+            generation=convert(
+                "receipt.generation", "positive_integer", lambda: int(payload["generation"])
+            ),
+            detached=convert("receipt.detached", "boolean", lambda: bool(payload["detached"])),
+            branch=convert(
+                "receipt.branch",
+                "optional_branch",
+                lambda: str(branch) if branch is not None else None,
+            ),
+            obligations=convert(
+                "receipt.obligations",
+                "string_sequence",
+                lambda: tuple(str(value) for value in payload["obligations"]),
+            ),
+            dirty_claim=dirty_claim,
+        )
+        if receipt.schema_version not in (1, 2):
+            raise _deterministic_source_error(
+                "unsupported source workspace receipt",
+                "receipt.schema",
+                "closed_schema",
+                "mismatch",
+            )
+        if receipt.generation < 1:
+            raise _deterministic_source_error(
+                "unsupported source workspace receipt",
+                "receipt.generation",
+                "positive_integer",
+                "invalid",
+            )
         return receipt
 
 
@@ -719,6 +859,55 @@ class _ImplementationWriterTransitionJournal:
         ).hexdigest()
         return replace(journal, journal_digest=digest)
 
+    @staticmethod
+    def _validate_declared_fields(journal: _ImplementationWriterTransitionJournal) -> None:
+        """Validate the closed values that do not depend on the content digest."""
+        if journal.schema_version != 1:
+            raise _deterministic_source_error(
+                "unsupported source workspace transition",
+                "transition.schema",
+                "closed_schema",
+                "mismatch",
+            )
+        if journal.lane is not SourceLane.IMPLEMENTATION:
+            raise _deterministic_source_error(
+                "unsupported source workspace transition",
+                "transition.lane",
+                "implementation",
+                "mismatch",
+            )
+        if journal.transition not in {"direct", "adopted"}:
+            raise _deterministic_source_error(
+                "unsupported source workspace transition",
+                "transition.transition",
+                "direct_or_adopted",
+                "invalid",
+            )
+        if journal.phase not in _TRANSITION_PHASES:
+            raise _deterministic_source_error(
+                "unsupported source workspace transition",
+                "transition.phase",
+                "known_phase",
+                "invalid",
+            )
+        if not re.fullmatch(r"[0-9a-f]{64}", journal.journal_digest):
+            raise _deterministic_source_error(
+                "unsupported source workspace transition",
+                "transition.journal_digest",
+                "sha256",
+                "invalid",
+            )
+        if (
+            journal.target_ref_revision is not None
+            and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", journal.target_ref_revision) is None
+        ):
+            raise _deterministic_source_error(
+                "unsupported source workspace transition",
+                "transition.target_ref_revision",
+                "commit_sha",
+                "invalid",
+            )
+
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> Self:
         """Parse and validate the closed transition-journal schema."""
@@ -737,7 +926,12 @@ class _ImplementationWriterTransitionJournal:
             "journal_digest",
         }
         if set(payload) != fields:
-            raise SourceWorkspaceError("source workspace transition schema mismatch")
+            raise _deterministic_source_error(
+                "source workspace transition schema mismatch",
+                "transition.schema",
+                "closed_schema",
+                "mismatch",
+            )
         receipt_fields = {
             "schema_version",
             "repository",
@@ -777,6 +971,14 @@ class _ImplementationWriterTransitionJournal:
                 and all(isinstance(item, str) for item in value["obligations"])
             )
 
+        for name in ("predecessor", "successor"):
+            if not valid_receipt_payload(payload[name]):
+                raise _deterministic_source_error(
+                    "invalid source workspace transition",
+                    f"transition.{name}",
+                    "valid_receipt",
+                    "invalid",
+                )
         if (
             type(payload["schema_version"]) is not int
             or type(payload["item_number"]) is not int
@@ -796,10 +998,13 @@ class _ImplementationWriterTransitionJournal:
                 payload["target_ref_revision"] is not None
                 and not isinstance(payload["target_ref_revision"], str)
             )
-            or not valid_receipt_payload(payload["predecessor"])
-            or not valid_receipt_payload(payload["successor"])
         ):
-            raise SourceWorkspaceError("invalid source workspace transition")
+            raise _deterministic_source_error(
+                "invalid source workspace transition",
+                "transition.content",
+                "valid_record",
+                "invalid",
+            )
         try:
             journal = cls(
                 schema_version=payload["schema_version"],
@@ -815,26 +1020,26 @@ class _ImplementationWriterTransitionJournal:
                 target_ref_revision=payload["target_ref_revision"],
                 journal_digest=str(payload["journal_digest"]),
             )
+        except SourceWorkspaceError:
+            raise
         except (TypeError, ValueError) as exc:
-            raise SourceWorkspaceError(f"invalid source workspace transition: {exc}") from exc
-        if (
-            journal.schema_version != 1
-            or journal.lane is not SourceLane.IMPLEMENTATION
-            or journal.transition not in {"direct", "adopted"}
-            or journal.phase not in _TRANSITION_PHASES
-            or not re.fullmatch(r"[0-9a-f]{64}", journal.journal_digest)
-            or (
-                journal.target_ref_revision is not None
-                and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", journal.target_ref_revision)
-                is None
-            )
-        ):
-            raise SourceWorkspaceError("unsupported source workspace transition")
+            raise _deterministic_source_error(
+                "invalid source workspace transition",
+                "transition.content",
+                "valid_record",
+                "invalid",
+            ) from exc
+        cls._validate_declared_fields(journal)
         expected_digest = hashlib.sha256(
             json.dumps(journal._digest_payload(), sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
         if journal.journal_digest != expected_digest:
-            raise SourceWorkspaceError("source workspace transition digest mismatch")
+            raise _deterministic_source_error(
+                "source workspace transition digest mismatch",
+                "transition.journal_digest",
+                "content_digest",
+                "mismatch",
+            )
         return journal
 
 
@@ -1357,13 +1562,20 @@ class SourceWorkspaceManager:
         lane = SourceLane.IMPLEMENTATION
         expected_path = self._implementation_path(item_number)
         if handoff is None:
-            raise SourceWorkspaceError("implementation writer handoff is missing")
+            raise _deterministic_source_error(
+                "implementation writer handoff is missing",
+                "writer.handoff",
+                "present",
+                "missing",
+            )
         try:
             handoff._validate(
                 self.repo_root,
                 item_number,
                 self._lane_lock_path(item_number, SourceLane.IMPLEMENTATION),
             )
+        except (SourceWorkspaceError, WorktreeCreationReceiptError):
+            raise
         except RuntimeError as exc:
             raise SourceWorkspaceError(str(exc)) from exc
         if path != expected_path:
@@ -1423,6 +1635,8 @@ class SourceWorkspaceManager:
                 path=expected_path,
                 revision=revision,
             )
+        except (SourceWorkspaceError, WorktreeCreationReceiptError):
+            raise
         except RuntimeError as exc:
             raise SourceWorkspaceError(
                 f"implementation writer authority is invalid: {exc}"
@@ -1444,6 +1658,8 @@ class SourceWorkspaceManager:
                     journal_digest=transition.journal_digest,
                 )
                 handoff._mark_transition_phase("receipt_pending")
+            except (SourceWorkspaceError, WorktreeCreationReceiptError):
+                raise
             except RuntimeError as exc:
                 raise SourceWorkspaceError(str(exc)) from exc
         elif old is not None and old.branch != branch:
@@ -1456,6 +1672,8 @@ class SourceWorkspaceManager:
                     predecessor_branch=(None if old.detached else f"refs/heads/{old.branch}"),
                     branch=branch,
                 )
+            except (SourceWorkspaceError, WorktreeCreationReceiptError):
+                raise
             except RuntimeError as exc:
                 raise SourceWorkspaceError("incompatible source workspace receipt") from exc
         elif predecessor_evidence is not None:
@@ -1467,6 +1685,8 @@ class SourceWorkspaceManager:
         if transition is not None:
             try:
                 handoff._complete_writer_transition()
+            except (SourceWorkspaceError, WorktreeCreationReceiptError):
+                raise
             except RuntimeError as exc:
                 raise SourceWorkspaceError(str(exc)) from exc
         return binding
@@ -1642,12 +1862,25 @@ class SourceWorkspaceManager:
                 item_number,
                 self._lane_lock_path(item_number, lane),
             )
+        except WorktreeCreationReceiptError:
+            raise
         except RuntimeError as exc:
             raise SourceWorkspaceError(str(exc)) from exc
         receipt_path = self._receipt_path(item_number, lane)
         try:
             old = self._read_receipt(item_number, lane)
         except (OSError, UnicodeError, subprocess.SubprocessError, SourceWorkspaceError) as exc:
+            if (
+                isinstance(exc, SourceWorkspaceError)
+                and exc.disposition is WorktreeReceiptDisposition.DETERMINISTIC
+            ):
+                if exc.recovery is None:
+                    exc.recovery = self._unproven_recovery(
+                        item_number=item_number,
+                        path=expected_path,
+                        receipt_path=receipt_path,
+                    )
+                raise
             raise SourceWorkspaceError(
                 "implementation writer predecessor is unproven",
                 recovery=self._unproven_recovery(
@@ -1777,6 +2010,17 @@ class SourceWorkspaceManager:
             physical_revision = self._head_revision(expected_path)
             physical_branch = self._head_branch(expected_path)
         except (OSError, UnicodeError, subprocess.SubprocessError, SourceWorkspaceError) as exc:
+            if (
+                isinstance(exc, SourceWorkspaceError)
+                and exc.disposition is WorktreeReceiptDisposition.DETERMINISTIC
+            ):
+                if exc.recovery is None:
+                    exc.recovery = self._unproven_recovery(
+                        item_number=item_number,
+                        path=expected_path,
+                        receipt_path=receipt_path,
+                    )
+                raise
             raise SourceWorkspaceError(
                 "implementation writer predecessor is unproven",
                 recovery=self._unproven_recovery(
@@ -1904,6 +2148,9 @@ class SourceWorkspaceManager:
                 ),
                 commit_writer=lambda digest: self._remove_writer_transition(item_number, digest),
             )
+        except WorktreeCreationReceiptError:
+            self._remove_writer_transition(item_number, journal.journal_digest)
+            raise
         except RuntimeError as exc:
             self._remove_writer_transition(item_number, journal.journal_digest)
             raise SourceWorkspaceError(str(exc)) from exc
@@ -3281,67 +3528,173 @@ class SourceWorkspaceManager:
         """Read and validate one pending implementation transition."""
         path = self._transition_path(item_number)
         if path.is_symlink():
-            raise SourceWorkspaceError(f"refusing invalid source workspace transition: {path}")
+            raise _deterministic_source_error(
+                f"refusing invalid source workspace transition: {path}",
+                "transition.file_type",
+                "regular_file",
+                "symlink",
+            )
         if not path.exists():
             return None
         if not path.is_file():
-            raise SourceWorkspaceError(f"refusing invalid source workspace transition: {path}")
+            raise _deterministic_source_error(
+                f"refusing invalid source workspace transition: {path}",
+                "transition.file_type",
+                "regular_file",
+                "non_regular",
+            )
         try:
-            payload = _terminal_json_object(_terminal_read_bytes(path))
-        except (OSError, ValueError) as exc:
+            data = _terminal_read_bytes(path)
+        except SourceWorkspaceError:
+            raise
+        except OSError as exc:
             raise SourceWorkspaceError(f"cannot read source workspace transition: {path}") from exc
-        if not isinstance(payload, dict):
-            raise SourceWorkspaceError("source workspace transition must be an object")
+        try:
+            payload = _terminal_json_object(data)
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise _deterministic_source_error(
+                f"cannot read source workspace transition: {path}",
+                "transition.content",
+                "utf8_json_object",
+                "invalid",
+            ) from exc
         journal = _ImplementationWriterTransitionJournal.from_dict(payload)
         expected_path = self._implementation_path(item_number)
-        if (
-            journal.repository != self.repository
-            or journal.repository_identity != self.repository_identity
-            or journal.ownership_key != self.ownership_key(item_number, SourceLane.IMPLEMENTATION)
-            or journal.item_number != item_number
-            or journal.predecessor.path != expected_path
-            or journal.successor.path != expected_path
-            or journal.predecessor.item_number != item_number
-            or journal.successor.item_number != item_number
-            or journal.predecessor.lane is not SourceLane.IMPLEMENTATION
-            or journal.successor.lane is not SourceLane.IMPLEMENTATION
-            or journal.predecessor.repository != journal.repository
-            or journal.successor.repository != journal.repository
-            or journal.predecessor.repository_identity != journal.repository_identity
-            or journal.successor.repository_identity != journal.repository_identity
-            or journal.predecessor.ownership_key != journal.ownership_key
-            or journal.successor.ownership_key != journal.ownership_key
-            or journal.predecessor.generation < 1
-            or journal.successor.generation != journal.predecessor.generation + 1
-            or journal.predecessor.obligations != journal.successor.obligations
-            or journal.successor.detached
-            or journal.successor.branch is None
-            or (journal.predecessor.detached and journal.predecessor.branch is not None)
-            or (not journal.predecessor.detached and journal.predecessor.branch is None)
-            or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", journal.predecessor.revision) is None
-            or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", journal.successor.revision) is None
-            or (
-                journal.predecessor.branch == journal.successor.branch
-                and not journal.predecessor.detached
-                and journal.target_ref_revision
-                not in {journal.predecessor.revision, journal.successor.revision}
-            )
-            or (
-                journal.transition == "direct"
-                and journal.predecessor.branch != journal.successor.branch
-                and journal.target_ref_revision is not None
-            )
-            or (
-                journal.transition == "adopted"
-                and journal.target_ref_revision
-                not in {
-                    None,
-                    journal.predecessor.revision,
-                    journal.successor.revision,
-                }
-            )
-        ):
-            raise SourceWorkspaceError("source workspace transition identity is invalid")
+        identity_checks = (
+            (journal.repository == self.repository, "transition.repository", "match"),
+            (
+                journal.repository_identity == self.repository_identity,
+                "transition.repository_identity",
+                "match",
+            ),
+            (
+                journal.ownership_key == self.ownership_key(item_number, SourceLane.IMPLEMENTATION),
+                "transition.ownership_key",
+                "match",
+            ),
+            (journal.item_number == item_number, "transition.item_number", "match"),
+            (journal.predecessor.path == expected_path, "transition.predecessor_path", "match"),
+            (journal.successor.path == expected_path, "transition.successor_path", "match"),
+            (
+                journal.predecessor.item_number == item_number,
+                "transition.predecessor_item",
+                "match",
+            ),
+            (
+                journal.successor.item_number == item_number,
+                "transition.successor_item",
+                "match",
+            ),
+            (
+                journal.predecessor.lane is SourceLane.IMPLEMENTATION,
+                "transition.predecessor_lane",
+                "implementation",
+            ),
+            (
+                journal.successor.lane is SourceLane.IMPLEMENTATION,
+                "transition.successor_lane",
+                "implementation",
+            ),
+            (
+                journal.predecessor.repository == journal.repository,
+                "transition.predecessor_repository",
+                "match",
+            ),
+            (
+                journal.successor.repository == journal.repository,
+                "transition.successor_repository",
+                "match",
+            ),
+            (
+                journal.predecessor.repository_identity == journal.repository_identity,
+                "transition.predecessor_repository_identity",
+                "match",
+            ),
+            (
+                journal.successor.repository_identity == journal.repository_identity,
+                "transition.successor_repository_identity",
+                "match",
+            ),
+            (
+                journal.predecessor.ownership_key == journal.ownership_key,
+                "transition.predecessor_ownership_key",
+                "match",
+            ),
+            (
+                journal.successor.ownership_key == journal.ownership_key,
+                "transition.successor_ownership_key",
+                "match",
+            ),
+            (
+                journal.predecessor.generation >= 1,
+                "transition.predecessor_generation",
+                "positive_integer",
+            ),
+            (
+                journal.successor.generation == journal.predecessor.generation + 1,
+                "transition.successor_generation",
+                "successor",
+            ),
+            (
+                journal.predecessor.obligations == journal.successor.obligations,
+                "transition.obligations",
+                "match",
+            ),
+            (not journal.successor.detached, "transition.successor_detached", "false"),
+            (journal.successor.branch is not None, "transition.successor_branch", "present"),
+            (
+                not journal.predecessor.detached or journal.predecessor.branch is None,
+                "transition.predecessor_branch",
+                "matches_detached",
+            ),
+            (
+                journal.predecessor.detached or journal.predecessor.branch is not None,
+                "transition.predecessor_branch",
+                "matches_detached",
+            ),
+            (
+                re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", journal.predecessor.revision)
+                is not None,
+                "transition.predecessor_revision",
+                "commit_sha",
+            ),
+            (
+                re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", journal.successor.revision)
+                is not None,
+                "transition.successor_revision",
+                "commit_sha",
+            ),
+            (
+                journal.predecessor.branch != journal.successor.branch
+                or journal.predecessor.detached
+                or journal.target_ref_revision
+                in {journal.predecessor.revision, journal.successor.revision},
+                "transition.target_ref_revision",
+                "matches_transition",
+            ),
+            (
+                journal.transition != "direct"
+                or journal.predecessor.branch == journal.successor.branch
+                or journal.target_ref_revision is None,
+                "transition.target_ref_revision",
+                "matches_transition",
+            ),
+            (
+                journal.transition != "adopted"
+                or journal.target_ref_revision
+                in {None, journal.predecessor.revision, journal.successor.revision},
+                "transition.target_ref_revision",
+                "matches_transition",
+            ),
+        )
+        for valid, field, expected in identity_checks:
+            if not valid:
+                raise _deterministic_source_error(
+                    "source workspace transition identity is invalid",
+                    field,
+                    expected,
+                    "mismatch" if expected != "commit_sha" else "invalid",
+                )
         return journal
 
     def _write_writer_transition(self, journal: _ImplementationWriterTransitionJournal) -> None:
@@ -3753,21 +4106,46 @@ class SourceWorkspaceManager:
         """Require the pending journal to match one armed capability."""
         journal = self._read_writer_transition(item_number)
         if journal is None:
-            raise SourceWorkspaceError("source workspace transition journal is missing")
+            raise _deterministic_source_error(
+                "source workspace transition journal is missing",
+                "transition.journal",
+                "present",
+                "missing",
+            )
         if journal.journal_digest != expected_digest:
-            raise SourceWorkspaceError("source workspace transition journal digest changed")
+            raise _deterministic_source_error(
+                "source workspace transition journal digest changed",
+                "transition.journal_digest",
+                "match",
+                "mismatch",
+            )
 
     def _update_writer_transition_phase(
         self, item_number: int, expected_digest: str, phase: str
     ) -> None:
         """Durably advance a pending transition phase."""
         if phase not in _TRANSITION_PHASES:
-            raise SourceWorkspaceError("source workspace transition phase is invalid")
+            raise _deterministic_source_error(
+                "source workspace transition phase is invalid",
+                "transition.phase",
+                "known_phase",
+                "invalid",
+            )
         journal = self._read_writer_transition(item_number)
         if journal is None:
-            raise SourceWorkspaceError("source workspace transition journal is missing")
+            raise _deterministic_source_error(
+                "source workspace transition journal is missing",
+                "transition.journal",
+                "present",
+                "missing",
+            )
         if journal.journal_digest != expected_digest:
-            raise SourceWorkspaceError("source workspace transition journal digest changed")
+            raise _deterministic_source_error(
+                "source workspace transition journal digest changed",
+                "transition.journal_digest",
+                "match",
+                "mismatch",
+            )
         self._write_writer_transition(replace(journal, phase=phase))
 
     def _remove_writer_transition(
@@ -3775,14 +4153,36 @@ class SourceWorkspaceManager:
     ) -> None:
         """Remove a committed transition journal and flush the directory."""
         path = self._transition_path(item_number)
-        if path.is_symlink() or (path.exists() and not path.is_file()):
-            raise SourceWorkspaceError("source workspace transition journal is invalid")
+        if path.is_symlink():
+            raise _deterministic_source_error(
+                "source workspace transition journal is invalid",
+                "transition.file_type",
+                "regular_file",
+                "symlink",
+            )
+        if path.exists() and not path.is_file():
+            raise _deterministic_source_error(
+                "source workspace transition journal is invalid",
+                "transition.file_type",
+                "regular_file",
+                "non_regular",
+            )
         if expected_digest is not None:
             journal = self._read_writer_transition(item_number)
             if journal is None:
-                raise SourceWorkspaceError("source workspace transition journal is missing")
+                raise _deterministic_source_error(
+                    "source workspace transition journal is missing",
+                    "transition.journal",
+                    "present",
+                    "missing",
+                )
             if journal.journal_digest != expected_digest:
-                raise SourceWorkspaceError("source workspace transition journal digest changed")
+                raise _deterministic_source_error(
+                    "source workspace transition journal digest changed",
+                    "transition.journal_digest",
+                    "match",
+                    "mismatch",
+                )
         try:
             path.unlink(missing_ok=True)
             self._fsync_state_dir()
@@ -4097,6 +4497,13 @@ class SourceWorkspaceManager:
         """
         try:
             return self._read_receipt(item_number, lane)
+        except SourceWorkspaceError as exc:
+            if exc.diagnostic is None or exc.diagnostic.field != "receipt.dirty_claim":
+                raise
+            cause = exc.__cause__ if isinstance(exc.__cause__, WorkspaceBindingError) else exc
+            raise SourceWorkspacePreparationError(
+                SourceWorkspacePreparationCause.DIRTY_CLAIM_STALE, "stale dirty claim record"
+            ) from cause
         except WorkspaceBindingError as exc:
             raise SourceWorkspacePreparationError(
                 SourceWorkspacePreparationCause.DIRTY_CLAIM_STALE, "stale dirty claim record"
@@ -4105,28 +4512,59 @@ class SourceWorkspaceManager:
     def _read_receipt(self, item_number: int, lane: SourceLane) -> SourceWorkspaceReceipt | None:
         path = self._receipt_path(item_number, lane)
         if path.is_symlink():
-            raise SourceWorkspaceError(f"refusing symlinked source receipt: {path}")
+            raise _deterministic_source_error(
+                f"refusing symlinked source receipt: {path}",
+                "receipt.file_type",
+                "regular_file",
+                "symlink",
+            )
         if not path.exists():
             return None
+        if not path.is_file():
+            raise _deterministic_source_error(
+                f"refusing invalid source receipt: {path}",
+                "receipt.file_type",
+                "regular_file",
+                "non_regular",
+            )
         try:
-            payload = json.loads(_terminal_read_bytes(path).decode("utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            data = _terminal_read_bytes(path)
+        except SourceWorkspaceError:
+            raise
+        except OSError as exc:
             raise SourceWorkspaceError(f"cannot read source workspace receipt: {path}") from exc
-        if not isinstance(payload, dict):
-            raise SourceWorkspaceError("source workspace receipt must be an object")
+        try:
+            payload = _terminal_json_object(data)
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise _deterministic_source_error(
+                f"cannot read source workspace receipt: {path}",
+                "receipt.content",
+                "utf8_json_object",
+                "invalid",
+            ) from exc
         return SourceWorkspaceReceipt.from_dict(payload)
 
     def _require_receipt(self, item_number: int, lane: SourceLane) -> SourceWorkspaceReceipt:
         receipt = self._read_receipt(item_number, lane)
         if receipt is None:
-            raise SourceWorkspaceError("source workspace receipt does not exist")
+            raise _deterministic_source_error(
+                "source workspace receipt does not exist",
+                "receipt",
+                "present",
+                "missing",
+            )
         return receipt
 
     def _write_receipt(self, receipt: SourceWorkspaceReceipt) -> None:
         path = self._receipt_path(receipt.item_number, receipt.lane)
         content = json.dumps(receipt.to_dict(), sort_keys=True, indent=2) + "\n"
         if len(content.encode("utf-8")) > _SOURCE_EVIDENCE_MAX_BYTES:
-            raise SourceWorkspaceError("source workspace receipt exceeds the evidence limit")
+            raise _deterministic_source_error(
+                "source workspace receipt exceeds the evidence limit",
+                "receipt.size",
+                "within_limit",
+                "exceeds_limit",
+            )
         write_secure(path, content)
         self._fsync_state_dir()
 

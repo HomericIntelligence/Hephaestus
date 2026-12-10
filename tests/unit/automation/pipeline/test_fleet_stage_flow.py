@@ -114,7 +114,10 @@ def test_fleet_implementation_uses_normal_test_publication_and_preserved_holds(
         private_answer = "Synthetic private implementation answer."
         (binding.cwd / "tracked.txt").write_text("Synthetic implementation edit.\n")
         coordinator._handle_completion(implementation, JobResult(ok=True, value=private_answer))
-        assert item.payload["implement_summary"] == private_answer
+        assert "implement_summary" not in item.payload
+        assert item.payload["implement_agent_ok"] is True
+        assert item.payload["implement_agent_returncode"] is None
+        assert item.payload["implement_summary_available"] is True
         assert len(pending) == 1
         build = pending.pop(0)
         assert isinstance(build.job, BuildTestJob)
