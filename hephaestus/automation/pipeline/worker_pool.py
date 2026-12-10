@@ -7786,11 +7786,23 @@ class WorkerPool:
         )
 
     @staticmethod
-    def _source_workspace_error_result(exc: SourceWorkspaceError) -> JobResult:
+    def _source_workspace_error_result(
+        exc: SourceWorkspaceError,
+        *,
+        source_manager: SourceWorkspaceManager | None = None,
+        item_number: int | None = None,
+    ) -> JobResult:
         """Serialize safe source evidence metadata for the stage boundary."""
         disposition, diagnostic = _exception_receipt_metadata(exc)
         recovery = exc.recovery
         path = getattr(exc, "path", None)
+        if (
+            path is None
+            and diagnostic is not None
+            and source_manager is not None
+            and item_number is not None
+        ):
+            path = source_manager.path_for(item_number, SourceLane.IMPLEMENTATION)
         if diagnostic is None and path is None and recovery is None:
             return JobResult(
                 ok=False,
@@ -7812,6 +7824,8 @@ class WorkerPool:
             )
         if path is not None:
             value["path"] = str(path)
+        if exc.worktree_materialized or (path is not None and path.exists()):
+            value[WORKTREE_MATERIALIZED_KEY] = True
         if isinstance(recovery, SourceWorkspaceRecovery):
             value["source_workspace_recovery"] = recovery.to_dict()
         elif isinstance(recovery, dict):
@@ -7909,7 +7923,11 @@ class WorkerPool:
         except SourceWorkspacePreparationError:
             return JobResult(ok=False, error="timeout")
         except SourceWorkspaceError as exc:
-            return WorkerPool._source_workspace_error_result(exc)
+            return WorkerPool._source_workspace_error_result(
+                exc,
+                source_manager=source_manager,
+                item_number=item_number,
+            )
 
     def _git_create_worktree_with_handoff(  # noqa: C901
         self,
@@ -7998,11 +8016,19 @@ class WorkerPool:
         if implementation_writer_handoff is not None:
             kwargs["implementation_writer_handoff"] = implementation_writer_handoff
         if adopting_implementation_writer:
+            worktree_path = (
+                source_manager.path_for(
+                    cast(int, kwargs["issue_number"]), SourceLane.IMPLEMENTATION
+                )
+                if source_manager is not None
+                else None
+            )
             fetch_failure = self._fetch_adopted_head(
                 manager,
                 branch_name=branch_name,
                 expected_head=cast(str, implementation_adoption_head),
                 timeout_s=job.timeout_s,
+                worktree_path=worktree_path,
             )
             if fetch_failure is not None:
                 return fetch_failure
@@ -8139,10 +8165,19 @@ class WorkerPool:
 
     @staticmethod
     def _fetch_adopted_head(
-        manager: WorktreeManager, *, branch_name: str, expected_head: str, timeout_s: int
+        manager: WorktreeManager,
+        *,
+        branch_name: str,
+        expected_head: str,
+        timeout_s: int,
+        worktree_path: Path | None = None,
     ) -> JobResult | None:
         """Verify the remote prerequisite before a writer transition starts."""
         receipt_fields: dict[str, Any] = {}
+        if worktree_path is not None:
+            receipt_fields["path"] = str(worktree_path)
+            if worktree_path.exists():
+                receipt_fields[WORKTREE_MATERIALIZED_KEY] = True
         try:
             manager.fetch_adopted_implementation_head(
                 branch_name=branch_name, expected_head=expected_head, timeout=timeout_s
@@ -8152,7 +8187,7 @@ class WorkerPool:
         except WorktreeCreationReceiptError as exc:
             error = ADOPTED_HEAD_VALIDATION_FAILED
             disposition, diagnostic = _exception_receipt_metadata(exc)
-            receipt_fields = _receipt_result_fields(disposition, diagnostic)
+            receipt_fields.update(_receipt_result_fields(disposition, diagnostic))
         except (OSError, subprocess.SubprocessError, RemoteGitRefreshError):
             error = ADOPTED_HEAD_TRANSPORT_FAILED
         else:

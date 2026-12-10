@@ -22368,13 +22368,153 @@ def test_receipt_diagnostic_rejects_unsafe_values(pool: WorkerPool, tmp_path: Pa
     TestGitOps().test_receipt_diagnostic_rejects_unsafe_values(pool, tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("route_kind", "phase"),
+    [
+        ("direct", "successor_creating"),
+        ("direct", "successor_created"),
+        ("direct", "authority_minted"),
+        ("adopted", "successor_creating"),
+    ],
+)
+@pytest.mark.parametrize("deterministic", [True, False])
+def test_phase_callback_receipt_disposition_reaches_the_stage(
+    pool: WorkerPool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    route_kind: str,
+    phase: str,
+    deterministic: bool,
+) -> None:
+    """Direct and adopted phase callbacks retain their retry classification."""
+    from hephaestus.automation.pipeline.routing import Disposition
+
+    route = _real_receipt_route(pool, tmp_path)
+    route.pool = pool
+    diagnostic = WorktreeReceiptDiagnostic("transition.journal", "present", "missing")
+    original_phase_writer = SourceWorkspaceManager._update_writer_transition_phase
+
+    def fail_phase(
+        manager: SourceWorkspaceManager, item_number: int, digest: str, current_phase: str
+    ) -> None:
+        if current_phase == phase:
+            raise SourceWorkspaceError(
+                "private phase detail",
+                disposition=(
+                    WorktreeReceiptDisposition.DETERMINISTIC
+                    if deterministic
+                    else WorktreeReceiptDisposition.OPERATIONAL
+                ),
+                diagnostic=diagnostic if deterministic else None,
+            )
+        original_phase_writer(manager, item_number, digest, current_phase)
+
+    monkeypatch.setattr(SourceWorkspaceManager, "_update_writer_transition_phase", fail_phase)
+    if route_kind == "direct":
+        result, _creation, _validation = _run_real_receipt_route(route, "transition")
+    else:
+        _git(route.repo, "push", "origin", f"{route.base_sha}:refs/heads/writer-branch")
+        route.job = GitJob(
+            repo="example/project",
+            op="create_worktree",
+            timeout_s=60,
+            kwargs={
+                "issue_number": 9,
+                "branch_name": "writer-branch",
+                "repo_root": str(route.repo),
+                "source_lane": SourceLane.IMPLEMENTATION.value,
+                "implementation_adoption_head": route.base_sha,
+                "sync_to_remote": True,
+                "pr_number": 9,
+            },
+        )
+        route.item.payload["existing_pr"] = True
+        route.item.pr = 9
+        with (
+            patch.object(
+                pool,
+                "_authenticated_remote_git_configuration",
+                return_value=(
+                    {},
+                    (
+                        "-c",
+                        f"url.{tmp_path / 'remote.git'}.insteadOf=https://github.com/example/project.git",
+                    ),
+                ),
+            ),
+            patch.object(pool, "_git_create_worktree", wraps=pool._git_create_worktree) as creation,
+        ):
+            result = _submit_real_receipt_attempt(route, creation)
+
+    if deterministic:
+        assert result.value["receipt_disposition"] == "deterministic"
+    elif result.value is not None:
+        assert result.value["receipt_disposition"] == "operational"
+    outcome = _route_real_receipt_result(route, result)
+    if deterministic:
+        assert outcome.disposition is Disposition.FINISH_FAIL
+        assert outcome.note.endswith(
+            "writer_receipt: transition.journal; expected present; actual missing"
+        )
+        assert "git_error_retries" not in route.item.payload
+    else:
+        assert outcome.disposition is Disposition.RETRY
+        assert route.item.payload["git_error_retries"] == 1
+
+
+def test_base_source_error_preserves_existing_writer_through_finished(
+    pool: WorkerPool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A marked pre-yield source failure retains the existing writer for Finished."""
+    from hephaestus.automation.pipeline.routing import Disposition
+    from hephaestus.automation.pipeline.stages.finished import FinishedStage
+    from hephaestus.automation.pipeline.work_item import ItemResult
+
+    route = _real_receipt_route(pool, tmp_path)
+    route.pool = pool
+    diagnostic = WorktreeReceiptDiagnostic("transition.journal", "present", "missing")
+
+    def fail_reconcile(*_args: Any, **_kwargs: Any) -> None:
+        raise SourceWorkspaceError(
+            "private journal detail",
+            disposition=WorktreeReceiptDisposition.DETERMINISTIC,
+            diagnostic=diagnostic,
+        )
+
+    monkeypatch.setattr(SourceWorkspaceManager, "_reconcile_writer_transition", fail_reconcile)
+    result, _creation, _validation = _run_real_receipt_route(route, "transition")
+
+    assert result.value["receipt_disposition"] == "deterministic"
+    assert result.value["path"] == str(route.predecessor.cwd)
+    assert result.value[WORKTREE_MATERIALIZED_KEY] is True
+    route.item.worktree = "/previous"
+    outcome = _route_real_receipt_result(route, result)
+    assert outcome.disposition is Disposition.FINISH_FAIL
+    assert route.item.worktree == str(route.predecessor.cwd)
+    assert route.item.payload[WORKTREE_MATERIALIZED_KEY] is True
+    route.item.stage = StageName.FINISHED
+    route.item.state = "CLEANUP"
+    route.item.result = ItemResult(
+        passed=False,
+        reason=outcome.note or "writer receipt failed",
+        final_stage=StageName.IMPLEMENTATION,
+    )
+    preserved: list[tuple[str, int, str]] = []
+    FinishedStage([], preserved, []).step(route.item, route.context)
+    assert preserved == [("example/project", 9, str(route.predecessor.cwd))]
+
+
 def test_adopted_head_receipt_metadata_reaches_deterministic_stage_route(tmp_path: Path) -> None:
     """Adopted-head reconstruction retains safe deterministic routing metadata."""
     from hephaestus.automation.pipeline.routing import Disposition
     from hephaestus.automation.pipeline.stages import StageOutcome
+    from hephaestus.automation.pipeline.stages.finished import FinishedStage
     from hephaestus.automation.pipeline.stages.implementation import ImplementationStage
+    from hephaestus.automation.pipeline.work_item import ItemResult
 
     diagnostic = WorktreeReceiptDiagnostic("adoption.head", "match", "mismatch")
+    writer = tmp_path / "build" / ".worktrees" / "auto-9-impl"
+    writer.mkdir(parents=True)
     manager = MagicMock()
     manager.fetch_adopted_implementation_head.side_effect = WorktreeCreationReceiptError(
         "private adopted-head detail",
@@ -22386,8 +22526,11 @@ def test_adopted_head_receipt_metadata_reaches_deterministic_stage_route(tmp_pat
         branch_name="9-auto-impl",
         expected_head="a" * 40,
         timeout_s=60,
+        worktree_path=writer,
     )
     assert result is not None and result.value["receipt_disposition"] == "deterministic"
+    assert result.value["path"] == str(writer)
+    assert result.value[WORKTREE_MATERIALIZED_KEY] is True
     assert result.value["receipt_diagnostic"] == {
         "field": "adoption.head",
         "expected": "match",
@@ -22401,9 +22544,10 @@ def test_adopted_head_receipt_metadata_reaches_deterministic_stage_route(tmp_pat
         stage=StageName.IMPLEMENTATION,
         state="WORKTREE_WAIT",
         branch="9-auto-impl",
+        worktree="/previous",
     )
     stage = ImplementationStage()
-    context = cast(Any, SimpleNamespace(org="test"))
+    context = cast(Any, SimpleNamespace(org="test", paths=SimpleNamespace(repo_root=tmp_path)))
     stage.on_job_done(item, result, context)
     item.state = "DIRTY_DECISION_WAIT"
     outcome = stage.step(item, context)
@@ -22413,6 +22557,18 @@ def test_adopted_head_receipt_metadata_reaches_deterministic_stage_route(tmp_pat
     assert outcome.note == "writer_receipt: adoption.head; expected match; actual mismatch"
     assert "adopted_head_failure" not in item.payload
     assert "git_error_retries" not in item.payload
+    assert item.worktree == str(writer)
+    assert item.payload[WORKTREE_MATERIALIZED_KEY] is True
+    item.stage = StageName.FINISHED
+    item.state = "CLEANUP"
+    item.result = ItemResult(
+        passed=False,
+        reason=outcome.note or "adopted-head receipt failed",
+        final_stage=StageName.IMPLEMENTATION,
+    )
+    preserved: list[tuple[str, int, str]] = []
+    FinishedStage([], preserved, []).step(item, context)
+    assert preserved == [("repo", 9, str(writer))]
 
 
 def test_receipt_reconstruction_preserves_materialization_through_finished(

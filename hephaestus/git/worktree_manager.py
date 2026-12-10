@@ -1051,6 +1051,12 @@ class WorktreeManager:
             ):
                 raise
             except Exception as e:
+                if getattr(
+                    e, "disposition", None
+                ) is WorktreeReceiptDisposition.DETERMINISTIC and isinstance(
+                    getattr(e, "diagnostic", None), WorktreeReceiptDiagnostic
+                ):
+                    raise _receipt_error_from_exception(str(e), e) from e
                 raise RuntimeError(f"Failed to create worktree: {e}") from e
 
     def _create_deterministic_review_worktree(
