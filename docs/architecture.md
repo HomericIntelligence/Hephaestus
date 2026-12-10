@@ -106,12 +106,14 @@ Repository and direct intake use the same row boundary. Intake does not write
  attempts; cross-stage regression cycles terminate in finite steps
  ([`_FAIL_BACK_CAP`](../hephaestus/automation/pipeline/coordinator.py),
  [`ROUTES`](../hephaestus/automation/pipeline/routing.py)).
-- **Globally bounded live work.** The coordinator admits at most
- `C = max(1, parallel_repos × max_workers)` nonterminal work items at once.
- A work permit remains with an item while it is queued, leased, running,
- waiting on a retry timer, or waiting for destination capacity. Terminal or
- resumable parking records the result before it releases the in-memory permit.
- Durable recovery records remain intact
+- **Globally bounded live work.** Let
+ `C = max(1, parallel_repos × max_workers)`. The coordinator admits at most
+ `C` ordinary nonterminal work items. One additional permit is available only
+ to a new item that enters `planning`, so the total bound is `C + 1`. Every
+ other new main-lane item stops at `C`. A work permit remains with an item
+ while it is queued, leased, running, waiting on a retry timer, or waiting for
+ destination capacity. Terminal or resumable parking records the result before
+ it releases the in-memory permit. Durable recovery records remain intact
  ([`_work_window`](../hephaestus/automation/pipeline/coordinator.py),
  [`Coordinator._push_item`](../hephaestus/automation/pipeline/coordinator.py),
  [`Coordinator._release_work_permit`](../hephaestus/automation/pipeline/coordinator.py)).
@@ -281,10 +283,22 @@ tick does, in order:
  pr_review → implementation → plan_review → planning → repo`
  ([`_DRAIN_ORDER`](../hephaestus/automation/pipeline/coordinator.py)).
  Implementation drains separately to enforce dependency topo-order
- and file-overlap serialization; other queues drain with the per-repo
- in-flight cap. Pending destination-first handoffs are retried before and
- between drains, and bounded direct/repository sources are admitted only at
- safe capacity points ([`_drain_implementation`](../hephaestus/automation/pipeline/coordinator.py),
+ and file-overlap serialization. At the implementation drain point, the
+ coordinator alternates successful `planning` and `implementation` dispatches.
+ It prefers the stage opposite the last successful dispatch and uses the other
+ stage when the preferred stage is empty or cannot dispatch. An empty,
+ dependency-blocked, or overlap-blocked stage does not consume a turn. Fair
+ arbitration bounds each stage's attempts by its queue depth at entry to that
+ arbitration. A delay-less retry retains its queue lease but cannot dispatch
+ again from fair arbitration or the later planning drain until the next outer
+ tick, so it cannot starve later stages or source admission. Other immediate
+ fail-back work remains eligible within the bounded drains. The arbitration
+ does not change `_DRAIN_ORDER`; the later planning drain still handles planning
+ fail-back work. Other queues use the per-repo in-flight cap. Pending
+ destination-first handoffs are retried
+ before and between drains, and bounded direct/repository sources use the
+ admission and deferred-FIFO rules below
+ ([`_drain_implementation`](../hephaestus/automation/pipeline/coordinator.py),
  [`_drain_queues`](../hephaestus/automation/pipeline/coordinator.py),
  [`_drain_pending_handoffs`](../hephaestus/automation/pipeline/coordinator.py),
  [`_drain_repo_issue_sources`](../hephaestus/automation/pipeline/coordinator.py),
@@ -352,13 +366,20 @@ disposition to the queue.
 
 ### Global capacity, leases, and source cursors
 
-Let `C = max(1, parallel_repos × max_workers)`. `C` is a global live-work
-window, not a per-stage concurrency target. Every stage queue and the
-completion queue have capacity `C`, while the coordinator holds one global
-permit for every nonterminal main-lane `WorkItem`. The auxiliary lane has its
-own permit bound. Main and auxiliary permits have separate capacity limits.
-Eight stage queues do not create eight independent main work windows. An item keeps its lane permit while it moves
-within that lane. A cross-lane handoff transfers permit ownership only after
+Let `C = max(1, parallel_repos × max_workers)`. `C` is the ordinary global
+live-work window, not a per-stage concurrency target. Every stage queue, the
+completion queue, the main worker pool, main in-flight execution, and per-repo
+execution retain capacity `C`. The coordinator also permits one new `planning`
+item above that window. The total main-lane bound is therefore `C + 1`, and
+only a new item whose target is `planning` can use the additional permit. The
+reserve does not increase worker or queue capacity. A planning item can wait
+for an execution slot while ordinary work finishes.
+
+The auxiliary lane has its own permit bound. Main and auxiliary permits have
+separate capacity limits. Eight stage queues do not create eight independent
+main work windows. An item keeps its lane permit while it moves within that
+lane, including after it leaves `planning`. A cross-lane handoff transfers
+permit ownership only after
 the destination accepts the item. The auxiliary permit is released after
 `finished` records the outcome or resumable parking records its result. A
 repeated park does not release a second permit. Durable claims remain intact.
@@ -395,15 +416,37 @@ without serializing the whole stage.
 
 Intake is also source-driven rather than an eager list of classified products:
 
-- Explicit `--issues` and `--prs` use one cursor each. The coordinator
-  classifies the next value only after every possible entry queue and the
-  global live-work window can accept it; unadmitted caller input remains in
-  the iterator, not in a `SeedEntry` or `WorkItem` spill buffer.
-- Repository intake uses a FIFO repository source. Once a repo has prepared
-  its checkout, its `RepoIssueSource` retains at most one pending metadata row
-  and one fetched GitHub page. The coordinator keeps at most `C` active repo
-  sources and gives each one admission attempt per FIFO round-robin, so a large
+- Explicit `--issues` and `--prs` use one cursor each. Explicit PR admission is
+  unchanged: the coordinator classifies the next PR only after every possible
+  entry queue and the ordinary live-work window can accept it. An unadmitted PR
+  remains in its iterator.
+- Below `C`, explicit issue admission keeps the same queue-capacity checks. At
+  `C`, a direct issue source can classify at most `C + 1` new rows in one tick
+  while its deferred FIFO and the planning reserve have capacity. It appends
+  ordinary main-lane items to that FIFO and admits one `planning` item through
+  the reserve. It stops after that planning admission, at the classification or
+  FIFO bound, or when the source blocks or ends. At `C + 1`, it classifies no
+  new rows.
+- Each active repository issue source has the same bounded planning probe and
+  at most `C + 1` deferred ordinary items. It retains one successful admission
+  per source and FIFO round. Its `RepoIssueSource` also retains at most one
+  unclassified pending metadata row and one fetched GitHub page. The
+  coordinator keeps at most `C` active repository sources, so a large
   repository cannot monopolize discovery.
+- Deferred records belong to their source cursor, not to a stage queue. On a
+  later pass, each source retries deferred ordinary items before new ordinary
+  classification. It preserves FIFO order among eligible items, leaves an
+  overlap-blocked item deferred, and lets later `planning` work bypass the
+  deferred FIFO. Each ordinary admission frees capacity for more discovery.
+  A full FIFO stops new classification. The raw cursor advances only after
+  admission, deferral, or confirmed duplicate removal. A duplicate deferred
+  record is discarded without another classification, and FIFO retry
+  continues.
+- A direct plan-read error stays with its deferred record. Admission uses the
+  normal implementation claim and timer retry path without another plan read.
+  Auxiliary and terminal entries keep their normal routing. A source remains
+  active until both its raw input and deferred FIFO are empty, so idle detection
+  and loop limits cannot discard or reseed deferred work.
 - Organization repositories and linked-issue metadata use REST pages of at
   most 100 rows. Pagination continues until the short terminal page; there is
   no `gh ... --limit 500` discovery cap. An organization invocation passes a
@@ -427,7 +470,9 @@ The implementation is in
 [`Coordinator._drain_repo_entry_source`](../hephaestus/automation/pipeline/coordinator.py),
 [`Coordinator._drain_repo_issue_sources`](../hephaestus/automation/pipeline/coordinator.py),
 [`RepoIssueSource`](../hephaestus/automation/pipeline/stages/repo/repo.py), and
-[`loop_repo_manager`](../hephaestus/automation/loop_repo_manager.py).
+[`loop_repo_manager`](../hephaestus/automation/loop_repo_manager.py). See
+[ADR-0081](adr/0081-bounded-planning-reserve-and-fair-lookahead.md) for the
+reserve, arbitration, deferred-source, and provider-warning decisions.
 
 ### Non-blocking retry / timer-park contract
 
@@ -2676,6 +2721,15 @@ worker capacity, and `--loops` for discovery passes. The full command defaults
 to six workers and five passes. Scoped commands default to three workers and
 one pass. The merge budget defaults to five for every profile. `--issues` and
 `--prs` accept comma-separated positive identifiers for one repository.
+
+`--provider-max-concurrency N` is an optional positive integer. After role
+resolution and configuration validation, the CLI compares it with
+`C = max(1, parallel_repos × max_workers)`. If `C > N`, it emits one warning
+that contains `C`, `N`, and the sorted unique providers selected for active
+roles. The warning advises the operator to lower `--max-workers` or
+`--parallel-repos`. Mixed providers use the same conservative comparison; the
+option does not divide `N` between providers or change admission. No warning
+occurs when the option is absent or `C <= N`.
 
 ### Artifact backend configuration
 

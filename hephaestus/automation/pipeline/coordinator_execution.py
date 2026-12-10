@@ -133,7 +133,9 @@ class ExecutionCoordinator(_CoordinatorHost):
             return True
         if item_id in self._live_work_permit_ids:
             return True
-        if self.live_work_count >= ct._work_window(self.config):
+        work_window = ct._work_window(self.config)
+        permit_limit = work_window + (target is ct.StageName.PLANNING)
+        if self.live_work_count >= permit_limit:
             return False
         self._live_work_permit_ids.add(item_id)
         return True
@@ -157,7 +159,9 @@ class ExecutionCoordinator(_CoordinatorHost):
         if not source_auxiliary and target_auxiliary:
             return self.learning_work_count < self.config.learning_queue_capacity
         if source_auxiliary and not target_auxiliary:
-            return self.live_work_count < ct._work_window(self.config)
+            work_window = ct._work_window(self.config)
+            permit_limit = work_window + (target is ct.StageName.PLANNING)
+            return self.live_work_count < permit_limit
         return True
 
     @staticmethod

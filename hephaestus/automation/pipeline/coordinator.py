@@ -298,12 +298,18 @@ class Coordinator(
         self._direct_scope_bootstrap_pending = False
         self._repo_entry_source: ct._RepoEntrySource | None = None
         self._repo_issue_sources: deque[ct._ActiveRepoIssueSource] = deque()
+        # PLANNING and IMPLEMENTATION alternate only after an actual dispatch.
+        # Starting at PLANNING gives IMPLEMENTATION the first contested turn.
+        self._last_fair_stage: StageName = StageName.PLANNING
+        # Delay-less retries keep their queue lease but wait for the next tick.
+        self._delay_less_retry_ids: set[int] = set()
         # A StageQueue's capacity only bounds that one stage.  This permit
         # set is the coordinator-wide admission budget: an item acquires one
         # permit on first entry and keeps it while it moves between queues,
         # leases, in-flight jobs, timers, and a retained handoff.  It releases
-        # after terminal bookkeeping completes. The set is therefore
-        # bounded by ``ct._work_window(config)``, not by the number of stages.
+        # after terminal bookkeeping completes. The set is bounded by
+        # ``ct._work_window(config)`` plus one reserve that only a new PLANNING
+        # item can acquire, not by the number of stages.
         self._live_work_permit_ids: set[int] = set()
         self._learning_work_permit_ids: set[int] = set()
         self.ledger: list[ItemResult] = []

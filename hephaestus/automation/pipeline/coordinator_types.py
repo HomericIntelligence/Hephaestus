@@ -121,6 +121,7 @@ from hephaestus.constants import (
 from hephaestus.prompts import PromptCatalog as PromptCatalog
 
 if TYPE_CHECKING:
+    from hephaestus.automation.review_journal import CommentJournalReadError
     from hephaestus.git.source_worktree import SourceWorkspaceManager
 
 #: Warn when any stage.step() call exceeds this duration (seconds) — the
@@ -207,10 +208,10 @@ _SOURCE_REGISTRY_RETRY_DELAY_S = 0.05
 #: order; the finished sink drains first so results are recorded promptly.
 _DRAIN_ORDER: tuple[StageName, ...] = tuple(reversed(PIPELINE_ORDER))
 
-# An explicit issue can classify into any of these queues.  The source cursor
-# classifies only when every possible destination can accept one item, so the
-# classification result never needs an unbounded spill buffer while it waits
-# for a full stage queue.
+# An explicit issue can classify into any of these queues. Below ordinary
+# capacity, every possible destination must accept one item before classification.
+# At capacity, bounded deferred records and the planning reserve replace that
+# precondition without creating an unbounded spill buffer.
 _DIRECT_ISSUE_ENTRY_STAGES: frozenset[StageName] = frozenset(
     {
         StageName.PLANNING,
@@ -412,6 +413,7 @@ class PipelineConfig:
     event_log_max_bytes: int = 50 * 1024 * 1024
     event_log_keep_rotated: int = 3
     event_log_delete_on_exit: bool = False
+    provider_max_concurrency: int | None = None
 
     @property
     def enable_advise(self) -> bool:
@@ -451,13 +453,16 @@ class _PendingHandoff:
 
 
 @dataclass
-class _DirectIssueSource:
-    """One bounded cursor over the caller-provided explicit issue scope.
+class _DeferredIssue:
+    """One classified ordinary issue retained by its bounded source cursor."""
 
-    The cursor stores no classified :class:`SeedEntry` or :class:`WorkItem`.
-    Classification happens only after all possible direct-entry queues can
-    accept an item, allowing the resulting item to enter immediately.
-    """
+    item: WorkItem
+    plan_read_error: CommentJournalReadError | None = None
+
+
+@dataclass
+class _DirectIssueSource:
+    """One bounded cursor and deferred FIFO for explicit issue scope."""
 
     repo: str
     issues: deque[int]
@@ -465,6 +470,7 @@ class _DirectIssueSource:
     run_nonce: str
     wave_lease: WaveLease | None = None
     overlap_blocked_claims: frozenset[_admission.PlanFileClaim] | None = None
+    deferred: deque[_DeferredIssue] = field(default_factory=deque)
 
 
 @dataclass
@@ -494,6 +500,8 @@ class _ActiveRepoIssueSource:
 
     repo: str
     source: RepoIssueSource
+    deferred: deque[_DeferredIssue] = field(default_factory=deque)
+    exhausted: bool = False
 
 
 @dataclass

@@ -770,6 +770,11 @@ def build_parser(*, profile: str = "full") -> argparse.ArgumentParser:
         ("issue-limit", None, "Maximum eligible issues in the next stored issue wave."),
         ("poll-max-wait", 1200, "Maximum wait for a poll, in seconds."),
         ("rate-guard-threshold", 200, "Park jobs below this remaining GraphQL budget."),
+        (
+            "provider-max-concurrency",
+            None,
+            "Warn when the main work window exceeds this provider concurrency.",
+        ),
     ):
         parser.add_argument(
             f"--{name}",
@@ -1035,6 +1040,7 @@ def build_config(
         "podman_machine_preflight_failed",
         "artifact_backend",
         "artifact_discussion_category",
+        "provider_max_concurrency",
     )
     options = {name: getattr(args, name) for name in common_fields}
     agent = args.agent_spec.agent or getattr(args, "agent", None) or "claude"
@@ -1146,6 +1152,27 @@ def _prepare_host_runtime(args: argparse.Namespace) -> int | None:
     return None
 
 
+def _warn_provider_concurrency(
+    config: PipelineConfig,
+    global_spec: AgentSpec,
+    resolved_slots: dict[str, AgentSpec],
+) -> None:
+    """Warn once when the main work window exceeds the optional provider bound."""
+    provider_cap = config.provider_max_concurrency
+    work_window = max(1, config.parallel_repos * config.max_workers)
+    if provider_cap is not None and work_window > provider_cap:
+        providers = sorted(
+            {spec.agent or global_spec.agent or config.agent for spec in resolved_slots.values()}
+        )
+        LOG.warning(
+            "Provider concurrency warning: C=%d exceeds N=%d for active providers %s. "
+            "Lower --max-workers or --parallel-repos.",
+            work_window,
+            provider_cap,
+            ",".join(providers),
+        )
+
+
 def _run(args: argparse.Namespace, *, profile: str) -> int:
     """Run one queue command after argument parsing."""
     configure_github_throttle_from_args(args)
@@ -1205,6 +1232,7 @@ def _run(args: argparse.Namespace, *, profile: str) -> int:
             text("Repo list is empty; nothing to do."),
             "empty repo list",
         )
+    _warn_provider_concurrency(config, global_spec, resolved_slots)
     if not args.dry_run and repos:
         _preflight_token_scopes(org, repos[0], timeout=args.gh_timeout)
     LOG.info("Queue stages: %s", ",".join(args.stages))

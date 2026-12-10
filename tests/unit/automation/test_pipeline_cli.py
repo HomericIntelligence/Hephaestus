@@ -6,6 +6,7 @@ import argparse
 import importlib
 import importlib.util
 import json
+import logging
 import tomllib
 from contextlib import nullcontext
 from pathlib import Path
@@ -523,3 +524,145 @@ def test_discussion_artifact_backend_requires_and_retains_category(tmp_path: Pat
     config = cli.build_config(args, "acme", ["widget"])
     assert config.artifact_backend == "github-discussion"
     assert config.artifact_discussion_category == "Automation"
+
+
+def test_provider_max_concurrency_propagates_to_pipeline_config(tmp_path: Path) -> None:
+    """The optional provider cap reaches the queue configuration."""
+    cli = _cli()
+    args = cli.parse_args(
+        [
+            "--provider-max-concurrency",
+            "3",
+            "--projects-dir",
+            str(tmp_path),
+        ]
+    )
+
+    config = cli.build_config(args, "acme", ["widget"])
+
+    assert config.provider_max_concurrency == 3
+
+
+def test_provider_max_concurrency_defaults_to_none(tmp_path: Path) -> None:
+    """Omitting the option preserves the unbounded provider configuration."""
+    cli = _cli()
+    args = cli.parse_args(["--projects-dir", str(tmp_path)])
+
+    config = cli.build_config(args, "acme", ["widget"])
+
+    assert config.provider_max_concurrency is None
+
+
+def test_provider_max_concurrency_rejects_zero() -> None:
+    """The provider cap has the same positive-integer boundary as other caps."""
+    with pytest.raises(SystemExit) as error:
+        _cli().parse_args(["--provider-max-concurrency", "0"])
+
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("provider_cap", "warning_expected"),
+    [(1, True), (2, False), (3, False)],
+    ids=["N-1", "N", "N+1"],
+)
+def test_provider_max_concurrency_warns_only_above_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    provider_cap: int,
+    warning_expected: bool,
+) -> None:
+    """C=N+1 warns once; C=N and C=N-1 do not warn."""
+    from hephaestus.automation.pipeline import coordinator
+
+    cli = _cli()
+    _patch_pipeline_main_prerequisites(cli, monkeypatch)
+    monkeypatch.setattr(cli, "_setup_logging", lambda *args, **kwargs: None)
+    monkeypatch.setattr(coordinator, "run_pipeline", lambda config: 0)
+    caplog.set_level(logging.WARNING)
+
+    assert (
+        cli.main(
+            [
+                "--agent",
+                "claude",
+                "--dry-run",
+                "--max-workers",
+                "2",
+                "--provider-max-concurrency",
+                str(provider_cap),
+            ]
+        )
+        == 0
+    )
+
+    warnings = [record for record in caplog.records if "provider" in record.getMessage().lower()]
+    assert len(warnings) == int(warning_expected)
+    if warning_expected:
+        message = warnings[0].getMessage()
+        assert "C=2" in message
+        assert "N=1" in message
+        assert "claude" in message
+        assert "--max-workers" in message
+        assert "--parallel-repos" in message
+
+
+def test_provider_max_concurrency_omitted_does_not_warn(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """No provider cap means no provider-concurrency warning."""
+    from hephaestus.automation.pipeline import coordinator
+
+    cli = _cli()
+    _patch_pipeline_main_prerequisites(cli, monkeypatch)
+    monkeypatch.setattr(cli, "_setup_logging", lambda *args, **kwargs: None)
+    monkeypatch.setattr(coordinator, "run_pipeline", lambda config: 0)
+    caplog.set_level(logging.WARNING)
+
+    assert cli.main(["--agent", "claude", "--dry-run", "--max-workers", "2"]) == 0
+
+    assert not [record for record in caplog.records if "provider" in record.getMessage().lower()]
+
+
+def test_provider_max_concurrency_warning_lists_sorted_active_providers_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Mixed resolved roles produce one conservative warning with unique names."""
+    from hephaestus.automation.pipeline import coordinator
+
+    cli = _cli()
+    _patch_pipeline_main_prerequisites(cli, monkeypatch)
+    monkeypatch.setattr(cli, "_setup_logging", lambda *args, **kwargs: None)
+    monkeypatch.setattr(coordinator, "run_pipeline", lambda config: 0)
+    caplog.set_level(logging.WARNING)
+
+    assert (
+        cli.main(
+            [
+                "--agent",
+                "claude",
+                "--plan-agent",
+                "opencode",
+                "--impl-agent",
+                "codex",
+                "--cicd-agent",
+                "opencode",
+                "--dry-run",
+                "--max-workers",
+                "2",
+                "--parallel-repos",
+                "2",
+                "--provider-max-concurrency",
+                "3",
+            ]
+        )
+        == 0
+    )
+
+    warnings = [record for record in caplog.records if "provider" in record.getMessage().lower()]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "C=4" in message
+    assert "N=3" in message
+    providers = message.split("active providers ", 1)[1].split(".", 1)[0]
+    assert providers == "codex,opencode"
