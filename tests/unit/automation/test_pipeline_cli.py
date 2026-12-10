@@ -553,6 +553,8 @@ def test_parser_accepts_the_panel_flags(tmp_path: Path) -> None:
 
 def test_build_config_derives_two_slot_panels_from_the_resolved_selections(tmp_path: Path) -> None:
     """A direct caller with resolved selections gets default two-slot panels."""
+    from hephaestus.automation.review_contracts import ReviewPanelPolicy
+
     cli = _cli()
     args = cli.parse_args(
         [
@@ -565,8 +567,8 @@ def test_build_config_derives_two_slot_panels_from_the_resolved_selections(tmp_p
         ]
     )
     config = cli.build_config(args, "acme", ["widget"])
-    assert config.plan_review_panel is not None
-    assert config.pr_review_panel is not None
+    assert isinstance(config.plan_review_panel, ReviewPanelPolicy)
+    assert isinstance(config.pr_review_panel, ReviewPanelPolicy)
     assert len(config.plan_review_panel.reviewers) == 2
     assert len(config.pr_review_panel.reviewers) == 2
     assert config.plan_review_panel.aggregator.agent == "codex"
@@ -753,3 +755,86 @@ def test_provider_max_concurrency_warning_lists_sorted_active_providers_once(
     assert "N=3" in message
     providers = message.split("active providers ", 1)[1].split(".", 1)[0]
     assert providers == "codex,opencode"
+
+
+def test_planning_scope_with_every_active_role_explicit_and_no_global_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A planning invocation builds only the plan-review panel."""
+    from hephaestus.agents.selection import AgentSpec
+    from hephaestus.automation.review_contracts import ReviewPanelPolicy
+
+    cli = _cli()
+    args = cli.parse_args(
+        [
+            "--planner",
+            "codex",
+            "--plan-reviewer",
+            "codex",
+            "--repos",
+            "widget",
+            "--org",
+            "acme",
+            "--issues",
+            "7",
+            "--dry-run",
+            "--projects-dir",
+            str(tmp_path),
+        ],
+        profile="planning",
+    )
+    monkeypatch.setattr(
+        cli,
+        "resolve_role_agents",
+        lambda *a, **k: (
+            AgentSpec(),
+            {"planner": AgentSpec(agent="codex"), "plan-reviewer": AgentSpec(agent="codex")},
+        ),
+    )
+    monkeypatch.setattr("hephaestus.automation.pipeline.coordinator.run_pipeline", lambda config: 0)
+
+    assert cli._run(args, profile="planning") == 0
+    plan_panel, pr_panel = args.review_panels
+    assert isinstance(plan_panel, ReviewPanelPolicy)
+    assert len(plan_panel.reviewers) == 2
+    assert plan_panel.aggregator.agent == "codex"
+    assert pr_panel is None
+
+
+def test_review_scope_with_every_active_role_explicit_and_no_global_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A review invocation builds only the pr-review panel."""
+    from hephaestus.agents.selection import AgentSpec
+    from hephaestus.automation.review_contracts import ReviewPanelPolicy
+
+    cli = _cli()
+    args = cli.parse_args(
+        [
+            "--implementation-reviewer",
+            "claude",
+            "--repos",
+            "widget",
+            "--org",
+            "acme",
+            "--issues",
+            "7",
+            "--dry-run",
+            "--projects-dir",
+            str(tmp_path),
+        ],
+        profile="review",
+    )
+    monkeypatch.setattr(
+        cli,
+        "resolve_role_agents",
+        lambda *a, **k: (AgentSpec(), {"implementation-reviewer": AgentSpec(agent="claude")}),
+    )
+    monkeypatch.setattr("hephaestus.automation.pipeline.coordinator.run_pipeline", lambda config: 0)
+
+    assert cli._run(args, profile="review") == 0
+    plan_panel, pr_panel = args.review_panels
+    assert pr_panel is not None
+    assert isinstance(pr_panel, ReviewPanelPolicy)
+    assert pr_panel.aggregator.agent == "claude"
+    assert plan_panel is None

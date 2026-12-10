@@ -38,7 +38,7 @@ from hephaestus.automation.event_log_retention import (
 from hephaestus.automation.github_api import configure_github_read_cache_from_args, gh_call
 from hephaestus.automation.loop_repo_manager import _detect_cwd_repo, _iter_gh_repos
 from hephaestus.automation.models import DEFAULT_WORKER_COUNT
-from hephaestus.automation.panels import ReviewPanel, build_panels, default_panel
+from hephaestus.automation.panels import ReviewPanelPolicy, build_panels, default_panel
 from hephaestus.automation.pipeline.coordinator_types import (
     PipelineConfig,
     PromptCatalogPreflightError,
@@ -1015,11 +1015,11 @@ def parse_args(argv: list[str] | None = None, *, profile: str = "full") -> argpa
     return args
 
 
-def _default_panel_for_spec(spec: AgentSpec, stage: str) -> ReviewPanel | None:
-    """Build the default panel for one stage from the resolved stage spec."""
+def _default_panel_for_spec(spec: AgentSpec) -> ReviewPanelPolicy | None:
+    """Build the default panel from one resolved stage spec."""
     if spec.is_unset:
         return None
-    return default_panel(stage, agent=spec.agent, model=spec.model, thinking=spec.thinking)
+    return default_panel(spec)
 
 
 def build_config(
@@ -1134,10 +1134,8 @@ def build_config(
     if review_panels is not None:
         plan_review_panel, pr_review_panel = review_panels
     else:
-        plan_review_panel = _default_panel_for_spec(specs["plan_reviewer_spec"], "plan-review")
-        pr_review_panel = _default_panel_for_spec(
-            specs["implementation_reviewer_spec"], "pr-review"
-        )
+        plan_review_panel = _default_panel_for_spec(specs["plan_reviewer_spec"])
+        pr_review_panel = _default_panel_for_spec(specs["implementation_reviewer_spec"])
     event_log_candidates = _pipeline_event_log_candidates(
         projects_dir,
         repos,
@@ -1260,13 +1258,26 @@ def _run(args: argparse.Namespace, *, profile: str) -> int:
             for slot in stage_slots
         )
     )
+    active_stages: tuple[str, ...] = tuple(
+        stage
+        for stage, stage_name in (
+            ("plan-review", StageName.PLAN_REVIEW),
+            ("pr-review", StageName.PR_REVIEW),
+        )
+        if stage_name in selected
+    )
     try:
         global_spec, resolved_slots = resolve_role_agents(
             args, active_slots, resolver=resolve_agent
         )
         args.agent_spec = global_spec
         args.agent = global_spec.agent
-        panels = build_panels(args, resolved_slots)
+        panels = build_panels(
+            args,
+            resolved_slots,
+            active_stages=active_stages,
+            resolver=resolve_agent,
+        )
     except ValueError as exc:
         build_parser(profile=profile).error(_localize_cli_error(exc))
     args.review_panels = panels
