@@ -1,0 +1,82 @@
+"""Install and recover the released AppleHV Codex adapter with JSON output."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import asdict
+from pathlib import Path
+
+from hephaestus.automation.codex_adapter_distribution import (
+    InstallStateStore,
+    PodmanSeams,
+    ReleaseCatalog,
+    adapter_command_json,
+    canonical_json,
+    default_podman_seams,
+    diagnose_install_state,
+    install_adapter,
+    load_release_catalog,
+    parse_release_manifest,
+    remove_adapter,
+    rollback_adapter,
+    upgrade_adapter,
+)
+
+_DEFAULT_ROOT = Path("/opt/hephaestus-codex")
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="hephaestus-install-codex-podman-adapter")
+    parser.add_argument("command", choices=("install", "diagnose", "upgrade", "rollback", "remove"))
+    parser.add_argument("--release-manifest", type=Path, required=True)
+    parser.add_argument("--catalog", type=Path)
+    parser.add_argument("--install-root", type=Path, default=_DEFAULT_ROOT)
+    parser.add_argument("--operator-home", type=Path, default=Path.home())
+    return parser
+
+
+def run_codex_adapter_command(
+    argv: Sequence[str],
+    *,
+    seams: PodmanSeams,
+    catalog_loader: Callable[..., ReleaseCatalog] = load_release_catalog,
+) -> str:
+    """Execute one command through injected host seams and return canonical JSON."""
+    args = _parser().parse_args(list(argv))
+    store = InstallStateStore(args.install_root)
+    if args.command == "diagnose":
+        return canonical_json(asdict(diagnose_install_state(store))).decode("utf-8")
+    catalog = catalog_loader(args.catalog)
+    manifest = parse_release_manifest(args.release_manifest.read_bytes())
+    if args.command == "rollback":
+        return adapter_command_json(args.command, rollback_adapter(store))
+    if args.command == "remove":
+        return remove_adapter(catalog, manifest, args.install_root, store, seams)
+    installer = upgrade_adapter if args.command == "upgrade" else install_adapter
+    record = installer(
+        catalog=catalog,
+        manifest=manifest,
+        install_root=args.install_root,
+        install_state=store,
+        seams=seams,
+        operator_home=args.operator_home,
+    )
+    return adapter_command_json(args.command, record)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the installed adapter command with the production host seams."""
+    try:
+        arguments = sys.argv[1:] if argv is None else list(argv)
+        print(run_codex_adapter_command(arguments, seams=default_podman_seams()))
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, sort_keys=True, separators=(",", ":")))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

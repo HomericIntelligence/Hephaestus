@@ -318,7 +318,7 @@ remaining narrowly approved runtime variables and the deny-by-default policy.
 
 Run any command with `--help` to see full usage.
 
-The 60 console scripts are declared in `[project.scripts]` in
+The 61 console scripts are declared in `[project.scripts]` in
 [`pyproject.toml`](pyproject.toml).
 
 ### Automation
@@ -342,6 +342,7 @@ error that names this install step (issue #3528).
 | Command | Description |
 |---|---|
 | `hephaestus-automation-loop` | Run all six main queues and the auxiliary learning and cleanup queues |
+| `hephaestus-install-codex-podman-adapter` | Install, diagnose, upgrade, roll back, or remove one released AppleHV adapter with JSON output |
 | `hephaestus-fleet-worker` | Run the private Codex worker and inspect Fleet execution receipts |
 | `hephaestus-fleet-build-artifacts` | Serve registered retained build logs over private loopback HTTPS |
 | `hephaestus-plan-issues` | Run `planning → plan_review` through the same coordinator |
