@@ -165,6 +165,7 @@ def _stage_panel(
     slot: str,
     active: set[str],
     resolver: object | None,
+    strict: bool,
 ) -> ReviewPanelPolicy | None:
     explicit_reviewers = tuple(getattr(args, panel_flag, None) or ())
     explicit_aggregator = getattr(args, aggregator_flag, None)
@@ -177,6 +178,8 @@ def _stage_panel(
         members = tuple(_parse_member(args, raw, stage, resolver) for raw in explicit_reviewers)
     elif spec is not None:
         members = (spec, spec)
+    elif not strict:
+        return None
     else:
         raise PanelConfigError(
             f"no panel is configured for {stage!r} and the stage selection is unset"
@@ -190,6 +193,8 @@ def _stage_panel(
         aggregator = _parse_member(args, explicit_aggregator, stage, resolver)
     elif spec is not None:
         aggregator = spec
+    elif not strict:
+        return None
     else:
         raise PanelConfigError(
             f"no panel is configured for {stage!r} and the stage selection is unset"
@@ -207,6 +212,7 @@ def build_panels(
     *,
     active_stages: tuple[str, ...] | set[str] | None = None,
     resolver: object = None,
+    strict: bool = True,
 ) -> tuple[ReviewPanelPolicy | None, ReviewPanelPolicy | None]:
     """Build the configured panel for each active stage.
 
@@ -223,6 +229,9 @@ def build_panels(
         resolver: Optional resolver callable. When provided, explicit member
             specs are validated through it, so provider model validation and
             Pi admission run for every explicit member.
+        strict: When true (the console default), raise when a stage has no
+            resolvable selection and no explicit panel flags. When false,
+            return ``None`` for the unconfigured stage instead.
 
     Returns:
         ``(plan_review_panel, pr_review_panel)``. Each entry is ``None`` when
@@ -252,5 +261,6 @@ def build_panels(
             slot=slot,
             active=active,
             resolver=resolver,
+            strict=strict,
         )
     return panels[PANEL_STAGE_PLAN_REVIEW], panels[PANEL_STAGE_PR_REVIEW]

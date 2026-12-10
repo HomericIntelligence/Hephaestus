@@ -838,3 +838,109 @@ def test_review_scope_with_every_active_role_explicit_and_no_global_selection(
     assert isinstance(pr_panel, ReviewPanelPolicy)
     assert pr_panel.aggregator.agent == "claude"
     assert plan_panel is None
+
+
+def test_direct_build_config_applies_heterogeneous_explicit_panels(tmp_path: Path) -> None:
+    """Direct builder applies explicit reviewers/aggregators/model/effort."""
+    from hephaestus.agents.selection import AgentSpec
+    from hephaestus.automation.review_contracts import ReviewPanelPolicy
+
+    cli = _cli()
+    args = cli.parse_args(
+        [
+            "--plan-review-panel",
+            "codex:grok:low",
+            "--plan-review-panel",
+            "claude::high",
+            "--plan-review-aggregator",
+            "opencode:mimo",
+            "--pr-review-panel",
+            "codex:grok:low",
+            "--pr-review-panel",
+            "claude::high",
+            "--pr-review-aggregator",
+            "codex",
+            "--projects-dir",
+            str(tmp_path),
+        ]
+    )
+    config = cli.build_config(args, "acme", ["widget"])
+
+    plan = config.plan_review_panel
+    pr = config.pr_review_panel
+    assert isinstance(plan, ReviewPanelPolicy)
+    assert isinstance(pr, ReviewPanelPolicy)
+    assert len(plan.reviewers) == 2
+    assert plan.reviewers[0].selection == AgentSpec(agent="codex", model="grok", thinking="low")
+    assert plan.reviewers[1].selection == AgentSpec(agent="claude", thinking="high")
+    assert plan.aggregator == AgentSpec(agent="opencode", model="mimo")
+    assert pr.reviewers[0].selection == AgentSpec(agent="codex", model="grok", thinking="low")
+    assert pr.reviewers[1].selection == AgentSpec(agent="claude", thinking="high")
+    assert pr.aggregator == AgentSpec(agent="codex")
+
+
+@pytest.mark.parametrize(
+    ("profile", "expected_active", "expected_inactive"),
+    [
+        ("planning", "plan_review_panel", "pr_review_panel"),
+        ("review", "pr_review_panel", "plan_review_panel"),
+    ],
+)
+def test_direct_build_config_scopes_panels_to_the_active_stages(
+    profile: str,
+    expected_active: str,
+    expected_inactive: str,
+    tmp_path: Path,
+) -> None:
+    """Direct builder leaves inactive stages unset for scoped profiles."""
+    cli = _cli()
+    args = cli.parse_args(
+        [
+            "--agent",
+            "claude",
+            "--projects-dir",
+            str(tmp_path),
+        ],
+        profile=profile,
+    )
+    config = cli.build_config(args, "acme", ["widget"])
+
+    assert getattr(config, expected_active) is not None
+    assert getattr(config, expected_inactive) is None
+
+
+def test_direct_build_config_rejects_explicit_flags_for_an_inactive_stage(tmp_path: Path) -> None:
+    """Direct builder rejects panel flags for an out-of-scope stage."""
+    cli = _cli()
+    args = cli.parse_args(
+        [
+            "--agent",
+            "claude",
+            "--plan-review-panel",
+            "codex",
+            "--projects-dir",
+            str(tmp_path),
+        ],
+        profile="review",
+    )
+
+    with pytest.raises(ValueError, match="inactive stage"):
+        cli.build_config(args, "acme", ["widget"])
+
+
+def test_direct_build_config_rejects_a_one_reviewer_explicit_panel(tmp_path: Path) -> None:
+    """Direct builder does not silently substitute an invalid one-reviewer panel."""
+    cli = _cli()
+    args = cli.parse_args(
+        [
+            "--agent",
+            "claude",
+            "--plan-review-panel",
+            "claude",
+            "--projects-dir",
+            str(tmp_path),
+        ]
+    )
+
+    with pytest.raises(ValueError, match="between 2 and 4 reviewers"):
+        cli.build_config(args, "acme", ["widget"])

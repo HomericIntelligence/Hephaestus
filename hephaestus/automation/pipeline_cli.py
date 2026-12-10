@@ -38,7 +38,7 @@ from hephaestus.automation.event_log_retention import (
 from hephaestus.automation.github_api import configure_github_read_cache_from_args, gh_call
 from hephaestus.automation.loop_repo_manager import _detect_cwd_repo, _iter_gh_repos
 from hephaestus.automation.models import DEFAULT_WORKER_COUNT
-from hephaestus.automation.panels import ReviewPanelPolicy, build_panels, default_panel
+from hephaestus.automation.panels import build_panels
 from hephaestus.automation.pipeline.coordinator_types import (
     PipelineConfig,
     PromptCatalogPreflightError,
@@ -1015,11 +1015,16 @@ def parse_args(argv: list[str] | None = None, *, profile: str = "full") -> argpa
     return args
 
 
-def _default_panel_for_spec(spec: AgentSpec) -> ReviewPanelPolicy | None:
-    """Build the default panel from one resolved stage spec."""
-    if spec.is_unset:
-        return None
-    return default_panel(spec)
+def _panel_active_stages(stages: set[StageName]) -> tuple[str, ...]:
+    """Return the review stages selected by one command invocation."""
+    return tuple(
+        stage
+        for stage, stage_name in (
+            ("plan-review", StageName.PLAN_REVIEW),
+            ("pr-review", StageName.PR_REVIEW),
+        )
+        if stage_name in stages
+    )
 
 
 def build_config(
@@ -1134,8 +1139,31 @@ def build_config(
     if review_panels is not None:
         plan_review_panel, pr_review_panel = review_panels
     else:
-        plan_review_panel = _default_panel_for_spec(specs["plan_reviewer_spec"])
-        pr_review_panel = _default_panel_for_spec(specs["implementation_reviewer_spec"])
+        # Direct callers skip the console runner's resolution pass, so build
+        # panels from the scalar stage specs with the same scoped construction.
+        resolved_panels: dict[str, AgentSpec] = {}
+        for slot, spec in (
+            ("plan-reviewer", specs["plan_reviewer_spec"]),
+            ("implementation-reviewer", specs["implementation_reviewer_spec"]),
+        ):
+            if spec is not None and not spec.is_unset:
+                resolved_panels[slot] = spec
+        has_explicit_flags = any(
+            getattr(args, flag, None)
+            for flag in (
+                "plan_review_panel",
+                "plan_review_aggregator",
+                "pr_review_panel",
+                "pr_review_aggregator",
+            )
+        )
+        review_panels = build_panels(
+            args,
+            resolved_panels,
+            active_stages=_panel_active_stages(set(args.stages)),
+            strict=has_explicit_flags,
+        )
+        plan_review_panel, pr_review_panel = review_panels
     event_log_candidates = _pipeline_event_log_candidates(
         projects_dir,
         repos,
@@ -1258,14 +1286,7 @@ def _run(args: argparse.Namespace, *, profile: str) -> int:
             for slot in stage_slots
         )
     )
-    active_stages: tuple[str, ...] = tuple(
-        stage
-        for stage, stage_name in (
-            ("plan-review", StageName.PLAN_REVIEW),
-            ("pr-review", StageName.PR_REVIEW),
-        )
-        if stage_name in selected
-    )
+    active_stages = _panel_active_stages(selected)
     try:
         global_spec, resolved_slots = resolve_role_agents(
             args, active_slots, resolver=resolve_agent
