@@ -336,7 +336,6 @@ def test_planning_probe_dispatches_through_production_wiring() -> None:
         client = _Client()
         client.seed_worker("worker-1", _worker_record())
         executor = _stage_executor(client, channel)
-        command = _command(executor, stage="planning")
         plan_body = _PLAN_BODY
         plan_digest = hashlib.sha256(plan_body).hexdigest()
 
@@ -673,9 +672,6 @@ def test_contained_admission_probe_binds_session_workspace_and_lease(tmp_path, m
         }
 
     lease = {"leaseId": "1" * 32, "bindingDigest": "a" * 64}
-
-    def lease_for(_session):
-        return lease
 
     monkeypatch.setattr(worker, "_job_lease", lambda _session: lease)
     worker.journal.append("session", admitted_session("stage-admitted", str(workspace)))

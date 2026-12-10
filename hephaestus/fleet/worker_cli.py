@@ -32,7 +32,6 @@ def _stage_channel_connection(url: str) -> Any:
     Optional imports stay method-local: the ``nats`` extra is only required when
     the serve path builds the stage-object transport. Tests replace this seam.
     """
-    import asyncio
 
     async def build() -> Any:
         import nats as nats_client
@@ -69,7 +68,6 @@ class StageObjectTransport:
         connection, self.connection = self.connection, None
         self.channel = None
         if connection is not None:
-            import asyncio
 
             async def teardown() -> None:
                 await connection.close()
