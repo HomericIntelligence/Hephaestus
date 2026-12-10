@@ -169,6 +169,10 @@ def _stage_panel(
 ) -> ReviewPanelPolicy | None:
     explicit_reviewers = tuple(getattr(args, panel_flag, None) or ())
     explicit_aggregator = getattr(args, aggregator_flag, None)
+    # Strictness is stage-local: a stage with explicit flags is strict even
+    # when the direct builder requests a tolerant inert default, while a
+    # derived unconfigured stage stays inert. Inactive-stage flags fail below.
+    stage_strict = strict or bool(explicit_reviewers or explicit_aggregator is not None)
     if stage not in active:
         if explicit_reviewers or explicit_aggregator is not None:
             raise PanelConfigError(f"panel flags were supplied for inactive stage {stage!r}")
@@ -178,7 +182,7 @@ def _stage_panel(
         members = tuple(_parse_member(args, raw, stage, resolver) for raw in explicit_reviewers)
     elif spec is not None:
         members = (spec, spec)
-    elif not strict:
+    elif not stage_strict:
         return None
     else:
         raise PanelConfigError(
@@ -193,7 +197,7 @@ def _stage_panel(
         aggregator = _parse_member(args, explicit_aggregator, stage, resolver)
     elif spec is not None:
         aggregator = spec
-    elif not strict:
+    elif not stage_strict:
         return None
     else:
         raise PanelConfigError(
@@ -231,7 +235,8 @@ def build_panels(
             Pi admission run for every explicit member.
         strict: When true (the console default), raise when a stage has no
             resolvable selection and no explicit panel flags. When false,
-            return ``None`` for the unconfigured stage instead.
+            return ``None`` for the unconfigured stage instead. A stage with
+            explicit flags is always strict.
 
     Returns:
         ``(plan_review_panel, pr_review_panel)``. Each entry is ``None`` when

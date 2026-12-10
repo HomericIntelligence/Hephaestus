@@ -1141,6 +1141,9 @@ def build_config(
     else:
         # Direct callers skip the console runner's resolution pass, so build
         # panels from the scalar stage specs with the same scoped construction.
+        # strict=False lets a derived unconfigured stage stay inert; stages with
+        # explicit flags are strict inside build_panels, and inactive-stage
+        # flags still raise.
         resolved_panels: dict[str, AgentSpec] = {}
         for slot, spec in (
             ("plan-reviewer", specs["plan_reviewer_spec"]),
@@ -1148,20 +1151,11 @@ def build_config(
         ):
             if spec is not None and not spec.is_unset:
                 resolved_panels[slot] = spec
-        has_explicit_flags = any(
-            getattr(args, flag, None)
-            for flag in (
-                "plan_review_panel",
-                "plan_review_aggregator",
-                "pr_review_panel",
-                "pr_review_aggregator",
-            )
-        )
         review_panels = build_panels(
             args,
             resolved_panels,
             active_stages=_panel_active_stages(set(args.stages)),
-            strict=has_explicit_flags,
+            strict=False,
         )
         plan_review_panel, pr_review_panel = review_panels
     event_log_candidates = _pipeline_event_log_candidates(

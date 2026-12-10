@@ -944,3 +944,59 @@ def test_direct_build_config_rejects_a_one_reviewer_explicit_panel(tmp_path: Pat
 
     with pytest.raises(ValueError, match="between 2 and 4 reviewers"):
         cli.build_config(args, "acme", ["widget"])
+
+
+def test_direct_build_config_mixed_plan_panel_and_unset_pr_panel(tmp_path: Path) -> None:
+    """A fully specified plan panel leaves the unconfigured PR panel inert."""
+    from hephaestus.agents.selection import AgentSpec
+    from hephaestus.automation.review_contracts import ReviewPanelPolicy
+
+    cli = _cli()
+    args = cli.parse_args(
+        [
+            "--plan-review-panel",
+            "codex::high",
+            "--plan-review-panel",
+            "claude",
+            "--plan-review-aggregator",
+            "opencode:mimo",
+            "--projects-dir",
+            str(tmp_path),
+        ]
+    )
+    config = cli.build_config(args, "acme", ["widget"])
+
+    plan = config.plan_review_panel
+    assert isinstance(plan, ReviewPanelPolicy)
+    assert plan.reviewers[0].selection == AgentSpec(agent="codex", thinking="high")
+    assert plan.reviewers[1].selection == AgentSpec(agent="claude")
+    assert plan.aggregator == AgentSpec(agent="opencode", model="mimo")
+    assert config.pr_review_panel is None
+
+
+def test_direct_build_config_mixed_pr_panel_and_unset_plan_panel(tmp_path: Path) -> None:
+    """A fully specified PR panel leaves the unconfigured plan panel inert."""
+    from hephaestus.agents.selection import AgentSpec
+    from hephaestus.automation.review_contracts import ReviewPanelPolicy
+
+    cli = _cli()
+    args = cli.parse_args(
+        [
+            "--pr-review-panel",
+            "codex",
+            "--pr-review-panel",
+            "claude",
+            "--pr-review-aggregator",
+            "opencode:mimo",
+            "--projects-dir",
+            str(tmp_path),
+        ]
+    )
+    config = cli.build_config(args, "acme", ["widget"])
+
+    pr = config.pr_review_panel
+    assert isinstance(pr, ReviewPanelPolicy)
+    assert pr.reviewers[0].selection == AgentSpec(agent="codex")
+    assert pr.reviewers[1].selection == AgentSpec(agent="claude")
+    assert pr.aggregator == AgentSpec(agent="opencode", model="mimo")
+    assert config.plan_review_panel is None
