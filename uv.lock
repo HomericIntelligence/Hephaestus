@@ -424,7 +424,7 @@ wheels = [
 [[package]]
 name = "hephaestus-codex-podman-adapter"
 version = "1.0.0"
-source = { editable = "packages/hephaestus_codex_podman_adapter" }
+source = { directory = "packages/hephaestus_codex_podman_adapter" }
 
 [[package]]
 name = "homericintelligence-agamemnon"
@@ -527,7 +527,7 @@ automation = [
     { name = "pydantic", specifier = ">=2.12.5,<3" },
     { name = "sigstore", specifier = ">=4.5,<5" },
 ]
-codex-adapter = [{ name = "hephaestus-codex-podman-adapter", editable = "packages/hephaestus_codex_podman_adapter" }]
+codex-adapter = [{ name = "hephaestus-codex-podman-adapter", directory = "packages/hephaestus_codex_podman_adapter" }]
 dev = [
     { name = "bandit", specifier = ">=1.9.4,<2" },
     { name = "build", specifier = ">=1.0,<2" },

@@ -117,7 +117,7 @@ codex-adapter = ["hephaestus-codex-podman-adapter"]
 default-groups = ["dev", "automation"]
 
 [tool.uv.sources]
-hephaestus-codex-podman-adapter = { path = "packages/hephaestus_codex_podman_adapter", editable = true }
+hephaestus-codex-podman-adapter = { path = "packages/hephaestus_codex_podman_adapter" }
 
 [project.scripts]
 hephaestus-fleet-build-artifacts = "hephaestus.fleet.build_artifact_server:main"
