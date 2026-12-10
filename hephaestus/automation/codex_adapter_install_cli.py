@@ -24,14 +24,17 @@ from hephaestus.automation.codex_adapter_distribution import (
     rollback_adapter,
     upgrade_adapter,
 )
+from hephaestus.cli.utils import add_json_arg, add_version_arg
 
 _DEFAULT_ROOT = Path("/opt/hephaestus-codex")
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="hephaestus-install-codex-podman-adapter")
+    add_version_arg(parser)
+    add_json_arg(parser)
     parser.add_argument("command", choices=("install", "diagnose", "upgrade", "rollback", "remove"))
-    parser.add_argument("--release-manifest", type=Path, required=True)
+    parser.add_argument("--release-manifest", type=Path)
     parser.add_argument("--catalog", type=Path)
     parser.add_argument("--install-root", type=Path, default=_DEFAULT_ROOT)
     parser.add_argument("--operator-home", type=Path, default=Path.home())
