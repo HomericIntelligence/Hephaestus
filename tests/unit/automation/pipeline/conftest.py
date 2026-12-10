@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import os
 import queue
+import shutil
+import subprocess
 import threading
 from collections import deque
 from collections.abc import Generator
@@ -47,6 +49,38 @@ def _reset_dependency_facts_cache() -> Generator[None]:
     admission._dependency_facts_cache.clear()
     yield
     admission._dependency_facts_cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def isolated_host_signing_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Generator[dict[str, str]]:
+    """Provide an isolated key for tests that exercise real signed Git commits.
+
+    Without this test-local key, those tests depend on a developer's private
+    host key and fail closed on a fresh CI worker. Tests that inject their own
+    configuration override this fixture with the last-writer-wins rule.
+    """
+    key_path = tmp_path / "fixture-host-signing-key"
+    if not key_path.exists():
+        keygen = shutil.which("ssh-keygen") or "/usr/bin/ssh-keygen"
+        subprocess.run(
+            [keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(key_path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    config = {
+        "user.name": "CI Fixture User",
+        "user.email": "ci-fixture@example.invalid",
+        "gpg.format": "ssh",
+        "user.signingkey": str(key_path),
+    }
+    monkeypatch.setattr(
+        "hephaestus.automation.pipeline.worker_pool_auth_b._read_host_git_signing_config",
+        lambda _cwd, *, timeout: config,
+    )
+    yield config
 
 
 class FakeSigningProvider:
