@@ -46,9 +46,13 @@ def _seams(catalog: ReleaseCatalog, manifest: ReleaseManifest, root: Path) -> Fa
         (release / "packages" / catalog.podman.installer_asset, manifest.podman_installer_sha256),
         (release / manifest.adapter_wheel_asset, manifest.adapter_wheel_sha256),
         (release / manifest.oci_archive_asset, manifest.oci_archive_sha256),
+        (release / manifest.sbom_asset, manifest.sbom_sha256),
+        (release / manifest.provenance_asset, manifest.provenance_sha256),
+        (release / manifest.checksums_asset, manifest.checksums_sha256),
     ):
         fake.files.add(path)
         fake.hashes[path] = digest
+    fake.hashes[paths.executable] = "f" * 64
     fake.respond(["podman", "--version"], "podman version 5.8.2")
     fake.respond(
         ["/usr/bin/codesign", "-dv", "--verbose=4", str(paths.executable)],
@@ -57,6 +61,7 @@ def _seams(catalog: ReleaseCatalog, manifest: ReleaseManifest, root: Path) -> Fa
     name = "hephaestus-codex-" + hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()
     machine = {
         "Name": name,
+        "Image": str(paths.machine_image),
         "VMType": "applehv",
         "Rootful": False,
         "State": "running",
@@ -65,6 +70,19 @@ def _seams(catalog: ReleaseCatalog, manifest: ReleaseManifest, root: Path) -> Fa
     fake.respond(
         ["podman", "machine", "inspect", name, "--format", "json"],
         json.dumps([machine]),
+    )
+    fake.respond(
+        [
+            "podman",
+            "--connection",
+            name,
+            "image",
+            "inspect",
+            manifest.oci_archive_sha256,
+            "--format",
+            "json",
+        ],
+        json.dumps([{"Id": manifest.oci_archive_sha256}]),
     )
     return fake
 
@@ -76,7 +94,8 @@ def test_install_records_ordered_phases_and_atomic_activation(tmp_path: Path) ->
     root.mkdir(mode=0o700)
     store = InstallStateStore(root, lock_timeout_seconds=0.01)
     store.initialize()
-    seams = _seams(catalog, manifest, root).seams()
+    fake_seams = _seams(catalog, manifest, root)
+    seams = fake_seams.seams()
     record = install_adapter(
         catalog=catalog,
         manifest=manifest,
@@ -90,6 +109,12 @@ def test_install_records_ordered_phases_and_atomic_activation(tmp_path: Path) ->
     assert phases[0][0] == "manifest-before-write"
     assert phases[-1] == ("active", manifest.release_id)
     assert store.load_active() == record
+    assert record.podman_ownership == "operator-owned-compatible"
+    lock = json.loads(
+        fake_seams.written[root / "releases" / manifest.release_id / "deployment-lock-v2.json"]
+    )
+    assert lock["podman_executable_sha256"] == "f" * 64
+    assert lock["oci_loaded_digest"] == manifest.oci_archive_sha256
     assert json.loads(adapter_command_json("install", record))["release_id"] == manifest.release_id
 
 
@@ -122,6 +147,7 @@ def test_install_rejects_incompatible_operator_before_external_change(tmp_path: 
         )
     assert not any(command[0] == "/usr/bin/sudo" for command in fake_seams.commands)
     assert not any(command[:3] == ["podman", "machine", "init"] for command in fake_seams.commands)
+    assert not any(command[:3] == ["podman", "machine", "rm"] for command in fake_seams.commands)
 
 
 def test_failed_first_install_cleans_candidate_without_active_record(tmp_path: Path) -> None:
@@ -184,7 +210,6 @@ def test_rollback_restores_retained_active_record(tmp_path: Path) -> None:
 
 def test_remove_preserves_unrecorded_and_operator_owned_state(tmp_path: Path) -> None:
     """Removal leaves unrecorded machines and operator-owned Podman untouched."""
-    catalog, manifest = _models()
     root = tmp_path / "root"
     root.mkdir(mode=0o700)
     store = InstallStateStore(root, lock_timeout_seconds=0.01)
@@ -194,8 +219,8 @@ def test_remove_preserves_unrecorded_and_operator_owned_state(tmp_path: Path) ->
     seams = fake_seams.seams()
 
     removed = remove_adapter(
-        catalog=catalog,
-        manifest=manifest,
+        catalog=None,
+        manifest=None,
         install_root=root,
         install_state=store,
         seams=seams,
@@ -257,11 +282,69 @@ def test_diagnose_command_does_not_require_a_release_manifest(tmp_path: Path) ->
     catalog, manifest = _models()
 
     output = run_codex_adapter_command(
-        ["diagnose", "--install-root", str(root), "--release-manifest", str(root / "unused")],
+        ["diagnose", "--install-root", str(root)],
         seams=_seams(catalog, manifest, root).seams(),
     )
 
     assert json.loads(output)["degraded"] is False
+
+
+def test_remove_deletes_only_the_recorded_release_owned_candidate(tmp_path: Path) -> None:
+    """Removal binds the active machine and records exactly what was removed."""
+    _, manifest = _models()
+    name = "hephaestus-codex-" + hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    store = InstallStateStore(root, lock_timeout_seconds=0.01)
+    store.initialize()
+    store.write_active(
+        InstallStateRecord(
+            schema_version=1,
+            release_id=manifest.release_id,
+            release_manifest_sha256=hashlib.sha256(
+                canonical_json(manifest.to_mapping())
+            ).hexdigest(),
+            machine_name=name,
+            podman_ownership="release-owned",
+            release_directory=str(root / "releases" / manifest.release_id),
+        )
+    )
+    fake_seams = FakeSeams()
+    fake_seams.respond(
+        ["podman", "machine", "list", "--format", "json"],
+        json.dumps([{"Name": name}]),
+    )
+
+    result = json.loads(remove_adapter(None, manifest, root, store, fake_seams.seams()))
+
+    assert result["removed"] is True
+    assert ["podman", "machine", "rm", "--force", name] in fake_seams.commands
+    assert not any(command[0] == "/usr/bin/sudo" for command in fake_seams.commands)
+
+
+def test_remove_without_manifest_preserves_operator_owned_records(tmp_path: Path) -> None:
+    """A remove without an active release record cannot erase operator state."""
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    store = InstallStateStore(root, lock_timeout_seconds=0.01)
+    store.initialize()
+    store.write_active(
+        InstallStateRecord(
+            schema_version=1,
+            release_id="operator-release",
+            release_manifest_sha256="a" * 64,
+            machine_name="operator-machine",
+            podman_ownership="operator-owned-compatible",
+            release_directory="/opt/operator/podman",
+        )
+    )
+
+    with pytest.raises(PodmanProvisioningError):
+        remove_adapter(None, None, root, store, FakeSeams().seams())
+
+    active = store.load_active()
+    assert active is not None
+    assert active.machine_name == "operator-machine"
 
 
 def test_install_is_idempotent_only_for_the_same_release(tmp_path: Path) -> None:
