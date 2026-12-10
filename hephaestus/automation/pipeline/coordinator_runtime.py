@@ -44,6 +44,12 @@ from .job_failures import (
 
 logger = logging.getLogger("hephaestus.automation.pipeline.coordinator")
 
+#: Global per-item retry budget (#3896). Every RETRY funnels through
+#: ``_route_retry``; after this many retries an item finishes as blocked instead
+#: of parking again, guaranteeing no item can park forever and stop the
+#: coordinator from reaching ``_all_idle()``.
+_COORDINATOR_MAX_RETRIES_PER_ITEM = 48
+
 _DIRECT_SCOPE_BOOTSTRAP_KEY = direct_scope_keys.DIRECT_SCOPE_BOOTSTRAP_KEY
 _JOB_OUTCOME_LABELS = frozenset({"ok", "failed", "interrupted"})
 
@@ -1352,6 +1358,22 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         if self.config.dry_run:
             pending = f"would wait {delay}s" if delay is not None else "would retry"
             self._finish(item, passed=False, reason=f"[dry-run] {pending}: {outcome.note}")
+            return
+        # Global retry budget (#3896). Every RETRY funnels through here, so a
+        # per-item cap guarantees no item can park on the timer heap forever and
+        # keep the coordinator's _all_idle() from ever becoming true. Stage-local
+        # caps (dependency, git, merge) fire first; this is the safety net that
+        # catches any unbounded retry loop.
+        retries = int(item.payload.get("_coordinator_retry_total", 0)) + 1
+        item.payload["_coordinator_retry_total"] = retries
+        if retries > _COORDINATOR_MAX_RETRIES_PER_ITEM:
+            logger.warning(
+                "coordinator:%s: retry budget exhausted after %d retries; marking blocked: %s",
+                item.issue or item.repo,
+                retries - 1,
+                outcome.note,
+            )
+            self._finish(item, passed=False, reason=f"retry_budget_exhausted: {outcome.note}")
             return
         if delay is None:
             if not self._restore_source_lease(item):

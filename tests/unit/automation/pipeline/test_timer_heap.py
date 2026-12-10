@@ -548,3 +548,38 @@ class TestStepWatchdog:
         assert any("lane_lock_unavailable" in record.message for record in caplog.records)
         assert not any("stage.step stalled" in record.message for record in caplog.records)
         assert any(event[0] == "timer_park" for event in coordinator.event_log)
+
+
+class TestCoordinatorRetryBudget:
+    """Global per-item retry cap (#3896): no item parks on the heap forever."""
+
+    def test_retry_budget_exhaustion_finishes_blocked(
+        self, clocked: tuple[Coordinator, FakeClock]
+    ) -> None:
+        """An item retried past the cap finishes as blocked instead of parking.
+
+        An unbounded RETRY would otherwise keep the item on the timer heap so the
+        coordinator's _all_idle() never becomes true and the run never exits.
+        """
+        from hephaestus.automation.pipeline.coordinator_runtime import (
+            _COORDINATOR_MAX_RETRIES_PER_ITEM,
+        )
+
+        coordinator, _clock = clocked
+        item = _item(4242)
+        for _ in range(_COORDINATOR_MAX_RETRIES_PER_ITEM):
+            item.payload["retry_delay_s"] = 1.0
+            coordinator._route(
+                claim_test_item(coordinator, item), StageOutcome(Disposition.RETRY, "ci pending")
+            )
+            assert item.result is None  # still parked, not finished
+        # The next retry exceeds the budget: finish as blocked, do not park again.
+        before = len(coordinator.timers)
+        item.payload["retry_delay_s"] = 1.0
+        coordinator._route(
+            claim_test_item(coordinator, item), StageOutcome(Disposition.RETRY, "ci pending")
+        )
+        assert item.result is not None
+        assert item.result.passed is False
+        assert "retry_budget_exhausted" in item.result.reason
+        assert len(coordinator.timers) == before  # no new park
