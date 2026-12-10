@@ -29,6 +29,7 @@ from hephaestus.automation.codex_adapter_distribution import (
 _SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "build_codex_adapter_release.py"
 _WHEEL = b"wheel-bytes-produced-by-uv"
 _OCI = b"oci-archive-bytes-produced-by-podman"
+ELF_AARCH64 = b"\x7fELF" + bytes([2, 1]) + b"\x00" * 12 + b"\xb7\x00" + b"\x00" * 46
 _WHEEL_NAME = "hephaestus_codex_podman_adapter-1.0.0-py3-none-any.whl"
 _REVISION = "a" * 40
 _RELEASE_ID = "codex-adapter-3062-test"
@@ -381,6 +382,159 @@ def test_missing_containerfile_is_rejected_before_publication(tmp_path: Path, mo
     fixture = _fixture(tmp_path, module)
     del fixture["fs"].files[fixture["containerfile"]]
     with pytest.raises(module.BuildReleaseError, match="Containerfile"):
+        _build(module, fixture)
+    assert fixture["runner"].calls == []
+
+
+def _resolved_inputs(fixture: dict[str, Any]) -> dict[str, Any]:
+    """Return explicit measured inputs for the tracked placeholder catalog."""
+    codex = fixture["repo_root"] / "codex-aarch64-unknown-linux-musl"
+    fixture["fs"].files[codex] = ELF_AARCH64
+    return {
+        "supported_build": "25A999",
+        "codex_binary": codex,
+        "codex_release_tag": "rust-v0.172.0",
+        "relay_endpoint": "https://api.openai.com/v1",
+        "base_image_digest": "6" * 64,
+        "podman_signing_identity": "DeveloperIDInstaller-Observed-Publisher",
+    }
+
+
+def test_explicit_identity_bindings_resolve_the_locked_catalog(tmp_path: Path, module: Any) -> None:
+    """Explicit host evidence binds every released identity without a placeholder."""
+    fixture = _fixture(tmp_path, module)
+    raw = load_release_catalog().to_mapping()
+    inputs = _resolved_inputs(fixture)
+    containerfile = fixture["containerfile"]
+    fixture["fs"].files[containerfile] = (
+        "FROM docker.io/library/python:3.13-slim@sha256:" + "6" * 64 + "\n"
+    ).encode()
+    fixture["fs"].files[fixture["catalog_path"]] = canonical_json(raw)
+    result = _build(module, fixture, **inputs)
+    catalog = result.manifest
+    assert catalog.codex_artifact_sha256 == hashlib.sha256(ELF_AARCH64).hexdigest()
+    assert catalog.catalog_sha256 != hashlib.sha256(canonical_json(raw)).hexdigest()
+    assert result.manifest.oci_archive_sha256 == catalog.oci_archive_sha256
+    assert not any("PLACEHOLDER" in str(value) for value in result.manifest.to_mapping().values())
+
+
+def test_unresolved_input_still_fails_closed(tmp_path: Path, module: Any) -> None:
+    """A missing measured Codex identity still blocks the release."""
+    fixture = _fixture(tmp_path, module)
+    fixture["fs"].files[fixture["catalog_path"]] = canonical_json(
+        load_release_catalog().to_mapping()
+    )
+    with pytest.raises(module.BuildReleaseError, match="PLACEHOLDER"):
+        _build(module, fixture, codex_release_tag="rust-v0.172.0")
+    assert fixture["runner"].calls == []
+
+
+def test_unsupported_relay_endpoint_is_rejected(tmp_path: Path, module: Any) -> None:
+    """Relay endpoints must be explicit HTTPS destinations, never a guessed provider."""
+    fixture = _fixture(tmp_path, module)
+    with pytest.raises(module.BuildReleaseError, match="HTTPS"):
+        _build(module, fixture, relay_endpoint="http://provider.example/v1")
+
+
+def test_base_image_digest_must_match_containerfile(tmp_path: Path, module: Any) -> None:
+    """A caller cannot claim a digest that disagrees with the pinned base image."""
+    fixture = _fixture(tmp_path, module)
+    base_image_digest = "6" * 64
+    fixture["fs"].files[fixture["containerfile"]] = (
+        "FROM python:3.13-slim@sha256:" + "7" * 64 + "\n"
+    ).encode()
+    with pytest.raises(module.BuildReleaseError, match="does not match"):
+        _build(module, fixture, base_image_digest=base_image_digest)
+
+
+def test_non_linux_codex_binary_is_rejected(tmp_path: Path, module: Any) -> None:
+    """A host ELF identity is required before binding a Codex binary."""
+    fixture = _fixture(tmp_path, module)
+    fixture["fs"].files[tmp_path / "codex.fake"] = b"not-an-elf"
+    with pytest.raises(module.BuildReleaseError, match="Linux ELF"):
+        _build(
+            module,
+            fixture,
+            codex_binary=tmp_path / "codex.fake",
+            codex_release_tag="rust-v0.172.0",
+        )
+
+
+def test_unparseable_containerfile_cannot_prove_base_image_identity(
+    tmp_path: Path, module: Any
+) -> None:
+    """A supplied base digest still must be provably present in Containerfile."""
+    fixture = _fixture(tmp_path, module)
+    fixture["fs"].files[fixture["containerfile"]] = b"FROM scratch AS runtime\n"
+    with pytest.raises(module.BuildReleaseError, match="does not match"):
+        _build(module, fixture, base_image_digest="6" * 64)
+
+
+def test_measured_archive_digest_replaces_a_preexisting_catalog_digest(
+    tmp_path: Path, module: Any
+) -> None:
+    """A stale catalog digest cannot outrank the digest of saved OCI bytes."""
+    fixture = _fixture(tmp_path, module)
+    catalog = dict(fixture["catalog"])
+    catalog["oci"]["archive_sha256"] = "0" * 64
+    fixture["fs"].files[fixture["catalog_path"]] = canonical_json(catalog)
+    result = _build(module, fixture)
+    measured = hashlib.sha256(_OCI).hexdigest()
+    assert result.manifest.oci_archive_sha256 == measured
+    assert result.manifest.oci_archive_sha256 != "0" * 64
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected_error"),
+    [
+        ("podman_signing_identity", "Developer ID Installer: Observed Publisher", "identity"),
+        ("supported_build", " ", "supported build"),
+        ("base_image_digest", "not-a-digest", "invalid"),
+    ],
+)
+def test_invalid_explicit_identity_inputs_are_rejected(
+    tmp_path: Path, module: Any, field: str, value: str, expected_error: str
+) -> None:
+    """Explicit identity input is bounded and fail-closed when invalid."""
+    fixture = _fixture(tmp_path, module)
+    with pytest.raises(module.BuildReleaseError, match=expected_error):
+        _build(module, fixture, **{field: value})
+
+
+def test_codex_binary_requires_an_explicit_release_tag(tmp_path: Path, module: Any) -> None:
+    """A measured binary never fabricates its release identity."""
+    fixture = _fixture(tmp_path, module)
+    fixture["fs"].files[fixture["catalog_path"]] = canonical_json(
+        load_release_catalog().to_mapping()
+    )
+    fixture["fs"].files[tmp_path / "codex"] = ELF_AARCH64
+    with pytest.raises(module.BuildReleaseError, match="release tag"):
+        _build(module, fixture, codex_binary=tmp_path / "codex")
+
+
+@pytest.mark.parametrize(
+    "binary",
+    [
+        ELF_AARCH64[:4] + b"\x01" + ELF_AARCH64[5:],
+        ELF_AARCH64[:5] + b"\x02" + ELF_AARCH64[6:],
+        ELF_AARCH64[:18] + b"\x3e\x00" + ELF_AARCH64[20:],
+    ],
+)
+def test_non_aarch64_linux_elf_is_rejected(tmp_path: Path, module: Any, binary: bytes) -> None:
+    """The Codex binary must remain 64-bit little-endian Linux aarch64."""
+    fixture = _fixture(tmp_path, module)
+    fixture["fs"].files[tmp_path / "codex"] = binary
+    with pytest.raises(module.BuildReleaseError, match="aarch64"):
+        _build(module, fixture, codex_binary=tmp_path / "codex")
+
+
+def test_catalog_shape_is_validated_before_bound_fields(tmp_path: Path, module: Any) -> None:
+    """Malformed source schema fails at the boundary instead of a field access error."""
+    fixture = _fixture(tmp_path, module)
+    raw = load_release_catalog().to_mapping()
+    del raw["oci"]
+    fixture["fs"].files[fixture["catalog_path"]] = canonical_json(raw)
+    with pytest.raises(CodexAdapterDistributionError):
         _build(module, fixture)
     assert fixture["runner"].calls == []
 

@@ -57,6 +57,9 @@ _MAX_DOCUMENT_BYTES = 1024 * 1024
 
 _ZERO_DIGEST_RE = re.compile(r"0{40}|0{64}\Z")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+_TEXT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+()/-]{0,511}\Z")
+_URL_RE = re.compile(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[^\s]*)?\Z")
+_SIGNING_IDENTITY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+()/-]{0,255}\Z")
 _REVISION_RE = re.compile(r"[0-9a-f]{40}\Z")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
@@ -229,6 +232,62 @@ def _reject_unresolved(value: object, label: str, path: str = "$") -> None:
             raise BuildReleaseError(f"{label} has an unresolved digest at {path}")
 
 
+def _bind_catalog_inputs(
+    document: dict[str, Any],
+    release_id: str,
+    *,
+    supported_build: str | None,
+    codex_binary: Path | None,
+    codex_release_tag: str | None,
+    relay_endpoint: str | None,
+    base_image_digest: str | None,
+    containerfile_bytes: bytes,
+    seams: BuildSeams,
+) -> dict[str, Any]:
+    """Bind explicitly measured catalog inputs instead of leaving placeholders."""
+    document = dict(document)
+    if document["oci"]["archive_asset"].startswith("PLACEHOLDER"):
+        document["oci"]["archive_asset"] = f"codex-adapter-oci-{release_id}.tar.zst"
+    if supported_build is not None:
+        if _TEXT_RE.fullmatch(supported_build) is None:
+            raise BuildReleaseError("supported build is invalid")
+        document["host"]["supported_builds"] = [supported_build]
+    if relay_endpoint is not None:
+        if _URL_RE.fullmatch(relay_endpoint) is None:
+            raise BuildReleaseError("relay endpoint must be an HTTPS URL")
+        document["relay"]["allowed_endpoints"] = [relay_endpoint]
+    if codex_release_tag is not None:
+        if _TEXT_RE.fullmatch(codex_release_tag) is None:
+            raise BuildReleaseError("Codex release tag is invalid")
+        document["codex"]["release_tag"] = codex_release_tag
+    if codex_binary is not None:
+        if document["codex"]["release_tag"].startswith("PLACEHOLDER"):
+            raise BuildReleaseError("Codex release tag is required with a Codex binary")
+        binary = _read_input(seams, codex_binary, "Codex binary")
+        if len(binary) < 64 or binary[:4] != b"\x7fELF":
+            raise BuildReleaseError("Codex binary is not a Linux ELF executable")
+        if binary[4] != 2 or binary[5] != 1 or int.from_bytes(binary[18:20], "little") != 183:
+            raise BuildReleaseError("Codex binary is not aarch64 Linux")
+        document["codex"]["artifact_asset"] = codex_binary.name
+        document["codex"]["artifact_sha256"] = hashlib.sha256(binary).hexdigest()
+    image = re.search(
+        r"^FROM\s+(?:--platform=\S+\s+)?(?P<image>[^\s@]+)@sha256:(?P<digest>[0-9a-f]{64})$",
+        containerfile_bytes.decode("utf-8"),
+        re.MULTILINE,
+    )
+    if base_image_digest is not None:
+        if _SHA256_RE.fullmatch(base_image_digest) is None:
+            raise BuildReleaseError("base image digest is invalid")
+        if image is None or image.group("digest") != base_image_digest:
+            raise BuildReleaseError("base image digest does not match the Containerfile")
+        document["oci"]["base_image_digest"] = base_image_digest
+    elif image is not None:
+        document["oci"]["base_image_digest"] = image.group("digest")
+    if image is not None and document["oci"]["base_image_ref"].startswith("PLACEHOLDER"):
+        document["oci"]["base_image_ref"] = image.group("image")
+    return document
+
+
 def _record(name: str, data: bytes) -> ArtifactRecord:
     """Bind one artifact name to the digest and size of its exact bytes."""
     return ArtifactRecord(
@@ -285,6 +344,12 @@ def build_release(
     catalog_path: Path | None = None,
     containerfile: Path | None = None,
     adapter_package: Path | None = None,
+    supported_build: str | None = None,
+    codex_binary: Path | None = None,
+    codex_release_tag: str | None = None,
+    relay_endpoint: str | None = None,
+    base_image_digest: str | None = None,
+    podman_signing_identity: str | None = None,
     seams: BuildSeams | None = None,
 ) -> ReleaseBuildResult:
     """Build one bound release entirely through the injected seams."""
@@ -300,11 +365,32 @@ def build_release(
     catalog_source = catalog_path if catalog_path is not None else DEFAULT_CATALOG
     catalog_bytes = _read_input(boundary, catalog_source, "release catalog")
     catalog_document = _canonical_document(catalog_bytes, "release catalog")
-    _reject_unresolved(catalog_document, "release catalog")
-    catalog = ReleaseCatalog.from_mapping(catalog_document)
-
+    # Validate the complete input structure before reading any binding fields.
+    ReleaseCatalog.from_mapping(catalog_document)
     containerfile_source = containerfile if containerfile is not None else DEFAULT_CONTAINERFILE
     containerfile_bytes = _read_input(boundary, containerfile_source, "Containerfile")
+    catalog_document = _bind_catalog_inputs(
+        catalog_document,
+        release_id,
+        supported_build=supported_build,
+        codex_binary=codex_binary,
+        codex_release_tag=codex_release_tag,
+        relay_endpoint=relay_endpoint,
+        base_image_digest=base_image_digest,
+        containerfile_bytes=containerfile_bytes,
+        seams=boundary,
+    )
+    if podman_signing_identity is not None:
+        if _SIGNING_IDENTITY_RE.fullmatch(podman_signing_identity) is None:
+            raise BuildReleaseError("Podman signing identity is invalid")
+        catalog_document["podman"]["signing_identity"] = podman_signing_identity
+    # The OCI digest is measured after the build saves the archive. All other
+    # unresolved identities are still rejected before the first build command.
+    pending_validation = dict(catalog_document)
+    pending_validation["oci"] = dict(catalog_document["oci"])
+    del pending_validation["oci"]["archive_sha256"]
+    _reject_unresolved(pending_validation, "release catalog")
+    catalog = ReleaseCatalog.from_mapping(catalog_document)
 
     package_source = adapter_package if adapter_package is not None else DEFAULT_ADAPTER_PACKAGE
     wheel_argv = (
@@ -332,7 +418,12 @@ def build_release(
         str(containerfile_source.parent),
     )
     _run_command(boundary, image_build_argv, root, "OCI image build")
-    archive_name = catalog.oci.archive_asset
+    archive_asset = catalog.oci.archive_asset
+    archive_name = (
+        f"codex-adapter-oci-{release_id}.tar.zst"
+        if archive_asset.startswith("PLACEHOLDER")
+        else archive_asset
+    )
     archive_path = root / archive_name
     image_save_argv = (
         "podman",
@@ -345,10 +436,13 @@ def build_release(
     )
     _run_command(boundary, image_save_argv, root, "OCI archive export")
     archive_bytes = _read_input(boundary, archive_path, "OCI archive")
+    archive_record = _record(archive_name, archive_bytes)
 
+    catalog_document["oci"]["archive_asset"] = archive_name
+    catalog_document["oci"]["archive_sha256"] = archive_record.sha256
+    catalog = ReleaseCatalog.from_mapping(catalog_document)
     catalog_digest = hashlib.sha256(canonical_json(catalog_document)).hexdigest()
     wheel_record = _record(wheel_name, wheel_bytes)
-    archive_record = _record(archive_name, archive_bytes)
     sbom_document: dict[str, Any] = {
         "schema_version": 1,
         "release_id": release_id,
@@ -487,6 +581,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG)
     parser.add_argument("--containerfile", type=Path, default=DEFAULT_CONTAINERFILE)
     parser.add_argument("--adapter-package", type=Path, default=DEFAULT_ADAPTER_PACKAGE)
+    parser.add_argument("--supported-build")
+    parser.add_argument("--codex-binary", type=Path)
+    parser.add_argument("--codex-release-tag")
+    parser.add_argument("--relay-endpoint")
+    parser.add_argument("--base-image-digest")
+    parser.add_argument("--podman-signing-identity")
     return parser
 
 
@@ -503,6 +603,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             catalog_path=args.catalog,
             containerfile=args.containerfile,
             adapter_package=args.adapter_package,
+            supported_build=args.supported_build,
+            codex_binary=args.codex_binary,
+            codex_release_tag=args.codex_release_tag,
+            relay_endpoint=args.relay_endpoint,
+            base_image_digest=args.base_image_digest,
+            podman_signing_identity=args.podman_signing_identity,
         )
     except (BuildReleaseError, CodexAdapterDistributionError) as exc:
         print(f"error: {exc}", file=sys.stderr)
