@@ -560,6 +560,27 @@ def _commit_publication_change(writer: Path, *_args: object, **_kwargs: object) 
     return True
 
 
+def _direct_scope_publication_job(binding: WorkspaceBinding) -> GitJob:
+    """Build the direct-scope publication job used by re-signing regressions."""
+    pin = binding.revision
+    assert pin is not None
+    return GitJob(
+        repo="test/repo",
+        op="commit_push",
+        workspace=binding,
+        timeout_s=60,
+        kwargs={
+            "source_lane": "impl",
+            "repo_root": str(binding.reusable_root),
+            "issue_number": 5,
+            "worktree_path": binding.cwd,
+            "branch": "5-auto",
+            "agent": "claude",
+            "expected_remote_sha": pin,
+        },
+    )
+
+
 def test_worker_persists_pi_session_and_resolved_policy_receipt(tmp_path: Path) -> None:
     """Opt-in evidence records the queue result without exposing provider output."""
     receipt_dir = tmp_path / "receipts"
@@ -14708,7 +14729,7 @@ class TestGitOps:
     def test_direct_reservation_probe_failure_uses_probe_metadata(
         self, pool: WorkerPool, tmp_path: Path
     ) -> None:
-        """An unverified direct push returns the failed probe without pushing."""
+        """An unverified direct push keeps structured probe diagnostics without pushing."""
         source = "b" * 40
         baseline = "a" * 40
         probe = JobResult(
@@ -14721,7 +14742,7 @@ class TestGitOps:
         push = Mock()
         with (
             patch.object(pool, "_read_publish_head", return_value=source),
-            patch.object(pool, "_read_remote_branch_head", return_value=probe),
+            patch.object(pool, "_read_remote_branch_head", side_effect=[probe]) as read_remote,
             patch.object(
                 pool,
                 "_authenticated_remote_revalidator",
@@ -14744,10 +14765,21 @@ class TestGitOps:
             )
 
         assert result.ok is False
-        assert result.error == "cannot verify remote writer head"
-        assert result.value == {"exception_class": "CalledProcessError", "returncode": 9}
+        assert result.error == "writer publication unavailable"
+        assert result.value == {
+            "failure_kind": "publish_remote_probe_failed",
+            "publication_failure_diagnostic": {
+                "failure_kind": "publication",
+                "phase": "remote_probe",
+                "head_sha": source,
+                "returncode": 9,
+                "exception_class": "CalledProcessError",
+                "remote_state": "unverified",
+            },
+        }
         assert result.stdout_tail == "direct probe stdout"
         assert result.stderr_tail == "direct probe stderr"
+        read_remote.assert_called_once()
         push.assert_not_called()
 
     def test_run_git_redacts_generic_subprocess_tails(self, pool: WorkerPool) -> None:
@@ -16602,6 +16634,8 @@ class TestGitOps:
         )
         calls = {"remote_head": 0}
 
+        assert pin is not None
+
         def remote_head(*args: object, **kwargs: object) -> str:
             calls["remote_head"] += 1
             if calls["remote_head"] == 1:
@@ -16846,6 +16880,178 @@ class TestGitOps:
         normal_push.assert_not_called()
         assert remote_read.call_count == 2
 
+    @pytest.mark.requires_posix
+    @pytest.mark.skipif(os.name != "posix", reason="SSH signing tests require POSIX")
+    def test_direct_scope_force_replays_and_signs_a_linear_unsigned_commit(
+        self, pool: WorkerPool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An ordinary unsigned descendant gains a signature and one valid DCO trailer."""
+        _manager, binding = _prepared_publication_writer(tmp_path, issue_number=5, branch="5-auto")
+        writer = binding.cwd
+        base = binding.revision
+        assert base is not None
+        signing_key = tmp_path / "signing-key"
+        subprocess.run(
+            [
+                _executable_path("ssh-keygen"),
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-f",
+                str(signing_key),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        signing = {
+            "user.name": "Test User",
+            "user.email": "test@example.invalid",
+            "gpg.format": "ssh",
+            "user.signingkey": str(signing_key),
+        }
+        for key, value in signing.items():
+            _git(writer, "config", key, value)
+        _git(writer, "config", "commit.gpgsign", "false")
+        (writer / "tracked.txt").write_text("unsigned linear work\n", encoding="utf-8")
+        _git(writer, "commit", "-a", "--no-gpg-sign", "-m", "fix: unsigned linear work")
+        unsigned = _git(writer, "rev-parse", "HEAD")
+        unsigned_tree = _git(writer, "rev-parse", "HEAD^{tree}")
+        real_run = git_utils.run
+
+        def require_forced_replay(command: list[str], **kwargs: Any) -> Any:
+            if command[:2] == ["git", "rebase"] and "--force-rebase" not in command:
+                # Some Git versions skip --exec when no upstream commit changed.
+                return subprocess.CompletedProcess(command, 0, "", "")
+            return real_run(command, **kwargs)
+
+        monkeypatch.setattr(git_utils, "run", require_forced_replay)
+
+        with (
+            patch.object(pool, "_host_capabilities", _validated_signing_capabilities()),
+            patch(f"{_WP}_auth_b._read_host_git_signing_config", return_value=signing),
+        ):
+            result = pool._re_sign_unsigned_agent_commits(writer, base, timeout=60)
+
+        assert result is None
+        signed = _git(writer, "rev-parse", "HEAD")
+        assert signed != unsigned
+        assert _git(writer, "rev-parse", "HEAD^{tree}") == unsigned_tree
+        raw = _git(writer, "cat-file", "-p", signed)
+        assert "gpgsig " in raw
+        assert raw.count("Signed-off-by:") == 1
+        assert "Signed-off-by: Test User <test@example.invalid>" in raw
+
+    def test_direct_scope_post_rebase_validation_failure_restores_head_without_publish(
+        self, pool: WorkerPool, tmp_path: Path
+    ) -> None:
+        """A failed post-rewrite check rolls the writer back and prevents publication."""
+        _manager, binding = _prepared_publication_writer(tmp_path, issue_number=5, branch="5-auto")
+        writer = binding.cwd
+        base = binding.revision
+        assert base is not None
+        (writer / "tracked.txt").write_text("unsigned work\n", encoding="utf-8")
+        _git(writer, "commit", "-a", "--no-gpg-sign", "-m", "fix: unsigned work")
+        original = _git(writer, "rev-parse", "HEAD")
+
+        def rewrite_without_valid_signature(*_args: object, **_kwargs: object) -> None:
+            _git(writer, "commit", "--amend", "--no-edit", "--no-gpg-sign", "-s")
+
+        with (
+            patch.object(pool, "_signing_environment", return_value={}),
+            patch.object(pool, "_run_re_sign_rebase", side_effect=rewrite_without_valid_signature),
+            patch.object(pool, "_all_commits_signed", side_effect=[False, False]),
+            patch.object(pool, "_publish_commit_push") as publish,
+        ):
+            result = pool._git_commit_push_inner(
+                _direct_scope_publication_job(binding), ExitStack()
+            )
+
+        assert result.ok is False
+        assert _git(writer, "rev-parse", "HEAD") == original
+        publish.assert_not_called()
+
+    def test_direct_scope_failed_rebase_abort_restores_head_without_publish(
+        self,
+        pool: WorkerPool,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An abort failure still restores the original head and blocks publication."""
+        _manager, binding = _prepared_publication_writer(tmp_path, issue_number=5, branch="5-auto")
+        writer = binding.cwd
+        base = binding.revision
+        assert base is not None
+        (writer / "tracked.txt").write_text("unsigned work\n", encoding="utf-8")
+        _git(writer, "commit", "-a", "--no-gpg-sign", "-m", "fix: unsigned work")
+        original = _git(writer, "rev-parse", "HEAD")
+        real_run = git_utils.run
+        abort_calls: list[list[str]] = []
+
+        def fail_rebase_and_abort(command: list[str], **kwargs: Any) -> Any:
+            if command[:2] == ["git", "rebase"] and command[2:] not in (
+                ["--abort"],
+                ["--quit"],
+            ):
+                return real_run(
+                    ["git", "rebase", "--force-rebase", base, "--exec", "false"],
+                    **{**kwargs, "env": os.environ.copy()},
+                )
+            if command == ["git", "rebase", "--abort"]:
+                abort_calls.append(command)
+                return subprocess.CompletedProcess(command, 1, "", "injected abort failure")
+            return real_run(command, **kwargs)
+
+        monkeypatch.setattr(git_utils, "run", fail_rebase_and_abort)
+        with (
+            patch.object(pool, "_signing_environment", return_value={}),
+            patch.object(pool, "_publish_commit_push") as publish,
+        ):
+            result = pool._git_commit_push_inner(
+                _direct_scope_publication_job(binding), ExitStack()
+            )
+
+        assert result.ok is False
+        assert abort_calls == [["git", "rebase", "--abort"]]
+        assert _git(writer, "rev-parse", "HEAD") == original
+        publish.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "signoff",
+        [
+            "Signed-off-by:",
+            "Signed-off-by: Test User <not-an-email>",
+            "Prose Signed-off-by: Test User <test@example.com>",
+            "Signed-off-by: Test User <test@example.com> trailing",
+        ],
+    )
+    def test_direct_scope_rejects_malformed_signed_dco_lines(
+        self, pool: WorkerPool, tmp_path: Path, signoff: str
+    ) -> None:
+        """A signature header never makes a malformed DCO line acceptable."""
+        raw = f"tree deadbeef\ngpgsig signature\n\nmessage\n\n{signoff}\n"
+        with patch(
+            f"{_WP}.git_utils.run",
+            return_value=subprocess.CompletedProcess(["git", "cat-file"], 0, raw, ""),
+        ):
+            assert not pool._commit_signature_is_present(tmp_path, "a" * 40, timeout=60)
+
+    def test_direct_scope_signature_header_presence_is_not_cryptographic_verification(
+        self, pool: WorkerPool, tmp_path: Path
+    ) -> None:
+        """The local gate reads headers; GitHub verifies the cryptographic signature."""
+        raw = (
+            "tree deadbeef\ngpgsig unverified-placeholder\n\nmessage\n\n"
+            "Signed-off-by: Test User <test@example.com>\n"
+        )
+        with patch(
+            f"{_WP}.git_utils.run",
+            return_value=subprocess.CompletedProcess(["git", "cat-file"], 0, raw, ""),
+        ):
+            assert pool._commit_signature_is_present(tmp_path, "a" * 40, timeout=60)
+
     def test_direct_scope_refuses_unsigned_commits_when_signing_is_unavailable(
         self,
         pool: WorkerPool,
@@ -17003,7 +17209,16 @@ class TestGitOps:
             return
         if mutation == "remote_absent":
             assert result.ok is False
-            assert "cannot verify remote writer head" in str(result.error)
+            assert result.value == {
+                "failure_kind": "publish_remote_probe_failed",
+                "publication_failure_diagnostic": {
+                    "failure_kind": "publication",
+                    "phase": "remote_probe",
+                    "head_sha": _git(binding.cwd, "rev-parse", "HEAD"),
+                    "exception_class": "RuntimeError",
+                    "remote_state": "unverified",
+                },
+            }
             delete.assert_not_called()
             push.assert_not_called()
             remote_read.assert_called_once()

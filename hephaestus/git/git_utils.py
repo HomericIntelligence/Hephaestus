@@ -605,10 +605,9 @@ def push_branch_if_observed_remote_matches(
     """Push a direct-scope branch, leased against its observed remote head.
 
     A direct writer may legitimately advance its branch past the reservation
-    base by committing or rebasing. The ancestry check anchors the branch at
-    the original reservation base so a rewritten history is rejected, while
-    the explicit lease leases against the remote head actually observed at
-    publication time instead of the stale reservation SHA.
+    base and observed remote head. Both commits must be ancestors of the source
+    so rewritten or divergent history is rejected. The explicit lease pins the
+    remote head observed at publication time; it does not establish ancestry.
 
     Args:
         branch_name: Branch name to publish.
@@ -637,6 +636,16 @@ def push_branch_if_observed_remote_matches(
     if ancestry.returncode != 0:
         raise RuntimeError(
             f"Direct-scope branch {branch_name} is not a fast-forward of its reservation"
+        )
+    remote_ancestry = run(
+        ["git", "merge-base", "--is-ancestor", observed_remote_sha, source],
+        cwd=worktree_path,
+        check=False,
+        **_timeout_kw(timeout),
+    )
+    if remote_ancestry.returncode != 0:
+        raise RuntimeError(
+            f"Direct-scope observed remote head is not an ancestor of branch {branch_name}"
         )
     try:
         run_kwargs = _timeout_kw(timeout)
