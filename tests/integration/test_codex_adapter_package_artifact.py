@@ -92,10 +92,14 @@ def test_wheel_exposes_production_entry_points(
         [
             str(python),
             "-c",
-            "import importlib.metadata as md; "
-            "eps=md.entry_points(group='hephaestus.codex_isolation_adapters'); "
-            "print(sorted(ep.name for ep in eps)); "
-            "print(md.version('hephaestus-codex-podman-adapter'))",
+            "\n".join(
+                (
+                    "import importlib.metadata as md",
+                    "eps=md.entry_points(group='hephaestus.codex_isolation_adapters')",
+                    "print(sorted(ep.name for ep in eps))",
+                    "print(md.version('hephaestus-codex-podman-adapter'))",
+                )
+            ),
         ],
         capture_output=True,
         text=True,
@@ -158,8 +162,12 @@ def test_uninstall_leaves_no_package_files(
         [
             str(python),
             "-c",
-            "import importlib.metadata as md; "
-            "print(md.distribution('hephaestus-codex-podman-adapter').files)",
+            "\n".join(
+                (
+                    "import importlib.metadata as md",
+                    "print(md.distribution('hephaestus-codex-podman-adapter').files)",
+                )
+            ),
         ],
         capture_output=True,
         text=True,

@@ -129,7 +129,8 @@ class CommandResult:
 class CommandRunner(Protocol):
     """Run one external command through an injectable boundary."""
 
-    def __call__(self, argv: tuple[str, ...], *, cwd: Path, timeout: float) -> CommandResult: ...
+    def __call__(self, argv: tuple[str, ...], *, cwd: Path, timeout: float) -> CommandResult:
+        raise NotImplementedError
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,7 +170,8 @@ class HostProbe:
 class HostProber(Protocol):
     """Observe host cleanliness through an injectable boundary."""
 
-    def __call__(self, *, install_root: Path, manifest: Path) -> HostProbe: ...
+    def __call__(self, *, install_root: Path, manifest: Path) -> HostProbe:
+        raise NotImplementedError
 
 
 @dataclass(frozen=True, slots=True)
