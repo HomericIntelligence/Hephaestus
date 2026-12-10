@@ -3140,13 +3140,252 @@ def admit_codex_adapter(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class MacosV2Evidence:
+    """Bind the host-measured evidence for one macOS V2 admission."""
+
+    release_manifest: Any
+    release_catalog: Any
+    deployment_lock: Any
+    install_state: Any
+    measured_digests: Mapping[str, str]
+    installed_tree: Any
+    installed_tree_digest: str
+    entry_point_name: str
+    entry_point_module: str
+    entry_point_factory: str
+
+
+def _macos_v2_canonical_json(value: Any) -> bytes:
+    """Return the same canonical bytes as the distribution models."""
+    return _canonical_json(value)
+
+
+def _macos_v2_strict_round_trip(lock: Any) -> None:
+    """Re-validate the strict distribution model through its own class method."""
+    try:
+        type(lock).from_mapping(lock.to_mapping())
+    except Exception as exc:
+        raise CodexAdapterAdmissionError("codex_adapter_deployment_lock_schema") from exc
+
+
+def _require_macos_v2(condition: bool, code: str) -> None:
+    if not condition:
+        raise CodexAdapterAdmissionError(code)
+
+
+def _admit_macos_v2_bytes(
+    *,
+    lock_bytes: bytes,
+    expected_sha256: str,
+    selected_entry_point: str,
+    macos_v2_request: Any,
+    macos_v2_evidence: MacosV2Evidence,
+    macos_v2_importer: Callable[..., object],
+    host_platform: str,
+    host_machine: str,
+    virtualization_available: bool,
+    podman_available: bool,
+    offline_verifier: Callable[..., object],
+    importer: Callable[..., object],
+) -> CodexAdapterAdmission:
+    """Verify every bound macOS V2 object before any adapter import."""
+    _require_macos_v2(host_platform == "darwin", "codex_adapter_host_unsupported")
+    _require_macos_v2(host_machine == "arm64", "codex_adapter_host_unsupported")
+    _require_macos_v2(virtualization_available is True, "codex_adapter_virtualization_unavailable")
+    _require_macos_v2(podman_available is True, "codex_adapter_podman_unavailable")
+    _require_macos_v2(
+        hashlib.sha256(lock_bytes).hexdigest() == expected_sha256,
+        "codex_adapter_deployment_lock_digest",
+    )
+
+    evidence = macos_v2_evidence
+    request = macos_v2_request
+    catalog = evidence.release_catalog
+    manifest = evidence.release_manifest
+    lock = evidence.deployment_lock
+    _require_macos_v2(
+        _macos_v2_canonical_json(lock.to_mapping()) == lock_bytes,
+        "codex_adapter_deployment_lock_canonical",
+    )
+    # Re-validate the strict model round trip before trusting the bound object.
+    _macos_v2_strict_round_trip(lock)
+
+    def _digest_mapping(value: Any) -> str:
+        return hashlib.sha256(_macos_v2_canonical_json(value.to_mapping())).hexdigest()
+
+    # The signed release and catalog digests bind every host, resource, and identity field.
+    _require_macos_v2(
+        lock.release_manifest_sha256 == _digest_mapping(manifest),
+        "codex_adapter_release_binding",
+    )
+    _require_macos_v2(
+        lock.release_catalog_sha256 == _digest_mapping(catalog),
+        "codex_adapter_release_binding",
+    )
+    host = lock.host
+    _require_macos_v2(
+        host == catalog.host == manifest.host,
+        "codex_adapter_host_binding",
+    )
+    _require_macos_v2(
+        (host.operating_system, host.architecture, host.provider) == ("darwin", "arm64", "applehv"),
+        "codex_adapter_host_binding",
+    )
+    _require_macos_v2(host.rootless is True, "codex_adapter_host_binding")
+    resources = lock.resources
+    _require_macos_v2(
+        resources == catalog.resources == manifest.resources,
+        "codex_adapter_resource_binding",
+    )
+
+    # Ownership and machine state must stay inside the reviewed AppleHV boundary.
+    _require_macos_v2(lock.podman_ownership == "release-owned", "codex_adapter_ownership_unsafe")
+    _require_macos_v2(lock.machine_provider == "applehv", "codex_adapter_machine_provider")
+    _require_macos_v2(lock.machine_rootful is False, "codex_adapter_machine_rootless")
+    _require_macos_v2(
+        lock.machine_connection_changed is False, "codex_adapter_machine_connection_changed"
+    )
+    _require_macos_v2(
+        lock.podman_version == catalog.podman.version,
+        "codex_adapter_podman_identity",
+    )
+    _require_macos_v2(
+        lock.podman_signing_identity == catalog.podman.signing_identity,
+        "codex_adapter_podman_identity",
+    )
+    _require_macos_v2(
+        lock.machine_image_asset == catalog.machine_image.asset
+        and lock.machine_image_sha256 == catalog.machine_image.sha256
+        and lock.machine_os_release == catalog.machine_image.version
+        and lock.machine_os_repository == catalog.machine_image.release_repository,
+        "codex_adapter_machine_image_identity",
+    )
+    _require_macos_v2(
+        lock.oci_base_image_digest == catalog.oci.base_image_digest,
+        "codex_adapter_oci_identity",
+    )
+    _require_macos_v2(
+        lock.oci_archive_sha256 == manifest.oci_archive_sha256
+        and lock.oci_loaded_digest == manifest.oci_archive_sha256,
+        "codex_adapter_oci_identity",
+    )
+    _require_macos_v2(
+        lock.relay_policy_sha256 == manifest.relay_policy_sha256,
+        "codex_adapter_relay_binding",
+    )
+    _require_macos_v2(
+        lock.codex_artifact_sha256 == manifest.codex_artifact_sha256,
+        "codex_adapter_codex_identity",
+    )
+    _require_macos_v2(
+        lock.adapter_wheel_sha256 == manifest.adapter_wheel_sha256,
+        "codex_adapter_wheel_identity",
+    )
+
+    # The install-state record must describe this exact deployment.
+    state = evidence.install_state
+    _require_macos_v2(
+        state.release_id == lock.release_id
+        and state.release_manifest_sha256 == lock.release_manifest_sha256
+        and state.machine_name == lock.machine_name
+        and state.podman_ownership == lock.podman_ownership
+        and state.release_directory == lock.install_root,
+        "codex_adapter_install_state_binding",
+    )
+
+    # Host-measured digests must equal the locked identities.
+    measured = evidence.measured_digests
+    for artifact, locked in (
+        ("podman_executable", lock.podman_executable_sha256),
+        ("machine_image", lock.machine_image_sha256),
+        ("oci_archive", lock.oci_archive_sha256),
+        ("relay_policy", lock.relay_policy_sha256),
+        ("adapter_wheel", lock.adapter_wheel_sha256),
+    ):
+        _require_macos_v2(
+            measured.get(artifact) == locked,
+            "codex_adapter_measured_artifact_digest",
+        )
+    _require_macos_v2(
+        evidence.installed_tree_digest == lock.adapter_wheel_sha256,
+        "codex_adapter_installed_tree_digest",
+    )
+
+    # The request must bind this exact deployment, host, and resource envelope.
+    _require_macos_v2(
+        request.release_manifest_digest == lock.release_manifest_sha256,
+        "codex_adapter_request_binding",
+    )
+    _require_macos_v2(
+        request.deployment_lock_digest == _digest_mapping(lock),
+        "codex_adapter_request_binding",
+    )
+    _require_macos_v2(
+        request.machine_identity == lock.machine_name,
+        "codex_adapter_request_binding",
+    )
+    _require_macos_v2(
+        request.machine_image_digest == lock.machine_image_sha256,
+        "codex_adapter_request_binding",
+    )
+    _require_macos_v2(
+        request.oci_archive_digest == lock.oci_archive_sha256,
+        "codex_adapter_request_binding",
+    )
+    _require_macos_v2(
+        request.relay_policy_digest == lock.relay_policy_sha256,
+        "codex_adapter_request_binding",
+    )
+    _require_macos_v2(
+        request.supported_host == ("darwin", "arm64", "applehv"),
+        "codex_adapter_request_binding",
+    )
+    _require_macos_v2(
+        request.resources == (resources.cpu_count, resources.memory_mib, resources.disk_gib),
+        "codex_adapter_request_binding",
+    )
+    _require_macos_v2(
+        request.wheel_digest == lock.adapter_wheel_sha256,
+        "codex_adapter_request_binding",
+    )
+    _require_macos_v2(
+        request.installed_tree_digest == evidence.installed_tree_digest,
+        "codex_adapter_request_binding",
+    )
+    _require_macos_v2(
+        selected_entry_point == evidence.entry_point_name == request.entry_point_name,
+        "codex_adapter_entry_point_binding",
+    )
+
+    offline_verifier(manifest.signature)
+    factory = macos_v2_importer(
+        evidence.installed_tree,
+        evidence.entry_point_module,
+        evidence.entry_point_factory,
+    )
+    return CodexAdapterAdmission(
+        # The macOS V2 lock is the distribution DeploymentLockV2 model.
+        lock=cast(Any, lock),
+        deployment_lock_sha256=expected_sha256,
+        factory=factory,
+    )
+
+
+def validate_macos_v2_admission(**values: Any) -> CodexAdapterAdmission:
+    """Validate the macOS V2 deployment through the same admission authority."""
+    return _admit_macos_v2_bytes(**values)
+
+
 __all__ = [
     "CodexAdapterAdmission",
     "CodexAdapterAdmissionError",
     "CodexAdapterDeploymentLockV1",
     "CodexAdapterDeploymentLockV2",
     "LockedTreeFileV1",
+    "MacosV2Evidence",
     "admit_codex_adapter",
     "asset_name",
     "release_identity",
+    "validate_macos_v2_admission",
 ]
