@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import shutil
 import subprocess
 import time
 from collections.abc import Callable
@@ -49,6 +50,30 @@ def _default_runner(
     )
 
 
+def _require_guest_path(path: str) -> Path:
+    """Require one adapter-owned guest path below the temporary root."""
+    target = Path(path)
+    if not target.is_absolute() or not str(target).startswith("/tmp/hephaestus-codex-"):
+        raise AppleHvAdapterError("codex_adapter_initialization_failed")
+    return target
+
+
+def _stage_guest_directory(path: str) -> None:
+    """Create the nonce-owned guest directory with owner-only permissions."""
+    _require_guest_path(path).mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def _remove_guest_directory(path: str) -> None:
+    """Remove only the adapter-owned guest directory."""
+    target = _require_guest_path(path)
+    if target.is_symlink():
+        raise AppleHvAdapterError("codex_adapter_initialization_failed")
+    if target.exists():
+        if not target.is_dir():
+            raise AppleHvAdapterError("codex_adapter_initialization_failed")
+        shutil.rmtree(target)
+
+
 class AppleHvPodmanAdapter:
     """Prepare, invoke, and destroy one AppleHV runtime and relay pair."""
 
@@ -68,8 +93,8 @@ class AppleHvPodmanAdapter:
         """Bind the external boundaries for the AppleHV adapter."""
         self._runner = runner or _default_runner
         self._read_auth = read_auth or (lambda path: Path(path).read_bytes())
-        self._write_guest = write_guest or (lambda _path: None)
-        self._remove_guest = remove_guest or (lambda _path: None)
+        self._write_guest = write_guest or _stage_guest_directory
+        self._remove_guest = remove_guest or _remove_guest_directory
         self._clock = clock
         self._relay_endpoints = relay_endpoints
         self._request: CodexIsolationRequestV2 | None = None
@@ -89,8 +114,10 @@ class AppleHvPodmanAdapter:
             cgroup_populated=bool(descendants),
         )
 
-    def _run(self, args: tuple[str, ...], *, timeout: float = 30.0) -> Any:
-        result = self._runner(args, timeout=timeout)
+    def _run(
+        self, args: tuple[str, ...], *, timeout: float = 30.0, stdin_data: bytes | None = None
+    ) -> Any:
+        result = self._runner(args, timeout=timeout, stdin_data=stdin_data)
         if result.returncode != 0:
             raise AppleHvAdapterError("codex_adapter_launch_failed")
         return result
@@ -114,6 +141,9 @@ class AppleHvPodmanAdapter:
             "run",
             "-d",
             "--read-only",
+            "--pull=never",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
             "--network",
             self._internal,
         ]
@@ -213,12 +243,19 @@ class AppleHvPodmanAdapter:
         error_code: str | None = None
         term_sent = False
         kill_sent = False
+        term_timestamp = 0.0
+        kill_timestamp = 0.0
         with ProviderRelay(
             RelayPolicy(allowed_endpoints=self._relay_endpoints, max_body_bytes=1024)
         ) as relay:
             credential = self._read_auth(auth_path).decode("utf-8").strip()
             relay.arm(prepared.invocation_token, credential)
-            relay.token_for(self._relay_endpoints[0], prepared.invocation_token)
+            bound_credential = relay.token_for(self._relay_endpoints[0], prepared.invocation_token)
+            self._run(
+                ("podman", "exec", "-i", self._names("relay"), "relay", "--receive-auth"),
+                timeout=5.0,
+                stdin_data=bound_credential.encode("utf-8"),
+            )
             try:
                 result = self._run(
                     ("podman", "exec", self._names("runtime"), *request.command),
@@ -229,15 +266,16 @@ class AppleHvPodmanAdapter:
                 exit_status = result.returncode
                 if exit_status != 0:
                     error_code = "codex_adapter_launch_failed"
-            except TimeoutError:
+            except (TimeoutError, subprocess.TimeoutExpired):
                 output = ""
                 exit_status = 124
                 error_code = "codex_adapter_timeout"
                 term_sent, kill_sent = self._terminate_runtime()
+                term_timestamp = self._clock() if term_sent else 0.0
+                kill_timestamp = self._clock() if kill_sent else 0.0
             except AppleHvAdapterError as exc:
                 output = ""
                 error_code = exc.code
-        self._terminate_runtime()
         inventories = self._inventories(self._clock())
         return CodexIsolationResultV2(
             schema_version=2,
@@ -256,9 +294,9 @@ class AppleHvPodmanAdapter:
             policy_digest=request.binding_digest,
             executable_digest=request.wheel_digest,
             term_sent=term_sent,
-            term_timestamp=self._clock(),
+            term_timestamp=term_timestamp,
             kill_sent=kill_sent,
-            kill_timestamp=self._clock(),
+            kill_timestamp=kill_timestamp,
             pipes_closed=True,
             pipe_close_timestamp=self._clock(),
             inventories=inventories,

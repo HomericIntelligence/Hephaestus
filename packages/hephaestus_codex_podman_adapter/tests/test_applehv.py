@@ -15,12 +15,6 @@ from codex_podman_adapter.applehv import (
 _NONCE = "a" * 64
 
 
-def _digest(value: Any) -> str:
-    from hephaestus.agents.codex_isolation import canonical_sha256
-
-    return canonical_sha256(value)
-
-
 def _request(tmp_path: Path) -> Any:
     iso = __import__("hephaestus.agents.codex_isolation", fromlist=["object"])
     bindings = (
@@ -79,19 +73,21 @@ class FakeSeams:
 
     def __init__(self) -> None:
         self.commands: list[tuple[str, ...]] = []
+        self.stdin_frames: list[bytes | None] = []
         self.auth_reads: list[str] = []
         self.written: list[str] = []
         self.removed: list[str] = []
-        self._fail_next_network = False
+        self._fail_network_creates = False
 
-    def fail_network_create(self) -> None:
-        self._fail_next_network = True
+    def fail_network_creates(self) -> None:
+        self._fail_network_creates = True
 
     def run(self, args: tuple[str, ...], *, timeout: float, stdin_data: bytes | None = None) -> Any:
         from types import SimpleNamespace
 
         self.commands.append(args)
-        if self._fail_next_network and args[:3] == ("podman", "network", "create"):
+        self.stdin_frames.append(stdin_data)
+        if self._fail_network_creates and args[:3] == ("podman", "network", "create"):
             return SimpleNamespace(returncode=125, stdout=b"", stderr=b"network failed")
         if args[:3] == ("podman", "top", "runtime") or "top" in args:
             return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
@@ -134,9 +130,15 @@ def test_prepare_uses_two_networks_nonce_ownership_and_no_host_mounts(
     ]
     runtime = next(c for c in seams.commands if c[:3] == ("podman", "run", "-d") and "runtime" in c)
     relay = next(c for c in seams.commands if c[:3] == ("podman", "run", "-d") and "relay" in c)
-    assert runtime[4:6] == ("--network", f"codex-internal-{_NONCE[:24]}")
+    network_index = runtime.index("--network")
+    assert runtime[network_index : network_index + 2] == (
+        "--network",
+        f"codex-internal-{_NONCE[:24]}",
+    )
     assert f"codex-egress-{_NONCE[:24]}" not in runtime
     assert f"codex-egress-{_NONCE[:24]}" in relay
+    assert "--cap-drop=ALL" in runtime
+    assert "--security-opt=no-new-privileges" in runtime
     for command in seams.commands:
         joined = " ".join(command)
         assert "--privileged" not in joined
@@ -159,7 +161,7 @@ def test_prepare_uses_two_networks_nonce_ownership_and_no_host_mounts(
 def test_prepare_failure_cleans_up_containers_and_networks(tmp_path: Path) -> None:
     """A failed network creation leaves no adapter-owned resources."""
     seams = FakeSeams()
-    seams.fail_network_create()
+    seams.fail_network_creates()
     adapter = _adapter(seams)
 
     with pytest.raises(AppleHvAdapterError):
@@ -185,7 +187,11 @@ def test_invoke_transfers_auth_to_relay_only_and_returns_v2_evidence(
     result = adapter.invoke(prepared, "/auth/temporary.json")
 
     assert seams.auth_reads == ["/auth/temporary.json"]
-    runtime_exec = next(c for c in seams.commands if c[:2] == ("podman", "exec"))
+    relay_exec = seams.commands.index(
+        ("podman", "exec", "-i", f"codex-relay-{_NONCE[:24]}", "relay", "--receive-auth")
+    )
+    assert seams.stdin_frames[relay_exec] == b"not-a-real-credential"
+    runtime_exec = next(c for c in seams.commands if c[:2] == ("podman", "exec") and "-i" not in c)
     assert runtime_exec[-1] == "bound prompt"
     assert "not-a-real-credential" not in " ".join(" ".join(c) for c in seams.commands)
     api_v2.validate_result_v2(request, prepared, result)
@@ -194,6 +200,8 @@ def test_invoke_transfers_auth_to_relay_only_and_returns_v2_evidence(
     assert result.adapter_identity == "codex-podman-applehv"
     assert result.executable_digest == request.wheel_digest
     assert result.policy_digest == request.binding_digest
+    assert not result.term_sent and not result.kill_sent
+    assert result.term_timestamp == 0.0 and result.kill_timestamp == 0.0
 
 
 def test_destroy_is_idempotent_and_removes_guest_directory(tmp_path: Path) -> None:
@@ -211,13 +219,13 @@ def test_destroy_is_idempotent_and_removes_guest_directory(tmp_path: Path) -> No
 
 def test_invoke_caps_output_and_terminates_on_timeout(tmp_path: Path) -> None:
     """A timed-out command records bounded output, termination, and empty inventories."""
-    from types import SimpleNamespace
+    import subprocess
 
     def timeout_run(
         args: tuple[str, ...], *, timeout: float, stdin_data: bytes | None = None
     ) -> Any:
-        if args[:2] == ("podman", "exec"):
-            raise TimeoutError("deadline")
+        if args[:2] == ("podman", "exec") and "-i" not in args:
+            raise subprocess.TimeoutExpired(args, 1.0)
         return seams.run(args, timeout=timeout)
 
     seams = FakeSeams()
@@ -238,9 +246,30 @@ def test_invoke_caps_output_and_terminates_on_timeout(tmp_path: Path) -> None:
     assert result.pipes_closed
     assert len(result.inventories) == 2
     assert all(not item.descendants and item.complete for item in result.inventories)
-    assert SimpleNamespace is not None
+    assert result.term_timestamp > 0.0
+    assert result.kill_timestamp > 0.0
 
 
 def test_factory_returns_applehv_adapter() -> None:
     """The entry-point factory returns the AppleHV adapter."""
     assert isinstance(factory(), AppleHvPodmanAdapter)
+
+
+def test_default_guest_seams_stage_and_remove_only_owned_paths() -> None:
+    """The factory defaults create and remove only nonce-owned guest directories."""
+    import tempfile
+
+    from codex_podman_adapter.applehv import (
+        _remove_guest_directory,
+        _stage_guest_directory,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="hephaestus-codex-", dir="/tmp") as root:
+        guest = str(Path(root) / "guest")
+        _stage_guest_directory(guest)
+        assert Path(guest).stat().st_mode & 0o777 == 0o700
+        _remove_guest_directory(guest)
+        assert not Path(guest).exists()
+
+    with pytest.raises(AppleHvAdapterError):
+        _stage_guest_directory("/tmp/unrelated-guest")
