@@ -98,6 +98,28 @@ def _prepared_v2(request: Any, **changes: Any) -> Any:
     return iso.CodexIsolationPreparedV2(**values)
 
 
+def _inventories() -> tuple[Any, Any]:
+    iso = _module()
+    return (
+        iso.CodexDescendantInventoryV1(
+            schema_version=1,
+            sequence=0,
+            monotonic_timestamp=1.0,
+            complete=True,
+            descendants=(),
+            cgroup_populated=False,
+        ),
+        iso.CodexDescendantInventoryV1(
+            schema_version=1,
+            sequence=1,
+            monotonic_timestamp=2.0,
+            complete=True,
+            descendants=(),
+            cgroup_populated=False,
+        ),
+    )
+
+
 def _result_v2(request: Any, prepared: Any, **changes: Any) -> Any:
     iso = _module()
     values: dict[str, Any] = {
@@ -116,6 +138,13 @@ def _result_v2(request: Any, prepared: Any, **changes: Any) -> Any:
         "error_code": None,
         "policy_digest": request.binding_digest,
         "executable_digest": request.wheel_digest,
+        "term_sent": False,
+        "term_timestamp": 0.0,
+        "kill_sent": False,
+        "kill_timestamp": 0.0,
+        "pipes_closed": True,
+        "pipe_close_timestamp": 0.0,
+        "inventories": _inventories(),
     }
     values.update(changes)
     return iso.CodexIsolationResultV2(**values)
@@ -213,6 +242,42 @@ def test_v2_result_binds_request_and_prepared_and_rejects_a_changed_binding(
     changed = dataclasses.replace(result, relay_policy_digest="9" * 64)
     with pytest.raises(iso.CodexIsolationError, match="codex_adapter_request_mismatch"):
         iso.validate_result_v2(request, prepared, changed)
+
+
+def test_v2_result_requires_two_complete_empty_inventories(tmp_path: Path) -> None:
+    """The version-2 evidence requires two complete descendant-free inventories."""
+    iso = _module()
+    request = _request_v2(tmp_path)
+    prepared = _prepared_v2(request)
+    missing = dataclasses.replace(_result_v2(request, prepared), inventories=())
+    with pytest.raises(iso.CodexIsolationError, match="codex_adapter_result_invalid"):
+        iso.validate_result_v2(request, prepared, missing)
+    populated = dataclasses.replace(
+        _result_v2(request, prepared),
+        inventories=(
+            iso.CodexDescendantInventoryV1(
+                schema_version=1,
+                sequence=0,
+                monotonic_timestamp=1.0,
+                complete=True,
+                descendants=(42,),
+                cgroup_populated=True,
+            ),
+            _inventories()[1],
+        ),
+    )
+    with pytest.raises(iso.CodexIsolationError, match="codex_adapter_descendants_remain"):
+        iso.validate_result_v2(request, prepared, populated)
+
+
+def test_v2_result_requires_closed_pipes(tmp_path: Path) -> None:
+    """The version-2 evidence requires closed output pipes."""
+    iso = _module()
+    request = _request_v2(tmp_path)
+    prepared = _prepared_v2(request)
+    result = dataclasses.replace(_result_v2(request, prepared), pipes_closed=False)
+    with pytest.raises(iso.CodexIsolationError, match="codex_adapter_pipe_cleanup_failed"):
+        iso.validate_result_v2(request, prepared, result)
 
 
 def test_v1_contracts_stay_at_schema_version_one(tmp_path: Path) -> None:

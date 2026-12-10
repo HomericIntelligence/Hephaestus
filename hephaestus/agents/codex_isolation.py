@@ -941,6 +941,13 @@ class CodexIsolationResultV2:
     error_code: str | None
     policy_digest: str
     executable_digest: str
+    term_sent: bool
+    term_timestamp: float
+    kill_sent: bool
+    kill_timestamp: float
+    pipes_closed: bool
+    pipe_close_timestamp: float
+    inventories: tuple[CodexDescendantInventoryV1, ...]
 
     def __post_init__(self) -> None:
         """Validate the accepted version-2 final result."""
@@ -964,6 +971,17 @@ class CodexIsolationResultV2:
         _require_string(self.output, "output", allow_empty=True)
         if self.error_code is not None and self.error_code not in STABLE_ERROR_CODES:
             raise ValueError("error_code is not a stable code")
+        for name in ("term_sent", "kill_sent", "pipes_closed"):
+            if type(getattr(self, name)) is not bool:
+                raise TypeError(f"{name} must be a Boolean")
+        for name in ("term_timestamp", "kill_timestamp", "pipe_close_timestamp"):
+            value = getattr(self, name)
+            if not _is_number(value) or float(value) < 0:
+                raise TypeError(f"{name} must be a nonnegative finite number")
+        if type(self.inventories) is not tuple:
+            raise TypeError("inventories must be an immutable tuple")
+        if any(type(item) is not CodexDescendantInventoryV1 for item in self.inventories):
+            raise TypeError("inventories must contain version-1 inventory records")
 
 
 def validate_prepared_v2(
@@ -1021,6 +1039,17 @@ def validate_result_v2(
         _fail(result.error_code)
     if result.exit_status != 0:
         _fail("codex_adapter_result_invalid")
+    if not result.pipes_closed:
+        _fail("codex_adapter_pipe_cleanup_failed")
+    if result.kill_sent and not result.term_sent:
+        _fail("codex_adapter_result_invalid")
+    if len(result.inventories) != 2:
+        _fail("codex_adapter_result_invalid")
+    if any(
+        not item.complete or item.descendants or item.cgroup_populated
+        for item in result.inventories
+    ):
+        _fail("codex_adapter_descendants_remain")
 
 
 @dataclass(frozen=True, slots=True)
