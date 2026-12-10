@@ -208,10 +208,10 @@ _SOURCE_REGISTRY_RETRY_DELAY_S = 0.05
 #: order; the finished sink drains first so results are recorded promptly.
 _DRAIN_ORDER: tuple[StageName, ...] = tuple(reversed(PIPELINE_ORDER))
 
-# An explicit issue can classify into any of these queues.  The source cursor
-# classifies only when every possible destination can accept one item, so the
-# classification result never needs an unbounded spill buffer while it waits
-# for a full stage queue.
+# An explicit issue can classify into any of these queues. Below ordinary
+# capacity, every possible destination must accept one item before classification.
+# At capacity, bounded deferred records and the planning reserve replace that
+# precondition without creating an unbounded spill buffer.
 _DIRECT_ISSUE_ENTRY_STAGES: frozenset[StageName] = frozenset(
     {
         StageName.PLANNING,

@@ -45,7 +45,12 @@ execution admission failure do not consume a turn.
 
 The implementation selector retains dependency topology and file-overlap
 authority. Planning uses the normal queue claim, admission, lease, and dispatch
-path. The later planning drain remains available for planning fail-back work.
+path. Fair arbitration bounds each stage's attempts by its queue depth at entry
+to that arbitration. A delay-less retry cannot dispatch again from fair
+arbitration or the later planning drain until the next outer tick, so persistent
+retries cannot starve later stages or sources. Other immediate fail-back work
+remains eligible within the bounded drains. The later planning drain remains
+available for planning fail-back work.
 
 ```text
 ordinary main work <= C ───────────────┐
@@ -95,6 +100,25 @@ and emits no warning when omitted or when `C <= N`.
 
 ## Alternatives considered
 
+- **Use drain-only fairness without the planning reserve.** Rejected because a
+  full ordinary work window can leave no planning item for arbitration to
+  dispatch. Fair queue draining alone cannot create planning admission
+  capacity.
+- **Use admission-only fairness without persistent stage arbitration.** Rejected
+  because the reserve lets one planner enter but does not prevent
+  implementation work from consuming every later execution opportunity.
+- **Pair implementation-first dispatches within each tick.** Rejected because a
+  fixed implementation-first pair does not retain the last actual dispatch
+  across ticks. Persistent alternating turns avoid systematic preference when
+  one stage is empty or blocked.
+- **Stop at one blocked pending candidate without source lookahead.** Rejected
+  because an ordinary item at the capacity bound could hide a later planning
+  candidate indefinitely. A bounded deferred FIFO discovers that candidate
+  without unbounded source state.
+- **Use adaptive provider congestion control.** Rejected for this change because
+  provider-specific telemetry and enforcement need a separate contract. The
+  optional static bound supplies one conservative warning without changing
+  admission or execution capacity.
 - **Increase all queue and worker capacities.** Rejected because it increases
   execution concurrency and resource use instead of creating a bounded
   planning admission path.
@@ -128,9 +152,10 @@ conservative warning when the selected work window exceeds their provider
 concurrency value.
 
 Focused behavior tests cover reserve admission and release, cross-tick stage
-fairness, blocked-stage turns, direct and repository lookahead, deferred FIFO
-order, duplicate removal, plan-read retry, source completion, and provider
-warning boundaries.
+fairness, delay-less retry bounds, empty and blocked peer stages, direct and
+repository lookahead, deferred FIFO order with real file-overlap claims,
+duplicate removal, plan-read retry, source completion, and provider warning
+boundaries.
 
 ### Rollback
 

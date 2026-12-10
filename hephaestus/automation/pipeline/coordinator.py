@@ -301,6 +301,8 @@ class Coordinator(
         # PLANNING and IMPLEMENTATION alternate only after an actual dispatch.
         # Starting at PLANNING gives IMPLEMENTATION the first contested turn.
         self._last_fair_stage: StageName = StageName.PLANNING
+        # Delay-less retries keep their queue lease but wait for the next tick.
+        self._delay_less_retry_ids: set[int] = set()
         # A StageQueue's capacity only bounds that one stage.  This permit
         # set is the coordinator-wide admission budget: an item acquires one
         # permit on first entry and keeps it while it moves between queues,

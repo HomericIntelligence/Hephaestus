@@ -9,6 +9,7 @@ import pytest
 
 from hephaestus.automation.pipeline.coordinator import Coordinator
 from hephaestus.automation.pipeline.coordinator_types import (
+    _IMPLEMENTATION_FILE_CLAIMS_PAYLOAD,
     PipelineConfig,
     _ActiveRepoIssueSource,
     _DirectIssueSource,
@@ -250,6 +251,58 @@ def test_direct_source_discards_live_duplicate_deferred_record_and_continues_fif
     ]
 
 
+def test_direct_deferred_overlap_skips_only_blocked_rows_then_admits_oldest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preserve deferred FIFO eligibility around a real active file claim."""
+    coordinator = _coordinator(tmp_path, serialize_file_overlap=True)
+    owner = _item(900, StageName.PR_REVIEW)
+    owner_claims = frozenset({(("org", "repo-a"), "src/shared.py")})
+    owner.payload[_IMPLEMENTATION_FILE_CLAIMS_PAYLOAD] = owner_claims
+    other = _item(901)
+    for item in (owner, other):
+        assert coordinator._push_item(item, item.stage, enter=True)
+
+    source = _DirectIssueSource(
+        repo="repo-a",
+        issues=deque([101, 102]),
+        base_sha="a" * 40,
+        run_nonce="nonce",
+    )
+    coordinator._direct_issue_source = source
+    classified: list[int] = []
+
+    def prepare(_source: _DirectIssueSource, issue: int) -> WorkItem:
+        classified.append(issue)
+        item = _item(issue, StageName.IMPLEMENTATION)
+        claims = owner_claims if issue == 101 else frozenset({(("org", "repo-a"), "src/other.py")})
+        item.payload[_IMPLEMENTATION_FILE_CLAIMS_PAYLOAD] = claims
+        return item
+
+    monkeypatch.setattr(coordinator, "_prepare_direct_issue_item", prepare)
+
+    assert coordinator._drain_direct_issue_source() == 0
+    assert classified == [101, 102]
+    assert [record.item.issue for record in source.deferred] == [101, 102]
+
+    _release(coordinator, other)
+    assert coordinator._drain_direct_issue_source() == 1
+    assert [record.item.issue for record in source.deferred] == [101]
+    assert [item.issue for item in coordinator.queues[StageName.IMPLEMENTATION].snapshot()] == [102]
+    assert coordinator._direct_issue_source is source
+
+    _release(coordinator, owner)
+    assert coordinator._drain_direct_issue_source() == 1
+    assert not source.deferred
+    assert coordinator._direct_issue_source is None
+    assert [item.issue for item in coordinator.queues[StageName.IMPLEMENTATION].snapshot()] == [
+        102,
+        101,
+    ]
+    assert classified == [101, 102]
+
+
 def test_direct_deferred_plan_read_error_uses_existing_timer_without_reclassification(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -374,6 +427,53 @@ def test_repo_source_drains_deferred_before_new_rows_and_retains_exhausted_sourc
     assert classified == [101, 102, 103, 104, 105]
     coordinator._drain_repo_issue_sources()
     assert classified == [101, 102, 103, 104, 105]
+
+
+def test_repo_source_discards_live_duplicate_and_exhausts_after_fifo_continuation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Discard a repository-source duplicate, admit its peer, and finish the cursor."""
+    coordinator = _coordinator(tmp_path)
+    saturating = _saturate(coordinator)
+    active, classified = _install_repo_source(
+        coordinator,
+        monkeypatch,
+        [101, 102, 103],
+        {103: StageName.PLANNING},
+    )
+    coordinator._drain_repo_issue_sources()
+    assert [record.item.issue for record in active.deferred] == [101, 102]
+
+    planner = next(item for item in coordinator.items if item.issue == 103)
+    for item in [*saturating, planner]:
+        _release(coordinator, item)
+    duplicate = active.deferred.popleft()
+    assert coordinator._push_item(duplicate.item, duplicate.item.stage, enter=True)
+    active.deferred.appendleft(duplicate)
+
+    coordinator._drain_repo_issue_sources()
+
+    assert classified == [101, 102, 103]
+    assert not active.deferred
+    assert active in coordinator._repo_issue_sources
+    assert [item.issue for item in coordinator.queues[StageName.PLAN_REVIEW].snapshot()] == [
+        101,
+        102,
+    ]
+    assert sorted(
+        item.issue
+        for item in coordinator.items
+        if id(item) in coordinator._live_work_permit_ids and item.issue is not None
+    ) == [101, 102]
+
+    coordinator._drain_repo_issue_sources()
+
+    assert active.exhausted
+    assert active not in coordinator._repo_issue_sources
+    coordinator._drain_repo_issue_sources()
+    assert classified == [101, 102, 103]
+    assert active.source.seeded_count == 3
 
 
 def test_failed_repo_source_releases_cursor_after_deferred_rows_drain(

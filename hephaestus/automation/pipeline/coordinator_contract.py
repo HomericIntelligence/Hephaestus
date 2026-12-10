@@ -97,6 +97,7 @@ if TYPE_CHECKING:
         _repo_entry_source: _RepoEntrySource | None
         _repo_issue_sources: deque[_ActiveRepoIssueSource]
         _last_fair_stage: StageName
+        _delay_less_retry_ids: set[int]
         _live_work_permit_ids: set[int]
         _seen_item_ids: set[int]
         _manual_rebase_selected: set[tuple[str, str, int]]

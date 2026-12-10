@@ -287,12 +287,17 @@ tick does, in order:
  coordinator alternates successful `planning` and `implementation` dispatches.
  It prefers the stage opposite the last successful dispatch and uses the other
  stage when the preferred stage is empty or cannot dispatch. An empty,
- dependency-blocked, or overlap-blocked stage does not consume a turn. This
- arbitration does not change `_DRAIN_ORDER`; the later planning drain still
- handles planning fail-back work. Other queues drain with the per-repo
- in-flight cap. Pending destination-first handoffs are retried before and
- between drains, and bounded direct/repository sources use the admission and
- deferred-FIFO rules below
+ dependency-blocked, or overlap-blocked stage does not consume a turn. Fair
+ arbitration bounds each stage's attempts by its queue depth at entry to that
+ arbitration. A delay-less retry retains its queue lease but cannot dispatch
+ again from fair arbitration or the later planning drain until the next outer
+ tick, so it cannot starve later stages or source admission. Other immediate
+ fail-back work remains eligible within the bounded drains. The arbitration
+ does not change `_DRAIN_ORDER`; the later planning drain still handles planning
+ fail-back work. Other queues use the per-repo in-flight cap. Pending
+ destination-first handoffs are retried
+ before and between drains, and bounded direct/repository sources use the
+ admission and deferred-FIFO rules below
  ([`_drain_implementation`](../hephaestus/automation/pipeline/coordinator.py),
  [`_drain_queues`](../hephaestus/automation/pipeline/coordinator.py),
  [`_drain_pending_handoffs`](../hephaestus/automation/pipeline/coordinator.py),

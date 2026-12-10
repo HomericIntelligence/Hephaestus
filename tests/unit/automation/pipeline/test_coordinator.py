@@ -1220,6 +1220,59 @@ class TestDrainOrder:
 class TestPlanningFairness:
     """PLANNING and IMPLEMENTATION alternate after successful dispatches."""
 
+    @pytest.mark.parametrize("target_stage", [StageName.PLANNING, StageName.IMPLEMENTATION])
+    @pytest.mark.parametrize("block_other_stage", [False, True], ids=["empty-peer", "blocked-peer"])
+    def test_delay_less_retry_waits_for_next_drain_tick(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        target_stage: StageName,
+        block_other_stage: bool,
+    ) -> None:
+        """One outer tick attempts a delay-less retry once and retains its queue lease."""
+        coordinator, _pool, _ = make_coordinator(
+            tmp_path,
+            monkeypatch,
+            max_workers=2,
+            serialize_file_overlap=False,
+            enable_learn=False,
+        )
+        other_stage = (
+            StageName.IMPLEMENTATION if target_stage is StageName.PLANNING else StageName.PLANNING
+        )
+        target = _issue_item(1, target_stage)
+        blocked = _issue_item(2, other_stage)
+        target_stage_runner = StubStage(
+            StageOutcome(Disposition.RETRY, "retry next tick"),
+            StageOutcome(Disposition.RETRY, "retry next tick"),
+            StageOutcome(Disposition.RETRY, "retry next tick"),
+            StageOutcome(Disposition.FINISH_PASS, "old loop exhausted the script"),
+        )
+        coordinator.stages[target_stage] = target_stage_runner
+        coordinator.stages[other_stage] = StubStage(StageOutcome(Disposition.FINISH_PASS, "done"))
+        assert coordinator._push_item(target, target_stage, enter=True) is True
+        if block_other_stage:
+            assert coordinator._push_item(blocked, other_stage, enter=True) is True
+            admit = coordinator._admit
+
+            def admit_unless_blocked(item: WorkItem) -> bool:
+                return item is not blocked and admit(item)
+
+            monkeypatch.setattr(coordinator, "_admit", admit_unless_blocked)
+
+        for tick in range(1, 4):
+            coordinator._drain_queues()
+
+            steps = [call for call in target_stage_runner.calls if call[0] == "step"]
+            assert steps == [("step", 1)] * tick
+            assert coordinator.queues[target_stage].snapshot() == [target]
+            assert id(target) not in coordinator._leases
+            assert id(target) not in coordinator._pending_handoffs
+            assert id(target) in coordinator._live_work_permit_ids
+            if block_other_stage:
+                assert coordinator.queues[other_stage].snapshot() == [blocked]
+                assert id(blocked) not in coordinator._leases
+
     def test_planning_reserve_and_round_robin_start_planner_at_capacity(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1343,7 +1396,8 @@ class TestPlanningFairness:
             _issue_item(11, StageName.PLANNING), StageName.PLANNING, enter=True
         )
         coordinator._drain_queues()
-        _owner_completion = pool.completion_q.get_nowait()
+        # Keep the owner in flight while draining the planner's completion.
+        pool.completion_q.get_nowait()
         coordinator._handle_completion(*pool.completion_q.get_nowait())
         coordinator._drain_queues()
         assert [stage for _, stage in pool.submitted_claims] == ["implementation", "planning"]

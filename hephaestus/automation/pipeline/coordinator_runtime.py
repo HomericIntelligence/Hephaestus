@@ -934,12 +934,14 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         return "error"
 
     def _drain_planning_one(self) -> bool:
-        """Dispatch at most one admissible PLANNING item and preserve retry order."""
+        """Dispatch at most one eligible PLANNING item and preserve retry order."""
         stage_name = ct.StageName.PLANNING
         queue = self.queues[stage_name]
         for index, candidate in enumerate(queue.snapshot()):
             if self.shutdown.is_set():
                 return False
+            if id(candidate) in self._delay_less_retry_ids:
+                continue
             item = self._claim_item(stage_name, index=index)
             if item is not candidate:  # pragma: no cover - coordinator-thread atomic
                 if item is not None:
@@ -954,7 +956,11 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         return False
 
     def _drain_fair_planning_implementation(self) -> None:
-        """Alternate turns after dispatch, without changing global drain order."""
+        """Alternate turns with bounded attempts and next-tick retry eligibility."""
+        remaining = {
+            stage_name: len(self.queues[stage_name])
+            for stage_name in (ct.StageName.PLANNING, ct.StageName.IMPLEMENTATION)
+        }
         unavailable: set[ct.StageName] = set()
         while not self.shutdown.is_set():
             preferred = (
@@ -970,6 +976,9 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
             for stage_name in (preferred, fallback):
                 if stage_name in unavailable:
                     continue
+                if remaining[stage_name] == 0:
+                    unavailable.add(stage_name)
+                    continue
                 dispatched = (
                     self._drain_implementation(max_dispatches=1)
                     if stage_name is ct.StageName.IMPLEMENTATION
@@ -978,6 +987,7 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
                 if not dispatched:
                     unavailable.add(stage_name)
                     continue
+                remaining[stage_name] -= 1
                 self._last_fair_stage = stage_name
                 self._drain_pending_handoffs()
                 break
@@ -986,6 +996,7 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
 
     def _drain_queues(self) -> None:
         """Drain queues downstream-first with admission control."""
+        self._delay_less_retry_ids.clear()
         # A transition that previously found a full target owns its source
         # lease.  Retry it before ordinary draining, then again after each
         # stage: draining a target can open exactly the slot it needs.
@@ -1415,6 +1426,7 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         if delay is None:
             if not self._restore_source_lease(item):
                 raise RuntimeError("retry requires an owned source lease")
+            self._delay_less_retry_ids.add(id(item))
         else:
             self._timer_park(item, float(delay))
 

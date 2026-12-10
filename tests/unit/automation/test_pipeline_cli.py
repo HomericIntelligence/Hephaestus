@@ -572,7 +572,7 @@ def test_provider_max_concurrency_warns_only_above_the_cap(
     provider_cap: int,
     warning_expected: bool,
 ) -> None:
-    """C=N-1 warns once; C=N and C=N+1 do not warn."""
+    """C=N+1 warns once; C=N and C=N-1 do not warn."""
     from hephaestus.automation.pipeline import coordinator
 
     cli = _cli()
@@ -664,4 +664,5 @@ def test_provider_max_concurrency_warning_lists_sorted_active_providers_once(
     message = warnings[0].getMessage()
     assert "C=4" in message
     assert "N=3" in message
-    assert "codex,opencode" in message
+    providers = message.split("active providers ", 1)[1].split(".", 1)[0]
+    assert providers == "codex,opencode"

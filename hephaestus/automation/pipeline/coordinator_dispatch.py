@@ -17,7 +17,7 @@ class ImplementationDispatcher(_CoordinatorHost):
     """Own dependency-safe implementation admission and file reservations."""
 
     def _drain_implementation(self, *, max_dispatches: int | None = None) -> bool:
-        """Apply dependency and file reservations, then dispatch ready items."""
+        """Apply dependency and file reservations, then dispatch eligible ready items."""
         q = self.queues[ct.StageName.IMPLEMENTATION]
         if not len(q):
             return False
@@ -41,7 +41,7 @@ class ImplementationDispatcher(_CoordinatorHost):
             if id(duplicate) in self._leases:
                 return False
 
-        items = q.snapshot()
+        items = [item for item in q.snapshot() if id(item) not in self._delay_less_retry_ids]
         dispatch_items = self._select_implementation_dispatch(items)
         for item in dispatch_items:
             if self.shutdown.is_set() or not self._admit(item):
