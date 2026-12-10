@@ -11,6 +11,7 @@ dependencies = []
 
 [project.entry-points."hephaestus.codex_isolation_adapters"]
 codex-podman = "codex_podman_adapter.lifecycle:factory"
+codex-podman-applehv = "codex_podman_adapter.applehv:factory"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
