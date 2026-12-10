@@ -168,8 +168,9 @@ def _exchange_timeout(message: dict[str, Any]) -> float:
         return 40.0
     command = message.get("command")
     nested = isinstance(command, dict)
-    budgets = command.get("budgets", {}) if nested else message.get("budgets", {})
-    deadline = budgets.get("deadlineSeconds") if isinstance(budgets, dict) else None
+    raw_budgets = command.get("budgets") if isinstance(command, dict) else message.get("budgets")
+    budgets = raw_budgets if isinstance(raw_budgets, dict) else {}
+    deadline = budgets.get("deadlineSeconds")
     if type(deadline) is int and deadline > 0:
         if nested:
             return float(deadline) + 60.0

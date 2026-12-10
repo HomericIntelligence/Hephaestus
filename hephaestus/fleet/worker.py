@@ -340,15 +340,15 @@ class FleetWorker:
     ) -> dict[str, Any]:
         """Run the local flattened or cross-host nested stage protocol."""
         if isinstance(message.get("command"), dict):
-            from hephaestus.fleet.pipeline_stage_runner import run_stage
+            from hephaestus.fleet.pipeline_stage_runner import run_stage as run_pipeline_stage
 
-            return run_stage(
+            return run_pipeline_stage(
                 self, message, prompt_body=prompt_body, object_channel=object_channel
             )
-        from hephaestus.fleet.stage_runner import run_stage
+        from hephaestus.fleet.stage_runner import run_stage as run_local_stage
 
         resolved = prompt_body.decode() if isinstance(prompt_body, bytes) else prompt_body
-        return run_stage(self, message, prompt_body=resolved)
+        return run_local_stage(self, message, prompt_body=resolved)
 
     def _execute(self, command: dict[str, Any]) -> dict[str, Any]:
         operation = command["operation"]

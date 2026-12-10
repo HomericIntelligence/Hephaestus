@@ -595,7 +595,12 @@ def test_restart_probe_reattaches_without_resending() -> None:
 def test_contained_admission_probe_binds_session_workspace_and_lease(tmp_path, monkeypatch) -> None:
     """The contained worker accepts a real admitted session and rejects foreign ids."""
     from hephaestus.fleet.pipeline_stage_runner import StageRefusalError
-    from tests.unit.fleet.test_stage_runner_pipeline import FakeGitOps, FakePR, make_runner, make_worker
+    from tests.unit.fleet.test_stage_runner_pipeline import (
+        FakeGitOps,
+        FakePR,
+        make_runner,
+        make_worker,
+    )
 
     worker = make_worker(tmp_path)
 
@@ -695,7 +700,12 @@ def test_contained_admission_probe_binds_session_workspace_and_lease(tmp_path, m
 def test_contained_admission_probe_rejects_foreign_workspace(tmp_path, monkeypatch) -> None:
     """An admitted session bound to a different workspace is refused."""
     from hephaestus.fleet.pipeline_stage_runner import StageRefusalError
-    from tests.unit.fleet.test_stage_runner_pipeline import FakeGitOps, FakePR, make_runner, make_worker
+    from tests.unit.fleet.test_stage_runner_pipeline import (
+        FakeGitOps,
+        FakePR,
+        make_runner,
+        make_worker,
+    )
 
     worker = make_worker(tmp_path)
     worker.environment_registry = object()  # type: ignore[assignment]

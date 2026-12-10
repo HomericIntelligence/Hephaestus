@@ -12,12 +12,12 @@ from typing import Any
 
 import pytest
 
-from hephaestus.fleet.stage_contract import RESULT_SCHEMA, STAGE_SCHEMA, bind_result, digest
 from hephaestus.fleet.pipeline_stage_runner import (
     StageRefusalError,
     StageRunner,
     StageTestOutcome,
 )
+from hephaestus.fleet.stage_contract import RESULT_SCHEMA, STAGE_SCHEMA, bind_result, digest
 from hephaestus.fleet.worker import FleetWorker
 
 pytestmark = pytest.mark.precommit
