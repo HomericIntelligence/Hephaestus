@@ -59,7 +59,7 @@ _ZERO_DIGEST_RE = re.compile(r"0{40}|0{64}\Z")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _TEXT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+()/-]{0,511}\Z")
 _URL_RE = re.compile(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[^\s]*)?\Z")
-_SIGNING_IDENTITY_RE = re.compile(r"[A-Za-z][A-Za-z0-9 ._+():-]{0,255}\Z")
+_SIGNING_IDENTITY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+()/-]{0,255}\Z")
 _REVISION_RE = re.compile(r"[0-9a-f]{40}\Z")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
@@ -278,7 +278,7 @@ def _bind_catalog_inputs(
     if base_image_digest is not None:
         if _SHA256_RE.fullmatch(base_image_digest) is None:
             raise BuildReleaseError("base image digest is invalid")
-        if image is not None and image.group("digest") != base_image_digest:
+        if image is None or image.group("digest") != base_image_digest:
             raise BuildReleaseError("base image digest does not match the Containerfile")
         document["oci"]["base_image_digest"] = base_image_digest
     elif image is not None:
@@ -365,6 +365,8 @@ def build_release(
     catalog_source = catalog_path if catalog_path is not None else DEFAULT_CATALOG
     catalog_bytes = _read_input(boundary, catalog_source, "release catalog")
     catalog_document = _canonical_document(catalog_bytes, "release catalog")
+    # Validate the complete input structure before reading any binding fields.
+    ReleaseCatalog.from_mapping(catalog_document)
     containerfile_source = containerfile if containerfile is not None else DEFAULT_CONTAINERFILE
     containerfile_bytes = _read_input(boundary, containerfile_source, "Containerfile")
     catalog_document = _bind_catalog_inputs(

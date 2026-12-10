@@ -460,6 +460,85 @@ def test_non_linux_codex_binary_is_rejected(tmp_path: Path, module: Any) -> None
         )
 
 
+def test_unparseable_containerfile_cannot_prove_base_image_identity(
+    tmp_path: Path, module: Any
+) -> None:
+    """A supplied base digest still must be provably present in Containerfile."""
+    fixture = _fixture(tmp_path, module)
+    fixture["fs"].files[fixture["containerfile"]] = b"FROM scratch AS runtime\n"
+    with pytest.raises(module.BuildReleaseError, match="does not match"):
+        _build(module, fixture, base_image_digest="6" * 64)
+
+
+def test_measured_archive_digest_replaces_a_preexisting_catalog_digest(
+    tmp_path: Path, module: Any
+) -> None:
+    """A stale catalog digest cannot outrank the digest of saved OCI bytes."""
+    fixture = _fixture(tmp_path, module)
+    catalog = dict(fixture["catalog"])
+    catalog["oci"]["archive_sha256"] = "0" * 64
+    fixture["fs"].files[fixture["catalog_path"]] = canonical_json(catalog)
+    result = _build(module, fixture)
+    measured = hashlib.sha256(_OCI).hexdigest()
+    assert result.manifest.oci_archive_sha256 == measured
+    assert result.manifest.oci_archive_sha256 != "0" * 64
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected_error"),
+    [
+        ("podman_signing_identity", "Developer ID Installer: Observed Publisher", "identity"),
+        ("supported_build", " ", "supported build"),
+        ("base_image_digest", "not-a-digest", "invalid"),
+    ],
+)
+def test_invalid_explicit_identity_inputs_are_rejected(
+    tmp_path: Path, module: Any, field: str, value: str, expected_error: str
+) -> None:
+    """Explicit identity input is bounded and fail-closed when invalid."""
+    fixture = _fixture(tmp_path, module)
+    with pytest.raises(module.BuildReleaseError, match=expected_error):
+        _build(module, fixture, **{field: value})
+
+
+def test_codex_binary_requires_an_explicit_release_tag(tmp_path: Path, module: Any) -> None:
+    """A measured binary never fabricates its release identity."""
+    fixture = _fixture(tmp_path, module)
+    fixture["fs"].files[fixture["catalog_path"]] = canonical_json(
+        load_release_catalog().to_mapping()
+    )
+    fixture["fs"].files[tmp_path / "codex"] = ELF_AARCH64
+    with pytest.raises(module.BuildReleaseError, match="release tag"):
+        _build(module, fixture, codex_binary=tmp_path / "codex")
+
+
+@pytest.mark.parametrize(
+    "binary",
+    [
+        ELF_AARCH64[:4] + b"\x01" + ELF_AARCH64[5:],
+        ELF_AARCH64[:5] + b"\x02" + ELF_AARCH64[6:],
+        ELF_AARCH64[:18] + b"\x3e\x00" + ELF_AARCH64[20:],
+    ],
+)
+def test_non_aarch64_linux_elf_is_rejected(tmp_path: Path, module: Any, binary: bytes) -> None:
+    """The Codex binary must remain 64-bit little-endian Linux aarch64."""
+    fixture = _fixture(tmp_path, module)
+    fixture["fs"].files[tmp_path / "codex"] = binary
+    with pytest.raises(module.BuildReleaseError, match="aarch64"):
+        _build(module, fixture, codex_binary=tmp_path / "codex")
+
+
+def test_catalog_shape_is_validated_before_bound_fields(tmp_path: Path, module: Any) -> None:
+    """Malformed source schema fails at the boundary instead of a field access error."""
+    fixture = _fixture(tmp_path, module)
+    raw = load_release_catalog().to_mapping()
+    del raw["oci"]
+    fixture["fs"].files[fixture["catalog_path"]] = canonical_json(raw)
+    with pytest.raises(CodexAdapterDistributionError):
+        _build(module, fixture)
+    assert fixture["runner"].calls == []
+
+
 def test_release_catalog_placeholder_values_stay_unresolved_at_base() -> None:
     """Verify that the tracked catalog still carries unresolved placeholders."""
     raw = load_release_catalog().to_mapping()
