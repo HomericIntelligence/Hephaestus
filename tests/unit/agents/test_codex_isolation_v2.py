@@ -23,7 +23,7 @@ def _request_v2(tmp_path: Path, **changes: Any) -> Any:
     bindings = (
         "1" * 64,
         "2" * 64,
-        "hephaestus-codex-1111",
+        "hephaestus-isolation-1111",
         "3" * 64,
         "4" * 64,
         "5" * 64,
@@ -45,7 +45,7 @@ def _request_v2(tmp_path: Path, **changes: Any) -> Any:
     values: dict[str, Any] = {
         "schema_version": 2,
         "run_nonce": "a" * 64,
-        "entry_point_name": "codex-podman",
+        "entry_point_name": "podman-linux",
         "adapter_api_version": 1,
         "package_version": "1.0.0",
         "release_manifest_digest": bindings[0],
@@ -224,7 +224,7 @@ def test_v2_prepared_binds_the_request_and_rejects_a_changed_binding(tmp_path: P
     prepared = _prepared_v2(request)
     iso.validate_prepared_v2(request, prepared)
 
-    changed = dataclasses.replace(prepared, machine_identity="hephaestus-codex-2222")
+    changed = dataclasses.replace(prepared, machine_identity="hephaestus-isolation-2222")
     with pytest.raises(iso.CodexIsolationError, match="codex_adapter_request_mismatch"):
         iso.validate_prepared_v2(request, changed)
 

@@ -40,7 +40,7 @@ STEP_TEMPLATES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "install",
         (
-            "hephaestus-install-codex-podman-adapter",
+            "hephaestus-install-agent-isolation-adapter",
             "install",
             "--release-manifest",
             "{manifest}",
@@ -102,7 +102,7 @@ STEP_TEMPLATES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "cleanup",
         (
-            "hephaestus-install-codex-podman-adapter",
+            "hephaestus-install-agent-isolation-adapter",
             "remove",
             "--install-root",
             "{install_root}",
