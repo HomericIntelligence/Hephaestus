@@ -271,7 +271,7 @@ def test_snapshot_base_accepts_any_owner_and_mode(
             return None
 
     owners = {"current": os.geteuid(), "root": 0, "other": os.geteuid() + 1}
-    metadata = SimpleNamespace(st_mode=stat.S_IFDIR | mode, st_uid=owners[owner])
+    metadata = SimpleNamespace(st_mode=stat.S_IFDIR | mode, st_size=0, st_uid=owners[owner])
     monkeypatch.setattr(os, "fstat", lambda _descriptor: metadata)
 
     strict_verify_snapshot_base(Binding())
@@ -294,7 +294,7 @@ def test_snapshot_base_rejects_a_non_directory_bound_descriptor(
         def close(self, *, preserve_error: bool) -> None:
             return None
 
-    metadata = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=os.geteuid())
+    metadata = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_size=0, st_uid=os.geteuid())
     monkeypatch.setattr(os, "fstat", lambda _descriptor: metadata)
 
     with pytest.raises(LearnDeliveryError, match="dependency tree is unavailable"):

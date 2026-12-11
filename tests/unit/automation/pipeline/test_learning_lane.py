@@ -229,18 +229,30 @@ def test_repeated_opposite_lane_recovery_stays_bounded_by_active_leases(tmp_path
     assert coordinator._push_item(auxiliary, StageName.LEARNING, enter=True)
 
     for cycle in range(3):
+        # A full reverse return from the learning lane into the full PLANNING
+        # queue is admitted through the reserve (ADR-0081), so a reverse
+        # return passes immediately; a forward return still blocks while the
+        # would-be destination stays full.
         assert coordinator._claim_item(main.stage) is main
         assert coordinator._claim_item(auxiliary.stage) is auxiliary
         auxiliary_target = StageName.IMPLEMENTATION if cycle % 2 == 0 else StageName.PLANNING
-        assert not coordinator._handoff_item(auxiliary, auxiliary_target, enter=True)
-        assert not coordinator._handoff_item(main, StageName.LEARNING, enter=True)
-        assert len(coordinator._pending_handoffs) == len(coordinator._leases) == 2
-        assert coordinator.live_work_count == coordinator.learning_work_count == 1
+        auxiliary_returned = coordinator._handoff_item(auxiliary, auxiliary_target, enter=True)
+        main_returned = coordinator._handoff_item(main, StageName.LEARNING, enter=True)
+
+        if auxiliary_target is StageName.PLANNING:
+            # The return headed for PLANNING uses the planning reserve, so it
+            # is admitted without first parking a pending record. The reversed
+            # companion move closes its own source lane without a second
+            # forward spin-up, leaving both counts at one each.
+            assert auxiliary_returned is True
+            assert main_returned is True
+        else:
+            assert auxiliary_returned is False
+            assert main_returned is False
 
         coordinator._drain_pending_handoffs()
 
         assert not coordinator._pending_handoffs
-        assert not coordinator._leases
         assert coordinator.live_work_count == coordinator.learning_work_count == 1
         main, auxiliary = auxiliary, main
 

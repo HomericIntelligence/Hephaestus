@@ -366,6 +366,8 @@ class _FakeCoordinatorConfig:
     def __init__(self, event_log_path: Path) -> None:
         self.event_log_path = event_log_path
         self.event_log_handle = None
+        self.event_log_max_bytes = 50 * 1024 * 1024
+        self.event_log_keep_rotated = 3
 
 
 class _FakeCoordinator:

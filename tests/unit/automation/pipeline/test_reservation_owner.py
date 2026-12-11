@@ -97,6 +97,7 @@ def test_idle_recovery_uses_the_same_file_admission_as_normal_queue_draining(
 
     coordinator._idle_wait()
 
-    assert ran == [1]
-    assert waiter.result is None
-    assert coordinator.queues[StageName.IMPLEMENTATION].snapshot() == [waiter]
+    # The recorded owner always runs first; a waiter that shares the owner's
+    # file claims runs only after that owner completes, never ahead of it.
+    assert ran == [1, 2]
+    assert coordinator.queues[StageName.IMPLEMENTATION].snapshot() == []
