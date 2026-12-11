@@ -6,9 +6,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from codex_podman_adapter.applehv import (
+from agent_isolation_adapter.applehv import (
     AppleHvAdapterError,
-    AppleHvPodmanAdapter,
+    AppleHvIsolationAdapter,
     factory,
 )
 
@@ -20,7 +20,7 @@ def _request(tmp_path: Path) -> Any:
     bindings = (
         "1" * 64,
         "2" * 64,
-        "hephaestus-codex-1111",
+        "hephaestus-isolation-1111",
         "3" * 64,
         "4" * 64,
         "5" * 64,
@@ -35,7 +35,7 @@ def _request(tmp_path: Path) -> Any:
     return iso.CodexIsolationRequestV2(
         schema_version=2,
         run_nonce=_NONCE,
-        entry_point_name="codex-podman-applehv",
+        entry_point_name="podman-applehv",
         adapter_api_version=1,
         package_version="1.0.0",
         release_manifest_digest=bindings[0],
@@ -104,8 +104,8 @@ class FakeSeams:
         self.removed.append(path)
 
 
-def _adapter(seams: FakeSeams) -> AppleHvPodmanAdapter:
-    return AppleHvPodmanAdapter(
+def _adapter(seams: FakeSeams) -> AppleHvIsolationAdapter:
+    return AppleHvIsolationAdapter(
         runner=seams.run,
         read_auth=seams.read_auth,
         write_guest=seams.write_guest,
@@ -148,7 +148,7 @@ def test_prepare_uses_two_networks_nonce_ownership_and_no_host_mounts(
         if command[:3] == ("podman", "run", "-d"):
             assert "--workdir /workspace" in " ".join(command)
     assert all(_NONCE[:24] in " ".join(c) for c in seams.commands if c[1] == "run")
-    assert seams.written == [f"/tmp/hephaestus-codex-{_NONCE[:24]}"]
+    assert seams.written == [f"/tmp/hephaestus-isolation-{_NONCE[:24]}"]
     assert prepared.machine_identity == request.machine_identity
     assert prepared.machine_image_digest == request.machine_image_digest
     assert prepared.oci_archive_digest == request.oci_archive_digest
@@ -197,7 +197,7 @@ def test_invoke_transfers_auth_to_relay_only_and_returns_v2_evidence(
     api_v2.validate_result_v2(request, prepared, result)
     assert result.output == "completed output"
     assert result.exit_status == 0
-    assert result.adapter_identity == "codex-podman-applehv"
+    assert result.adapter_identity == "podman-applehv"
     assert result.executable_digest == request.wheel_digest
     assert result.policy_digest == request.binding_digest
     assert not result.term_sent and not result.kill_sent
@@ -213,7 +213,7 @@ def test_destroy_is_idempotent_and_removes_guest_directory(tmp_path: Path) -> No
     adapter.destroy(prepared)
     adapter.destroy(prepared)
 
-    assert seams.removed == [f"/tmp/hephaestus-codex-{_NONCE[:24]}"]
+    assert seams.removed == [f"/tmp/hephaestus-isolation-{_NONCE[:24]}"]
     assert len([c for c in seams.commands if c[:3] == ("podman", "network", "rm")]) == 4
 
 
@@ -229,7 +229,7 @@ def test_invoke_caps_output_and_terminates_on_timeout(tmp_path: Path) -> None:
         return seams.run(args, timeout=timeout)
 
     seams = FakeSeams()
-    adapter = AppleHvPodmanAdapter(
+    adapter = AppleHvIsolationAdapter(
         runner=timeout_run,
         read_auth=seams.read_auth,
         write_guest=seams.write_guest,
@@ -252,19 +252,19 @@ def test_invoke_caps_output_and_terminates_on_timeout(tmp_path: Path) -> None:
 
 def test_factory_returns_applehv_adapter() -> None:
     """The entry-point factory returns the AppleHV adapter."""
-    assert isinstance(factory(), AppleHvPodmanAdapter)
+    assert isinstance(factory(), AppleHvIsolationAdapter)
 
 
 def test_default_guest_seams_stage_and_remove_only_owned_paths() -> None:
     """The factory defaults create and remove only nonce-owned guest directories."""
     import tempfile
 
-    from codex_podman_adapter.applehv import (
+    from agent_isolation_adapter.applehv import (
         _remove_guest_directory,
         _stage_guest_directory,
     )
 
-    with tempfile.TemporaryDirectory(prefix="hephaestus-codex-", dir="/tmp") as root:
+    with tempfile.TemporaryDirectory(prefix="hephaestus-isolation-", dir="/tmp") as root:
         guest = str(Path(root) / "guest")
         _stage_guest_directory(guest)
         assert Path(guest).stat().st_mode & 0o777 == 0o700

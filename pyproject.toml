@@ -111,13 +111,13 @@ automation = [
     "pydantic>=2.12.5,<3",
     "sigstore>=4.5,<5",
 ]
-codex-adapter = ["hephaestus-codex-podman-adapter"]
+agent-isolation-adapter = ["hephaestus-agent-isolation-adapter"]
 
 [tool.uv]
 default-groups = ["dev", "automation"]
 
 [tool.uv.sources]
-hephaestus-codex-podman-adapter = { path = "packages/hephaestus_codex_podman_adapter" }
+hephaestus-agent-isolation-adapter = { path = "packages/hephaestus_agent_isolation_adapter" }
 
 [project.scripts]
 hephaestus-fleet-build-artifacts = "hephaestus.fleet.build_artifact_server:main"
@@ -127,7 +127,7 @@ hephaestus-fleet-worker = "hephaestus.fleet.worker_cli:main"
 # extra) they report a ConfigurationError with a recovery instruction instead
 # of a raw ModuleNotFoundError (issue #3528).
 hephaestus-automation-loop = "hephaestus.cli.automation_entry:automation_loop_main"
-hephaestus-install-codex-podman-adapter = "hephaestus.cli.automation_entry:install_codex_podman_adapter_main"
+hephaestus-install-agent-isolation-adapter = "hephaestus.cli.automation_entry:install_agent_isolation_adapter_main"
 hephaestus-install-pi-plugins = "hephaestus.agents.pi_plugins:main"
 hephaestus-plan-issues = "hephaestus.cli.automation_entry:plan_issues_main"
 hephaestus-implement-issues = "hephaestus.cli.automation_entry:implement_issues_main"

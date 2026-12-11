@@ -482,7 +482,7 @@ _PUBLIC_ASSET_OPENER = urllib.request.build_opener(_PublicAssetRedirectHandler()
 
 def _request(url: str, *, accept: str, authenticate: bool) -> urllib.request.Request:
     parsed = _validated_https_url(url)
-    headers = {"Accept": accept, "User-Agent": "hephaestus-codex-fixture-provisioner"}
+    headers = {"Accept": accept, "User-Agent": "hephaestus-isolation-fixture-provisioner"}
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if authenticate and parsed.hostname == "api.github.com" and token:
         headers["Authorization"] = f"Bearer {token}"

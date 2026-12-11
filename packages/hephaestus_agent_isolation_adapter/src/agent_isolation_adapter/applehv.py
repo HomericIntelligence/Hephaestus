@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from codex_podman_adapter.relay import ProviderRelay, RelayPolicy
+from agent_isolation_adapter.relay import ProviderRelay, RelayPolicy
 from hephaestus.agents.codex_isolation import (
     CodexDescendantInventoryV1,
     CodexIsolationPreparedV2,
@@ -19,9 +19,9 @@ from hephaestus.agents.codex_isolation import (
     canonical_sha256,
 )
 
-_ADAPTER_DISTRIBUTION = "hephaestus-codex-podman-adapter"
+_ADAPTER_DISTRIBUTION = "hephaestus-agent-isolation-adapter"
 _ADAPTER_VERSION = "1.0.0"
-_ENTRY_POINT = "codex-podman-applehv"
+_ENTRY_POINT = "podman-applehv"
 _OUTPUT_LIMIT_BYTES = 256 * 1024
 _IMAGE = "registry.invalid/adapter@sha256:"
 _DEFAULT_RELAY_ENDPOINT = "https://relay.invalid/provider"
@@ -53,7 +53,7 @@ def _default_runner(
 def _require_guest_path(path: str) -> Path:
     """Require one adapter-owned guest path below the temporary root."""
     target = Path(path)
-    if not target.is_absolute() or not str(target).startswith("/tmp/hephaestus-codex-"):
+    if not target.is_absolute() or not str(target).startswith("/tmp/hephaestus-isolation-"):
         raise AppleHvAdapterError("codex_adapter_initialization_failed")
     return target
 
@@ -74,7 +74,7 @@ def _remove_guest_directory(path: str) -> None:
         shutil.rmtree(target)
 
 
-class AppleHvPodmanAdapter:
+class AppleHvIsolationAdapter:
     """Prepare, invoke, and destroy one AppleHV runtime and relay pair."""
 
     adapter_distribution = _ADAPTER_DISTRIBUTION
@@ -177,7 +177,7 @@ class AppleHvPodmanAdapter:
             raise AppleHvAdapterError("codex_adapter_request_mismatch")
         self._request = request
         nonce = request.run_nonce
-        self._guest = f"/tmp/hephaestus-codex-{nonce[:24]}"
+        self._guest = f"/tmp/hephaestus-isolation-{nonce[:24]}"
         self._guest_removed = False
         self._internal = f"codex-internal-{nonce[:24]}"
         self._egress = f"codex-egress-{nonce[:24]}"
@@ -319,6 +319,6 @@ class AppleHvPodmanAdapter:
         self._cleanup()
 
 
-def factory() -> AppleHvPodmanAdapter:
+def factory() -> AppleHvIsolationAdapter:
     """Return the AppleHV adapter factory object."""
-    return AppleHvPodmanAdapter()
+    return AppleHvIsolationAdapter()

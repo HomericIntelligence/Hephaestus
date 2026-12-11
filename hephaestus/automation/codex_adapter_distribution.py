@@ -608,7 +608,7 @@ def validate_lock_against_release(
     ) or lock.release_catalog_sha256 != _mapping_digest(catalog):
         raise CodexAdapterDistributionError("deployment lock does not bind the release")
     if lock.release_id != manifest.release_id or lock.machine_name != (
-        f"hephaestus-codex-{lock.release_manifest_sha256}"
+        f"hephaestus-isolation-{lock.release_manifest_sha256}"
     ):
         raise CodexAdapterDistributionError("deployment lock machine is not release-bound")
     bound_pairs = (
@@ -1406,7 +1406,7 @@ def create_candidate_machine(
     timeout: float = 120.0,
 ) -> str:
     """Create one uniquely named rootless AppleHV candidate machine."""
-    name = f"hephaestus-codex-{_mapping_digest(manifest)}"
+    name = f"hephaestus-isolation-{_mapping_digest(manifest)}"
     try:
         validate_podman_machine_name(name)
     except PodmanMachineError as exc:
@@ -1481,7 +1481,9 @@ def remove_incomplete_candidate(
 ) -> bool:
     """Remove one incomplete candidate without changing the prior deployment."""
     expected = (
-        f"hephaestus-codex-{_mapping_digest(manifest)}" if manifest is not None else candidate_name
+        f"hephaestus-isolation-{_mapping_digest(manifest)}"
+        if manifest is not None
+        else candidate_name
     )
     if candidate_name != expected:
         raise PodmanProvisioningError(
@@ -1593,7 +1595,7 @@ def _start_and_verify_machine(
     timeout: float,
 ) -> None:
     """Start the candidate and verify its running state and health."""
-    name = f"hephaestus-codex-{release_digest}"
+    name = f"hephaestus-isolation-{release_digest}"
     _require_success(
         seams.run(["podman", "machine", "start", name], timeout), "machine start failed"
     )
@@ -1634,7 +1636,7 @@ def install_adapter(
     package_path = release_root / "packages" / catalog.podman.installer_asset
     wheel_path = release_root / manifest.adapter_wheel_asset
     archive_path = release_root / manifest.oci_archive_asset
-    name = f"hephaestus-codex-{digest}"
+    name = f"hephaestus-isolation-{digest}"
     machine_created = False
     try:
         for path, expected, label in (

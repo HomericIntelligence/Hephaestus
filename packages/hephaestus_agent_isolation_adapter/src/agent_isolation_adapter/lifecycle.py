@@ -1,4 +1,4 @@
-"""Self-contained Linux Podman Codex isolation adapter."""
+"""Self-contained Podman isolation adapter for Hephaestus agent guests."""
 
 import contextlib
 import os
@@ -17,9 +17,9 @@ from hephaestus.agents.codex_isolation import (
     parse_version_output,
 )
 
-_ADAPTER_DISTRIBUTION = "hephaestus-codex-podman-adapter"
+_ADAPTER_DISTRIBUTION = "hephaestus-agent-isolation-adapter"
 _ADAPTER_VERSION = "1.0.0"
-_CONTAINER_NAME_PREFIX = "codex-adapter-"
+_CONTAINER_NAME_PREFIX = "isolation-adapter-"
 _TMPFS = "/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777"
 _TIMEOUT_EXIT_CODE = 124
 
@@ -68,7 +68,7 @@ def _mount_args(mounts: tuple[str, ...], writable: bool) -> list[str]:
     return args
 
 
-class CodexPodmanAdapter:
+class PodmanIsolationAdapter:
     """The entry-point factory returns this object."""
 
     adapter_distribution = _ADAPTER_DISTRIBUTION
@@ -384,6 +384,6 @@ class CodexPodmanAdapter:
         return None
 
 
-def factory() -> CodexPodmanAdapter:
+def factory() -> PodmanIsolationAdapter:
     """Return the locked adapter instance."""
-    return CodexPodmanAdapter()
+    return PodmanIsolationAdapter()
