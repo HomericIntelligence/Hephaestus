@@ -520,12 +520,21 @@ class FilesystemArtifactStore:
         for selected in kinds:
             if selected is ArtifactKind.HISTORY:
                 issue_root = self.root / "issues" / str(issue_number)
-                paths = [
-                    *(issue_root / "history").glob("*.md"),
-                    *(issue_root / "records").glob("*.md"),
-                ]
-                paths.sort(key=lambda path: (path.stat().st_mtime_ns, path.name))
-                for path in paths:
+
+                # Plain append-only history stays chronological (oldest first).
+                plain_paths = sorted(
+                    (issue_root / "history").glob("*.md"),
+                    key=lambda path: (path.stat().st_mtime_ns, path.name),
+                )
+                # Marker-keyed history replaces one record per marker while keeping
+                # a stable order: a replacement rewrites the marker digest file, so
+                # newest keyed revision sorts first within the keyed slice. This keeps
+                # a keyed record from jumping the position of later appended entries.
+                keyed_paths = sorted(
+                    (issue_root / "records").glob("*.md"),
+                    key=lambda path: path.name,
+                )
+                for path in (*plain_paths, *keyed_paths):
                     body = _read_note(path)
                     if body:
                         artifacts.append(_filesystem_artifact(path, self.root, selected, body))
