@@ -110,7 +110,7 @@ optional. Make the adapter mandatory only in a separate reviewed change.
 The repository CI operator owns the host, the base image, and enrollment. Do
 not use a shared developer Mac and do not use the operator-managed runner from
 `docs/runbooks/local-ci-podman.md`. That runner keeps its own Podman
-installation and `hephaestus-ci` machine. It cannot pass the preflight.
+installation and "hephaestus-ci" machine. It cannot pass the preflight.
 
 The clean base image contains only Python 3.13, `uv`, `git`, the `gh` CLI, and
 the GitHub Actions runner service. It must not contain any of these items:
@@ -222,7 +222,7 @@ deletes only machines and images in the ownership record.
 ### Operator-owned exclusions
 
 Do not change, stop, or remove an operator-owned Podman installation. Do not
-enroll the operator-managed `hephaestus-ci` runner in the evidence lane. Do not
+enroll the operator-managed "hephaestus-ci" runner in the evidence lane. Do not
 reuse its machine or its Podman configuration. If the preflight finds any
 Podman state, stop the dispatch and reimage the host. The preflight never
 cleans state for the operator.
@@ -237,12 +237,12 @@ first evidence dispatch:
    state remains.
 3. Enroll the runner in the Apple Silicon runner group owned by the operator.
 4. Add the labels `self-hosted`, `macOS`, `ARM64`, and
-   `hephaestus-codex-realhost` to that runner.
+   "hephaestus-codex-realhost" to that runner.
 5. Confirm the runner is online, then dispatch
    `.github/workflows/codex-adapter-real-host.yml` by hand after the signed
    release.
 
-The `hephaestus-codex-realhost` label procedure: add the label only to a runner
+The "hephaestus-codex-realhost" label procedure: add the label only to a runner
 whose reimage and enrollment are complete. Remove the label before any manual
 maintenance. Do not add the label to a hosted runner. The workflow cannot run
 on public Ubuntu runners.

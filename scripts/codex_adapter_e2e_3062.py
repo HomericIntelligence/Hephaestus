@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -356,7 +357,7 @@ def _observed_host_facts(
         install_root,
         Path.home() / ".codex",
         Path.home() / ".config" / "codex",
-        Path("/tmp/hephaestus-codex"),
+        Path(tempfile.gettempdir()) / "hephaestus-codex",
     )
     adapter_paths = tuple(
         str(path) for path in adapter_candidates if path.exists() or path.is_symlink()
