@@ -4,9 +4,13 @@
 import contextlib
 import json
 import os
+import platform
+import shutil
 import subprocess
-from collections.abc import Iterator
+import sys
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -94,6 +98,32 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         action="store_true",
         help="require live package evidence in the nightly Pi smoke tests",
     )
+    group.addoption(
+        "--require-codex-podman-host",
+        action="store_true",
+        help="fail instead of skip when the Codex Podman real-host lane is not ready",
+    )
+    group.addoption(
+        "--codex-adapter-release-manifest",
+        type=Path,
+        metavar="PATH",
+        help="signed release manifest for the Codex Podman adapter host tests",
+    )
+    group.addoption(
+        "--codex-adapter-install-root",
+        type=Path,
+        metavar="PATH",
+        help="owner-only install root for the Codex Podman adapter host tests",
+    )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Register the opt-in real-host marker for strict-marker runs."""
+    config.addinivalue_line(
+        "markers",
+        "codex_podman_host: requires a clean bare-metal Apple Silicon host and "
+        "--require-codex-podman-host",
+    )
 
 
 def _git_supports_path_format() -> bool:
@@ -164,6 +194,249 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         if item.get_closest_marker("contract"):
             item.add_marker(skip)
+
+
+def codex_host_missing_requirements(
+    *,
+    system: str,
+    machine: str,
+    supported_build: bool,
+    podman_executable: str | None,
+    manifest_present: bool,
+    install_root_specified: bool,
+    active_state_present: bool,
+    podman_receipts: tuple[str, ...] = (),
+    machine_config_paths: tuple[str, ...] = (),
+    adapter_paths: tuple[str, ...] = (),
+) -> tuple[str, ...]:
+    """Return stable names for every violation of the clean-host contract."""
+    missing: list[str] = []
+    if system != "darwin":
+        missing.append("operating-system-darwin")
+    if machine != "arm64":
+        missing.append("architecture-arm64")
+    if not supported_build:
+        missing.append("supported-macos-build")
+    if podman_executable:
+        missing.append("podman-absent")
+    if not manifest_present:
+        missing.append("release-manifest")
+    if not install_root_specified:
+        missing.append("install-root")
+    if active_state_present:
+        missing.append("adapter-state-absent")
+    if podman_receipts:
+        missing.append("podman-package-receipt")
+    if machine_config_paths:
+        missing.append("podman-machine-state")
+    if adapter_paths:
+        missing.append("adapter-install-state")
+    return tuple(missing)
+
+
+def codex_artifact_missing_requirements(
+    *,
+    manifest_present: bool,
+    wheel_present: bool,
+    oci_present: bool,
+) -> tuple[str, ...]:
+    """Return stable names of every missing released artifact."""
+    missing: list[str] = []
+    if not manifest_present:
+        missing.append("release-manifest")
+    if not wheel_present:
+        missing.append("adapter-wheel")
+    if not oci_present:
+        missing.append("oci-archive")
+    return tuple(missing)
+
+
+def codex_gate_decision(missing: tuple[str, ...], *, required: bool) -> str:
+    """Return the gate decision for a missing-host lane."""
+    if not missing:
+        return "pass"
+    return "fail" if required else "skip"
+
+
+def _apply_codex_gate(missing: tuple[str, ...], *, required: bool, lane: str) -> None:
+    """Skip or fail a test lane according to the explicit host requirement."""
+    decision = codex_gate_decision(missing, required=required)
+    if decision == "pass":
+        return
+    detail = f"{lane} requirements missing: {', '.join(missing)}"
+    if decision == "fail":
+        pytest.fail(detail)
+    pytest.skip(f"{detail}; pass --require-codex-podman-host to require the lane")
+
+
+def _host_output_if_available(argv: list[str]) -> str:
+    """Return one host query's output, or an empty result on an unsupported host."""
+    try:
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30.0,
+        ).stdout
+    except FileNotFoundError:
+        return ""
+
+
+def _codex_supported_build(manifest: Path) -> bool:
+    """Return whether this host build is listed in the signed manifest."""
+    try:
+        payload: Any = json.loads(manifest.read_text(encoding="utf-8"))
+        supported: Any = payload.get("host", {}).get("supported_builds", ())
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(supported, list) or not supported:
+        return False
+    try:
+        build = subprocess.run(
+            ["/usr/bin/sw_vers", "-buildVersion"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30.0,
+        )
+    except FileNotFoundError:
+        return False
+    return build.returncode == 0 and build.stdout.strip() in supported
+
+
+@pytest.fixture(scope="session")
+def codex_podman_required(pytestconfig: pytest.Config) -> bool:
+    """Return whether the real-host lane must fail closed when absent."""
+    return bool(pytestconfig.getoption("require_codex_podman_host"))
+
+
+@pytest.fixture(scope="session")
+def codex_adapter_release_manifest(
+    pytestconfig: pytest.Config, codex_podman_required: bool
+) -> Path:
+    """Return the signed release manifest or gate the host lane."""
+    option = pytestconfig.getoption("codex_adapter_release_manifest")
+    path = Path(option) if option else None
+    present = path is not None and path.is_file()
+    _apply_codex_gate(
+        codex_artifact_missing_requirements(
+            manifest_present=present, wheel_present=True, oci_present=True
+        ),
+        required=codex_podman_required,
+        lane="Codex Podman release artifact",
+    )
+    assert path is not None
+    return path
+
+
+@pytest.fixture(scope="session")
+def codex_adapter_artifact_paths(
+    codex_adapter_release_manifest: Path, codex_podman_required: bool
+) -> dict[str, Path]:
+    """Return released wheel and OCI archive paths after checking their digests' assets."""
+    from hephaestus.automation.codex_adapter_distribution import parse_release_manifest
+
+    manifest = parse_release_manifest(codex_adapter_release_manifest.read_bytes())
+    wheel = codex_adapter_release_manifest.parent / manifest.adapter_wheel_asset
+    oci = codex_adapter_release_manifest.parent / manifest.oci_archive_asset
+    missing = codex_artifact_missing_requirements(
+        manifest_present=True,
+        wheel_present=wheel.is_file(),
+        oci_present=oci.is_file(),
+    )
+    _apply_codex_gate(
+        missing,
+        required=codex_podman_required,
+        lane="Codex Podman release artifact",
+    )
+    return {"wheel": wheel, "oci": oci}
+
+
+@pytest.fixture(scope="session")
+def codex_adapter_install_root(pytestconfig: pytest.Config, codex_podman_required: bool) -> Path:
+    """Return the selected install root or gate the host lane.
+
+    A clean host has no install directory yet. The installer creates it, so
+    the gate checks only that the operator selected an absolute root.
+    """
+    option = pytestconfig.getoption("codex_adapter_install_root")
+    path = Path(option) if option else None
+    present = path is not None and path.is_absolute()
+    missing: tuple[str, ...] = () if present else ("install-root",)
+    _apply_codex_gate(
+        missing,
+        required=codex_podman_required,
+        lane="Codex Podman host",
+    )
+    assert path is not None
+    return path
+
+
+@pytest.fixture(scope="session")
+def codex_host_command() -> Callable[..., subprocess.CompletedProcess[str]]:
+    """Return a fixed-argument, shell-free command boundary for real hosts."""
+
+    def run(
+        argv: Sequence[str],
+        *,
+        timeout: float = 180.0,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            list(argv),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=check,
+            shell=False,
+        )
+
+    return run
+
+
+@pytest.fixture(scope="session")
+def codex_podman_host_gate(
+    codex_podman_required: bool,
+    codex_adapter_release_manifest: Path,
+    codex_adapter_install_root: Path,
+) -> dict[str, Any]:
+    """Gate tests that require a clean bare-metal Apple Silicon host."""
+    facts: dict[str, Any] = {
+        "system": sys.platform,
+        "machine": platform.machine().lower(),
+        "supported_build": _codex_supported_build(codex_adapter_release_manifest),
+        "podman_executable": shutil.which("podman"),
+        "manifest_present": codex_adapter_release_manifest.is_file(),
+        "install_root_specified": codex_adapter_install_root.is_absolute(),
+        "active_state_present": (codex_adapter_install_root / "state" / "active.json").is_file(),
+        "podman_receipts": tuple(
+            line.strip()
+            for line in _host_output_if_available(["/usr/sbin/pkgutil", "--pkgs"]).splitlines()
+            if "podman" in line.lower()
+        ),
+        "machine_config_paths": tuple(
+            str(path)
+            for path in (
+                Path.home() / ".config" / "containers",
+                Path.home() / ".local" / "share" / "containers" / "podman",
+            )
+            if path.exists() or path.is_symlink()
+        ),
+        "adapter_paths": tuple(
+            str(path)
+            for path in (
+                codex_adapter_install_root,
+                Path.home() / ".codex",
+                Path.home() / ".config" / "codex",
+                Path("/tmp/hephaestus-codex"),
+            )
+            if path.exists() or path.is_symlink()
+        ),
+    }
+    missing = codex_host_missing_requirements(**facts)
+    _apply_codex_gate(missing, required=codex_podman_required, lane="Codex Podman host")
+    return facts
 
 
 @pytest.fixture(scope="session")

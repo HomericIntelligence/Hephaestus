@@ -1,5 +1,5 @@
 {
-  "generated_by": "PR #3828",
+  "generated_by": "PR #3910",
   "severity": "LOW",
   "counts": {
     "B101": 57,
@@ -8,8 +8,8 @@
     "B112": 1,
     "B311": 1,
     "B403": 3,
-    "B404": 97,
-    "B603": 62,
+    "B404": 98,
+    "B603": 64,
     "B607": 19
   },
   "files": {
@@ -165,6 +165,8 @@
     "scripts/check_private_denylist.py::B404": 1,
     "scripts/check_private_denylist.py::B603": 2,
     "scripts/check_private_denylist.py::B607": 1,
+    "scripts/codex_adapter_e2e_3062.py::B404": 1,
+    "scripts/codex_adapter_e2e_3062.py::B603": 2,
     "scripts/pi_e2e_2519.py::B404": 1,
     "scripts/pi_e2e_2519.py::B603": 5,
     "scripts/pi_e2e_2519.py::B607": 3,

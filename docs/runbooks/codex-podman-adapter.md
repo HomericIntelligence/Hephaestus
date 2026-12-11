@@ -98,3 +98,161 @@ After a successful install, run the installer tests and the admission tests.
 Record the release ID, the lock digest, and the installer command output in
 the related issue. Do not record credentials, private environment values, or
 the contents of the installed-tree manifest.
+
+## Bare-metal Apple Silicon macOS adapter — release evidence lane
+
+This section covers the AppleHV adapter on a clean bare-metal `darwin/arm64`
+host. It is separate from the Linux adapter section above. The adapter stays
+optional. Make the adapter mandatory only in a separate reviewed change.
+
+### Clean-host prerequisites
+
+The repository CI operator owns the host, the base image, and enrollment. Do
+not use a shared developer Mac and do not use the operator-managed runner from
+`docs/runbooks/local-ci-podman.md`. That runner keeps its own Podman
+installation and "hephaestus-ci" machine. It cannot pass the preflight.
+
+The clean base image contains only Python 3.13, `uv`, `git`, the `gh` CLI, and
+the GitHub Actions runner service. It must not contain any of these items:
+
+- A `podman` executable on `PATH`.
+- A Podman package receipt.
+- A Podman configuration file or machine state.
+- An adapter wheel, install root, or active deployment.
+- A previous adapter session, profile, or temporary credential.
+
+Before dispatch, confirm the exact supported macOS build from the signed
+release manifest. The preflight job checks `uname -m`, `sw_vers`, each absence
+listed above, and the install root. The job fails closed. It does not clean a
+host and it does not remove an existing installation.
+
+### Install root and resources
+
+Use an absolute, owner-only install root outside any repository worktree. The
+release evidence commands use:
+
+```text
+CODEX_ADAPTER_INSTALL_ROOT=/Users/ci-runner/hephaestus-codex-adapter
+CODEX_ADAPTER_RELEASE_MANIFEST=$CODEX_ADAPTER_INSTALL_ROOT/release-manifest.json
+```
+
+The adapter owns one rootless AppleHV machine named
+`hephaestus-codex-<release-digest>`. The machine uses 4 CPUs, 8192 MiB of
+memory, and a 20 GiB disk. It does not mount the operator home. It does not
+change the operator default Podman connection. The runtime container uses only
+the internal Podman network. The relay container also uses a separate egress
+network.
+
+### Install and activation output
+
+Build the signed release only after measuring every identity. The builder
+rejects any remaining placeholder. The operator supplies the configured
+signer and the explicit HTTPS relay endpoint; no example value in this runbook
+is a substitute for real evidence.
+
+```bash
+uv run python scripts/build_codex_adapter_release.py \
+  --repo-root . \
+  --output-root build/codex-adapter-release \
+  --release-id codex-adapter-3062 \
+  --source-revision "$(git rev-parse HEAD)" \
+  --supported-build "$(sw_vers -buildVersion)" \
+  --codex-binary /usr/local/bin/codex \
+  --codex-release-tag rust-vX.Y.Z \
+  --relay-endpoint https://api.openai.com/v1 \
+  --base-image-digest <digest-from-the-pinned-Containerfile> \
+  --podman-signing-identity <observed-package-signing-identity> \
+  --signer /absolute/path/to/signer
+```
+
+The output is confined under `build/codex-adapter-release`. The manifest,
+OCI archive, checksums, SBOM, and provenance carry those measured identities.
+If no explicit signer is supplied, the builder records unsigned status and
+must not be used as signed-release evidence.
+
+After a signed release, download the release assets and call the installer:
+
+```bash
+gh release download "$RELEASE_TAG" --pattern "$RELEASE_MANIFEST" --dir "$CODEX_ADAPTER_INSTALL_ROOT"
+hephaestus-install-codex-podman-adapter install \
+  --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST" \
+  --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+```
+
+The activation output names the release ID, the candidate machine, the loaded
+OCI digest, the Podman ownership class, and the deployment-lock path. Record
+that output verbatim under `build/evidence/codex-adapter-3062/`. Do not edit it.
+If Podman is absent, the installer verifies the locked official package and
+asks for explicit operator consent before privileged installation. If Podman
+is already present, the installer records it as operator-owned and does not
+change or remove it.
+
+### Diagnostics
+
+```bash
+hephaestus-install-codex-podman-adapter diagnose \
+  --install-root "$CODEX_ADAPTER_INSTALL_ROOT" --json
+```
+
+The read-only report names the active release, the machine, the manifest
+digest, the lock digest, the resource values, and the ownership class. Keep
+the report with the evidence.
+
+### Upgrade, rollback, and removal
+
+```bash
+hephaestus-install-codex-podman-adapter upgrade \
+  --release-manifest "$NEW_RELEASE_MANIFEST" \
+  --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+hephaestus-install-codex-podman-adapter rollback \
+  --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+hephaestus-install-codex-podman-adapter remove \
+  --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+```
+
+An upgrade keeps the prior deployment active until every check passes. A
+failed first install leaves `active.json` absent and removes the candidate
+machine, image, release directory, and temporary authentication. If the
+transaction installed Podman, it removes only the exact files in the recorded
+bill of materials. If an identity changed or a removal is incomplete, the
+state is degraded. Stop and follow the journal entry; do not delete files by
+hand. Rollback validates the retained predecessor before it selects it. Remove
+deletes only machines and images in the ownership record.
+
+### Operator-owned exclusions
+
+Do not change, stop, or remove an operator-owned Podman installation. Do not
+enroll the operator-managed "hephaestus-ci" runner in the evidence lane. Do not
+reuse its machine or its Podman configuration. If the preflight finds any
+Podman state, stop the dispatch and reimage the host. The preflight never
+cleans state for the operator.
+
+### Reimage and runner-group enrollment
+
+The repository CI operator performs these prerequisite actions before the
+first evidence dispatch:
+
+1. Reimage the host with the clean base image described above.
+2. Confirm no Podman executable, receipt, configuration, machine, or adapter
+   state remains.
+3. Enroll the runner in the Apple Silicon runner group owned by the operator.
+4. Add the labels `self-hosted`, `macOS`, `ARM64`, and
+   "hephaestus-codex-realhost" to that runner.
+5. Confirm the runner is online, then dispatch
+   `.github/workflows/codex-adapter-real-host.yml` by hand after the signed
+   release.
+
+The "hephaestus-codex-realhost" label procedure: add the label only to a runner
+whose reimage and enrollment are complete. Remove the label before any manual
+maintenance. Do not add the label to a hosted runner. The workflow cannot run
+on public Ubuntu runners.
+
+### Evidence artifacts
+
+The `clean-preflight` job uploads the host identity attestation. It records the
+runner name, hostname, machine architecture, and a digest of the hardware
+serial. It does not record the raw serial. The `real-host-evidence` jobs upload
+the unmodified command output, artifact identities, session identities, and
+publication receipts from `build/evidence/codex-adapter-3062/`. The end-to-end
+runner writes those records through `scripts/codex_adapter_e2e_3062.py`. Do not
+create or commit a synthetic evidence log.

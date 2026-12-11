@@ -132,7 +132,7 @@ def _manifest_dict(catalog: dict[str, Any]) -> dict[str, Any]:
         "machine_image_sha256": catalog["machine_image"]["sha256"],
         "oci_base_image_digest": catalog["oci"]["base_image_digest"],
         "codex_artifact_sha256": catalog["codex"]["artifact_sha256"],
-        "relay_policy_sha256": _PLACEHOLDER,
+        "relay_policy_sha256": hashlib.sha256(canonical_json(catalog["relay"])).hexdigest(),
         "host": json.loads(json.dumps(catalog["host"])),
         "resources": json.loads(json.dumps(catalog["resources"])),
         "signature": {
@@ -256,6 +256,7 @@ def _package(tmp_path: Path, seams: FakeSeams, *, tampered: bool = False) -> Pat
 def _machine_document(*, rootful: bool = False, provider: str = "applehv") -> dict[str, Any]:
     return {
         "Name": "candidate",
+        "Image": "podman-machine.aarch64.applehv.raw.zst",
         "VMType": provider,
         "Rootful": rootful,
         "State": "running",
@@ -357,7 +358,10 @@ def test_install_locked_package_uses_fixed_arguments_and_marker(tmp_path: Path) 
             package_receipt=receipt,
         ).to_mapping()
     )
-    assert [entry.phase for entry in store.read_journal()] == ["podman-package-installed"]
+    assert [entry.phase for entry in store.read_journal()] == [
+        "package-marker-before",
+        "podman-package-installed",
+    ]
 
 
 def test_classify_podman_absent() -> None:

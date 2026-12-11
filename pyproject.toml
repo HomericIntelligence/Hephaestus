@@ -111,9 +111,13 @@ automation = [
     "pydantic>=2.12.5,<3",
     "sigstore>=4.5,<5",
 ]
+codex-adapter = ["hephaestus-codex-podman-adapter"]
 
 [tool.uv]
 default-groups = ["dev", "automation"]
+
+[tool.uv.sources]
+hephaestus-codex-podman-adapter = { path = "packages/hephaestus_codex_podman_adapter" }
 
 [project.scripts]
 hephaestus-fleet-build-artifacts = "hephaestus.fleet.build_artifact_server:main"
