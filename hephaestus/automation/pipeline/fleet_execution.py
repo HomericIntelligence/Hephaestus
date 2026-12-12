@@ -729,6 +729,7 @@ class FleetExecutor:
         self._tests_command = tests_command
         self._target_id = target_id
         self._plan_seal: _WorkerPlanSeal | None = None
+        self._private_plan_sha256: str | None = None
         mode = getattr(
             attempt,
             "mode",
@@ -793,6 +794,11 @@ class FleetExecutor:
         # commits or publishes anything; the stage executor is still unused.
         if self._stage_executor is not None:
             self._stage_executor.reservation_paths = accepted
+
+    def bind_private_plan(self, sha256: str) -> None:
+        """Record the private plan that this admission's planning step produced."""
+        _require(_sha(sha256), "fleet_digest_invalid")
+        self._private_plan_sha256 = sha256
 
     def seal_worker_plan(
         self,
@@ -1124,14 +1130,28 @@ class FleetExecutor:
     def validate_plan(self, expected_body: object) -> None:
         """Require the current authenticated plan to match this admission.
 
-        A fresh issue (no sealed plan in the current journal) is accepted:
-        the worker produces the plan through the private channel. A sealed
-        plan must match the admitted hash exactly.
+        A fresh admission (no sealed plan in the current journal) binds the
+        admitted digest to the issue body: the worker produces the plan
+        through the private channel. A sealed admission must match the
+        admitted sealed plan hash exactly, so a journal that no longer
+        carries that plan is a changed intake, not a fresh one. A private
+        plan that this executor sealed for the current admission also
+        satisfies the fresh case after planning.
         """
         plan_reader = self.plan_reader
         plan = plan_reader()
         body = plan.plan.plan_text
         if not plan.finalized_body or plan.plan.status is not PlanDiscoveryStatus.FOUND:
+            if (
+                self._private_plan_sha256 is not None
+                and self._private_plan_sha256 == self.attempt.plan_sha256
+            ):
+                return
+            _require(
+                isinstance(expected_body, str)
+                and hashlib.sha256(expected_body.encode()).hexdigest() == self.attempt.plan_sha256,
+                "fleet_finalized_plan_changed",
+            )
             return
         _require(
             isinstance(body, str)

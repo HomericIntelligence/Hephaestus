@@ -271,6 +271,7 @@ class ExecutionCoordinator(_CoordinatorHost):
             # Rebind the admitted attempt to the sealed plan recorded by the
             # planning step; the job carries the admitted evidence.
             executor.attempt = replace(executor.attempt, plan_sha256=sealed)
+            executor.bind_private_plan(sealed)
             item.payload["_fleet_attempt_digest"] = executor.attempt.binding_digest
         return replace(job, fleet_attempt=executor.attempt)
 
