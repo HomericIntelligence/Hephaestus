@@ -23,10 +23,11 @@ Design rules:
   without a second publish.
 - The writer validates the caller's digest against the body before any
   publication. The reader verifies the whole payload before it returns.
-- Reads use an explicit-ack bounded pull consumer, named for the caller.
-  The durable consumer is stream-scoped (``hephaestus.nats.stage.>``), so
-  one consumer identity can serve every reference in the stream; the read
-  must not let a consumer pending ack hide a committed record.
+- Reads use one explicit-ack bounded pull consumer per caller and reference.
+  Its exact-subject filter prevents a cold read from scanning earlier objects.
+  The channel deletes that durable after each read; an interrupted read can
+  reuse only the same bounded durable on replay. Stream history remains the
+  recovery path when a consumer pending ack hides a committed record.
 
 The module does not provision or mutate any legacy stream. It owns only the
 ``HEPHAESTUS_NATS_STAGE`` stream and its own consumer contract.
@@ -43,6 +44,7 @@ Usage::
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -70,10 +72,13 @@ STAGE_SUBJECT_PREFIX = "hephaestus.nats.stage"
 """Subject prefix: one subject per object reference."""
 
 STREAM_SUBJECT_FILTER = f"{STAGE_SUBJECT_PREFIX}.>"
-"""Stream-scoped filter: one durable consumer serves every reference."""
+"""Stream subject filter, retained to identify legacy stream-wide consumers."""
 
 MAX_OBJECT_BYTES = 131_072
-"""Bound for one private stage object (128 KiB)."""
+"""Bound for one private stage-object body (128 KiB), excluding headers."""
+
+MAX_OBJECT_HEADER_BYTES = 4_096
+"""Bounded header budget included in the JetStream message-size limit."""
 
 _MAX_BYTES = 256 * 1_048_576
 """Capacity bound for the stream (256 MiB)."""
@@ -135,7 +140,7 @@ def stage_stream_topology() -> StreamTopology:
         max_age_seconds=RETENTION_SECONDS_30_DAYS,
         max_bytes=_MAX_BYTES,
         max_msgs_per_subject=1,
-        max_msg_size=MAX_OBJECT_BYTES,
+        max_msg_size=MAX_OBJECT_BYTES + MAX_OBJECT_HEADER_BYTES,
         role="stage-channel",
     )
 
@@ -219,6 +224,20 @@ def _validate_identifier(value: Any, kind: str) -> str:
     return value
 
 
+def _reference_consumer(consumer: str, reference: str) -> str:
+    """Return one bounded durable identity for one caller and object reference."""
+    suffix = f"-{reference}"
+    if consumer.endswith(suffix):
+        return consumer
+    durable = f"{consumer}{suffix}"
+    if len(durable) <= 128:
+        return durable
+    # Long caller identities need a collision-resistant bounded alias. The
+    # ordinary worker and controller identities retain their readable names.
+    identity = sha256_hex(canonical_json(["hephaestus-stage-consumer-v1", consumer, reference]))
+    return f"stage-{identity[:64]}"
+
+
 def _validate_body(body: Any) -> bytes:
     if not isinstance(body, bytes):
         raise StageChannelError("stage object body must be bytes")
@@ -268,6 +287,10 @@ class StageConsumerAdmin(Protocol):
         """Create or update one consumer from an explicit configuration."""
         pass  # pragma: no cover - protocol declaration
 
+    async def delete_consumer(self, stream: str, durable: str) -> None:
+        """Delete one per-reference durable after its bounded read."""
+        pass  # pragma: no cover - protocol declaration
+
 
 class StagePullSubscriber(Protocol):
     """Minimal async seam over bounded pull subscriptions."""
@@ -295,10 +318,13 @@ class StageChannel:
         ack_wait_seconds: float = 30.0,
         max_deliver: int = 6,
         fetch_timeout_seconds: float = 0.5,
+        read_timeout_seconds: float = 5.0,
     ) -> None:
         """Bind the channel to injected seams and bounded defaults."""
         if not 0 < fetch_timeout_seconds <= 60:
             raise ValueError("fetch_timeout_seconds must be within (0, 60]")
+        if not 0 < read_timeout_seconds <= 300:
+            raise ValueError("read_timeout_seconds must be within (0, 300]")
         if not 0 < ack_wait_seconds <= 3600:
             raise ValueError("ack_wait_seconds must be within (0, 3600]")
         if not 1 <= max_deliver <= 1000:
@@ -311,6 +337,7 @@ class StageChannel:
         self._ack_wait_seconds = ack_wait_seconds
         self._max_deliver = max_deliver
         self._fetch_timeout_seconds = fetch_timeout_seconds
+        self._read_timeout_seconds = read_timeout_seconds
 
     @classmethod
     def from_js(cls, js: Any, **kwargs: Any) -> StageChannel:
@@ -400,27 +427,29 @@ class StageChannel:
         objects use that reference binding because their closed result schema
         has no separate body-digest field.
 
-        The explicit-ack consumer is stream-scoped, so one durable identity
-        serves every reference in the stream. A consumer pending ack must
-        never hide a committed record: after the bounded consumer fetch is
-        exhausted, the committed record is read from the stream's subject
-        history and authenticated before it is returned.
+        The explicit-ack consumer has an exact-reference filter and is deleted
+        after the read. A consumer pending ack must never hide a committed
+        record: after the bounded consumer fetch is exhausted, the committed
+        record is read from the stream's subject history and authenticated
+        before it is returned. One total deadline covers consumer setup, pull
+        subscription, fetch, acknowledgement, history fallback, and cleanup.
 
         Raises:
             StageChannelError: The reference, digest, or consumer id is invalid.
             StageChannelDigestError: The payload does not match the digest.
             StageChannelConsumerError: The durable consumer is incompatible.
-            StageChannelTimeoutError: No message arrived within the bound.
+            StageChannelTimeoutError: No message arrived within the total bound.
 
         """
         reference = _validate_reference(reference)
         if sha256 is not None:
             sha256 = _validate_digest(sha256)
         consumer = _validate_identifier(consumer, "consumer id")
+        durable = _reference_consumer(consumer, reference)
         subject = _subject_for(reference)
         config = ExplicitConsumerConfig(
-            durable_name=consumer,
-            filter_subject=STREAM_SUBJECT_FILTER,
+            durable_name=durable,
+            filter_subject=subject,
             ack_policy="explicit",
             ack_wait=self._ack_wait_seconds,
             max_deliver=self._max_deliver,
@@ -428,18 +457,55 @@ class StageChannel:
             deliver_policy="all",
             opt_start_seq=None,
         )
-        await self._ensure_consumer(config)
-        subscription = await self._pull.pull_subscribe(subject, consumer)
+        deadline = time.monotonic() + self._read_timeout_seconds
         try:
+            async with asyncio.timeout(self._read_timeout_seconds):
+                return await self._read_within_deadline(
+                    config, subject, reference, sha256, deadline
+                )
+        except TimeoutError as exc:
+            raise StageChannelTimeoutError(
+                "stage read exceeded the total bounded fetch window"
+            ) from exc
+
+    async def _read_within_deadline(
+        self,
+        config: ExplicitConsumerConfig,
+        subject: str,
+        reference: str,
+        sha256: str | None,
+        deadline: float,
+    ) -> bytes:
+        """Run every read operation under the caller's one total deadline."""
+        subscription: Any = None
+        consumer_owned = False
+        try:
+            await self._ensure_consumer(config)
+            consumer_owned = True
+            subscription = await self._pull.pull_subscribe(subject, config.durable_name)
             body = await self._consume_matching(subscription, subject, reference, sha256)
             if body is not None:
                 return body
             return await self._read_from_stream(subject, reference, sha256)
         finally:
+            if consumer_owned:
+                await self._release_consumer(config.durable_name, subscription, deadline)
+
+    async def _release_consumer(self, durable: str, subscription: Any, deadline: float) -> None:
+        """Unsubscribe and delete one bounded durable before the read deadline."""
+        if time.monotonic() >= deadline:
+            raise TimeoutError("stage read deadline expired before consumer cleanup")
+        if subscription is not None:
             try:
                 await subscription.unsubscribe()
             except Exception as exc:
-                logger.debug("stage pull unsubscribe failed: %s", exc)
+                logger.warning("stage pull unsubscribe failed for %s: %s", durable, exc)
+        try:
+            await self._consumer_admin.delete_consumer(self._stream, durable)
+        except Exception as exc:
+            # A crashed read can leave only this exact-reference durable. Its
+            # deterministic identity is reused and deleted on the next replay.
+            logger.warning("stage consumer cleanup failed for %s: %s", durable, exc)
 
     async def _consume_matching(
         self,

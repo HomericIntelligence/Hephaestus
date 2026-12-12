@@ -13,7 +13,7 @@ from hephaestus.automation.pipeline.stage_executor import (
     StagePlacement,
     StageReceiptMissingError,
 )
-from hephaestus.automation.pipeline.stages import Continue, JobRequest, StageOutcome
+from hephaestus.automation.pipeline.stages import JobRequest, StageOutcome
 from hephaestus.automation.pipeline.stages.planning import PlanningStage
 from hephaestus.automation.requirements_recovery import ATHENA_FINALIZED_PLAN_PREFIX
 from hephaestus.fleet import stage_contract
@@ -110,13 +110,23 @@ class _FakeController:
         *,
         tests_command: str | None = None,
         target_id: str | None = None,
+        reservation_paths=(),
+        pull_request=None,
+        intent_digest: str | None = None,
     ) -> Mapping[str, Any]:
         self.submitted.append(dict(command))
         self.tests_command = tests_command
         self.target_id = target_id
+        self.reservation_paths = tuple(reservation_paths)
+        self.pull_request = pull_request
         command_id = command["commandId"]
         self.commands[command_id] = dict(command)
-        receipt = {"schema": "hi/fleet/v1", "commandId": command_id, "status": "pending"}
+        receipt = {
+            "schema": "hi/fleet/v1",
+            "commandId": command_id,
+            "status": "pending",
+            "intentDigest": intent_digest,
+        }
         self.receipts[command_id] = receipt
         return dict(receipt)
 
@@ -177,21 +187,27 @@ def test_worker_path_records_verified_plan(make_ctx, make_work_item) -> None:
             make_ctx, make_work_item, _FINALIZED_BODY, _FINALIZED_BODY.encode()
         )
         result = await _run_step(PlanningStage(), ctx, item)
-        return result, item, controller
+        return result, item, controller, ctx
 
-    result, item, controller = asyncio.run(exercise())
+    result, item, controller, ctx = asyncio.run(exercise())
 
-    assert isinstance(result, Continue)
-    assert result.next_state == "VERIFY"
+    assert isinstance(result, StageOutcome)
+    assert result.disposition.name == "ADVANCE"
     assert item.payload["_stage_plan_recorded"] is True
     plan_text = item.payload["plan_text"]
     assert plan_text == _FINALIZED_BODY
+    assert item.payload["issue_body"] == _FINALIZED_BODY
     assert item.payload["_fleet_plan_sha256"] == hashlib.sha256(plan_text.encode()).hexdigest()
-    # The plan body never entered the GitHub channel; only references.
+    assert item.payload["_fleet_plan_result_ref"] == _body_reference(_FINALIZED_BODY.encode())
+    # GitHub receives the reference receipt, never the raw plan body.
     assert controller.submitted[0].get("promptSha256")
     assert "body" not in controller.submitted[0]
     assert controller.submitted[0]["stage"] == "planning"
     assert len(controller.submitted) == 1
+    (receipt,) = ctx.github.comments[_ISSUE]
+    assert _FINALIZED_BODY not in receipt
+    assert '"resultRef"' in receipt
+    assert '"plan_text"' not in receipt
 
 
 def test_worker_path_records_fresh_plan(make_ctx, make_work_item) -> None:
@@ -203,16 +219,23 @@ def test_worker_path_records_fresh_plan(make_ctx, make_work_item) -> None:
             make_ctx, make_work_item, _PLAIN_ISSUE_BODY, worker_body
         )
         result = await _run_step(PlanningStage(), ctx, item)
-        return result, item, controller
+        return result, item, controller, ctx
 
-    result, item, controller = asyncio.run(exercise())
+    result, item, controller, ctx = asyncio.run(exercise())
 
-    assert isinstance(result, Continue)
-    assert result.next_state == "VERIFY"
+    assert isinstance(result, StageOutcome)
+    assert result.disposition.name == "ADVANCE"
     assert item.payload["_stage_plan_recorded"] is True
     assert item.payload["plan_text"] == worker_body.decode()
+    assert item.payload["issue_body"] == worker_body.decode()
     assert item.payload["_fleet_plan_sha256"] == hashlib.sha256(worker_body).hexdigest()
+    assert item.payload["_fleet_plan_result_ref"] == _body_reference(worker_body)
     assert len(controller.submitted) == 1
+    (receipt,) = ctx.github.comments[_ISSUE]
+    assert worker_body.decode() not in receipt
+    assert _body_reference(worker_body) in receipt
+    assert '"digest"' in receipt
+    assert '"bindingDigest"' in receipt
 
 
 def test_worker_path_refuses_plan_hash_mismatch(make_ctx, make_work_item) -> None:
@@ -274,7 +297,7 @@ def test_worker_path_omitted_budget_uses_adaptive_ladder(make_ctx, make_work_ite
     # Attempt 1 (2700) and attempt 2 (3600) against an omitted ladder.
     for attempts, expected in [(1, 2700), (2, 3600)]:
         result, controller = asyncio.run(exercise(attempts))
-        assert isinstance(result, Continue)
+        assert isinstance(result, StageOutcome)
         assert controller.submitted[0]["budgets"]["deadlineSeconds"] == expected
 
 
@@ -300,7 +323,7 @@ def test_worker_path_omitted_opencode_budget_stays_fixed(make_ctx, make_work_ite
 
     result, controller = asyncio.run(exercise())
 
-    assert isinstance(result, Continue)
+    assert isinstance(result, StageOutcome)
     assert controller.submitted[0]["budgets"]["deadlineSeconds"] == 7200
     assert controller.submitted[0]["budgets"]["testTimeoutSeconds"] == 7200
 
@@ -325,7 +348,7 @@ def test_worker_path_explicit_budget_wins(make_ctx, make_work_item) -> None:
 
     for explicit in (1800, 123):
         result, controller = asyncio.run(exercise(explicit))
-        assert isinstance(result, Continue)
+        assert isinstance(result, StageOutcome)
         assert controller.submitted[0]["budgets"]["deadlineSeconds"] == explicit
 
 

@@ -25,17 +25,27 @@ configuration validation must continue to accept the same configurations.
 
 Use a dedicated durable JetStream stream named `HEPHAESTUS_NATS_STAGE` for
 private stage objects. Each object has one reference subject, a SHA-256 digest,
-and a 128 KiB limit. The first write uses compare-and-set on the last subject
-sequence. A request identifier supports idempotent replay. Read-before-write
-and conflict recovery authenticate the last committed stream record for the
-subject and return its stored stream and sequence identity. A durable consumer
-backlog is not an existence record.
+a 128 KiB body limit, and a 4 KiB header budget. The stream message limit is
+135168 bytes, so JetStream can account for the mandatory headers as well as the
+body. The first write uses compare-and-set on the last subject sequence. A
+request identifier supports idempotent replay. Read-before-write and conflict
+recovery authenticate the last committed stream record for the subject and
+return its stored stream and sequence identity. A durable consumer backlog is
+not an existence record.
 
-Readers use stream-scoped durable explicit-ack consumers. A bounded consumer
-read and a stream-history fallback both verify the requested subject and digest
-before acknowledgement or return. Thus a pending acknowledgement cannot hide a
-committed object, and one consumer identity can serve every reference. Object
-bodies do not enter logs.
+Readers use one bounded exact-reference durable explicit-ack consumer per
+caller and reference. Ordinary success and failure paths unsubscribe and delete
+that consumer. An interrupted read can leave only that exact-reference durable
+for its later replay; it cannot create a stream-wide cold scan. One total read
+deadline covers consumer setup, fetch, acknowledgement, stream-history fallback,
+and cleanup. Both consumer and history reads verify the requested subject and
+digest before acknowledgement or return, so a pending acknowledgement cannot
+hide a committed object. Object bodies do not enter logs.
+
+The worker transport owns one background asyncio loop for connection setup,
+stream preparation, every read and write, reconnect, and close. Synchronous
+worker calls submit coroutines to that loop and do not create per-operation
+loops.
 
 Keep `hi/fleet/stage/v1` and `hi/fleet/stage-result/v1` as the command and
 result documents. GitHub and Keystone carry references and digests, not private

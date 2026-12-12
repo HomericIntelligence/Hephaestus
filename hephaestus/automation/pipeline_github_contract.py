@@ -87,6 +87,18 @@ if TYPE_CHECKING:
         def gh_pr_state(self, pr_number: int) -> dict[str, Any] | None:
             pass
 
+        def branch_head(self, repository: str, branch: str) -> str:
+            pass
+
+        def pull_request(self, repository: str, number: int) -> dict[str, Any]:
+            pass
+
+        def changed_paths(self, repository: str, number: int) -> tuple[str, ...]:
+            pass
+
+        def stage_pr_review_context(self, repository: str, number: int) -> dict[str, Any]:
+            pass
+
         def pull_request_reviews(self, pr_number: int) -> tuple[dict[str, object], ...]:
             pass
 

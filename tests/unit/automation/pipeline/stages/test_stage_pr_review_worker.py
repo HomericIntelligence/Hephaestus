@@ -98,13 +98,23 @@ class _FakeController:
         *,
         tests_command: str | None = None,
         target_id: str | None = None,
+        reservation_paths=(),
+        pull_request=None,
+        intent_digest: str | None = None,
     ) -> Mapping[str, Any]:
         self.submitted.append(dict(command))
         self.tests_command = tests_command
         self.target_id = target_id
+        self.reservation_paths = tuple(reservation_paths)
+        self.pull_request = pull_request
         command_id = command["commandId"]
         self.commands[command_id] = dict(command)
-        receipt = {"schema": "hi/fleet/v1", "commandId": command_id, "status": "pending"}
+        receipt = {
+            "schema": "hi/fleet/v1",
+            "commandId": command_id,
+            "status": "pending",
+            "intentDigest": intent_digest,
+        }
         self.receipts[command_id] = receipt
         return dict(receipt)
 
@@ -133,7 +143,7 @@ def _executor(controller: _FakeController, channel: _FakeChannel) -> StageExecut
     )
 
 
-def _github() -> FakeStageGitHub:
+def _github(*, contexts: list[dict[str, Any] | None] | None = None) -> FakeStageGitHub:
     return FakeStageGitHub(
         labels=["plan-go"],
         open_pr=_PR,
@@ -144,7 +154,9 @@ def _github() -> FakeStageGitHub:
             "pr_base_branch": "main",
             "pr_title": "t",
             "pr_description": "d",
+            "pr_diff": "diff --git a/tracked.txt b/tracked.txt\n+new line\n",
         },
+        stage_pr_review_contexts=contexts,
     )
 
 
@@ -152,6 +164,21 @@ def _item(make_work_item, *, state: str = "REVIEW_WAIT") -> Any:
     item = make_work_item(issue=_ISSUE, pr=_PR, stage="PR_REVIEW", state=state)
     item.branch = "1-branch"
     return item
+
+
+def _context(head: str) -> dict[str, Any]:
+    return {
+        "pr_head_sha": head,
+        "pr_base_sha": _BASE,
+        "pr_base_branch": "main",
+        "pr_head_branch": "1-branch",
+        "pr_title": "t",
+        "pr_description": "d",
+        "pr_diff": "diff --git a/tracked.txt b/tracked.txt\n+new line\n",
+        "changed_paths": ("tracked.txt",),
+        "headRefOid": head,
+        "headRefName": "1-branch",
+    }
 
 
 async def _drive(stage: PrReviewStage, item: Any, ctx: Any) -> Any:
@@ -187,9 +214,9 @@ def test_worker_path_posts_review_and_applies_go(make_ctx, make_work_item) -> No
         item.payload["_stage_executor"] = executor
         item.payload["_stage_placement"] = _placement()
         outcome = await _drive(PrReviewStage(), item, ctx)
-        return outcome, controller
+        return outcome, controller, channel
 
-    outcome, controller = asyncio.run(exercise())
+    outcome, controller, channel = asyncio.run(exercise())
 
     assert outcome.disposition.name == "ADVANCE"
     names = [name for name, *_ in github.mutation_log]
@@ -201,6 +228,9 @@ def test_worker_path_posts_review_and_applies_go(make_ctx, make_work_item) -> No
     # The command names the exact reviewed head, never the admitted base.
     assert controller.submitted[0]["baseRevision"] == _BASE
     assert controller.submitted[0]["baseRevision"] != _ADMITTED_BASE
+    prompt = channel.bodies[controller.submitted[0]["promptRef"]].decode()
+    assert "diff --git a/tracked.txt b/tracked.txt" in prompt
+    assert item.payload["pr_diff"].startswith("diff --git a/tracked.txt")
     # The worker never touched labels or publication.
     assert not any("label" in name for name in names) or any(
         name == "mark_pr_implementation_go" for name in names
@@ -230,6 +260,59 @@ def test_worker_path_rejects_head_mismatch(make_ctx, make_work_item) -> None:
     assert isinstance(outcome, StageOutcome)
     assert outcome.disposition.name == "FINISH_FAIL"
     assert "review_head_mismatch" in str(outcome.note)
+
+
+def test_worker_path_reviews_fresh_head_instead_of_stored_head(make_ctx, make_work_item) -> None:
+    """A stored head cannot select a stale command or reuse its earlier outcome."""
+    github = _github(contexts=[_context(_OTHER_HEAD) for _ in range(6)])
+    ctx = make_ctx(github=github)
+    item = _item(make_work_item)
+    item.payload["reviewed_pr_head_sha"] = _BASE
+
+    async def exercise():
+        channel = _FakeChannel()
+        channel.bodies[_RESULT_REF] = _FINDINGS.encode()
+        controller = _FakeController(
+            lambda command: _result_document(command, _RESULT_REF, _OTHER_HEAD)
+        )
+        executor = _executor(controller, channel)
+        item.payload["_stage_executor"] = executor
+        item.payload["_stage_placement"] = _placement()
+        outcome = await _drive(PrReviewStage(), item, ctx)
+        return outcome, controller
+
+    outcome, controller = asyncio.run(exercise())
+
+    assert outcome.disposition.name == "ADVANCE"
+    assert controller.submitted[0]["commandId"] == f"pr-review-{_PR}-{_OTHER_HEAD[:16]}"
+    assert controller.submitted[0]["baseRevision"] == _OTHER_HEAD
+
+
+def test_worker_path_rechecks_head_before_publication_and_go(make_ctx, make_work_item) -> None:
+    """A branch move after the worker turn prevents stale findings and GO."""
+    github = _github(contexts=[_context(_BASE), *(_context(_OTHER_HEAD) for _ in range(5))])
+    ctx = make_ctx(github=github)
+    item = _item(make_work_item)
+
+    async def exercise():
+        channel = _FakeChannel()
+        channel.bodies[_RESULT_REF] = _FINDINGS.encode()
+        controller = _FakeController(lambda command: _result_document(command, _RESULT_REF, _BASE))
+        executor = _executor(controller, channel)
+        item.payload["_stage_executor"] = executor
+        item.payload["_stage_placement"] = _placement()
+        outcome = await asyncio.to_thread(PrReviewStage().step, item, ctx)
+        return outcome
+
+    outcome = asyncio.run(exercise())
+
+    assert isinstance(outcome, Continue)
+    assert outcome.next_state == "REVIEW_WAIT"
+    assert github.reviews.get(_PR, []) == []
+    assert not any(
+        name in {"mark_pr_implementation_go", "mark_pr_implementation_no_go"}
+        for name, *_ in github.mutation_log
+    )
 
 
 def test_worker_path_reports_missing_placement(make_ctx, make_work_item) -> None:

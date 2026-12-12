@@ -165,6 +165,7 @@ class _FakeClient:
         self.receipts: dict[str, dict] = {}
         self.workers: dict[str, dict] = {}
         self._commands: dict[str, dict] = {}
+        self._sessions: dict[str, dict] = {}
         self.channel: _FakeChannel | None = None
 
     def attach_channel(self, channel: _FakeChannel) -> None:
@@ -174,6 +175,37 @@ class _FakeClient:
         self.commands.append(
             {"kind": kind, "identity": resource_id, "operation": operation, "body": dict(body)}
         )
+        if operation == "start":
+            session_id = body["targetId"]
+            self._sessions[session_id] = {
+                "sessionId": session_id,
+                "workerId": body["workerId"],
+                "poolId": "pool-1",
+                "hostId": "laptop",
+                "host": "laptop",
+                "allocationId": "allocation-1",
+                "generation": body["generation"],
+                "workspace": body["payload"]["workspace"],
+                "stage": body["payload"]["stage"],
+                "released": False,
+                "admissionReserved": True,
+                "activity": "unknown",
+                "outcome": None,
+                "issueRefs": body["payload"]["issueRefs"],
+                "agentId": body["payload"]["agentId"],
+                "taskId": body["payload"]["taskId"],
+                "executionId": body["payload"]["executionId"],
+            }
+            return {
+                "schema": "hi/fleet/v1",
+                "targetKind": "sessions",
+                "targetId": session_id,
+                "workerId": body["workerId"],
+                "commandId": body["commandId"],
+                "generation": body["generation"],
+                "status": "completed",
+                "receipt": {"sessionId": session_id, "providerThreadId": None},
+            }
         command_id = body["command"]["commandId"]
         self._commands[command_id] = dict(body["command"])
         receipt = {"schema": "hi/fleet/job/v1", "commandId": command_id, "status": "pending"}
@@ -198,6 +230,9 @@ class _FakeClient:
             return dict(receipt)
         if kind == "workers":
             return self.workers.get(resource_id)
+        if kind == "sessions":
+            record = self._sessions.get(resource_id)
+            return dict(record) if record is not None else None
         raise AssertionError(f"unexpected fleet_get: {kind}/{resource_id}")
 
     def seed_worker(self, worker_id: str, record: dict | None) -> None:
@@ -222,6 +257,8 @@ class _Reader:
             "body": self.body,
             "number": number,
             "url": _PR_URL,
+            "headRefName": "265-auto-impl",
+            "headRefOid": self.head,
         }
 
     def changed_paths(self, repository: str, number: int) -> Sequence[str]:
@@ -263,7 +300,10 @@ def _deployment(tmp_path: Path, github: FakeStageGitHub):
         plan_reader=lambda: read_current_plan(_ISSUE, github),
         poll_interval_s=0.0,
         reservation_paths=("tracked.txt",),
+        tests_command="pytest tests/unit/automation/pipeline",
     )
+    session = asyncio.run_coroutine_threadsafe(executor.establish_session(), loop).result(timeout=5)
+    executor._target_id = session
     config = PipelineConfig(
         org="HomericIntelligence",
         repos=["Athena"],
@@ -390,16 +430,132 @@ def test_placement_route_advances_past_implementation_to_pr_review(tmp_path, mon
         assert item.stage is StageName.PR_REVIEW, item.result
         for _ in range(8):
             coordinator._drain_queues()
-            if any("pr_review" in c["body"]["command"]["stage"] for c in client.commands):
+            if any(
+                c.get("operation") == "run-stage" and "pr_review" in c["body"]["command"]["stage"]
+                for c in client.commands
+            ):
                 break
         review_call = next(
-            c for c in client.commands if c["body"]["command"]["stage"] == "pr_review"
+            c
+            for c in client.commands
+            if c.get("operation") == "run-stage" and c["body"]["command"]["stage"] == "pr_review"
         )
         # The review command names the exact reviewed head, not the admitted base.
         assert review_call["body"]["command"]["baseRevision"] == _REVIEW_HEAD
         assert review_call["body"]["command"]["baseRevision"] != _BASE
         # The item adopts the worker-created PR.
         assert item.pr == 101
+    finally:
+        coordinator._shutdown_pool()
+        _stop_loop(loop)
+
+
+def test_fresh_planning_implementation_review_share_one_admitted_session(tmp_path, monkeypatch):
+    """A fresh worker plan is sealed privately and drives implementation and exact-head review."""
+    issue_body = "Fresh issue without a finalized plan."
+    github = FakeStageGitHub(
+        labels=[],
+        issue_body=issue_body,
+        issue_title="Implement the fresh issue",
+        has_plan=False,
+        pr_review_context={
+            "pr_head_sha": _REVIEW_HEAD,
+            "pr_base_sha": _BASE,
+            "pr_base_branch": "main",
+            "pr_head_branch": "265-auto-impl",
+            "pr_title": "Implementation",
+            "pr_description": "d",
+            "pr_diff": "diff --git a/tracked.txt b/tracked.txt\n+new line\n",
+        },
+    )
+    (coordinator, executor, client, channel, _reader, loop, _attempt_obj) = _deployment(
+        tmp_path, github
+    )
+    executor.attempt = FleetAttempt(
+        mode="placement",
+        repository="HomericIntelligence/Athena",
+        issue=_ISSUE,
+        plan_sha256=hashlib.sha256(issue_body.encode()).hexdigest(),
+        command_id="command-1",
+        idempotency_key="key-1",
+        branch="265-auto-impl",
+        reservation_paths=("tracked.txt",),
+        placement=_placement(),
+    )
+    pending, submitted = [], []
+
+    def submit(job, on_done_state, **kwargs):
+        handle = JobHandle(job=job, on_done_state=on_done_state)
+        pending.append(handle)
+        submitted.append(job)
+        return handle
+
+    monkeypatch.setattr(coordinator.pool, "submit", submit)
+    try:
+        item = coordinator._prepare_direct_item(
+            coordinator._seed_direct_issue_entry("Athena", _ISSUE, github=github),
+            "Athena",
+            _BASE,
+            "e" * 32,
+        )
+        assert item.result is None, item.result
+        coordinator._push_item(item, item.stage, enter=True)
+        implementation = None
+        for _ in range(30):
+            coordinator._drain_queues()
+            if pending and isinstance(pending[0].job, GitHubJob):
+                _complete_scope_reads(coordinator, pending)
+            implementation = next(
+                (handle for handle in pending if getattr(handle.job, "descr", "") == "implement"),
+                None,
+            )
+            if implementation is not None:
+                break
+        assert implementation is not None, item.result
+        job = implementation.job
+        assert isinstance(job, AgentJob)
+        revised_plan = _PLAN_BODY.decode()
+        assert job.prompt_kwargs["issue_body"] == revised_plan
+        assert job.fleet_attempt is executor.attempt
+        assert job.fleet_attempt.plan_sha256 == hashlib.sha256(_PLAN_BODY).hexdigest()
+
+        github._open_pr = 101
+        outcome = executor.execute(
+            job,
+            job.cwd,
+            deadline_s=time.monotonic() + 30,
+            shutdown=threading.Event(),
+        )
+        assert outcome.ok, outcome.error
+        coordinator._handle_completion(implementation, JobResult(ok=True, value=outcome.value))
+        assert item.stage is StageName.PR_REVIEW, item.result
+
+        for _ in range(20):
+            coordinator._drain_queues()
+            if any(
+                "pr_review" in c["body"].get("command", {}).get("stage", "")
+                for c in client.commands
+            ):
+                break
+        run_stage = [c for c in client.commands if c["operation"] == "run-stage"]
+        stages = [c["body"]["command"]["stage"] for c in run_stage]
+        assert stages == ["planning", "implementation", "pr_review"]
+        target_ids = {c["body"]["targetId"] for c in run_stage}
+        assert len(target_ids) == 1
+        assert target_ids != {None}
+        assert (
+            run_stage[1]["body"]["command"]["planSha256"] == hashlib.sha256(_PLAN_BODY).hexdigest()
+        )
+        review_command = run_stage[2]["body"]["command"]
+        assert review_command["baseRevision"] == _REVIEW_HEAD
+        review_prompt = channel.bodies[review_command["promptRef"]].decode()
+        assert "diff --git a/tracked.txt b/tracked.txt" in review_prompt
+
+        (receipt,) = github.comments[_ISSUE]
+        assert revised_plan not in receipt
+        assert '"resultRef"' in receipt
+        assert item.payload["_fleet_plan_result_ref"] in receipt
+        assert item.payload["_fleet_attempt_digest"] == executor.attempt.binding_digest
     finally:
         coordinator._shutdown_pool()
         _stop_loop(loop)

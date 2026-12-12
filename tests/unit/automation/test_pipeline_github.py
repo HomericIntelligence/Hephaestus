@@ -3607,8 +3607,11 @@ class TestStagePublicationReader:
             elif argv[:3] == ["pr", "view", "17"]:
                 stdout = json.dumps(
                     {
+                        "baseRefName": "main",
                         "baseRefOid": "b" * 40,
                         "body": "Implementation.\n\nCloses #3851\n",
+                        "headRefName": "3851-auto-impl",
+                        "headRefOid": "a" * 40,
                         "number": 17,
                         "state": "OPEN",
                         "url": "https://example.invalid/org/repo-a/pull/17",
@@ -3627,7 +3630,11 @@ class TestStagePublicationReader:
         assert adapter.pull_request("org/repo-a", 17) == {
             "number": 17,
             "base": "b" * 40,
+            "baseRefName": "main",
+            "baseRefOid": "b" * 40,
             "body": "Implementation.\n\nCloses #3851\n",
+            "headRefName": "3851-auto-impl",
+            "headRefOid": "a" * 40,
             "state": "OPEN",
             "url": "https://example.invalid/org/repo-a/pull/17",
         }
@@ -3640,7 +3647,7 @@ class TestStagePublicationReader:
                 "view",
                 "17",
                 "--json",
-                "baseRefOid,body,number,state,url",
+                "baseRefName,baseRefOid,body,headRefName,headRefOid,number,state,url",
                 "--repo",
                 "org/repo-a",
             ],
@@ -3648,6 +3655,64 @@ class TestStagePublicationReader:
         ]
         for _argv, kwargs in calls:
             _assert_bounded_command_kwargs(kwargs, started_at)
+
+    @pytest.mark.parametrize("moved_head", [False, True])
+    def test_review_context_binds_real_diff_to_one_fresh_head(
+        self, tmp_path: Path, command_runner: MagicMock, moved_head: bool
+    ) -> None:
+        """The exact-head review read includes the real diff and detects movement."""
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+        payload = {
+            "id": "PR_node",
+            "title": "Implementation",
+            "body": "Implementation.\n\nCloses #3851\n",
+            "baseRefName": "main",
+            "baseRefOid": "b" * 40,
+            "headRefName": "3851-auto-impl",
+            "headRefOid": "a" * 40,
+            "state": "OPEN",
+            "url": "https://example.invalid/org/repo-a/pull/17",
+        }
+        calls: list[list[str]] = []
+
+        def fake_gh_call(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            if argv[:3] == ["pr", "view", "17"]:
+                current = dict(payload)
+                if (
+                    moved_head
+                    and len([call for call in calls if call[:3] == ["pr", "view", "17"]]) > 1
+                ):
+                    current["headRefOid"] = "c" * 40
+                stdout = json.dumps(current)
+            elif argv[:4] == ["pr", "diff", "17", "--name-only"]:
+                stdout = "tracked.txt\n"
+            elif argv[:3] == ["pr", "diff", "17"]:
+                stdout = "diff --git a/tracked.txt b/tracked.txt\n+new line\n"
+            else:
+                raise AssertionError(f"unexpected command: {argv!r}")
+            return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+        command_runner.side_effect = fake_gh_call
+
+        if moved_head:
+            with pytest.raises(RuntimeError, match="changed during the exact-head read"):
+                adapter.stage_pr_review_context("org/repo-a", 17)
+            return
+
+        context = adapter.stage_pr_review_context("org/repo-a", 17)
+        assert context is not None
+        assert context["pr_head_sha"] == "a" * 40
+        assert context["pr_head_branch"] == "3851-auto-impl"
+        assert context["pr_base_sha"] == "b" * 40
+        assert context["pr_description"] == payload["body"]
+        assert context["pr_diff"].startswith("diff --git a/tracked.txt")
+        assert context["changed_paths"] == ("tracked.txt",)
+        assert context["headRefOid"] == "a" * 40
+        assert context["headRefName"] == "3851-auto-impl"
+        assert len(calls) == 4
 
     @pytest.mark.parametrize(
         ("method", "arguments"),

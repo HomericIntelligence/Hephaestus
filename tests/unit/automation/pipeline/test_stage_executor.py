@@ -159,15 +159,21 @@ class _FakeController:
         *,
         tests_command: str | None = None,
         target_id: str | None = None,
+        reservation_paths=(),
+        pull_request=None,
+        intent_digest: str | None = None,
     ) -> dict:
         self.submitted.append(dict(command))
         self.tests_command = tests_command
         self.target_id = target_id
+        self.reservation_paths = tuple(reservation_paths)
+        self.pull_request = pull_request
         command_id = command["commandId"]
         receipt = {
             "schema": "hi/fleet/v1",
             "commandId": command_id,
             "status": "pending",
+            "intentDigest": intent_digest,
         }
         self.receipts[command_id] = receipt
         return dict(receipt)
@@ -734,6 +740,8 @@ def test_verify_publication_checks_github_record() -> None:
             return {
                 "state": "open",
                 "base": _BASE,
+                "headRefName": "265-auto-impl",
+                "headRefOid": _BASE,
                 "body": f"Summary\n\nCloses #{_ISSUE}\n",
             }
 
@@ -796,7 +804,13 @@ def test_verify_publication_rejects_missing_closes_line() -> None:
                 return _BASE
 
             def pull_request(self, repo, number):
-                return {"state": "open", "base": _BASE, "body": "no closing line"}
+                return {
+                    "state": "open",
+                    "base": _BASE,
+                    "headRefName": "265-auto-impl",
+                    "headRefOid": _BASE,
+                    "body": "no closing line",
+                }
 
             def changed_paths(self, repo, number):
                 return ("tracked.txt",)
@@ -841,7 +855,13 @@ def test_verify_publication_rejects_changed_path_mismatch() -> None:
                 return _BASE
 
             def pull_request(self, repo, number):
-                return {"state": "open", "base": _BASE, "body": f"Closes #{_ISSUE}"}
+                return {
+                    "state": "open",
+                    "base": _BASE,
+                    "headRefName": "265-auto-impl",
+                    "headRefOid": _BASE,
+                    "body": f"Closes #{_ISSUE}",
+                }
 
             def changed_paths(self, repo, number):
                 return ("other.txt",)
@@ -888,7 +908,13 @@ def test_verify_publication_rejects_path_outside_reservation() -> None:
                 return _BASE
 
             def pull_request(self, repo, number):
-                return {"state": "open", "base": _BASE, "body": f"Closes #{_ISSUE}"}
+                return {
+                    "state": "open",
+                    "base": _BASE,
+                    "headRefName": "265-auto-impl",
+                    "headRefOid": _BASE,
+                    "body": f"Closes #{_ISSUE}",
+                }
 
             def changed_paths(self, repo, number):
                 return ("other.txt",)
@@ -897,6 +923,155 @@ def test_verify_publication_rejects_path_outside_reservation() -> None:
             command, head_revision=_BASE, branch="265-auto-impl", changedPaths=["other.txt"]
         )
         with pytest.raises(StageProtocolError, match="reservation"):
+            executor.verify_publication(
+                command,
+                result_doc,
+                reader=_Reader(),
+                reservation_paths=["tracked.txt"],
+                expected_base=_BASE,
+                expected_head=_BASE,
+                number=101,
+                issue=_ISSUE,
+            )
+
+    asyncio.run(exercise())
+
+
+def test_execute_rejects_changed_tests_command_for_same_command_id() -> None:
+    """A read-first replay cannot change the admitted envelope and continue."""
+    channel = _FakeChannel()
+    plan_body = b"The generated plan body."
+
+    async def exercise():
+        controller = _FakeController()
+        executor = _executor(controller, channel)
+        command = _command(executor, plan_sha256=digest_for_body(plan_body))
+        result_doc = _result_for_body(command, channel, plan_body)
+        controller.scripts[command["commandId"]] = [
+            {
+                "schema": "hi/fleet/v1",
+                "commandId": command["commandId"],
+                "status": "completed",
+                "result": result_doc,
+            }
+        ]
+        kwargs = {"deadline_s": time.monotonic() + 30, "shutdown": threading.Event()}
+        first = await asyncio.to_thread(
+            executor.execute, command, tests_command="pytest first", **kwargs
+        )
+        assert first.outcome == "completed"
+        with pytest.raises(StageProtocolError, match="stage_intent_mismatch"):
+            await asyncio.to_thread(
+                executor.execute, command, tests_command="pytest changed", **kwargs
+            )
+        assert len(controller.submitted) == 1
+
+    asyncio.run(exercise())
+
+
+def test_read_first_receipt_rejects_mismatched_envelope_digest() -> None:
+    """A persisted receipt must authenticate tests and session intent before replay."""
+    channel = _FakeChannel()
+    plan_body = b"The generated plan body."
+
+    async def exercise():
+        controller = _FakeController()
+        executor = _executor(controller, channel)
+        command = _command(executor, plan_sha256=digest_for_body(plan_body))
+        result_doc = _result_for_body(command, channel, plan_body)
+        controller.receipts[command["commandId"]] = {
+            "schema": "hi/fleet/v1",
+            "commandId": command["commandId"],
+            "status": "completed",
+            "result": result_doc,
+            "intentDigest": "0" * 64,
+        }
+        with pytest.raises(StageProtocolError, match="stage_intent_mismatch"):
+            await asyncio.to_thread(
+                executor.execute,
+                command,
+                deadline_s=time.monotonic() + 30,
+                shutdown=threading.Event(),
+                tests_command="pytest required",
+                target_id="stage-admitted",
+            )
+        assert controller.submitted == []
+
+    asyncio.run(exercise())
+
+
+def test_verify_publication_accepts_github_uppercase_open() -> None:
+    """GitHub's uppercase OPEN state is a valid open pull request."""
+
+    async def exercise():
+        executor = _executor()
+        command = _command(executor, stage="implementation", branch="265-auto-impl")
+        result_doc = _result(command, head_revision=_BASE, branch="265-auto-impl")
+
+        class _Reader:
+            def branch_head(self, repo, branch):
+                return _BASE
+
+            def pull_request(self, repo, number):
+                return {
+                    "state": "OPEN",
+                    "base": _BASE,
+                    "headRefName": "265-auto-impl",
+                    "headRefOid": _BASE,
+                    "body": f"Closes #{_ISSUE}",
+                }
+
+            def changed_paths(self, repo, number):
+                return ("tracked.txt",)
+
+        executor.verify_publication(
+            command,
+            result_doc,
+            reader=_Reader(),
+            reservation_paths=["tracked.txt"],
+            expected_base=_BASE,
+            expected_head=_BASE,
+            number=101,
+            issue=_ISSUE,
+        )
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("headRefName", "foreign-branch", "stage_publication_head_branch_mismatch"),
+        ("headRefOid", "c" * 40, "stage_publication_head_oid_mismatch"),
+    ],
+)
+def test_verify_publication_binds_pr_head_identity(field: str, value: str, reason: str) -> None:
+    """The PR head branch and OID must equal the admitted implementation result."""
+
+    async def exercise():
+        executor = _executor()
+        command = _command(executor, stage="implementation", branch="265-auto-impl")
+        result_doc = _result(command, head_revision=_BASE, branch="265-auto-impl")
+
+        class _Reader:
+            def branch_head(self, repo, branch):
+                return _BASE
+
+            def pull_request(self, repo, number):
+                document = {
+                    "state": "OPEN",
+                    "base": _BASE,
+                    "headRefName": "265-auto-impl",
+                    "headRefOid": _BASE,
+                    "body": f"Closes #{_ISSUE}",
+                }
+                document[field] = value
+                return document
+
+            def changed_paths(self, repo, number):
+                return ("tracked.txt",)
+
+        with pytest.raises(StageProtocolError, match=reason):
             executor.verify_publication(
                 command,
                 result_doc,

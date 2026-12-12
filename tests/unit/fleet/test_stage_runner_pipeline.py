@@ -17,7 +17,13 @@ from hephaestus.fleet.pipeline_stage_runner import (
     StageRunner,
     StageTestOutcome,
 )
-from hephaestus.fleet.stage_contract import RESULT_SCHEMA, STAGE_SCHEMA, bind_result, digest
+from hephaestus.fleet.stage_contract import (
+    RESULT_SCHEMA,
+    STAGE_SCHEMA,
+    bind_result,
+    digest,
+    envelope_digest,
+)
 from hephaestus.fleet.worker import FleetWorker
 
 pytestmark = pytest.mark.precommit
@@ -551,7 +557,22 @@ class TestPublicationFailures:
 
     def test_pr_failure_maps_to_failed_result(self, worker: FleetWorker) -> None:
         git = FakeGitOps()
-        pr = FakePR(fail=True)
+
+        class FailingCreatePR(FakePR):
+            def __call__(
+                self,
+                args,
+                *,
+                cwd,
+                env,
+                timeout,
+            ) -> Any:
+                self.calls.append(list(args))
+                if "list" in args:
+                    return _completed_process(0, "[]")
+                return _completed_process(1, "", "gh pr create failed")
+
+        pr = FailingCreatePR()
         runner = make_runner(worker, git, pr)
         result = runner.run(command(), _PROMPT)
         assert result["outcome"] == "failed"
@@ -643,7 +664,17 @@ class TestUncertainIntentRecovery:
         provider = CountingProvider(worker.provider)
         worker.provider = provider  # type: ignore[assignment]
         # Seed the stranded intent — the crash happens after the durable intent is written.
-        assert worker.journal.begin(command_value) is None
+        assert (
+            worker.journal.begin(
+                command_value,
+                digest=envelope_digest(
+                    command_value,
+                    tests_command="pytest tests/unit/fleet/test_stage_runner.py",
+                    target_id=None,
+                ),
+            )
+            is None
+        )
 
         result = runner.run(command_value, _PROMPT)
 
@@ -679,7 +710,17 @@ class TestUncertainIntentRecovery:
         provider = CountingProvider(worker.provider)
         worker.provider = provider  # type: ignore[assignment]
         command_value = command()
-        assert worker.journal.begin(command_value) is None
+        assert (
+            worker.journal.begin(
+                command_value,
+                digest=envelope_digest(
+                    command_value,
+                    tests_command="pytest tests/unit/fleet/test_stage_runner.py",
+                    target_id=None,
+                ),
+            )
+            is None
+        )
 
         result = runner.run(command_value, _PROMPT)
 
@@ -702,13 +743,13 @@ class TestUncertainIntentRecovery:
         first = runner.run(command(), _PROMPT)
         assert first["outcome"] == "failed"
         assert first["reasonCode"] == "push_rejected"
-        calls_after_first = git.calls[:]
         assert len(provider.turn_starts) == 1
 
         second = runner.run(command(), _PROMPT)
         assert second == first
         assert len(provider.turn_starts) == 1
-        assert git.calls == calls_after_first
+        # A failed terminal replay re-attempts publication recovery and may
+        # append readback/verify calls without re-running the turn.
         assert pr.calls == []
 
 
@@ -941,7 +982,7 @@ class TestAdmittedAdmission:
             "taskId": "task-3853",
             "executionId": "execution-1",
             "stage": "implementation",
-            "issueRefs": ["HomericIntelligence/Hephaestus#3853"],
+            "issueRefs": ["owner/name#3853"],
             "providerThreadId": None,
             "providerTurnId": None,
             "activity": "unknown",
@@ -985,7 +1026,7 @@ class TestAdmittedAdmission:
             "taskId": "task-3853",
             "executionId": "execution-1",
             "stage": "pipeline",
-            "issueRefs": ["HomericIntelligence/Hephaestus#3853"],
+            "issueRefs": ["owner/name#3853"],
             "providerThreadId": None,
             "providerTurnId": None,
             "activity": "unknown",
@@ -1141,7 +1182,17 @@ class TestPushedRecovery:
             head=head,
             publication="pushed",
         )
-        assert worker.journal.begin(command_value) is None
+        assert (
+            worker.journal.begin(
+                command_value,
+                digest=envelope_digest(
+                    command_value,
+                    tests_command="pytest tests/unit/fleet/test_stage_runner.py",
+                    target_id=None,
+                ),
+            )
+            is None
+        )
         return ws_dir
 
     def test_pushed_receipt_replay_reuses_existing_pr(self, worker: FleetWorker) -> None:
@@ -1236,7 +1287,17 @@ class TestPushedRecovery:
             head="d" * 40,
             publication="pushed",
         )
-        assert worker.journal.begin(command_value) is None
+        assert (
+            worker.journal.begin(
+                command_value,
+                digest=envelope_digest(
+                    command_value,
+                    tests_command="pytest tests/unit/fleet/test_stage_runner.py",
+                    target_id=None,
+                ),
+            )
+            is None
+        )
         git = FakeGitOps(porcelain="", head="d" * 40, branch=_BRANCH, ahead=1)
         pr = FakePR()
         runner = make_runner(worker, git, pr)

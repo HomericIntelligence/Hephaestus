@@ -34,8 +34,9 @@ not invent publication evidence. Failed results contain a stable reason code.
 `hephaestus/nats/stage_channel.py` owns private bodies in the durable
 `HEPHAESTUS_NATS_STAGE` stream. The stream uses one subject per 32-character
 lowercase hexadecimal reference. Bodies are non-empty UTF-8 or binary records
-up to 131072 bytes. The writer checks the complete SHA-256 digest before
-publication.
+up to 131072 bytes. Mandatory headers have a separate 4096-byte budget, and the
+stream message limit is 135168 bytes. The writer checks the complete SHA-256
+digest before publication.
 
 The first write uses `Nats-Expected-Last-Subject-Sequence: 0` and a bounded
 `Nats-Msg-Id`. Read-before-write and compare-and-set conflict recovery read the
@@ -45,15 +46,23 @@ use a durable consumer backlog as proof that an object is absent. A replay of
 the same reference and body returns that stored acknowledgement without another
 publish. A conflict with different content fails.
 
-A reader uses a durable explicit-ack pull consumer with the stream-scoped filter
-`hephaestus.nats.stage.>`. One consumer identity can serve every reference. A
-bounded read selects the requested subject and verifies the whole body before
-acknowledgement. Foreign or unverifiable records cannot satisfy the read. After
-the bounded consumer budget, stream history supplies the same authenticated
-fallback, so a pending acknowledgement cannot hide a committed object. Prompt
-reads use the complete `promptSha256`. Result reads hash the whole body and bind
-its digest prefix to `resultRef`. Logs contain references, digests, and error
-classes, never bodies.
+A reader uses one bounded durable explicit-ack pull consumer for one caller and
+reference. Its exact-subject filter prevents stream-wide cold reads. Ordinary
+success and failure paths unsubscribe and delete the durable. A hard-killed
+reader can leave that one exact-reference durable until its replay; repeated
+reads cannot accumulate consumers. One total deadline covers setup, fetch,
+acknowledgement, history fallback, and cleanup. The read verifies the whole body
+before acknowledgement. Foreign or unverifiable records cannot satisfy the read.
+After the bounded consumer operation, stream history supplies the same
+authenticated fallback, so a pending acknowledgement cannot hide a committed
+object. Prompt reads use the complete `promptSha256`. Result reads hash the
+whole body and bind its digest prefix to `resultRef`. Logs contain references,
+digests, and error classes, never bodies.
+
+`StageObjectTransport` owns one background asyncio loop. Connect, stream
+preparation, synchronous-adapter reads and writes, reconnect, and close all run
+on that loop. The production worker does not call `asyncio.run` for each
+operation or use a NATS connection after its loop closes.
 
 GitHub and Keystone receive references and digests only. Prompts, plans, test
 logs, review findings, credential material, and signing configuration do not
@@ -179,9 +188,13 @@ reconciliation. Legacy golden tests pin canonical bytes and digests.
 
 `tests/integration/nats/test_stage_channel_closed_loop.py` uses a real,
 file-backed NATS server when `HEPHAESTUS_NATS_SERVER_BIN` names its binary. The
-probe uses the production channel adapters for a controller write, an
-independent worker read and result write, a control read, idempotent replay,
-and reconnect. This local production-transport probe is not two-host evidence.
+probe uses the production channel adapters and production worker transport for
+controller writes, independent worker reads and result writes, control reads,
+idempotent replay, repeated dispatch, reconnect, and close. It covers an exact
+131072-byte body with headers, over-limit rejection, cold-reference isolation,
+per-reference consumer cleanup, and deadlines that include setup,
+acknowledgement, and history fallback. This loopback production-transport probe
+is not two-host evidence.
 
 `tests/integration/fleet/test_two_host_canary.py` is opt-in. Its two-host run
 must prove that the control host has no worker workspace, the transport is not

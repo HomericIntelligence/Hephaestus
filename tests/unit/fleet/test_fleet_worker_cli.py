@@ -298,7 +298,7 @@ def test_stage_object_transport_prepares_and_closes_once(monkeypatch):
     fake_connection = FakeConnection()
     fake_channel = object()
 
-    def fake_connection_build(url):
+    async def fake_connection_build(url):
         assert url == "nats://127.0.0.1:4222"
         return fake_connection, fake_channel
 
@@ -306,7 +306,8 @@ def test_stage_object_transport_prepares_and_closes_once(monkeypatch):
 
     transport = worker_cli.StageObjectTransport("nats://127.0.0.1:4222")
     transport.start()
-    assert transport.channel is fake_channel
+    assert isinstance(transport.channel, worker_cli.AsyncStageChannelAdapter)
+    assert transport.channel._channel is fake_channel
     assert transport.connection is fake_connection
     transport.close()
     assert fake_connection.closed is True
@@ -321,11 +322,10 @@ def test_serve_path_injects_production_channel(tmp_path, monkeypatch):
     fake_connection = FakeConnection()
     fake_channel = FakeChannel()
 
-    monkeypatch.setattr(
-        worker_cli,
-        "_stage_channel_connection",
-        lambda url: (fake_connection, fake_channel),
-    )
+    async def fake_connection_build(url):
+        return fake_connection, fake_channel
+
+    monkeypatch.setattr(worker_cli, "_stage_channel_connection", fake_connection_build)
     serve_calls = []
 
     class StubWorker(Worker):
@@ -372,7 +372,8 @@ def test_serve_path_injects_production_channel(tmp_path, monkeypatch):
     worker = serve_calls[0]
     assert worker.started is True
     assert worker.closed is True
-    assert worker.stage_channel is fake_channel
+    assert isinstance(worker.stage_channel, worker_cli.AsyncStageChannelAdapter)
+    assert worker.stage_channel._channel is fake_channel
     assert fake_connection.closed is True
 
 
@@ -512,7 +513,11 @@ class TestProductionWiringProbes:
 
         worker = make_worker(tmp_path)
         try:
-            git = FakeGitOps(head="d" * 40, diff_paths=["src/change.py"])
+            git = FakeGitOps(
+                head="d" * 40,
+                diff_paths=["src/change.py"],
+                url="git@github.com:HomericIntelligence/Hephaestus.git",
+            )
             pr = FakePR()
             channel = self._make_channel(b"Deploy the stage runner")
             worker.stage_channel = channel
@@ -527,7 +532,7 @@ class TestProductionWiringProbes:
 
             message = {
                 "operation": "run-stage",
-                "command": command(),
+                "command": command(repository="HomericIntelligence/Hephaestus"),
                 "testsCommand": "pytest tests/unit/fleet",
             }
             result = _dispatch(worker, message)
@@ -712,7 +717,11 @@ class TestContainedLegacyAdmissionProbe:
 
                     monkeypatch.setattr(CodexAppServer, "request", capture)
 
-                    git = FakeGitOps(head="d" * 40, diff_paths=["src/change.py"])
+                    git = FakeGitOps(
+                        head="d" * 40,
+                        diff_paths=["src/change.py"],
+                        url="git@github.com:HomericIntelligence/Hephaestus.git",
+                    )
                     pr = FakePR()
                     async_channel = _async_channel(b"Deploy the stage runner")
                     worker_instance.stage_channel = async_channel
@@ -742,6 +751,7 @@ class TestContainedLegacyAdmissionProbe:
                     assert admitted.get("status") == "completed"
 
                     stage_command = command(
+                        repository="HomericIntelligence/Hephaestus",
                         baseRevision="a" * 40,
                         branch="3853-stage-runner",
                         workspaceKey="one",

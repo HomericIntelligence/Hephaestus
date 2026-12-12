@@ -31,7 +31,7 @@ import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
 from hephaestus.fleet import stage_contract
 from hephaestus.nats.stage_channel import MAX_OBJECT_BYTES
@@ -201,6 +201,9 @@ class FleetStageController:
         *,
         tests_command: str | None = None,
         target_id: str | None = None,
+        reservation_paths: Sequence[str] = (),
+        pull_request: Mapping[str, Any] | None = None,
+        intent_digest: str | None = None,
     ) -> Mapping[str, Any]:
         """Submit one immutable run-stage command; never resend it.
 
@@ -223,9 +226,26 @@ class FleetStageController:
         worker_id = assignment.get("workerId")
         if not isinstance(worker_id, str) or not worker_id:
             raise StageProtocolError("stage_placement_worker_id_invalid")
+        if isinstance(tests_command, str) and not tests_command.strip():
+            tests_command = None
+        if isinstance(target_id, str) and not target_id.strip():
+            target_id = None
+        canonical_command = stage_contract.validate_command(dict(command))
+        envelope_digest = stage_contract.envelope_digest(
+            canonical_command,
+            tests_command=tests_command,
+            target_id=target_id,
+            reservation_paths=reservation_paths,
+            pull_request=pull_request,
+        )
+        if intent_digest is not None and intent_digest != envelope_digest:
+            raise StageProtocolError("stage_intent_mismatch")
         body = {
             "operation": "run-stage",
-            "command": dict(command),
+            "command": canonical_command,
+            "intentDigest": envelope_digest,
+            "reservationPaths": list(reservation_paths),
+            "pullRequest": dict(pull_request) if pull_request is not None else None,
         }
         if isinstance(tests_command, str) and tests_command.strip():
             body["testsCommand"] = tests_command
@@ -278,6 +298,9 @@ class FleetStageController:
         """
         if not isinstance(value, Mapping):
             raise StageProtocolError("stage_receipt_invalid")
+        intent_digest = value.get("intentDigest")
+        if not isinstance(intent_digest, str):
+            intent_digest = None
         schema = value.get("schema")
         if schema == stage_contract.RESULT_SCHEMA:
             outcome = value.get("outcome")
@@ -291,6 +314,7 @@ class FleetStageController:
                 "status": status,
                 "result": value,
                 "resultRef": result_ref if isinstance(result_ref, str) else None,
+                "intentDigest": intent_digest,
             }
         status = value.get("status")
         if not isinstance(status, str) or status not in _KNOWN_STATUSES:
@@ -301,6 +325,7 @@ class FleetStageController:
             "commandId": command_id,
             "status": status,
             "resultRef": result_ref if isinstance(result_ref, str) else None,
+            "intentDigest": intent_digest,
         }
 
 
@@ -341,6 +366,9 @@ class StageController(Protocol):
         *,
         tests_command: str | None = None,
         target_id: str | None = None,
+        reservation_paths: Sequence[str] = (),
+        pull_request: Mapping[str, Any] | None = None,
+        intent_digest: str | None = None,
     ) -> Mapping[str, Any]:
         """Submit one run-stage command and return its recorded receipt."""
 
@@ -386,6 +414,8 @@ class StageExecutor:
         consumer: str = "stage-control",
         target_id: str | None = None,
         tests_command: str | None = None,
+        reservation_paths: Sequence[str] = (),
+        pull_request: Mapping[str, Any] | None = None,
     ) -> None:
         """Keep the controller, channel, and loop with the supplied values."""
         if not isinstance(controller, StageController):
@@ -411,8 +441,12 @@ class StageExecutor:
         self.consumer = consumer
         self.target_id = target_id
         self.tests_command = tests_command
+        self.reservation_paths = tuple(reservation_paths)
+        self.pull_request = dict(pull_request) if pull_request is not None else None
         self._used = False
         self._used_command_id: str | None = None
+        self._used_intent_digest: str | None = None
+        self._submitted_intents: dict[str, str] = {}
         self._lock = threading.RLock()
 
     def fresh(self) -> StageExecutor:
@@ -435,6 +469,8 @@ class StageExecutor:
             consumer=self.consumer,
             target_id=self.target_id,
             tests_command=self.tests_command,
+            reservation_paths=self.reservation_paths,
+            pull_request=self.pull_request,
         )
 
     # -- Async plumbing --------------------------------------------------
@@ -621,7 +657,54 @@ class StageExecutor:
             return None
         if not isinstance(value, Mapping):
             raise StageProtocolError("stage_receipt_invalid")
-        return value
+        submitted_digest = self._submitted_intents.get(command_id)
+        if submitted_digest is not None and value.get("intentDigest") is None:
+            value = {**value, "intentDigest": submitted_digest}
+        return cast(Mapping[str, Any], value)
+
+    def _intent_digest(
+        self,
+        command: dict[str, Any],
+        *,
+        tests_command: str | None,
+        target_id: str | None,
+    ) -> str:
+        """Authenticate every nested and sibling field before dispatch or replay."""
+        try:
+            return stage_contract.envelope_digest(
+                command,
+                tests_command=tests_command,
+                target_id=target_id,
+                reservation_paths=self.reservation_paths,
+                pull_request=self.pull_request,
+            )
+        except ValueError as exc:
+            raise StageProtocolError(f"stage_intent_invalid:{exc}") from exc
+
+    def _bind_receipt_intent(
+        self,
+        receipt: Mapping[str, Any],
+        intent_digest: str,
+        *,
+        envelope_required: bool,
+    ) -> None:
+        recorded = receipt.get("intentDigest")
+        command_id = receipt.get("commandId")
+        if recorded is None:
+            # Legacy receipts can prove only the closed command. Envelope-bearing
+            # intent requires an explicit durable digest before read-first replay.
+            if (
+                envelope_required
+                and receipt.get("status") not in {"pending", "accepted"}
+                and (
+                    isinstance(command_id, str)
+                    and self._submitted_intents.get(command_id) is not None
+                )
+            ):
+                raise StageProtocolError("stage_receipt_intent_missing")
+            return
+        if recorded != intent_digest:
+            raise StageProtocolError("stage_intent_mismatch")
 
     def dispatch(
         self,
@@ -641,19 +724,33 @@ class StageExecutor:
         command_id = command.get("commandId")
         if not isinstance(command_id, str) or _IDENTIFIER_RE.fullmatch(command_id) is None:
             raise StageProtocolError("stage_command_invalid")
+        effective_tests = tests_command if tests_command is not None else self.tests_command
+        effective_target = target_id if target_id is not None else self.target_id
+        intent_digest = self._intent_digest(
+            command, tests_command=effective_tests, target_id=effective_target
+        )
+        envelope_required = bool(
+            effective_tests is not None
+            or effective_target is not None
+            or self.reservation_paths
+            or self.pull_request is not None
+        )
         self._require_budget(deadline_s, shutdown)
         receipt = self._read_receipt(command_id, deadline_s=deadline_s, shutdown=shutdown)
         if receipt is not None:
+            self._bind_receipt_intent(receipt, intent_digest, envelope_required=envelope_required)
+            self._submitted_intents[command_id] = intent_digest
             return receipt
         self._require_budget(deadline_s, shutdown)
         try:
             value = self._await(
                 self.controller.submit_stage(
                     command,
-                    tests_command=(
-                        tests_command if tests_command is not None else self.tests_command
-                    ),
-                    target_id=target_id if target_id is not None else self.target_id,
+                    tests_command=effective_tests,
+                    target_id=effective_target,
+                    reservation_paths=self.reservation_paths,
+                    pull_request=self.pull_request,
+                    intent_digest=intent_digest,
                 ),
                 deadline_s,
                 shutdown,
@@ -662,7 +759,9 @@ class StageExecutor:
             raise StageProtocolError("stage_submit_not_confirmed") from exc
         if not isinstance(value, Mapping):
             raise StageProtocolError("stage_receipt_invalid")
-        return value
+        self._submitted_intents[command_id] = intent_digest
+        self._bind_receipt_intent(value, intent_digest, envelope_required=False)
+        return {**value, "intentDigest": intent_digest}
 
     def wait_for_terminal(
         self,
@@ -680,6 +779,9 @@ class StageExecutor:
             receipt = self._read_receipt(command_id, deadline_s=deadline_s, shutdown=shutdown)
             if receipt is None:
                 raise StageProtocolError("stage_receipt_missing")
+            intent_digest = self._submitted_intents.get(command_id)
+            if intent_digest is not None:
+                self._bind_receipt_intent(receipt, intent_digest, envelope_required=False)
             status = receipt.get("status")
             if status in {"pending", "accepted"}:
                 remaining = deadline_s - self.monotonic() if deadline_s is not None else 0.0
@@ -739,25 +841,36 @@ class StageExecutor:
         command_id = command.get("commandId")
         if not isinstance(command_id, str):
             raise StageProtocolError("stage_command_invalid")
+        effective_tests = tests_command if tests_command is not None else self.tests_command
+        effective_target = target_id if target_id is not None else self.target_id
+        intent_digest = self._intent_digest(
+            command, tests_command=effective_tests, target_id=effective_target
+        )
         with self._lock:
             if self._used:
-                # The same immutable command resumes without resubmitting.
+                # The same immutable command resumes without resubmitting only
+                # when every nested and sibling intent field is unchanged.
                 if command_id == self._used_command_id:
+                    if intent_digest != self._used_intent_digest:
+                        raise StageProtocolError("stage_intent_mismatch")
                     return self.resume(
                         command,
                         deadline_s=deadline_s,
                         shutdown=shutdown,
                         expected_head=expected_head,
+                        tests_command=effective_tests,
+                        target_id=effective_target,
                     )
                 raise StageProtocolError("stage_new_admission_required")
             self._used = True
             self._used_command_id = command_id
+            self._used_intent_digest = intent_digest
         self.dispatch(
             command,
             deadline_s=deadline_s,
             shutdown=shutdown,
-            tests_command=tests_command,
-            target_id=target_id,
+            tests_command=effective_tests,
+            target_id=effective_target,
         )
         terminal = self.wait_for_terminal(command, deadline_s=deadline_s, shutdown=shutdown)
         status = terminal.get("status")
@@ -778,6 +891,8 @@ class StageExecutor:
         deadline_s: float,
         shutdown: threading.Event | None,
         expected_head: str | None = None,
+        tests_command: str | None = None,
+        target_id: str | None = None,
     ) -> VerifiedStageResult:
         """Resume an immutable command: read the recorded receipt, never resend.
 
@@ -788,10 +903,23 @@ class StageExecutor:
         command_id = command.get("commandId")
         if not isinstance(command_id, str):
             raise StageProtocolError("stage_command_invalid")
+        effective_tests = tests_command if tests_command is not None else self.tests_command
+        effective_target = target_id if target_id is not None else self.target_id
+        intent_digest = self._intent_digest(
+            command, tests_command=effective_tests, target_id=effective_target
+        )
+        envelope_required = bool(
+            effective_tests is not None
+            or effective_target is not None
+            or self.reservation_paths
+            or self.pull_request is not None
+        )
         self._require_budget(deadline_s, shutdown)
         receipt = self._read_receipt(command_id, deadline_s=deadline_s, shutdown=shutdown)
         if receipt is None:
             raise StageProtocolError("stage_resume_missing")
+        self._bind_receipt_intent(receipt, intent_digest, envelope_required=envelope_required)
+        self._submitted_intents[command_id] = intent_digest
         if receipt.get("status") in {"pending", "accepted"}:
             receipt = self.wait_for_terminal(command, deadline_s=deadline_s, shutdown=shutdown)
         if receipt.get("status") == "completed":
@@ -836,7 +964,10 @@ class StageExecutor:
         elif stage == "pr_review":
             if body is None:
                 raise StageProtocolError("stage_review_body_missing")
-            if expected_head is not None and validated.get("headRevision") != expected_head:
+            reviewed_head = (
+                expected_head if expected_head is not None else command.get("baseRevision")
+            )
+            if validated.get("headRevision") != reviewed_head:
                 raise StageProtocolError("stage_review_head_mismatch")
         return VerifiedStageResult(
             command_id=validated["commandId"],
@@ -860,14 +991,59 @@ class StageExecutor:
         """Require exact GitHub/worker paths, then enforce the reservation."""
         try:
             published = set(reader.changed_paths(repository, number))
-        except (TypeError, ValueError) as exc:
-            raise StageProtocolError("stage_publication_changed_paths_mismatch") from exc
+        except Exception as exc:
+            raise StageProtocolError("stage_publication_readback_failed") from exc
         if published != set(changed):
             raise StageProtocolError("stage_publication_changed_paths_mismatch")
         reservation = set(reservation_paths)
         for path in changed:
             if path not in reservation:
                 raise StageProtocolError("stage_publication_path_outside_reservation")
+
+    def _check_publication_intent(
+        self,
+        validated: Mapping[str, Any],
+        *,
+        branch: str,
+        expected_head: str,
+        number: int,
+        reservation_paths: Sequence[str],
+    ) -> None:
+        """Require GitHub and the admitted result to describe one PR."""
+        published = validated.get("pullRequest")
+        if not isinstance(published, Mapping) or published.get("number") != number:
+            raise StageProtocolError("stage_publication_pull_request_mismatch")
+        if self.pull_request is not None and (
+            self.pull_request.get("number") != number
+            or self.pull_request.get("headRefName") != branch
+            or self.pull_request.get("headRefOid") != expected_head
+            or set(reservation_paths) != set(self.reservation_paths)
+        ):
+            raise StageProtocolError("stage_publication_intent_mismatch")
+
+    def _check_pull_request_record(
+        self,
+        pull_request: Any,
+        *,
+        branch: str,
+        expected_base: str,
+        expected_head: str,
+        issue: int,
+    ) -> None:
+        """Require one open PR on the recorded base with the exact head."""
+        if not isinstance(pull_request, Mapping):
+            raise StageProtocolError("stage_publication_missing_pull_request")
+        state = pull_request.get("state")
+        if not isinstance(state, str) or state.upper() != "OPEN":
+            raise StageProtocolError("stage_publication_pull_request_not_open")
+        if pull_request.get("base") != expected_base:
+            raise StageProtocolError("stage_publication_base_mismatch")
+        if pull_request.get("headRefName") != branch:
+            raise StageProtocolError("stage_publication_head_branch_mismatch")
+        if pull_request.get("headRefOid") != expected_head:
+            raise StageProtocolError("stage_publication_head_oid_mismatch")
+        if not _has_closes_line(pull_request.get("body"), issue):
+            raise StageProtocolError("stage_publication_missing_closes_line")
 
     def verify_publication(
         self,
@@ -897,23 +1073,40 @@ class StageExecutor:
         if not isinstance(repository, str) or not repository:
             raise StageProtocolError("stage_publication_repository_invalid")
         branch = validated.get("branch")
-        if not isinstance(branch, str):
+        if not isinstance(branch, str) or branch != command.get("branch"):
             raise StageProtocolError("stage_publication_branch_invalid")
         if validated.get("headRevision") != expected_head:
             raise StageProtocolError("stage_publication_head_mismatch")
-        head = reader.branch_head(repository, branch)
+        expected_url = f"https://github.com/{repository}/pull/{number}"
+        published = validated.get("pullRequest")
+        if isinstance(published, Mapping) and published.get("url") != expected_url:
+            raise StageProtocolError("stage_publication_pull_request_mismatch")
+        if issue != command.get("issue"):
+            raise StageProtocolError("stage_publication_pull_request_mismatch")
+        self._check_publication_intent(
+            validated,
+            branch=branch,
+            expected_head=expected_head,
+            number=number,
+            reservation_paths=reservation_paths,
+        )
+        try:
+            head = reader.branch_head(repository, branch)
+        except Exception as exc:
+            raise StageProtocolError("stage_publication_readback_failed") from exc
         if head is None or head != expected_head:
             raise StageProtocolError("stage_publication_branch_head_mismatch")
-        pull_request = reader.pull_request(repository, number)
-        if not isinstance(pull_request, Mapping):
-            raise StageProtocolError("stage_publication_missing_pull_request")
-        if pull_request.get("state") != "open":
-            raise StageProtocolError("stage_publication_pull_request_not_open")
-        if pull_request.get("base") != expected_base:
-            raise StageProtocolError("stage_publication_base_mismatch")
-        body = pull_request.get("body")
-        if not _has_closes_line(body, issue):
-            raise StageProtocolError("stage_publication_missing_closes_line")
+        try:
+            pull_request = reader.pull_request(repository, number)
+        except Exception as exc:
+            raise StageProtocolError("stage_publication_readback_failed") from exc
+        self._check_pull_request_record(
+            pull_request,
+            branch=branch,
+            expected_base=expected_base,
+            expected_head=expected_head,
+            issue=issue,
+        )
         changed = validated.get("changedPaths") or []
         self._verify_changed_paths(
             reader,

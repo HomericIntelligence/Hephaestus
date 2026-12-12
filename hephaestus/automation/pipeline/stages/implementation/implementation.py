@@ -262,6 +262,8 @@ def _capture_codex_publication_scope(
     """Freeze one accepted plan scope before Codex implementation starts."""
     if not requires_codex_implementation_isolation(agent_provider(ctx, "implementer")):
         return None
+    if item.payload.get("_stage_placement") is not None:
+        return None
     if item.issue is None:
         return StageOutcome(Disposition.FINISH_FAIL, "codex_publication_scope_plan_unavailable")
     captured = item.payload.get(_CODEX_PUBLICATION_SCOPE_KEY)
@@ -1048,6 +1050,10 @@ def _record_plan_scope_read_failure(item: WorkItem, result: JobResult) -> None:
 
 def _require_plan_scope(item: WorkItem, ctx: StageContext) -> JobRequest | StageOutcome | None:
     """Queue a current scope read before the stage can submit source work."""
+    if item.payload.get("_stage_placement") is not None:
+        # The placement route's worker owns the plan, scope, and publication;
+        # the host does not require a host-side plan scope.
+        return None
     if item.payload.get(_PLAN_SCOPE_FAILURE):
         return StageOutcome(Disposition.FINISH_FAIL, _plan_scope_failure_note(item))
     retry_kind = item.payload.pop(_PLAN_SCOPE_RETRY_KIND, None)

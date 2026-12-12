@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import quote
 
 from .dependency_parser import DependencyFact, canonical_dependency_numbers
+from .github_api import strip_null_bytes
 from .github_api.graphql import batch_dependency_facts_query, reviewed_pr_state_query
 from .github_api.issues import issue_read_error
 from .pipeline_github_contract import _PipelineGitHubHost
@@ -675,17 +676,14 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
             raise ValueError("GitHub branch head is not a full lowercase SHA")
         return head
 
-    def pull_request(self, repository: str, number: int) -> dict[str, Any]:
-        """Return the PR publication fields used by stage verification."""
+    def _stage_pr_metadata(self, repository: str, number: int, *, review: bool) -> dict[str, Any]:
+        """Read one complete PR identity through the bounded repository transport."""
         self._require_stage_repository(repository)
+        fields = "baseRefName,baseRefOid,body,headRefName,headRefOid,number,state,url"
+        if review:
+            fields = f"id,title,{fields}"
         response = self._gh(
-            [
-                "pr",
-                "view",
-                str(number),
-                "--json",
-                "baseRefOid,body,number,state,url",
-            ],
+            ["pr", "view", str(number), "--json", fields],
             check=False,
         )
         if response.returncode != 0:
@@ -694,6 +692,9 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
         if not isinstance(payload, dict):
             raise ValueError("GitHub pull request response must be an object")
         base = payload.get("baseRefOid")
+        head = payload.get("headRefOid")
+        base_branch = payload.get("baseRefName")
+        head_branch = payload.get("headRefName")
         body = payload.get("body")
         state = payload.get("state")
         url = payload.get("url")
@@ -701,22 +702,73 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
             not isinstance(base, str)
             or len(base) != 40
             or any(character not in "0123456789abcdef" for character in base)
+            or not isinstance(head, str)
+            or len(head) != 40
+            or any(character not in "0123456789abcdef" for character in head)
+            or not isinstance(base_branch, str)
+            or not base_branch
+            or not isinstance(head_branch, str)
+            or not head_branch
             or not isinstance(state, str)
             or not state
             or not isinstance(url, str)
             or not url
             or (body is not None and not isinstance(body, str))
+            or (review and state.upper() != "OPEN")
         ):
             raise ValueError("GitHub pull request response has invalid publication fields")
+        if review and (
+            not isinstance(payload.get("id"), str) or not isinstance(payload.get("title"), str)
+        ):
+            raise ValueError("GitHub pull request response has invalid review fields")
+        return payload
+
+    def pull_request(self, repository: str, number: int) -> dict[str, Any]:
+        """Return the PR publication fields used by stage verification."""
+        payload = self._stage_pr_metadata(repository, number, review=False)
         return {
             "number": number,
-            "base": base,
-            "body": body or "",
-            "state": state,
-            "url": url,
+            "base": payload["baseRefOid"],
+            "baseRefName": payload["baseRefName"],
+            "baseRefOid": payload["baseRefOid"],
+            "body": payload.get("body") or "",
+            "headRefName": payload["headRefName"],
+            "headRefOid": payload["headRefOid"],
+            "state": payload["state"],
+            "url": payload["url"],
         }
 
-    def changed_paths(self, repository: str, number: int) -> Sequence[str]:
+    def stage_pr_review_context(self, repository: str, number: int) -> dict[str, Any]:
+        """Bind a real PR diff to one unchanged exact head and base."""
+        before = self._stage_pr_metadata(repository, number, review=True)
+        response = self._gh(["pr", "diff", str(number)], check=False)
+        if response.returncode != 0:
+            raise RuntimeError(response.stderr.strip() or "GitHub pull request diff failed")
+        diff = response.stdout
+        paths = self.changed_paths(repository, number)
+        after = self._stage_pr_metadata(repository, number, review=True)
+        if before != after:
+            raise RuntimeError("GitHub pull request changed during the exact-head read")
+        return {
+            "pr_node_id": before["id"],
+            "pr_title": strip_null_bytes(before["title"]),
+            "pr_description": strip_null_bytes(before.get("body") or ""),
+            "pr_head_sha": before["headRefOid"],
+            "pr_head_branch": before["headRefName"],
+            "pr_base_sha": before["baseRefOid"],
+            "pr_base_branch": before["baseRefName"],
+            "pr_diff": diff,
+            "changed_paths": paths,
+            "headRefOid": before["headRefOid"],
+            "headRefName": before["headRefName"],
+            "baseRefOid": before["baseRefOid"],
+            "baseRefName": before["baseRefName"],
+            "body": before.get("body") or "",
+            "state": before["state"],
+            "url": before["url"],
+        }
+
+    def changed_paths(self, repository: str, number: int) -> tuple[str, ...]:
         """Return every changed path reported by the PR diff."""
         self._require_stage_repository(repository)
         response = self._gh(

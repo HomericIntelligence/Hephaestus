@@ -194,6 +194,7 @@ class FakeStageGitHub(FakeGitHub):
         self._dependency_fact_batches = deque(dependency_fact_batches or [])
         self._branch_heads = dict(branch_heads or {})
         self.dependency_fact_requests: list[tuple[int, ...]] = []
+        self._stage_pr_review_contexts = deque(stage_pr_review_contexts or [])
 
     @contextmanager
     def operation_deadline(
@@ -333,6 +334,21 @@ class FakeStageGitHub(FakeGitHub):
         """Mirror PipelineGitHub's atomic PR-review input read."""
         del pr_number
         return dict(self._pr_review_context) if self._pr_review_context is not None else None
+
+    def stage_pr_review_context(self, repository: str, pr_number: int) -> dict[str, Any] | None:
+        """Return the repository-scoped exact-head context used by placement review."""
+        del repository, pr_number
+        if self._stage_pr_review_contexts:
+            value = self._stage_pr_review_contexts.popleft()
+            return dict(value) if value is not None else None
+        if self._pr_review_context is None:
+            return None
+        context: dict[str, Any] = dict(self._pr_review_context)
+        context.setdefault("pr_diff", "diff --git a/tracked.txt b/tracked.txt\n+new line\n")
+        context.setdefault("changed_paths", ("tracked.txt",))
+        context.setdefault("headRefOid", context.get("pr_head_sha"))
+        context.setdefault("headRefName", self._pr_head_branch or "1-branch")
+        return context
 
     def _next_unresolved_thread_counts(self) -> tuple[int, int, int]:
         """Return the next scripted open-thread shape for this test double."""

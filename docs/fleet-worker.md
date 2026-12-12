@@ -1025,16 +1025,29 @@ and `sources.github` values. Its `assertions` object uses this shape:
   "6_pull_request": {
     "exists": true,
     "url": "https://github.com/OWNER/REPO/pull/1",
-    "head_sha": "RECORDED_HEAD",
-    "base_sha": "RECORDED_BASE",
-    "body_has_closes_line": true
+    "head_sha": "0000000000000000000000000000000000000000",
+    "base_sha": "0000000000000000000000000000000000000000",
+    "body_has_closes_line": true,
+    "changed_paths": ["hephaestus/fleet/worker.py"],
+    "result_changed_paths": ["hephaestus/fleet/worker.py"],
+    "signature_verified": true,
+    "push_authenticated": true,
+    "credential_scope": "repository"
   },
-  "7_control_node_pr_review": {"ran": true, "workspace_on_host_a": false},
+  "7_control_node_pr_review": {
+    "ran": true,
+    "workspace_on_host_a": false,
+    "reviewed_head_sha": "0000000000000000000000000000000000000000",
+    "fresh_pr_head_sha": "0000000000000000000000000000000000000000",
+    "pr_diff_nonempty": true,
+    "write_denied": true
+  },
   "8_kill_mid_turn": {
     "hold": "reconciliation_required",
     "duplicate_pr_count": 0,
     "restart_read_record": true,
-    "restart_reran_turn": false
+    "restart_reran_turn": false,
+    "recovered_publication_states": ["committed", "pushed", "published"]
   },
   "9_restart_reattach": {
     "command_id_before_kill": "command-1",
@@ -1050,17 +1063,22 @@ and `sources.github` values. Its `assertions` object uses this shape:
 
 The ten ordered checks require: no Host A workspace and a non-empty observation;
 zero Host A worktree operations; worker host identity equal to Host B; a
-non-empty allocation ID; a non-loopback transport; an existing PR with recorded
-head and base revisions and its closing line; control review without a Host A
-workspace; `reconciliation_required`, no duplicate PR, record recovery, and no
-second turn; equal non-empty command IDs across control restart; and generation
-plus lease rejection of a second worker. Assertion 2 records the observed
-entries but cannot check their membership in a closed command vocabulary.
+non-empty allocation ID; a non-loopback transport; an existing GitHub PR URL,
+40-character head and base revisions, its closing line, equal GitHub and worker
+changed-path lists, verified signing, authenticated push, and repository-scoped
+credentials; control review without a Host A workspace, equal reviewed and fresh
+PR heads, a non-empty diff, and denied worker writes; `reconciliation_required`,
+no duplicate PR, record recovery, no second turn, and committed, pushed, and
+published recovery states; equal non-empty command IDs across control restart;
+and generation plus lease rejection of a second worker. Assertion 2 records the
+observed entries but cannot check their membership in a closed command
+vocabulary.
 
 The test writes `build/cross-node-canary/results.json` before it reports an
 assertion failure. The artifact has schema
-`hi/fleet/cross-node-canary-result/v1`, descriptor provenance, ten entries with
-`id`, `expected`, `observed`, `status`, and `checked`, and an `overall` result.
+`hi/fleet/cross-node-canary-result/v1`, descriptor provenance including the
+Fleet-management and GitHub source locators, ten entries with `id`, `expected`,
+`observed`, `status`, and `checked`, and an `overall` result.
 A missing or malformed per-assertion object records `FAIL` and still writes the
 artifact. The build directory is temporary; do not commit its descriptors or
 results.

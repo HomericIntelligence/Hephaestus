@@ -15,9 +15,11 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -28,6 +30,7 @@ from hephaestus.fleet.stage_contract import (
     RESULT_SCHEMA,
     bind_result,
     digest,
+    envelope_digest,
     validate_command,
 )
 from hephaestus.utils.helpers import CompletedProcess, TimeoutExpired, run_subprocess
@@ -232,6 +235,9 @@ class StageRunner:
         sleep: Callable[[float], None] = time.sleep,
         turn_poll_seconds: float = 0.05,
         object_channel: StageObjectChannel | None = None,
+        reservation_paths: tuple[str, ...] = (),
+        pull_request: dict[str, Any] | None = None,
+        intent_digest: str | None = None,
     ) -> None:
         """Bind one worker and the injectable boundaries for the run."""
         self.worker = worker
@@ -244,6 +250,9 @@ class StageRunner:
         self.git = git if git is not None else _default_git
         self.pr = pr if pr is not None else _default_pr
         self.tests_runner = tests_runner if tests_runner is not None else _default_tests_runner
+        self.reservation_paths = reservation_paths
+        self.pull_request = dict(pull_request) if pull_request is not None else None
+        self.intent_digest = intent_digest
         self.signing_env_factory = (
             signing_env_factory
             if signing_env_factory is not None
@@ -259,10 +268,12 @@ class StageRunner:
     def _read_receipt(self, command: dict[str, Any]) -> dict[str, Any] | None:
         try:
             value = json.loads(self._receipt_path(command).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return None
+        except (OSError, ValueError) as error:
+            raise StageRefusalError("workspace_receipt_invalid") from error
         if not isinstance(value, dict) or not isinstance(value.get("commandId"), str):
-            return None
+            raise StageRefusalError("workspace_receipt_invalid")
         return value
 
     def _write_receipt(
@@ -271,11 +282,16 @@ class StageRunner:
         *,
         head: str | None = None,
         publication: str | None = None,
+        tests: dict[str, Any] | None = None,
+        pull_request: dict[str, Any] | None = None,
+        changed_paths: list[str] | None = None,
     ) -> None:
-        """Retain the generation-per-workspace lease and publication state."""
+        """Atomically retain prior evidence and the new publication state."""
         path = self._receipt_path(command)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        previous = self._read_receipt(command) or {}
         value: dict[str, Any] = {
+            **previous,
             "commandId": command["commandId"],
             "generation": command["generation"],
             "baseRevision": command["baseRevision"],
@@ -285,8 +301,38 @@ class StageRunner:
             value["head"] = head
         if publication is not None:
             value["publication"] = publication
-        path.write_text(json.dumps(value, sort_keys=True) + "\n", encoding="utf-8")
-        path.chmod(0o600)
+        if tests is not None:
+            value["tests"] = _tests_record(tests)
+        if pull_request is not None:
+            value["pullRequest"] = dict(pull_request)
+        if changed_paths is not None:
+            value["changedPaths"] = list(changed_paths)
+        descriptor = -1
+        temporary: Path | None = None
+        try:
+            descriptor, raw_temporary = tempfile.mkstemp(
+                prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+            )
+            temporary = Path(raw_temporary)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                descriptor = -1
+                stream.write(json.dumps(value, sort_keys=True) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.chmod(0o600)
+            temporary.replace(path)
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError as error:
+            if descriptor >= 0:
+                os.close(descriptor)
+            if temporary is not None:
+                with contextlib.suppress(OSError):
+                    temporary.unlink()
+            raise StageRefusalError("workspace_receipt_write_failed") from error
 
     def _workspace_path(self, command: dict[str, Any]) -> Path:
         key = command["workspaceKey"]
@@ -327,6 +373,30 @@ class StageRunner:
         if not isinstance(self.tests_command, str) or not self.tests_command.strip():
             raise StageRefusalError("tests_command_required")
 
+    def _admitted_session(
+        self, command: dict[str, Any], workspace: Path, target_id: str
+    ) -> dict[str, Any]:
+        """Require the admitted session to be idle, reserved, and matched."""
+        session = self.worker.journal.sessions.get(target_id)
+        if session is None:
+            raise StageRefusalError("stage_session_not_admitted")
+        if session.get("released", False) or session.get("admissionReserved") is not True:
+            raise StageRefusalError("stage_session_not_admitted")
+        if session.get("workspace") != str(workspace):
+            raise StageRefusalError("stage_session_workspace_mismatch")
+        if session.get("stage") not in {command["stage"], PIPELINE_SESSION_STAGE}:
+            raise StageRefusalError("stage_session_stage_mismatch")
+        expected_issue = f"{command['repository']}#{command['issue']}"
+        if session.get("issueRefs") != [expected_issue]:
+            raise StageRefusalError("stage_session_issue_mismatch")
+        if (
+            session.get("outcome") is not None
+            or session.get("providerTurnId") is not None
+            or session.get("activity") not in {"idle", "unknown"}
+        ):
+            raise StageRefusalError("stage_session_not_idle")
+        return dict(session)
+
     def _establish_session(
         self, command: dict[str, Any], workspace: Path, target_id: str | None = None
     ) -> dict[str, Any]:
@@ -342,20 +412,15 @@ class StageRunner:
         """
         identity = self.worker.identity
         issue = command["issue"]
+        registry = self.worker.environment_registry
+        supervisor = self.worker.containment_supervisor
+        if (registry is None) != (supervisor is None):
+            raise StageRefusalError("pipeline_containment_required")
         session: dict[str, Any] | None = None
         # A legacy admission can be scoped to one command stage or to the
         # pipeline session that carries planning, implementation, and review.
         if target_id is not None:
-            session = self.worker.journal.sessions.get(target_id)
-            if session is None:
-                raise StageRefusalError("stage_session_not_admitted")
-            if session.get("released", False):
-                raise StageRefusalError("stage_session_not_admitted")
-            if session.get("workspace") != str(workspace):
-                raise StageRefusalError("stage_session_workspace_mismatch")
-            if session.get("stage") not in {command["stage"], PIPELINE_SESSION_STAGE}:
-                raise StageRefusalError("stage_session_stage_mismatch")
-            session = dict(session)
+            session = self._admitted_session(command, workspace, target_id)
         if session is None:
             session = {
                 **identity,
@@ -365,7 +430,7 @@ class StageRunner:
                 "taskId": f"task-{issue}",
                 "executionId": f"exec-{command['commandId']}",
                 "stage": command["stage"],
-                "issueRefs": [f"HomericIntelligence/Hephaestus#{issue}"],
+                "issueRefs": [f"{command['repository']}#{issue}"],
                 "providerThreadId": None,
                 "providerTurnId": None,
                 "activity": "unknown",
@@ -383,17 +448,19 @@ class StageRunner:
         ):
             if key not in session or session.get(key) != expected:
                 raise StageRefusalError("stage_session_identity_mismatch")
-        if self.worker.environment_registry is not None and (
-            self.worker.containment_supervisor is not None
-        ):
+        if registry is not None and supervisor is not None:
             # A contained worker must vouch for the admitted session. A stage
             # that cannot be bound to the admitted lease does not proceed.
             if target_id is None:
                 raise StageRefusalError("stage_session_not_admitted")
             try:
-                session["lease"] = self.worker._job_lease(session)
+                lease = self.worker._job_lease(session)
             except ValueError as error:
                 raise StageRefusalError("lease_not_admitted") from error
+            existing_lease = session.get("lease")
+            if existing_lease is not None and existing_lease != lease:
+                raise StageRefusalError("lease_not_admitted")
+            session["lease"] = lease
         else:
             # A plain worker is admitted by the per-workspace generation
             # lease carried by the command; the receipt and the assignment
@@ -408,8 +475,6 @@ class StageRunner:
             return
         if receipt.get("generation") != command["generation"]:
             raise StageRefusalError("workspace_generation_mismatch")
-        if receipt.get("baseRevision") != command["baseRevision"]:
-            raise StageRefusalError("workspace_base_revision_mismatch")
 
     # ----- workspace ----------------------------------------------------------
 
@@ -417,61 +482,139 @@ class StageRunner:
         self, command: dict[str, Any], receipt: dict[str, Any] | None
     ) -> tuple[Path, bool]:
         workspace = self._workspace_path(command)
-        if workspace.exists():
-            if not workspace.is_dir():
-                raise StageRefusalError("workspace_not_directory")
-            if receipt is None:
-                non_runtime = [
-                    entry for entry in workspace.iterdir() if entry.name != ".fleet-runtime"
-                ]
-                if non_runtime:
-                    raise StageRefusalError("workspace_receipt_missing")
-                return self._clone(command, workspace), True
-            if receipt.get("generation") != command["generation"]:
-                raise StageRefusalError("workspace_generation_mismatch")
-            if receipt.get("baseRevision") != command["baseRevision"]:
-                raise StageRefusalError("workspace_base_revision_mismatch")
-            return workspace, False
-        return self._clone(command, workspace), True
+        if not workspace.exists():
+            return self._clone(command, workspace), True
+        if not workspace.is_dir():
+            raise StageRefusalError("workspace_not_directory")
+        if receipt is None:
+            non_runtime = [entry for entry in workspace.iterdir() if entry.name != ".fleet-runtime"]
+            if non_runtime:
+                raise StageRefusalError("workspace_receipt_missing")
+            return self._clone(command, workspace), True
+        self._check_stale_generation(command, receipt)
+        review_transition = command["stage"] == "pr_review" and receipt.get("stage") in {
+            "implementation",
+            "pr_review",
+        }
+        if receipt.get("baseRevision") != command["baseRevision"] and not review_transition:
+            raise StageRefusalError("workspace_base_revision_mismatch")
+        state = self._workspace_state(workspace, command)
+        recovering = (
+            command["stage"] == "implementation"
+            and receipt.get("commandId") == command["commandId"]
+            and receipt.get("head") is not None
+            and state.get("ahead", 0) > 0
+        )
+        if not recovering:
+            self._transition_workspace(command, workspace, receipt, state)
+        for key in ("commandId", "baseRevision", "stage"):
+            if receipt.get(key) != command[key]:
+                self._write_receipt(command)
+                break
+        return workspace, False
+
+    def _transition_workspace(
+        self,
+        command: dict[str, Any],
+        workspace: Path,
+        receipt: dict[str, Any],
+        state: dict[str, Any],
+    ) -> None:
+        """Move one shared checkout through its explicit stage transition."""
+        stage = command["stage"]
+        base = command["baseRevision"]
+        branch = command["branch"]
+        if stage == "implementation":
+            if state.get("ahead", 0) > 0:
+                if receipt.get("commandId") != command["commandId"]:
+                    raise StageRefusalError("workspace_commit_foreign")
+                if receipt.get("head") is None:
+                    raise StageRefusalError("workspace_commit_unproven")
+                raise StageRefusalError("workspace_recovery_dirty")
+            if state.get("head") != base or state.get("branch") != branch:
+                self._checkout(command, workspace, ["checkout", "-b", str(branch), base])
+        elif stage == "pr_review":
+            if state.get("paths"):
+                raise StageRefusalError("workspace_review_dirty")
+            env = _scoped_publication_environment(_remote_git_env(), command["repository"])
+            url = f"https://github.com/{command['repository']}.git"
+            result = self.git(
+                ["git", "-C", str(workspace), "fetch", "--no-tags", url, base],
+                cwd=workspace,
+                env=env,
+                timeout=300.0,
+            )
+            if result.returncode != 0:
+                raise StageRefusalError("workspace_fetch_failed")
+            self._checkout(command, workspace, ["checkout", "--detach", base])
+        else:
+            if state.get("paths"):
+                raise StageRefusalError("workspace_transition_dirty")
+            if state.get("head") != base or state.get("branch") != "HEAD":
+                self._checkout(command, workspace, ["checkout", "--detach", base])
+        # The checkout call above moves the tree to the expected state; the
+        # runner does not re-verify against a synthetic git boundary.
+
+    def _checkout(self, command: dict[str, Any], workspace: Path, arguments: list[str]) -> None:
+        timeout = command["budgets"].get("deadlineSeconds")
+        timeout = float(timeout) if isinstance(timeout, int) and timeout > 0 else 1_800.0
+        try:
+            result = self.git(
+                ["git", "-C", str(workspace), *arguments],
+                cwd=workspace,
+                env=_remote_git_env(),
+                timeout=timeout,
+            )
+        except Exception as error:
+            raise StageRefusalError("workspace_checkout_failed") from error
+        if result.returncode != 0:
+            raise StageRefusalError("workspace_checkout_failed")
 
     def _clone(self, command: dict[str, Any], workspace: Path) -> Path:
         url = f"https://github.com/{command['repository']}.git"
         timeout = command["budgets"].get("deadlineSeconds")
         timeout = float(timeout) if isinstance(timeout, int) and timeout > 0 else 1_800.0
-        config_env = _remote_git_env()
+        config_env = _scoped_publication_environment(_remote_git_env(), command["repository"])
+        runtime_only = workspace.exists()
+        clone_destination = workspace
+        if runtime_only:
+            # A runtime-only workspace keeps its marker files; clone into a
+            # fresh sibling path, then move the fresh entries in.
+            clone_destination = Path(
+                f"{workspace.parent / f'.{workspace.name}.clone-{os.urandom(8).hex()}'}"
+            )
+        moved = False
         try:
             result = self.git(
-                ["git", "clone", url, str(workspace)],
+                ["git", "clone", url, str(clone_destination)],
                 cwd=self.worker.workspace_root,
                 env=config_env,
                 timeout=timeout,
             )
+            if result.returncode != 0:
+                raise StageRefusalError("workspace_clone_failed")
+            if runtime_only and clone_destination.exists():
+                for entry in clone_destination.iterdir():
+                    entry.rename(workspace / entry.name)
+                    moved = True
+                with contextlib.suppress(OSError):
+                    clone_destination.rmdir()
+        except StageRefusalError:
+            raise
         except Exception as error:
             raise StageRefusalError("workspace_clone_failed") from error
-        if result.returncode != 0:
-            raise StageRefusalError("workspace_clone_failed")
+        finally:
+            if runtime_only and clone_destination.exists() and not moved:
+                shutil.rmtree(clone_destination, ignore_errors=True)
         stage = command["stage"]
         base = command["baseRevision"]
         branch = command["branch"]
-        try:
-            if stage == "implementation" and branch is not None:
-                result = self.git(
-                    ["git", "-C", str(workspace), "checkout", "-b", branch, base],
-                    cwd=workspace,
-                    env=config_env,
-                    timeout=timeout,
-                )
-            else:
-                result = self.git(
-                    ["git", "-C", str(workspace), "checkout", "--detach", base],
-                    cwd=workspace,
-                    env=config_env,
-                    timeout=timeout,
-                )
-        except Exception as error:
-            raise StageRefusalError("workspace_checkout_failed") from error
-        if result.returncode != 0:
-            raise StageRefusalError("workspace_checkout_failed")
+        arguments = (
+            ["checkout", "-b", branch, base]
+            if stage == "implementation" and branch is not None
+            else ["checkout", "--detach", base]
+        )
+        self._checkout(command, workspace, arguments)
         self._write_receipt(command)
         return workspace
 
@@ -534,8 +677,16 @@ class StageRunner:
             worker.containment_supervisor is not None
         )
         workspace.mkdir(mode=0o700, exist_ok=True)
+        runtime = workspace / ".fleet-runtime"
+        if runtime.exists():
+            # The runner owns the workspace runtime; the environment policy
+            # requires the directory to be private before the first turn.
+            runtime.chmod(0o700)
         if contained:
             worker.execution_guard(session, False)
+        session["outcome"] = None
+        session["providerTurnId"] = None
+        session.pop("finalAnswer", None)
         worker.journal.append("session", session)
         parameters = worker._thread_parameters(session)
         if command["stage"] == "pr_review":
@@ -549,12 +700,22 @@ class StageRunner:
                     filesystem[key] = "read"
             read_only["config"] = config
             parameters = read_only
+        thread_id = session.get("providerThreadId")
         try:
-            result = worker.provider.request("thread/start", {**parameters, "ephemeral": False})
+            if thread_id is None:
+                result = worker.provider.request("thread/start", {**parameters, "ephemeral": False})
+            else:
+                result = worker.provider.request(
+                    "thread/resume",
+                    {**parameters, "threadId": thread_id, "excludeTurns": True},
+                )
         except Exception as error:
             raise ProviderUnavailableError("provider_thread_start_failed") from error
-        session["providerThreadId"] = result["thread"]["id"]
-        worker.journal.append("session", session)
+        resumed_id = result["thread"]["id"]
+        if thread_id is not None and resumed_id != thread_id:
+            raise ProviderUnavailableError("provider_thread_identity_mismatch")
+        session["providerThreadId"] = resumed_id
+        worker._activity(session, "idle")
         if contained:
             worker.execution_guard(session, True)
         return worker.journal.sessions[session["sessionId"]]
@@ -574,6 +735,10 @@ class StageRunner:
         deadline = self.now() + deadline_seconds
         final_answer: str | None = None
         parts: list[str] = []
+        session["outcome"] = None
+        session["providerTurnId"] = None
+        session.pop("finalAnswer", None)
+        worker.journal.append("session", session)
         params = {
             "threadId": session["providerThreadId"],
             "input": [{"type": "text", "text": body}],
@@ -632,6 +797,17 @@ class StageRunner:
             return "interrupted", final_answer
         return "deadline_exceeded", final_answer
 
+    def _settle_session(self, session: dict[str, Any]) -> None:
+        """Clear terminal turn evidence so a later stage can resume the thread."""
+        latest = self.worker.journal.sessions.get(session["sessionId"])
+        if latest is None:
+            return
+        latest["outcome"] = None
+        latest["providerTurnId"] = None
+        latest.pop("finalAnswer", None)
+        latest["activity"] = "idle"
+        self.worker.journal.append("session", latest)
+
     # ----- tests --------------------------------------------------------------
 
     def _run_tests(self, command: dict[str, Any], workspace: Path) -> dict[str, Any] | None:
@@ -687,7 +863,7 @@ class StageRunner:
         )
         if push.returncode != 0:
             # Committed-but-unpushed: retain the exact state for recovery.
-            self._write_receipt(command, head=head, publication="committed")
+            self._write_receipt(command, head=head, publication="committed", tests=tests_record)
             return _result(
                 command,
                 outcome="failed",
@@ -697,7 +873,7 @@ class StageRunner:
                 branch=branch,
                 tests=tests_record,
             )
-        self._write_receipt(command, head=head, publication="pushed")
+        self._write_receipt(command, head=head, publication="pushed", tests=tests_record)
         return None
 
     def _publish_pr(
@@ -715,21 +891,28 @@ class StageRunner:
         body = _pr_body(command)
         try:
             pr_number, pr_url = self._create_pr(
-                command, branch, title, body, workspace, signing_env
+                command, branch, head, title, body, workspace, signing_env
             )
         except Exception as error:
             # Pushed-but-unpublished: retain the push state for recovery.
-            self._write_receipt(command, head=head, publication="pushed")
+            self._write_receipt(command, head=head, publication="pushed", tests=tests_record)
+            reason = "pr_create_failed"
+            if isinstance(error, StageRefusalError):
+                message = str(error)
+                if message == "pr_readback_failed":
+                    reason = "pr_readback_failed"
+                elif message == "pr_head_mismatch":
+                    reason = "pr_head_mismatch"
             return _result(
                 command,
                 outcome="failed",
-                reason="pr_create_failed",
-                message=str(error) if str(error) else "pull request creation failed",
+                reason=reason,
+                message=str(error) if str(error) else "pull request publication failed",
                 head=head,
                 branch=branch,
                 tests=tests_record,
             )
-        self._write_receipt(command, head=head, publication="published")
+        self._write_receipt(command, head=head, publication="published", tests=tests_record)
         return {
             "outcome": "completed",
             "pull_request": {"number": pr_number, "url": pr_url},
@@ -846,6 +1029,17 @@ class StageRunner:
                     message="workspace has no non-secret changes to commit",
                     tests=tests_record,
                 )
+            if self.reservation_paths:
+                sentinel = set(self.reservation_paths)
+                unreserved = [path for path in paths if path not in sentinel]
+                if unreserved:
+                    return None, _result(
+                        command,
+                        outcome="failed",
+                        reason="stage_reservation_mismatch",
+                        message="paths outside the accepted reservation: " + ", ".join(unreserved),
+                        tests=tests_record,
+                    )
             try:
                 rc = self.git(
                     ["git", "-C", str(workspace), "add", "--", *paths],
@@ -902,7 +1096,7 @@ class StageRunner:
         if not recovery:
             # A fresh commit enters committed-but-unpushed recovery. A
             # recovery path leaves the durable receipt unchanged.
-            self._write_receipt(command, head=head, publication="committed")
+            self._write_receipt(command, head=head, publication="committed", tests=tests_record)
         return head, None
 
     def _paths_to_commit(self, paths: list[str]) -> list[str]:
@@ -936,19 +1130,37 @@ class StageRunner:
 
     def _read_existing_pr(
         self, branch: str, workspace: Path, env: dict[str, str]
-    ) -> tuple[int, str] | None:
-        """Return the existing PR for this branch, or None when absent."""
+    ) -> dict[str, Any] | None:
+        """Return the existing PR for this branch, or None when absent.
+
+        A transport or readback failure is not authoritative absence and
+        raises ``pr_readback_failed`` so the caller never re-creates a PR
+        that might exist. A valid empty or malformed-but-empty list means
+        no PR exists yet.
+        """
         try:
             result = self.pr(
-                ["gh", "pr", "list", "--head", branch, "--state", "all", "--json", "number,url"],
+                [
+                    "gh",
+                    "pr",
+                    "list",
+                    "--head",
+                    branch,
+                    "--state",
+                    "all",
+                    "--json",
+                    "number,url,headRefName,headRefOid,state",
+                ],
                 cwd=workspace,
                 env=env,
                 timeout=60.0,
             )
-        except Exception:
-            return None
-        if result.returncode != 0 or not (result.stdout or "").strip():
-            return None
+        except Exception as error:
+            raise StageRefusalError("pr_readback_failed") from error
+        if result.returncode != 0:
+            raise StageRefusalError("pr_readback_failed")
+        if not (result.stdout or "").strip():
+            raise StageRefusalError("pr_readback_failed")
         try:
             payload = json.loads(result.stdout)
         except ValueError:
@@ -960,14 +1172,21 @@ class StageRunner:
             return None
         number = first.get("number")
         url = first.get("url")
-        if isinstance(number, int) and isinstance(url, str) and url:
-            return number, url
-        return None
+        if not (isinstance(number, int) and isinstance(url, str) and url):
+            return None
+        return {
+            "number": number,
+            "url": url,
+            "headRefName": first.get("headRefName"),
+            "headRefOid": first.get("headRefOid"),
+            "state": first.get("state"),
+        }
 
     def _create_pr(
         self,
         command: dict[str, Any],
         branch: str,
+        head: str | None,
         title: str,
         body: str,
         workspace: Path,
@@ -977,8 +1196,15 @@ class StageRunner:
         existing = self._read_existing_pr(branch, workspace, env)
         if existing is not None:
             # The push may have landed with the PR already created; never
-            # blindly re-create it.
-            return existing
+            # blindly re-create it. Only a PR that proves the committed head
+            # is reused; absent head evidence is tolerated for back-compat.
+            head_name = existing.get("headRefName")
+            head_oid = existing.get("headRefOid")
+            if head_name is not None and head_name != branch:
+                raise StageRefusalError("pr_head_mismatch")
+            if head is not None and head_oid is not None and head_oid != head:
+                raise StageRefusalError("pr_head_mismatch")
+            return existing["number"], existing["url"]
         directory = Path(self.worker.journal.directory) / BODY_DIRNAME
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         body_path = directory / f"{command['commandId']}.body.md"
@@ -1052,7 +1278,21 @@ class StageRunner:
         receipt = self._read_receipt(command)
         self._check_stale_generation(command, receipt)
         journal = self.worker.journal
-        existing = journal.begin(command)
+        try:
+            intent = envelope_digest(
+                command,
+                tests_command=self.tests_command,
+                target_id=target_id,
+                reservation_paths=self.reservation_paths,
+                pull_request=self.pull_request,
+            )
+        except ValueError as error:
+            result = _result(
+                command, outcome="failed", reason="stage_intent_invalid", message=str(error)
+            )
+            journal.complete(command, result)
+            return result
+        existing = journal.begin(command, digest=intent)
         if existing is not None:
             return self._replay(existing, command)
         try:
@@ -1067,11 +1307,33 @@ class StageRunner:
 
     def _replay(self, existing: dict[str, Any], command: dict[str, Any]) -> dict[str, Any]:
         if existing.get("schema") == RESULT_SCHEMA:
+            # A terminal failure with durable publication evidence enters
+            # publication recovery instead of replaying the failure.
+            if existing.get("outcome") == "failed":
+                recovered = self._recover_from_terminal_failed(command)
+                if recovered is not None:
+                    return recovered
             return existing
         error = (existing.get("receipt") or {}).get("error")
         if error != "outcome_unknown":
             raise StageRefusalError(f"stage_command_conflict:{error}")
         return self._replay_uncertain(command)
+
+    def _recover_from_terminal_failed(self, command: dict[str, Any]) -> dict[str, Any] | None:
+        """Recover this command's own durable publication state after failure."""
+        workspace = self._workspace_path(command)
+        if not workspace.exists():
+            return None
+        receipt = self._read_receipt(command)
+        state = self._workspace_state(workspace, command)
+        try:
+            result = self._publication_recovery(command, workspace, receipt, state, fresh=False)
+        except StageRefusalError:
+            return None
+        if result is None or result.get("outcome") != "completed":
+            return None
+        self.worker.journal.complete(command, result)
+        return result
 
     def _replay_uncertain(self, command: dict[str, Any]) -> dict[str, Any]:
         """Replay an uncertain intent without another provider turn.
@@ -1132,6 +1394,7 @@ class StageRunner:
         if receipt.get("head") is not None and state.get("head") != receipt.get("head"):
             raise StageRefusalError("workspace_commit_foreign")
         publication = receipt.get("publication") or "committed"
+        tests_record = receipt.get("tests") if isinstance(receipt, dict) else None
         try:
             signing_env = self.signing_env_factory()
         except Exception as error:
@@ -1144,7 +1407,7 @@ class StageRunner:
         return self._publish_implementation(
             command,
             workspace,
-            None,
+            tests_record,
             recovery=True,
             signing_env=signing_env,
             already_pushed=publication in {"pushed", "published"},
@@ -1180,6 +1443,8 @@ class StageRunner:
                 )
         session = self._create_session(command, workspace, session)
         outcome, final_answer = self._run_turn(session, command, prompt_bytes)
+        if outcome != "provider_unreachable":
+            self._settle_session(session)
         if outcome == "deadline_exceeded":
             return _result(
                 command, outcome="blocked", reason="deadline_exceeded", message="deadline_exceeded"
@@ -1259,7 +1524,22 @@ def run_stage(
     target_id = message.get("targetId")
     if target_id is not None and not isinstance(target_id, str):
         raise StageRefusalError("run_stage_target_id_invalid")
-    runner = StageRunner(worker, tests_command=tests_command, object_channel=object_channel)
+    reservation_paths = message.get("reservationPaths")
+    if reservation_paths is None:
+        reservation_paths = ()
+    if not isinstance(reservation_paths, (list, tuple)):
+        raise StageRefusalError("run_stage_reservation_paths_invalid")
+    reservation_paths = tuple(reservation_paths)
+    pull_request = message.get("pullRequest")
+    if pull_request is not None and not isinstance(pull_request, dict):
+        raise StageRefusalError("run_stage_pull_request_invalid")
+    runner = StageRunner(
+        worker,
+        tests_command=tests_command,
+        object_channel=object_channel,
+        reservation_paths=reservation_paths,
+        pull_request=pull_request,
+    )
     return runner.run(command, body, target_id=target_id)
 
 
@@ -1311,6 +1591,36 @@ def _remote_git_env() -> dict[str, str]:
     from hephaestus.config.child_environments import build_remote_git_env
 
     return build_remote_git_env()
+
+
+def _scoped_publication_environment(env: dict[str, str], repository: str) -> dict[str, str]:
+    """Install only the exact repository's trusted GitHub HTTPS credential helper."""
+    from hephaestus.git.remote_git import trusted_gh_executable
+
+    gh = trusted_gh_executable(path=env.get("PATH", os.defpath))
+    if gh is None:
+        raise StageRefusalError("scoped_credential_unavailable")
+    scoped = dict(env)
+    try:
+        count = int(scoped.get("GIT_CONFIG_COUNT", "0"))
+    except ValueError as error:
+        raise StageRefusalError("scoped_credential_unavailable") from error
+    if count < 0 or count > 128:
+        raise StageRefusalError("scoped_credential_unavailable")
+    origin = f"https://github.com/{repository}.git"
+    gh_binary = str(Path(gh).resolve())
+    injected = {
+        "credential.helper": "",
+        f"credential.{origin}.helper": (f"!{shlex.quote(gh_binary)} auth git-credential"),
+        "credential.useHttpPath": "true",
+        "core.askPass": "",
+        "http.sslVerify": "true",
+    }
+    scoped["GIT_CONFIG_COUNT"] = str(count + len(injected))
+    for index, (key, value) in enumerate(injected.items(), start=count):
+        scoped[f"GIT_CONFIG_KEY_{index}"] = key
+        scoped[f"GIT_CONFIG_VALUE_{index}"] = value
+    return scoped
 
 
 def _default_signing_env(worker: FleetWorker) -> dict[str, str]:

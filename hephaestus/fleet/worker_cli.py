@@ -11,6 +11,7 @@ import signal
 import socket
 import socketserver
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -26,29 +27,29 @@ from hephaestus.fleet.worker import FleetWorker
 _MAX_MESSAGE = 1024 * 1024
 
 
-def _stage_channel_connection(url: str) -> Any:
-    """Connect to NATS and provision the stage stream once per serve session.
+async def _stage_channel_connection(url: str) -> Any:
+    """Connect and provision on the transport-owned event loop.
 
     Optional imports stay method-local: the ``nats`` extra is only required when
     the serve path builds the stage-object transport. Tests replace this seam.
     """
+    import nats as nats_client
 
-    async def build() -> Any:
-        import nats as nats_client
+    from hephaestus.nats.stage_channel import StageChannel
 
-        from hephaestus.nats.stage_channel import StageChannel
-
-        connection = await nats_client.connect(url)
+    connection = await nats_client.connect(url)
+    try:
         js = connection.jetstream()
         channel = StageChannel.from_js(js)
         await channel.prepare()
-        return connection, channel
-
-    return asyncio.run(build())
+    except BaseException:
+        await connection.close()
+        raise
+    return connection, channel
 
 
 class StageObjectTransport:
-    """Own one NATS connection and one async stage channel per serve session."""
+    """Own one NATS connection and one running event loop per serve session."""
 
     def __init__(self, url: str, *, connection_build: Any = None) -> None:
         """Bind one NATS URL to a lazy connection build."""
@@ -58,21 +59,71 @@ class StageObjectTransport:
         )
         self.channel: Any = None
         self.connection: Any = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop_thread: threading.Thread | None = None
+
+    @staticmethod
+    def _run_loop(loop: asyncio.AbstractEventLoop, ready: threading.Event) -> None:
+        """Run and finally close the one loop that owns every NATS operation."""
+        asyncio.set_event_loop(loop)
+        ready.set()
+        try:
+            loop.run_forever()
+        finally:
+            pending = asyncio.all_tasks(loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            loop.close()
+
+    def _submit(self, operation: Any) -> Any:
+        """Run one coroutine on the transport loop from the synchronous worker."""
+        loop = self._loop
+        if loop is None:
+            operation.close()
+            raise RuntimeError("stage transport is not running")
+        return asyncio.run_coroutine_threadsafe(operation, loop).result()
 
     def start(self) -> None:
-        """Connect and provision the stage channel once."""
-        self.connection, self.channel = self._connection_build(self.url)
+        """Start the loop, then connect and provision on that same loop."""
+        if self._loop is not None:
+            raise RuntimeError("stage transport is already running")
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+        thread = threading.Thread(
+            target=self._run_loop,
+            args=(loop, ready),
+            name="fleet-stage-nats",
+            daemon=True,
+        )
+        self._loop = loop
+        self._loop_thread = thread
+        thread.start()
+        ready.wait()
+        try:
+            connection, channel = self._submit(self._connection_build(self.url))
+            self.connection = connection
+            self.channel = AsyncStageChannelAdapter(channel, loop=loop)
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
-        """Close the connection and drop the channel."""
+        """Close NATS on its owning loop, then stop and join that loop."""
         connection, self.connection = self.connection, None
         self.channel = None
-        if connection is not None:
-
-            async def teardown() -> None:
-                await connection.close()
-
-            asyncio.run(teardown())
+        loop, self._loop = self._loop, None
+        thread, self._loop_thread = self._loop_thread, None
+        try:
+            if connection is not None and loop is not None:
+                # Keep the owning loop alive until connection teardown completes.
+                future = asyncio.run_coroutine_threadsafe(connection.close(), loop)
+                future.result()
+        finally:
+            if loop is not None and thread is not None:
+                loop.call_soon_threadsafe(loop.stop)
+                thread.join()
 
 
 class AsyncStageChannelAdapter:
@@ -83,20 +134,27 @@ class AsyncStageChannelAdapter:
     loop. Bodies cross hosts only through this private channel.
     """
 
-    def __init__(self, channel: Any) -> None:
-        """Bind one async channel to the sync serve loop."""
+    def __init__(self, channel: Any, *, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        """Bind one async channel to its owning loop or a local test loop."""
         self._channel = channel
+        self._loop = loop
 
-    def read(self, *, reference: str, sha256: str, consumer: str) -> bytes:
+    def _run(self, operation: Any) -> Any:
+        """Run on the persistent production loop, never on a closed NATS loop."""
+        if self._loop is None:
+            # Direct channel fakes do not own a NATS connection. Production
+            # transport always supplies its long-lived loop.
+            return asyncio.run(operation)
+        return asyncio.run_coroutine_threadsafe(operation, self._loop).result()
+
+    def read(self, *, reference: str, sha256: str | None, consumer: str) -> bytes:
         """Read one body through the async channel."""
-        body = asyncio.run(
-            self._channel.read(reference=reference, sha256=sha256, consumer=consumer)
-        )
+        body = self._run(self._channel.read(reference=reference, sha256=sha256, consumer=consumer))
         return body if isinstance(body, bytes) else bytes(body)
 
     def write(self, *, reference: str, body: bytes, sha256: str, request_id: str) -> Any:
         """Publish one body through the async channel."""
-        return asyncio.run(
+        return self._run(
             self._channel.write(
                 reference=reference, body=body, sha256=sha256, request_id=request_id
             )
@@ -185,7 +243,11 @@ def _dispatch_run_stage(worker: FleetWorker, message: dict[str, Any]) -> dict[st
     channel = getattr(worker, "stage_channel", None)
     if channel is None:
         raise ValueError("stage_channel_unavailable")
-    adapter = AsyncStageChannelAdapter(channel)
+    adapter = (
+        channel
+        if isinstance(channel, AsyncStageChannelAdapter)
+        else AsyncStageChannelAdapter(channel)
+    )
     reference = command.get("promptRef")
     expected = command.get("promptSha256")
     if not isinstance(reference, str) or not reference:

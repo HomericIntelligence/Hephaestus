@@ -115,11 +115,17 @@ class WorkerJournal:
         os.fsync(self._file.fileno())
         self._apply(json.loads(data))
 
-    def begin(self, command: dict[str, Any]) -> dict[str, Any] | None:
-        """Persist a command digest, or return its prior or uncertain receipt."""
+    def begin(self, command: dict[str, Any], *, digest: str | None = None) -> dict[str, Any] | None:
+        """Persist a command digest, or return its prior or uncertain receipt.
+
+        ``digest`` binds the full admission envelope (command, tests command,
+        target id, reservation paths, and pull-request intent). When omitted,
+        the command content alone is fingerprinted.
+        """
         key = command["idempotencyKey"]
-        content = {k: v for k, v in command.items() if k != "commandId"}
-        digest = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+        if digest is None:
+            content = {k: v for k, v in command.items() if k != "commandId"}
+            digest = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
         existing = self.commands.get(key)
         if existing is not None:
             if existing["digest"] != digest:

@@ -52,6 +52,46 @@ def digest(value: Any) -> str:
     return hashlib.sha256(encoded(value)).hexdigest()
 
 
+def envelope_digest(
+    command: Json,
+    *,
+    tests_command: str | None,
+    target_id: str | None,
+    reservation_paths: Any = (),
+    pull_request: Any = None,
+) -> str:
+    """Bind the closed stage command and its admitted transport envelope.
+
+    The legacy command schema stays unchanged. The sibling fields cover every
+    execution input that the command itself does not carry.
+    """
+    validate_command(command)
+    if tests_command is not None and (
+        not isinstance(tests_command, str) or not tests_command.strip()
+    ):
+        raise ValueError("invalid stage tests command")
+    if target_id is not None:
+        identifier(target_id)
+    if not isinstance(reservation_paths, (list, tuple)):
+        raise ValueError("invalid stage reservation paths")
+    reservations = sorted({_repository_path(path) for path in reservation_paths})
+    pull_request_intent: Json | None = None
+    if pull_request is not None:
+        pull_request_intent = dict(fields(pull_request, "number headRefName headRefOid"))
+        integer(pull_request_intent["number"], minimum=1, maximum=10**9)
+        _branch(pull_request_intent["headRefName"])
+        revision(pull_request_intent["headRefOid"])
+    return digest(
+        {
+            "command": command,
+            "testsCommand": tests_command,
+            "targetId": target_id,
+            "reservationPaths": reservations,
+            "pullRequest": pull_request_intent,
+        }
+    )
+
+
 def fields(value: Any, names: str) -> Json:
     """Require exactly the declared object fields."""
     if not isinstance(value, dict) or set(value) != set(names.split()):
@@ -327,4 +367,10 @@ def bind_result(command: Json, value: Any) -> Json:
         raise ValueError("stage result workspace differs from the command")
     if result["baseRevision"] != command["baseRevision"]:
         raise ValueError("stage result base revision differs from the command")
+    if (
+        result["outcome"] == "completed"
+        and result["stage"] == "implementation"
+        and result["branch"] != command["branch"]
+    ):
+        raise ValueError("stage result branch differs from the command")
     return result

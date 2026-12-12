@@ -254,6 +254,8 @@ class _FakeGitHubReader:
             "body": self.body,
             "number": number,
             "url": _PR_URL,
+            "headRefName": "265-auto-impl",
+            "headRefOid": self.head,
         }
 
     def changed_paths(self, repository: str, number: int) -> Sequence[str]:

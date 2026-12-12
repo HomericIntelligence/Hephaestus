@@ -33,6 +33,8 @@ from .stage_executor import (
     StageExecutor,
     StagePlacement,
     StageProtocolError,
+    StageReceiptMissingError,
+    VerifiedStageResult,
     digest_for_body,
 )
 
@@ -364,6 +366,163 @@ class FleetController(Protocol):
         """Submit one control command through the canonical controller."""
 
 
+class FleetStageExecutor(StageExecutor):
+    """Keep legacy execution while adding the admitted-intent control seam."""
+
+    def __init__(
+        self,
+        *args: Any,
+        plan_seal_result: Callable[[int, bytes, Mapping[str, Any], VerifiedStageResult], str]
+        | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Store the seal callable and dispatch intent beside the base."""
+        super().__init__(*args, **kwargs)
+        self._plan_seal_result = plan_seal_result
+        self._dispatch_intent: dict[str, Any] | None = None
+
+    def verify_completed(
+        self,
+        command: dict[str, Any],
+        result: Mapping[str, Any],
+        *,
+        deadline_s: float | None = None,
+        shutdown: threading.Event | None = None,
+        expected_head: str | None = None,
+    ) -> VerifiedStageResult:
+        """Verify a revised plan against its result, not the superseded digest."""
+        verified_command = command
+        if command.get("stage") == "planning" and command.get("planSha256") is not None:
+            verified_command = {**command, "planSha256": None}
+        return super().verify_completed(
+            verified_command,
+            result,
+            deadline_s=deadline_s,
+            shutdown=shutdown,
+            expected_head=expected_head,
+        )
+
+    def seal_plan_result(
+        self,
+        issue: int,
+        body: bytes,
+        command: Mapping[str, Any],
+        outcome: VerifiedStageResult,
+    ) -> str:
+        """Atomically seal one verified worker plan through its owning executor."""
+        if self._plan_seal_result is None:
+            raise StageProtocolError("fleet_plan_seal_unavailable")
+        return self._plan_seal_result(issue, body, command, outcome)
+
+    def execute_with_intent(
+        self,
+        command: dict[str, Any],
+        *,
+        reservation_paths: Sequence[str],
+        tests_command: str | None,
+        target_id: str | None,
+        pull_request_number: int | None,
+        deadline_s: float,
+        shutdown: threading.Event | None,
+        expected_head: str | None = None,
+    ) -> VerifiedStageResult:
+        """Bind every non-contract intent field before the first dispatch."""
+        target = target_id if target_id is not None else self.target_id
+        tests = tests_command if tests_command is not None else self.tests_command
+        if not isinstance(target, str) or not target.strip():
+            raise StageProtocolError("stage_target_id_required")
+        if pull_request_number is not None and (
+            type(pull_request_number) is not int or pull_request_number <= 0
+        ):
+            raise StageProtocolError("stage_pull_request_identity_invalid")
+        paths = tuple(reservation_paths)
+        if any(
+            not isinstance(path, str)
+            or not path
+            or path.startswith("/")
+            or "\\" in path
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+            for path in paths
+        ):
+            raise StageProtocolError("fleet_reservation_invalid")
+        if command.get("stage") == "implementation" and (
+            not isinstance(tests, str) or not tests.strip()
+        ):
+            raise StageProtocolError("fleet_tests_command_required")
+        self._dispatch_intent = {
+            "repository": command.get("repository"),
+            "issue": command.get("issue"),
+            "branch": command.get("branch"),
+            "pullRequestNumber": pull_request_number,
+            "promptRef": command.get("promptRef"),
+            "promptSha256": command.get("promptSha256"),
+            "planSha256": command.get("planSha256"),
+            "targetId": target,
+            "testsCommand": tests,
+            "reservationPaths": list(paths),
+        }
+        try:
+            return self.execute(
+                command,
+                deadline_s=deadline_s,
+                shutdown=shutdown,
+                expected_head=expected_head,
+                tests_command=tests,
+                target_id=target,
+            )
+        finally:
+            self._dispatch_intent = None
+
+    def dispatch(
+        self,
+        command: dict[str, Any],
+        *,
+        deadline_s: float | None = None,
+        shutdown: threading.Event | None = None,
+        tests_command: str | None = None,
+        target_id: str | None = None,
+    ) -> Mapping[str, Any]:
+        """Keep the complete admitted intent beside the canonical command."""
+        if self._dispatch_intent is None:
+            return super().dispatch(
+                command,
+                deadline_s=deadline_s,
+                shutdown=shutdown,
+                tests_command=tests_command,
+                target_id=target_id,
+            )
+        command_id = command.get("commandId")
+        if not isinstance(command_id, str):
+            raise StageProtocolError("stage_command_invalid")
+        self._require_budget(deadline_s, shutdown)
+        receipt = self._read_receipt(command_id, deadline_s=deadline_s, shutdown=shutdown)
+        if receipt is not None:
+            return receipt
+        self._require_budget(deadline_s, shutdown)
+        try:
+            value = self._await(
+                self.controller.submit_stage(
+                    command,
+                    tests_command=tests_command,
+                    target_id=target_id,
+                    reservation_paths=self.reservation_paths,
+                    pull_request=self.pull_request,
+                    intent_digest=self._intent_digest(
+                        command,
+                        tests_command=tests_command,
+                        target_id=target_id,
+                    ),
+                ),
+                deadline_s,
+                shutdown,
+            )
+        except StageReceiptMissingError as exc:
+            raise StageProtocolError("stage_submit_not_confirmed") from exc
+        if not isinstance(value, Mapping):
+            raise StageProtocolError("stage_receipt_invalid")
+        return value
+
+
 class PrivateWorkerExchange(Protocol):
     """Use the existing bounded private worker attachment."""
 
@@ -506,6 +665,18 @@ def _write_input(path: Path, attempt: FleetAttempt, prompt: str) -> None:
         os.close(directory)
 
 
+@dataclass(frozen=True)
+class _WorkerPlanSeal:
+    """Keep the current private plan and its result identity together."""
+
+    issue: int
+    body: str
+    sha256: str
+    result_ref: str | None
+    result_digest: str | None
+    finalized: bool
+
+
 class FleetExecutor:
     """Consume one admitted private turn while the normal worker holds its source."""
 
@@ -547,11 +718,16 @@ class FleetExecutor:
         self._lock = threading.Lock()
         self._github_reader = github_reader
         self._reservation_paths = tuple(reservation_paths or attempt.reservation_paths)
+        _require(
+            self._reservation_paths == attempt.reservation_paths,
+            "fleet_reservation_mismatch",
+        )
         self._channel = None
         self._consumer = consumer
         self._stage_executor = None
         self._tests_command = tests_command
         self._target_id = target_id
+        self._plan_seal: _WorkerPlanSeal | None = None
         if attempt.mode == MODE_LOCAL_SOURCE:
             _require(private_spool is not None, "fleet_spool_required")
             _require(worker_exchange is not None, "fleet_worker_exchange_required")
@@ -562,13 +738,14 @@ class FleetExecutor:
             _require(github_reader is not None, "fleet_github_reader_required")
             _require(plan_reader is not None, "fleet_plan_reader_required")
             self._channel = channel
-            self._stage_executor = StageExecutor(
+            self._stage_executor = FleetStageExecutor(
                 controller=FleetStageController(client),
                 channel=channel,
                 loop=loop,
                 monotonic=monotonic,
                 poll_interval_s=poll_interval_s,
                 consumer=consumer,
+                plan_seal_result=self.seal_worker_plan,
             )
         else:
             raise FleetProtocolError("fleet_mode_invalid")
@@ -576,6 +753,28 @@ class FleetExecutor:
     def bind_reservation(self, paths: Iterable[str]) -> None:
         """Bind the accepted file reservation to the admitted plan scope."""
         self.attempt = replace(self.attempt, reserved_paths=frozenset(paths))
+
+    def seal_worker_plan(
+        self,
+        issue: int,
+        body: bytes,
+        command: Mapping[str, Any],
+        outcome: VerifiedStageResult,
+    ) -> str:
+        """Atomically seal one verified worker plan through its owning executor."""
+        digest_value = hashlib.sha256(body).hexdigest()
+        result = outcome.result if hasattr(outcome, "result") else {}
+        result_digest = result.get("sha256") if isinstance(result, Mapping) else None
+        result_ref = result.get("resultRef") if isinstance(result, Mapping) else None
+        self._plan_seal = _WorkerPlanSeal(
+            issue=issue,
+            body=body.decode("utf-8") if isinstance(body, bytes) else str(body),
+            sha256=digest_value,
+            result_ref=result_ref if isinstance(result_ref, str) else None,
+            result_digest=result_digest if isinstance(result_digest, str) else None,
+            finalized=outcome.outcome == "completed",
+        )
+        return digest_value
 
     def _remaining(self, deadline: float, shutdown: threading.Event) -> float:
         _require(not shutdown.is_set(), "fleet_shutdown_requires_reconciliation")
@@ -882,14 +1081,19 @@ class FleetExecutor:
         )
 
     def validate_plan(self, expected_body: object) -> None:
-        """Require the current authenticated plan to match this admission."""
+        """Require the current authenticated plan to match this admission.
+
+        A fresh issue (no sealed plan in the current journal) is accepted:
+        the worker produces the plan through the private channel. A sealed
+        plan must match the admitted hash exactly.
+        """
         plan_reader = cast(Callable[[], CurrentPlanRead], self.plan_reader)
         plan = plan_reader()
         body = plan.plan.plan_text
+        if not plan.finalized_body or plan.plan.status is not PlanDiscoveryStatus.FOUND:
+            return
         _require(
-            plan.finalized_body
-            and plan.plan.status is PlanDiscoveryStatus.FOUND
-            and isinstance(body, str)
+            isinstance(body, str)
             and hashlib.sha256(body.encode()).hexdigest() == self.attempt.plan_sha256
             and expected_body == body,
             "fleet_finalized_plan_changed",

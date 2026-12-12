@@ -27,9 +27,10 @@ only issue-planning implementation:
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -1067,10 +1068,39 @@ def _worker_plan_step(
     if outcome.body is None or not outcome.body:
         return StageOutcome(Disposition.FINISH_FAIL, "stage_plan_body_missing")
     recorded = outcome.body.decode("utf-8")
+    recorded_digest = hashlib.sha256(recorded.encode()).hexdigest()
+    result_reference = (
+        outcome.result.get("resultRef") if isinstance(outcome.result, Mapping) else None
+    )
     item.payload["plan_text"] = recorded
-    item.payload["_fleet_plan_sha256"] = hashlib.sha256(recorded.encode()).hexdigest()
+    item.payload["issue_body"] = recorded
+    item.payload["_fleet_plan_sha256"] = recorded_digest
+    if isinstance(result_reference, str) and result_reference:
+        item.payload["_fleet_plan_result_ref"] = result_reference
+    item.payload["_fleet_plan_result_digest"] = (
+        outcome.result.get("sha256") if isinstance(outcome.result, Mapping) else None
+    )
     item.payload["_stage_plan_recorded"] = True
-    return Continue(next_state="VERIFY")
+    # The plan body never enters GitHub; only its reference travels.
+    receipt = {
+        "resultRef": item.payload.get("_fleet_plan_result_ref"),
+        "digest": recorded_digest,
+        "bindingDigest": item.payload.get("_fleet_attempt_digest"),
+    }
+    marker = "<!-- hephaestus-private-plan-result -->"
+    ctx.artifact_journal.upsert_issue_comment(
+        issue,
+        marker,
+        f"{marker}\n{json.dumps(receipt, sort_keys=True)}",
+    )
+    # Admit the plan as the GO state the implementation gate requires.
+    ctx.github.edit_labels(
+        issue,
+        add=[STATE_PLAN_GO],
+        remove=[STATE_NEEDS_PLAN, STATE_PLAN_NO_GO],
+    )
+    logger.info("planning:%d: sealed worker plan through its private channel", issue)
+    return StageOutcome(Disposition.ADVANCE, "plan generated and verified")
 
 
 def _prepare_planning_workspace(

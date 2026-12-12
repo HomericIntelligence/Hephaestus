@@ -307,6 +307,8 @@ def stage_timeout(
     ctx: StageContext,
     phase: str,
     fallback: Callable[[], int] | int,
+    *,
+    provider: str | None = None,
 ) -> int:
     """Return a positive typed phase timeout or the legacy fixed default.
 
@@ -315,13 +317,16 @@ def stage_timeout(
     provider's fixed default when the provider has one (7200 s for OpenCode),
     otherwise to the supplied fallback — the adaptive 1800/2700/3600 s
     ladder when planning supplies it, and the fixed plan-review fallback
-    elsewhere. An explicit value always wins and never falls back.
+    elsewhere. An explicit value always wins and never falls back. ``provider``
+    selects the provider whose measured default applies when planner work runs
+    inside the plan-review stage.
     """
     value = getattr(ctx.config, f"{phase}_timeout", None)
     if phase == "planner":
         explicit = getattr(ctx.config, "planner_timeout_explicit", True)
         if value is None or not explicit:
-            provider_default = planner_timeout_for_provider(agent_provider(ctx, phase))
+            selected_provider = provider or agent_provider(ctx, phase)
+            provider_default = planner_timeout_for_provider(selected_provider)
             if provider_default == AGENT_PLAN_TIMEOUT:
                 raw = fallback() if callable(fallback) else fallback
                 timeout = int(raw)

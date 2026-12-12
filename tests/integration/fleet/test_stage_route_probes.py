@@ -437,6 +437,17 @@ def test_implementation_probe_carries_tests_command_and_verifies_publication() -
     assert body["command"]["stage"] == "implementation"
     assert body["command"]["baseRevision"] == _BASE
     assert body["command"]["branch"] == "265-auto-impl"
+    intent = body["intent"]
+    assert intent["repository"] == _REPOSITORY
+    assert intent["issue"] == _ISSUE
+    assert intent["branch"] == "265-auto-impl"
+    assert intent["pullRequestNumber"] is None
+    assert intent["promptRef"] == body["command"]["promptRef"]
+    assert intent["promptSha256"] == body["command"]["promptSha256"]
+    assert intent["planSha256"] == _digest(_PLAN_BODY)
+    assert intent["targetId"] == body["targetId"]
+    assert intent["testsCommand"] == "pytest tests/unit/automation/pipeline"
+    assert intent["reservationPaths"] == ["tracked.txt"]
 
 
 def test_pr_review_probe_names_reviewed_head_as_base_revision() -> None:
