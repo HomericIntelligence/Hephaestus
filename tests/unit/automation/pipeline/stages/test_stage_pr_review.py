@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -40,8 +42,14 @@ def _review(*comments: dict[str, Any], summary: str = "ok") -> str:
     return f"Looked at the change.\n\n```json\n{body}\n```"
 
 
-def _drive(stage: PrReviewStage, item: Any, ctx: Any, review: str | None) -> Any:
-    """Run the stage to its outcome, answering each job the way the worker would."""
+def _drive_panel(
+    stage: PrReviewStage,
+    item: Any,
+    ctx: Any,
+    responder: Any,
+    seen: list[Any] | None = None,
+) -> Any:
+    """Run the stage, answering each agent job through ``responder(job)``."""
     entry = stage.on_enter(item, ctx)
     if entry is not None:
         return entry
@@ -53,6 +61,8 @@ def _drive(stage: PrReviewStage, item: Any, ctx: Any, review: str | None) -> Any
         if not isinstance(result, JobRequest):
             return result
         job = result.job
+        if seen is not None:
+            seen.append(job)
         if isinstance(job, GitJob) and job.op == "create_worktree":
             value: Any = {"path": "/tmp/detached-review", "dirty": False}
         elif isinstance(job, GitJob) and job.op == "verify_pr_review_checkout":
@@ -61,19 +71,49 @@ def _drive(stage: PrReviewStage, item: Any, ctx: Any, review: str | None) -> Any
             value = True
         elif isinstance(job, GitHubJob) and isinstance(job.request, ReconcilePrReviewRequest):
             value = PipelineGitHubJobRunner._reconcile_pr_review(job.request, ctx.github)
-        elif review == _CRASH:
-            stage.on_job_done(item, JobResult(ok=False, error="reviewer crashed"), ctx)
-            item.state = result.on_done_state
-            continue
         else:
-            assert review is not None, "unexpected agent job"
-            value = _parse_review_response(review)
+            value = responder(job)
+            if value is _CRASH:
+                stage.on_job_done(item, JobResult(ok=False, error="reviewer crashed"), ctx)
+                item.state = result.on_done_state
+                continue
         stage.on_job_done(item, JobResult(ok=True, value=value), ctx)
         item.state = result.on_done_state
     raise AssertionError("stage did not terminate")
 
 
-def _setup(make_ctx: Any, make_work_item: Any, threads: list[tuple[int, int, int]]) -> Any:
+def _drive(stage: PrReviewStage, item: Any, ctx: Any, review: str | None) -> Any:
+    """Run the stage, answering every agent job with one response."""
+
+    def responder(job: Any) -> Any:
+        if review is None:
+            raise AssertionError("unexpected agent job")
+        if review == _CRASH:
+            return _CRASH
+        if getattr(job, "descr", "") in {
+            "review_panel_participant",
+            "review_panel_aggregate",
+        }:
+            return review
+        return _parse_review_response(review)
+
+    return _drive_panel(stage, item, ctx, responder)
+
+
+def _state_root() -> Path:
+    """Return one isolated panel-journal root for a test."""
+    return Path(tempfile.mkdtemp(prefix="pr-review-panel-"))
+
+
+def _setup(
+    make_ctx: Any,
+    make_work_item: Any,
+    threads: list[tuple[int, int, int]],
+    *,
+    state_root: Path | None = None,
+    live_pr_diff: str | None = None,
+    config_overrides: dict[str, Any] | None = None,
+) -> Any:
     github = FakeStageGitHub(
         labels=[STATE_PLAN_GO],
         open_pr=1001,
@@ -86,8 +126,11 @@ def _setup(make_ctx: Any, make_work_item: Any, threads: list[tuple[int, int, int
             "pr_title": "t",
             "pr_description": "d",
         },
+        live_pr_diff=live_pr_diff,
     )
-    ctx = make_ctx(github=github)
+    overrides: dict[str, Any] = {"repo_state_roots": {"test-repo": state_root or _state_root()}}
+    overrides.update(config_overrides or {})
+    ctx = make_ctx(github=github, config_overrides=overrides)
     item = make_work_item(issue=1, pr=1001, stage=StageName.PR_REVIEW, state="ENTER")
     item.branch = "1-branch"
     return github, ctx, item
@@ -372,3 +415,641 @@ def test_all_answered_body_only_finding_takes_the_validation_path(
     assert item.payload["existing_pr"] is True
     assert "remediation_threads" not in item.payload
     assert "mark_pr_implementation_no_go" not in _names(github)
+
+
+_MOVED_DIFF = "--- a/a.py\n+++ b/a.py\n@@ -1,1 +1,1 @@\n x = 1\n"
+
+
+def _panel_jobs(seen: list[Any], descr: str) -> list[Any]:
+    return [job for job in seen if getattr(job, "descr", "") == descr]
+
+
+def _scripted(participant: str, aggregate: str) -> Any:
+    def responder(job: Any) -> str:
+        if getattr(job, "descr", "") == "review_panel_aggregate":
+            return aggregate
+        return participant
+
+    return responder
+
+
+def test_default_review_uses_two_participants_and_one_aggregator(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """A default review runs two read-only participants and one aggregator."""
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    seen: list[Any] = []
+
+    outcome = _drive_panel(PrReviewStage(), item, ctx, _scripted(_review(), _review()), seen)
+
+    assert outcome.disposition is Disposition.ADVANCE
+    assert len(_panel_jobs(seen, "review_panel_participant")) == 2
+    assert len(_panel_jobs(seen, "review_panel_aggregate")) == 1
+
+
+def test_every_participant_receives_the_same_source_snapshot(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """Every participant gets identical captured source bytes."""
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    seen: list[Any] = []
+
+    _drive_panel(PrReviewStage(), item, ctx, _scripted(_review(), _review()), seen)
+
+    contexts = {
+        job.prompt_kwargs["source_context"] for job in _panel_jobs(seen, "review_panel_participant")
+    }
+    assert len(contexts) == 1
+
+
+def test_aggregator_starts_only_after_every_participant_succeeds(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """The aggregate job comes after both participant jobs."""
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    seen: list[Any] = []
+
+    _drive_panel(PrReviewStage(), item, ctx, _scripted(_review(), _review()), seen)
+
+    descrs = [
+        getattr(job, "descr", "")
+        for job in seen
+        if getattr(job, "descr", "").startswith("review_panel_")
+    ]
+    assert descrs == [
+        "review_panel_participant",
+        "review_panel_participant",
+        "review_panel_aggregate",
+    ]
+
+
+def test_exactly_one_post_review_per_completed_aggregate(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """One completed aggregate produces one review publication."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+
+    _drive_panel(PrReviewStage(), item, ctx, _scripted(_review(), _review()))
+
+    assert _names(github).count("post_review") == 1
+
+
+def test_published_review_contains_the_bounded_aggregate_body(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """The published body carries the aggregate prose, not only the summary."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    aggregate = "The consolidated mono-review body with full detail."
+
+    outcome = _drive_panel(
+        PrReviewStage(), item, ctx, _scripted(_review(summary="participant"), aggregate)
+    )
+
+    assert outcome.disposition is Disposition.ADVANCE
+    assert aggregate in github.review_summaries[item.pr]
+
+
+def test_participant_output_cannot_publish_resolve_label_or_merge(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """A participant job is read-only and cannot reach any GitHub action."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    participant = "post_review resolveReviewThread merge apply label"
+
+    _drive_panel(PrReviewStage(), item, ctx, _scripted(participant, _review()))
+
+    assert _names(github).count("post_review") == 1
+    assert "mark_pr_implementation_go" in _names(github)
+
+
+def test_panel_jobs_use_read_only_tools_without_bash_skill_or_agent(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """Every panel job uses the read-only tool scope."""
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    seen: list[Any] = []
+
+    _drive_panel(PrReviewStage(), item, ctx, _scripted(_review(), _review()), seen)
+
+    panel = [
+        job
+        for job in seen
+        if getattr(job, "descr", "") in {"review_panel_participant", "review_panel_aggregate"}
+    ]
+    assert panel
+    assert all(job.allowed_tools == "Read,Glob,Grep" for job in panel)
+    assert all(job.sandbox == "read-only" for job in panel)
+
+
+def test_panel_slots_use_distinct_session_keys_and_do_not_resume_the_legacy_reviewer(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """Participant sessions are independent of the legacy reviewer session."""
+    from hephaestus.automation.pipeline.stages.pr_review.pr_review_threads import (
+        AGENT_PR_REVIEWER,
+    )
+
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    item.session_ids[AGENT_PR_REVIEWER] = "legacy-session"
+    seen: list[Any] = []
+
+    _drive_panel(PrReviewStage(), item, ctx, _scripted(_review(), _review()), seen)
+
+    panel = [
+        job
+        for job in seen
+        if getattr(job, "descr", "") in {"review_panel_participant", "review_panel_aggregate"}
+    ]
+    assert len({job.session_key for job in panel}) == len(panel)
+    assert all(job.resume_session_id is None for job in panel)
+
+
+def test_free_form_aggregate_is_a_valid_review(make_ctx: Any, make_work_item: Any) -> None:
+    """Free-form aggregate prose is a valid review."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+
+    outcome = _drive_panel(
+        PrReviewStage(), item, ctx, _scripted("review one", "One free-form aggregate review.")
+    )
+
+    assert outcome.disposition is Disposition.ADVANCE
+    assert "mark_pr_implementation_go" in _names(github)
+
+
+def test_grade_and_severity_remain_informational(make_ctx: Any, make_work_item: Any) -> None:
+    """Grade and severity are shown but never gate approval."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    aggregate = _review(
+        {"path": "a.py", "line": 2, "severity": "minor", "body": "nit"},
+        summary="fine",
+    ).replace('"summary": "fine"', '"grade": "b", "summary": "fine"')
+
+    outcome = _drive_panel(PrReviewStage(), item, ctx, _scripted(_review(), aggregate))
+
+    assert outcome.disposition is Disposition.ADVANCE
+    assert "Grade: B" in github.review_summaries[item.pr]
+
+
+def test_body_only_aggregate_finding_blocks_go(make_ctx: Any, make_work_item: Any) -> None:
+    """An off-diff aggregate finding stays in the body and blocks GO."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    aggregate = _review({"path": "elsewhere.py", "line": 40, "body": "off-diff finding"})
+
+    outcome = _drive_panel(PrReviewStage(), item, ctx, _scripted(_review(), aggregate))
+
+    assert outcome == StageOutcome(Disposition.FAIL_BACK, "implementation_remediation")
+    assert github.body_only_findings[1001][0]["body"] == "off-diff finding"
+    assert "mark_pr_implementation_go" not in _names(github)
+
+
+def test_live_demoted_finding_is_reported_body_only_and_blocks_go(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """A moved live anchor demotes the finding and still blocks GO."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)], live_pr_diff=_MOVED_DIFF)
+    aggregate = _review({"path": "a.py", "line": 2, "body": "moved anchor"})
+
+    outcome = _drive_panel(PrReviewStage(), item, ctx, _scripted(_review(), aggregate))
+
+    assert outcome == StageOutcome(Disposition.FAIL_BACK, "implementation_remediation")
+    assert item.payload["review_body_only_findings"][0]["body"] == "moved anchor"
+    assert "mark_pr_implementation_go" not in _names(github)
+
+
+def test_anchor_failure_demotes_the_finding_to_the_review_body(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """The demoted finding keeps its body in the published review."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)], live_pr_diff=_MOVED_DIFF)
+    aggregate = _review({"path": "a.py", "line": 2, "body": "keep the explanation"})
+
+    _drive_panel(PrReviewStage(), item, ctx, _scripted(_review(), aggregate))
+
+    assert github.body_only_findings[1001][0]["body"] == "keep the explanation"
+
+
+def test_fresh_unresolved_thread_snapshot_decides_go(make_ctx: Any, make_work_item: Any) -> None:
+    """The fresh thread snapshot, not the aggregate verdict, decides GO."""
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0), (0, 0, 0), (1, 0, 0)])
+
+    outcome = _drive_panel(PrReviewStage(), item, ctx, _scripted(_review(), _review()))
+
+    assert outcome == StageOutcome(Disposition.FAIL_BACK, "implementation_remediation")
+
+
+def test_open_human_thread_routes_to_remediation(make_ctx: Any, make_work_item: Any) -> None:
+    """An unanswered open thread routes to implementation without a panel."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(1, 0, 0)])
+    seen: list[Any] = []
+
+    outcome = _drive_panel(PrReviewStage(), item, ctx, _scripted(_review(), _review()), seen)
+
+    assert outcome == StageOutcome(Disposition.FAIL_BACK, "implementation_remediation")
+    assert not _panel_jobs(seen, "review_panel_participant")
+    assert "mark_pr_implementation_no_go" in _names(github)
+
+
+def test_resolved_human_thread_is_not_resurrected_by_aggregate_prose(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """Aggregate prose cannot reopen a resolved thread."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    aggregate = "Thread live-thread-1001-0 is resolved. Everything else is fine."
+
+    outcome = _drive_panel(PrReviewStage(), item, ctx, _scripted(_review(), aggregate))
+
+    assert outcome.disposition is Disposition.ADVANCE
+    assert "mark_pr_implementation_go" in _names(github)
+
+
+def test_reviewer_failure_never_produces_a_one_reviewer_result(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """One failed slot retries alone and never reaches aggregation early."""
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    calls = {"participants": 0}
+
+    def responder(job: Any) -> Any:
+        if getattr(job, "descr", "") == "review_panel_participant":
+            calls["participants"] += 1
+            if calls["participants"] == 1:
+                return _CRASH
+        return _review()
+
+    outcome = _drive_panel(PrReviewStage(), item, ctx, responder)
+
+    assert outcome.disposition is Disposition.ADVANCE
+    assert calls["participants"] == 3
+
+
+def test_aggregator_failure_writes_no_label_and_charges_no_round(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """A failed aggregator retries alone and never writes a label."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    calls = {"aggregate": 0}
+
+    def responder(job: Any) -> Any:
+        if getattr(job, "descr", "") == "review_panel_aggregate":
+            calls["aggregate"] += 1
+            if calls["aggregate"] == 1:
+                return _CRASH
+        return _review()
+
+    outcome = _drive_panel(PrReviewStage(), item, ctx, responder)
+
+    assert outcome.disposition is Disposition.ADVANCE
+    assert calls["aggregate"] == 2
+    assert "mark_pr_implementation_no_go" not in _names(github)
+
+
+def test_cancellation_before_publication_publishes_nothing(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """Cancellation publishes nothing and changes no label."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    ctx.cancellation.set()
+    stage = PrReviewStage()
+
+    stage.on_enter(item, ctx)
+    item.state = "PANEL_WAIT"
+    item.payload["review_panel_scope"] = "review"
+    outcome = stage.step(item, ctx)
+
+    assert outcome == StageOutcome(Disposition.RETRY, "review_panel_cancelled")
+    assert "post_review" not in _names(github)
+    assert not {"mark_pr_implementation_go", "mark_pr_implementation_no_go"} & set(_names(github))
+
+
+def test_go_gate_has_no_head_comparison(make_ctx: Any, make_work_item: Any) -> None:
+    """A moved head does not change the GO decision."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    item.state = "EVAL"
+    item.payload["review_audit"] = ReviewAudit(
+        grade=None, summary="ok", findings=(), raw_feedback="", valid=True, verdict="GO"
+    )
+    item.payload["reviewed_pr_head_sha"] = "c" * 40
+    github._pr_state = {
+        "state": "OPEN",
+        "headRefOid": "d" * 40,
+        "autoMergeRequest": None,
+        "baseRefName": "main",
+    }
+
+    outcome = PrReviewStage().step(item, ctx)
+
+    assert outcome.disposition is Disposition.ADVANCE
+
+
+def test_panel_journal_is_stored_once_below_the_state_root(
+    make_ctx: Any, make_work_item: Any, tmp_path: Path
+) -> None:
+    """The panel journal lives at ``<state_root>/review-panels/<round>.json``."""
+    from hephaestus.automation.pipeline.stages.pr_review import pr_review_panel
+
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)], state_root=tmp_path)
+    item.payload["reviewed_pr_head_sha"] = "a" * 40
+    item.payload["pr_base_sha"] = "b" * 40
+    item.payload["pr_diff"] = _DIFF
+
+    session = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+
+    path = tmp_path / "review-panels" / f"{session.panel.round_id}.json"
+    assert path.is_file()
+    assert not (tmp_path / "review-panels" / "review-panels").exists()
+
+
+def test_review_panel_restores_completed_slots_from_the_journal(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """A restart restores completed participant slots."""
+    from hephaestus.automation.pipeline.stages.pr_review import pr_review_panel
+
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    stage = PrReviewStage()
+    stage.on_enter(item, ctx)
+    item.state = "REVIEW_CHECKOUT_WAIT"
+    item.payload["reviewed_pr_head_sha"] = "a" * 40
+    item.payload["pr_base_sha"] = "b" * 40
+    item.payload["pr_diff"] = _DIFF
+    session = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+    first_slot = session.panel.policy.reviewers[0]
+    session = pr_review_panel.record_job_result(
+        item,
+        ctx,
+        session,
+        pending={
+            "kind": "participant",
+            "round_id": session.panel.round_id,
+            "scope": pr_review_panel.PANEL_SCOPE_REVIEW,
+            "slot_key": first_slot.slot_key,
+        },
+        ok=True,
+        value=_review(),
+        error=None,
+        now_epoch=1_500,
+    )
+
+    restored = pr_review_panel.load_session(item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW)
+
+    assert restored is not None
+    assert restored.panel.progress.completed_slot_keys == (first_slot.slot_key,)
+    assert restored.panel.progress.phase == "reviewing"
+    assert restored.panel.attempt_count(session.panel.policy.reviewers[1].slot_key) == 1
+
+
+def test_restart_with_changed_source_starts_a_fresh_panel(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """A changed source digest starts a fresh panel."""
+    from hephaestus.automation.pipeline.stages.pr_review import pr_review_panel
+
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    item.payload["reviewed_pr_head_sha"] = "a" * 40
+    item.payload["pr_base_sha"] = "b" * 40
+    item.payload["pr_diff"] = _DIFF
+    first = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+    item.payload["pr_diff"] = _MOVED_DIFF
+
+    restarted = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+
+    assert restarted.panel.progress.completed_slot_keys == ()
+    assert restarted.panel.source.content_digest != first.panel.source.content_digest
+
+
+def test_restart_with_an_expired_wall_clock_deadline_starts_a_fresh_panel(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """An expired wall-clock deadline starts a fresh panel."""
+    from hephaestus.automation.pipeline.stages.pr_review import pr_review_panel
+
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    item.payload["reviewed_pr_head_sha"] = "a" * 40
+    item.payload["pr_base_sha"] = "b" * 40
+    item.payload["pr_diff"] = _DIFF
+    item.payload["review_panel_now_epoch"] = 1_000
+    first = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+    item.payload["review_panel_now_epoch"] = first.panel.progress.deadline_epoch_seconds + 1
+
+    restarted = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+
+    assert restarted.panel.progress.deadline_epoch_seconds > (
+        first.panel.progress.deadline_epoch_seconds
+    )
+
+
+def test_pending_publication_survives_a_restart(make_ctx: Any, make_work_item: Any) -> None:
+    """A completed aggregate keeps its pending publication across a reload."""
+    from hephaestus.automation.pipeline.stages.pr_review import pr_review_panel
+    from hephaestus.automation.review_panel_journal import encode_pending_publication
+
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    item.payload["reviewed_pr_head_sha"] = "a" * 40
+    item.payload["pr_base_sha"] = "b" * 40
+    item.payload["pr_diff"] = _DIFF
+    session = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+    for slot in session.panel.policy.reviewers:
+        session = pr_review_panel.record_job_result(
+            item,
+            ctx,
+            session,
+            pending={"kind": "participant", "scope": "review", "slot_key": slot.slot_key},
+            ok=True,
+            value=_review(),
+            error=None,
+            now_epoch=1_500,
+        )
+    session = pr_review_panel.record_job_result(
+        item,
+        ctx,
+        session,
+        pending={"kind": "aggregate", "scope": "review"},
+        ok=True,
+        value=_review(),
+        error=None,
+        now_epoch=1_500,
+    )
+    assert session.panel.progress.phase == "complete"
+    request = ReconcilePrReviewRequest(
+        pr_number=1001,
+        findings=FrozenJson.snapshot([]),
+        review_diff=_DIFF,
+        deadline_s=10_000.0,
+        resolved_thread_ids=(),
+        feedback=FrozenJson.snapshot({}),
+        summary="pending",
+    )
+    audit = ReviewAudit(
+        grade=None, summary="ok", findings=(), raw_feedback="", valid=True, verdict="GO"
+    )
+    pr_review_panel.save_pending_publication(
+        item, ctx, session, encode_pending_publication(request, audit)
+    )
+
+    reloaded = pr_review_panel.load_session(item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW)
+
+    assert reloaded is not None
+    assert reloaded.record.pending_publication is not None
+
+
+def test_publication_failure_retries_without_rerunning_the_panel(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """A publication retry reuses the saved request and runs no panel job."""
+    _github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    seen: list[Any] = []
+    stage = PrReviewStage()
+    stage.on_enter(item, ctx)
+    responder = _scripted(_review(), _review())
+    for _ in range(40):
+        result = stage.step(item, ctx)
+        if isinstance(result, Continue):
+            item.state = result.next_state
+            continue
+        if not isinstance(result, JobRequest):
+            break
+        job = result.job
+        seen.append(job)
+        if isinstance(job, GitJob) and job.op == "verify_pr_review_checkout":
+            value: Any = {"ready": True, "diff": _DIFF, "changed_paths": ["a.py"]}
+        elif isinstance(job, GitJob) and job.op == "create_worktree":
+            value = {"path": "/tmp/detached-review", "dirty": False}
+        elif isinstance(job, GitJob):
+            value = True
+        elif isinstance(job, GitHubJob) and isinstance(job.request, ReconcilePrReviewRequest):
+            break
+        else:
+            value = responder(job)
+        stage.on_job_done(item, JobResult(ok=True, value=value), ctx)
+        item.state = result.on_done_state
+    panel_jobs_before = len([j for j in seen if getattr(j, "descr", "").startswith("review_panel")])
+    item.state = "POST"
+
+    retried = stage.step(item, ctx)
+
+    assert isinstance(retried, JobRequest)
+    assert isinstance(retried.job, GitHubJob)
+    assert isinstance(retried.job.request, ReconcilePrReviewRequest)
+    assert retried.job.request.summary
+    assert len([j for j in seen if getattr(j, "descr", "").startswith("review_panel")]) == (
+        panel_jobs_before
+    )
+
+
+def test_oversized_aggregate_writes_no_label_and_charges_no_round(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """An aggregate above the bounded body publishes nothing and writes no label."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    comments = [{"path": "elsewhere.py", "line": 40, "body": "x" * 3_000} for _ in range(40)]
+    aggregate = _review(*comments)
+
+    outcome = _drive_panel(PrReviewStage(), item, ctx, _scripted(_review(), aggregate))
+
+    assert outcome.disposition is Disposition.RETRY
+    assert "post_review" not in _names(github)
+    assert not {"mark_pr_implementation_go", "mark_pr_implementation_no_go"} & set(_names(github))
+
+
+def test_legacy_inflight_reconciliation_request_still_publishes(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """An older generation's in-flight request still publishes."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    item.state = "POST"
+    item.payload["review_audit"] = ReviewAudit(
+        grade=None, summary="ok", findings=(), raw_feedback="", valid=True, verdict="GO"
+    )
+    stage = PrReviewStage()
+
+    requested = stage.step(item, ctx)
+
+    assert isinstance(requested, JobRequest)
+    request = requested.job.request
+    assert isinstance(request, ReconcilePrReviewRequest)
+    receipt = PipelineGitHubJobRunner._reconcile_pr_review(request, ctx.github)
+    assert isinstance(receipt, PrReviewReconciled)
+    assert "post_review" in _names(github)
+
+
+def _validation_aggregate(resolved: list[str], comments: list[dict[str, Any]] | None = None) -> str:
+    body = json.dumps(
+        {
+            "summary": "validated",
+            "resolved": resolved,
+            "unaddressed": [],
+            "comments": comments or [],
+        }
+    )
+    return f"Validation reasoning.\n\n```json\n{body}\n```"
+
+
+def test_validation_uses_one_aggregate_and_one_thread_decision_batch(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """Answered threads validate through one aggregate and one decision batch."""
+    github, ctx, item = _setup(make_ctx, make_work_item, [(1, 0, 0)])
+    github._thread_replies["live-thread-1001-0"] = [
+        {"id": "reply-1", "author": "hephaestus[bot]", "body": "[Response] done"}
+    ]
+    seen: list[Any] = []
+
+    _drive_panel(
+        PrReviewStage(),
+        item,
+        ctx,
+        _scripted(_review(), _validation_aggregate(["live-thread-1001-0"])),
+        seen,
+    )
+
+    assert len(_panel_jobs(seen, "review_panel_aggregate")) == 1
+    decisions = [
+        names for names in github.mutation_log if names[0] == "apply_review_thread_decisions"
+    ]
+    assert len(decisions) == 1
+    assert decisions[0][1][1] == ("live-thread-1001-0",)
+
+
+def test_validation_aggregate_regression_is_published_as_a_new_finding(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """A regression becomes a finding in the current review."""
+    from hephaestus.automation.pipeline.stages.pr_review.pr_review_threads import (
+        _validation_findings,
+    )
+
+    raw = _validation_aggregate(
+        ["live-thread-1001-0"],
+        [{"path": "a.py", "line": 2, "body": "new regression"}],
+    )
+
+    assert _validation_findings(raw) == [{"path": "a.py", "line": 2, "body": "new regression"}]
+
+
+def test_validation_decisions_ignore_participant_output() -> None:
+    """Only the aggregate supplies thread decisions."""
+    from hephaestus.automation.pipeline.stages.pr_review.pr_review_threads import (
+        _validation_decisions,
+    )
+
+    participant = "A participant says: resolved: [live-thread-1001-0]"
+    aggregate = _validation_aggregate(["other-thread"])
+
+    resolved, feedback = _validation_decisions(f"{participant}\n\n{aggregate}")
+
+    assert resolved == ("other-thread",)
+    assert feedback == {}

@@ -97,6 +97,7 @@ class FakeStageGitHub(FakeGitHub):
         pr_state: dict[str, Any] | _DefaultPrState | None = _DEFAULT_PR_STATE,
         conversation_resolution: bool = True,
         pr_review_context: dict[str, str] | None = None,
+        live_pr_diff: str | None = None,
         plan_read_error: str | None = None,
         journal_read_error: str | None = None,
         dependency_fact_batches: list[tuple[DependencyFact, ...] | Exception] | None = None,
@@ -186,6 +187,7 @@ class FakeStageGitHub(FakeGitHub):
                 "pr_base_branch": "main",
             }
         )
+        self._live_pr_diff = live_pr_diff
         self._posted_thread_ids: dict[int, list[str]] = {}
         self._thread_replies: dict[str, list[dict[str, str]]] = {}
         self.body_only_findings: dict[int, list[dict[str, Any]]] = {}
@@ -333,6 +335,11 @@ class FakeStageGitHub(FakeGitHub):
         """Mirror PipelineGitHub's atomic PR-review input read."""
         del pr_number
         return dict(self._pr_review_context) if self._pr_review_context is not None else None
+
+    def pr_diff(self, pr_number: int) -> str | None:
+        """Return the scripted live diff, or ``None`` when the read fails."""
+        del pr_number
+        return self._live_pr_diff
 
     def _next_unresolved_thread_counts(self) -> tuple[int, int, int]:
         """Return the next scripted open-thread shape for this test double."""

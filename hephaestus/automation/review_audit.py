@@ -25,6 +25,9 @@ from hephaestus.automation.review_json_blocks import json_block_bodies, json_blo
 
 MAX_REVIEW_SUMMARY_CHARS = 200
 MAX_RAW_FEEDBACK_CHARS = 4000
+#: Canonical readable review prose. It leaves room for the bounded finding
+#: section inside the 65,000-character review body.
+MAX_REVIEW_BODY_TEXT_CHARS = 20_000
 _NO_SUMMARY = "The reviewer gave no summary."
 _REDACTED_CONTROL_TEXT = "[redacted control text]"
 
@@ -41,6 +44,8 @@ class ReviewAudit:
         raw_feedback: Bounded reviewer text outside the JSON block.
         valid: False only when the reviewer returned nothing the host can read.
         verdict: The reviewer verdict in upper case, when the reviewer gave one.
+        body: The bounded canonical review prose outside the last JSON block.
+            Free-form review text becomes the whole body.
 
     """
 
@@ -50,6 +55,7 @@ class ReviewAudit:
     raw_feedback: str
     valid: bool
     verdict: str | None = None
+    body: str = ""
 
 
 def is_clean_go_review(audit: object | None) -> bool:
@@ -79,7 +85,42 @@ def parse_review_audit(response: str | Mapping[str, object]) -> ReviewAudit:
         raw_feedback=_feedback(source, payload),
         valid=True,
         verdict=verdict.strip().upper() if isinstance(verdict, str) and verdict.strip() else None,
+        body=_body_text(source),
     )
+
+
+def _body_text(source: str) -> str:
+    """Return the bounded, redacted prose outside the last JSON block."""
+    stripped = source.strip()
+    if not stripped:
+        return ""
+    spans = json_block_spans(source)
+    if spans:
+        start, end, _ = spans[-1]
+        text = "\n\n".join(
+            piece for piece in (source[:start].strip(), source[end:].strip()) if piece
+        )
+    else:
+        text = stripped
+    redacted = _redact_control(text)
+    if len(redacted) <= MAX_REVIEW_BODY_TEXT_CHARS:
+        return redacted
+    marker = "... [truncated]"
+    return f"{redacted[: MAX_REVIEW_BODY_TEXT_CHARS - len(marker)].rstrip()}{marker}"
+
+
+def parse_review_findings(comments: list[Any]) -> list[dict[str, object]]:
+    """Normalize review comments into bounded findings.
+
+    Args:
+        comments: Raw comment values. A mapping may carry ``body``, ``path``,
+            ``line``, ``severity``, and scope-retraction fields.
+
+    Returns:
+        One finding per comment that has non-empty text.
+
+    """
+    return _findings(comments)
 
 
 def _findings(comments: list[Any]) -> list[dict[str, object]]:

@@ -25,7 +25,11 @@ from hephaestus.automation.prompts.pr_review import (
     get_pr_review_analysis_prompt,
     get_review_validation_prompt,
 )
-from hephaestus.automation.review_audit import ReviewAudit, parse_review_audit
+from hephaestus.automation.review_audit import (
+    ReviewAudit,
+    parse_review_audit,
+    parse_review_findings,
+)
 from hephaestus.automation.state_labels import STATE_SKIP
 
 from ...scope_retraction import scope_retraction_paths_for_threads
@@ -77,6 +81,7 @@ ENTER = "ENTER"
 ADOPT_WORKTREE_WAIT = "ADOPT_WORKTREE_WAIT"
 REVIEW_WAIT = "REVIEW_WAIT"
 REVIEW_CHECKOUT_WAIT = "REVIEW_CHECKOUT_WAIT"
+PANEL_WAIT = "PANEL_WAIT"
 VALIDATE_WAIT = "VALIDATE_WAIT"
 POST = "POST"
 POST_APPLY = "POST_APPLY"
@@ -89,6 +94,7 @@ _STEP_HANDLER_NAMES: dict[str, str] = {
     ADOPT_WORKTREE_WAIT: "_adopt_worktree_wait",
     REVIEW_WAIT: "_review_wait",
     REVIEW_CHECKOUT_WAIT: "_review_checkout_wait",
+    PANEL_WAIT: "_panel_wait",
     VALIDATE_WAIT: "_validate_wait",
     POST: "_post",
     POST_APPLY: "_post_apply",
@@ -138,6 +144,20 @@ def _parse_validation_result(raw: Any) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _validation_findings(raw: Any) -> list[dict[str, object]]:
+    """Return the regression findings from a validation aggregate.
+
+    The validation answer is the last fenced JSON object. Its ``comments``
+    field names new regressions. A regression is a new finding in the current
+    review; it is not a thread decision.
+    """
+    parsed = _parse_validation_result(raw)
+    if parsed is None:
+        return []
+    comments = parsed.get("comments")
+    return parse_review_findings(comments if isinstance(comments, list) else [])
+
+
 def _validation_decisions(raw: Any) -> tuple[tuple[str, ...], dict[str, str]]:
     """Return the thread ids the reviewer accepted and the explanation for each other one."""
     parsed = _parse_validation_result(raw)
@@ -167,6 +187,20 @@ def _durable_thread_id(thread: dict[str, Any]) -> str | None:
     return value.strip() or None if isinstance(value, str) else None
 
 
+def _reply_is_ours(comment: object) -> bool:
+    """Return whether a reply comment belongs to the automation actor.
+
+    ``viewerCanUpdate`` is a permission, not authorship evidence. A backend
+    shape with no authorship field is neutral and counts.
+    """
+    if not isinstance(comment, dict):
+        return False
+    for key in ("viewer_did_author", "viewerDidAuthor"):
+        if key in comment:
+            return comment[key] is True
+    return True
+
+
 def _thread_snapshots(live_threads: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Mark each open thread by whether the implementation agent already answered it.
 
@@ -178,7 +212,9 @@ def _thread_snapshots(live_threads: list[dict[str, Any]]) -> list[dict[str, Any]
         comments = thread.get("comments")
         last = comments[-1] if isinstance(comments, list) and comments else None
         body = str(last.get("body") or "") if isinstance(last, dict) else ""
-        answered = len(comments or []) > 1 and body.startswith(_REPLY_PREFIX)
+        answered = (
+            len(comments or []) > 1 and body.startswith(_REPLY_PREFIX) and _reply_is_ours(last)
+        )
         snapshot["implementation_reply_body"] = body if answered else None
         snapshot["implementation_reply_submitted"] = answered
         snapshots.append(snapshot)
@@ -281,6 +317,7 @@ __all__ = [
     "ENTER",
     "EVAL",
     "GIT_JOB_TIMEOUT_S",
+    "PANEL_WAIT",
     "POST",
     "POST_APPLY",
     "REVIEW_CHECKOUT_RETRY_CAP",
@@ -320,6 +357,7 @@ __all__ = [
     "_scope_retraction_paths",
     "_thread_snapshots",
     "_validation_decisions",
+    "_validation_findings",
     "_worktree_path",
     "agent_provider",
     "get_pr_review_analysis_prompt",

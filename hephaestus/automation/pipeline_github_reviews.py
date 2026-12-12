@@ -53,6 +53,76 @@ def admitted_review_comment(
 
 #: GitHub rejects a review body above 65,536 characters.
 MAX_REVIEW_BODY_CHARS = 65_000
+#: A body that must hold more findings than this is not published.
+MAX_BODY_FINDINGS = 32
+#: Per-finding prose cap inside the consolidated review body.
+MAX_BODY_FINDING_CHARS = 2_000
+_TRUNCATION_MARKER = " ... [truncated]"
+
+
+class ReviewBodyOverflowError(ValueError):
+    """One bounded review body cannot hold every finding."""
+
+
+def _bounded_finding_body(finding: Mapping[str, Any]) -> str:
+    """Return one finding body capped at the per-finding limit."""
+    text = str(finding.get("body") or "")
+    if len(text) <= MAX_BODY_FINDING_CHARS:
+        return text
+    keep = MAX_BODY_FINDING_CHARS - len(_TRUNCATION_MARKER)
+    return f"{text[:keep].rstrip()}{_TRUNCATION_MARKER}"
+
+
+def _bounded_body_finding(finding: Mapping[str, Any]) -> str:
+    """Return one finding with its location and informational severity."""
+    severity = finding.get("severity")
+    prefix = f"**[{severity}]** " if isinstance(severity, str) and severity else ""
+    path = finding.get("path")
+    line = finding.get("line")
+    where = f"`{path}`" + (f" line {line}" if line else "") if path else ""
+    body = f"{prefix}{_bounded_finding_body(finding)}"
+    return f"{where}\n{body}".strip()
+
+
+def render_review_body(summary: str, findings: Sequence[Mapping[str, Any]]) -> str:
+    """Render one bounded review body from a summary and every finding.
+
+    Args:
+        summary: Readable review prose. It is truncated first when the body is
+            too large, so no finding is lost.
+        findings: Findings that must appear in the body. Every finding is
+            rendered. A body that cannot hold every finding raises.
+
+    Returns:
+        The bounded review body.
+
+    Raises:
+        ReviewBodyOverflowError: When the finding count or the finding section
+            exceeds the review-body limit, so the body would have to drop one.
+
+    """
+    finding_list = list(findings)
+    if len(finding_list) > MAX_BODY_FINDINGS:
+        raise ReviewBodyOverflowError(
+            f"the review has {len(finding_list)} findings; the bound is {MAX_BODY_FINDINGS}"
+        )
+    sections = [_bounded_body_finding(finding) for finding in finding_list]
+    finding_text = "\n\n".join(section for section in sections if section)
+    if len(finding_text) > MAX_REVIEW_BODY_CHARS:
+        raise ReviewBodyOverflowError("the finding section exceeds the review-body limit")
+    if not summary:
+        return finding_text
+    if not finding_text:
+        return summary[:MAX_REVIEW_BODY_CHARS]
+    reserved = len(finding_text) + 2
+    available = MAX_REVIEW_BODY_CHARS - reserved
+    if available < 1:
+        raise ReviewBodyOverflowError("the finding section leaves no room for the summary")
+    head = summary
+    if len(head) > available:
+        marker = " ... [truncated]"
+        head = f"{head[: max(0, available - len(marker))].rstrip().rstrip('.')}{marker}"
+    return f"{head}\n\n{finding_text}"
 
 
 def _severity_prefix(finding: dict[str, Any]) -> str:
@@ -366,9 +436,7 @@ class PipelineGitHubReviews(_PipelineGitHubHost):
             return
         if self._skip(f"post a review with {len(inline)} comment(s) on PR #{pr_number}"):
             return
-        body = "\n\n".join(
-            part for part in (summary, *(_location_text(finding) for finding in body_only)) if part
-        )
+        body = render_review_body(summary, body_only)
         request_body = json.dumps(
             {
                 "event": "COMMENT",

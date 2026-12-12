@@ -46,6 +46,7 @@ PR_REVIEW_THREADS_INTENDED_PRIVATES = frozenset(
         "_scope_retraction_paths",
         "_thread_snapshots",
         "_validation_decisions",
+        "_validation_findings",
         "_worktree_path",
     }
 )
