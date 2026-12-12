@@ -101,12 +101,14 @@ def _active_process_count() -> int:
     the processes. It is therefore an absolute ceiling. A fixed ceiling below
     the live baseline aborts tools that start worker threads, so the caller
     adds the intended headroom to this baseline.
+
+    Raises:
+        OSError: The ``/proc`` baseline cannot be read. The caller must fail
+            closed; a low fallback ceiling would recreate the abort.
+
     """
     uid = os.getuid()
-    try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return 1
+    entries = os.listdir("/proc")
     count = 0
     for name in entries:
         if not name.isdigit():
@@ -118,4 +120,6 @@ def _active_process_count() -> int:
             count += len(os.listdir(task_dir))
         except OSError:
             continue
-    return max(count, 1)
+    if count == 0:
+        raise OSError("/proc shows no task for the current user")
+    return count

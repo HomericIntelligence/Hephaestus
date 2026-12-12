@@ -313,8 +313,15 @@ def _linux_resource_limited_command(command: tuple[str, ...], *, timeout_s: int)
     cpu_limit = min(timeout_s, _HOST_VERIFICATION_CPU_MAX_S)
     # RLIMIT_NPROC is an absolute per-user ceiling on Linux. Add the fixed
     # headroom to the live baseline so a busy shared host still lets the fixed
-    # command start its threads.
-    process_limit = _active_process_count() + _HOST_VERIFICATION_PROCESS_HEADROOM
+    # command start its threads. An unreadable baseline fails closed; a low
+    # fallback ceiling would recreate the abort this wrapper prevents.
+    try:
+        baseline = _active_process_count()
+    except OSError as exc:
+        raise _HostVerificationBoundaryError(
+            "host_verification_process_baseline_unavailable"
+        ) from exc
+    process_limit = baseline + _HOST_VERIFICATION_PROCESS_HEADROOM
     return (
         sys.executable,
         "-I",
