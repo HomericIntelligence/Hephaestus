@@ -162,6 +162,92 @@ def get_plan_loop_review_prompt(
     )
 
 
+def get_plan_review_aggregate_prompt(
+    *,
+    issue_number: int,
+    issue_title: str,
+    issue_body: str,
+    plan_text: str,
+    learnings: str,
+    iteration: int,
+    prior_review: str | None,
+    participant_reviews: Sequence[str],
+    advise_findings: str = "",
+    plan_history: str = "",
+    context: str = "",
+    plan_revision: int = 1,
+    plan_fingerprint: str = "",
+    verdict_followup: bool = False,
+    verdict_followup_attempt: int = 0,
+    verdict_followup_attempts: int = 0,
+    invalid_review: str = "",
+) -> str:
+    """Build the one aggregate plan-review prompt for a review panel.
+
+    Every participant review is fenced as its own untrusted block. The
+    aggregator returns the canonical review body; the caller parses only that
+    body for a verdict.
+
+    Args:
+        issue_number: GitHub issue number.
+        issue_title: Issue title (fenced as untrusted).
+        issue_body: Issue body (fenced as untrusted).
+        plan_text: The canonical plan under review (fenced as untrusted).
+        learnings: Learnings captured during planning.
+        iteration: The 0-based review iteration.
+        prior_review: An earlier review response, or None.
+        participant_reviews: The raw participant review texts.
+        advise_findings: Prior team learnings from the advise step.
+        plan_history: Earlier plan revisions.
+        context: Bounded shared review context.
+        plan_revision: The canonical plan revision.
+        plan_fingerprint: The canonical plan fingerprint.
+        verdict_followup: Ask the aggregator to classify its own review.
+        verdict_followup_attempt: 1-based clarification attempt.
+        verdict_followup_attempts: Maximum clarification attempts.
+        invalid_review: The malformed previous aggregate text.
+
+    Returns:
+        The complete aggregate prompt.
+
+    """
+    fenced = fence_content()
+    participant_blocks = [
+        fenced.fence(f"PARTICIPANT_REVIEW_{index}", text)
+        for index, text in enumerate(participant_reviews, start=1)
+    ]
+    return PromptCatalog.current().render(
+        "planning/plan_review_aggregate.j2",
+        rubric=get_plan_loop_review_rubric().strip(),
+        iteration=iteration,
+        issue_number=issue_number,
+        issue_title_block=fenced.fence("ISSUE_TITLE", issue_title),
+        issue_body_block=fenced.fence("ISSUE_BODY", issue_body),
+        advise_findings_block=fenced.fence(
+            "ADVISE_FINDINGS",
+            advise_findings or "_(no prior advise findings supplied)_",
+        ),
+        plan_text_block=fenced.fence("PLAN_TEXT", plan_text),
+        plan_history_block=(
+            fenced.fence("PLAN_HISTORY", plan_history) if plan_history else "_(first revision)_"
+        ),
+        participant_blocks=participant_blocks,
+        context_block=fenced.fence("REVIEW_CONTEXT", context or "_(no extra context)_"),
+        invalid_review_block=(
+            fenced.fence("INVALID_REVIEW", invalid_review) if verdict_followup else ""
+        ),
+        verdict_followup=verdict_followup,
+        verdict_followup_attempt=verdict_followup_attempt,
+        verdict_followup_attempts=verdict_followup_attempts,
+        full_sweep_suffix=get_full_sweep_suffix().strip() if iteration == 2 else "",
+        output_format=get_plan_review_output_format().strip(),
+        untrusted_notice=fenced.untrusted_notice,
+        terse_output_directive=get_terse_output_directive(
+            terminal_output_contract=_PLAN_REVIEW_TERMINAL_OUTPUT_CONTRACT
+        ),
+    )
+
+
 def _manifest_block(
     fenced: FencedContent,
     manifest: Sequence[Mapping[str, str]],

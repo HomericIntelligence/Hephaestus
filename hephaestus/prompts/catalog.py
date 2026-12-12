@@ -44,6 +44,7 @@ _AGENT_DIRECTION_TEMPLATES = frozenset(
         "planning/plan_decomposition_review.j2",
         "planning/plan_loop_review.j2",
         "planning/plan_review.j2",
+        "planning/plan_review_aggregate.j2",
         "planning/requirements_recovery.j2",
         "planning/requirements_recovery_review.j2",
         "pr_management/commit_message.j2",
