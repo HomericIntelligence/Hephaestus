@@ -4114,6 +4114,7 @@ class TestPlanReviewPanelFollowups:
         self, make_ctx: Any, make_work_item: Any, tmp_path: Path
     ) -> None:
         """Recovery compares the stream's effective provider and model."""
+        from hephaestus.automation.pipeline.stage_base import agent_provider
         from hephaestus.automation.pipeline.stages.plan_review import plan_review as pr_module
 
         github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
@@ -4135,7 +4136,7 @@ class TestPlanReviewPanelFollowups:
             is False
         )
         selection = policy.aggregator
-        provider = selection.agent or pr_module.agent_provider(ctx, "plan-reviewer")
+        provider = selection.agent or agent_provider(ctx, "plan-reviewer")
         model = selection.model_reference() or pr_module._selected_reviewer_model(item, ctx)
         stored_model, _ = pr_module._durable_reviewer_selection(provider, model)
         current = SimpleNamespace(reviewer_config=config, provider=provider, model=stored_model)
