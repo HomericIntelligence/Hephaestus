@@ -170,6 +170,7 @@ from tests.unit.automation.pipeline.conftest import FakeSigningProvider
 WRITING_STANDARD_SENTINEL = "ASD-STE100 Simplified Technical English, Issue 9"
 
 _WP = "hephaestus.automation.pipeline.worker_pool"
+_PROCESS_LIMIT_ARG_INDEX = 7
 _WCI = "hephaestus.automation.pipeline.worker_conflict_io"
 _JF = "hephaestus.automation.pipeline.job_failures"
 _WGI = "hephaestus.automation.pipeline.worker_git_inspection"
@@ -4421,20 +4422,81 @@ class TestWorkerPoolSubmitComplete:
         assert "RLIMIT_NOFILE" in script
         assert command[-2:] == ("srun", "--flag")
 
+    def test_linux_process_limit_adds_headroom_to_the_live_baseline(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A busy host must still let the fixed command start its threads."""
+        from hephaestus.automation.pipeline.host_verification_pyxis import (
+            HOST_VERIFICATION_PROCESS_HEADROOM,
+        )
+
+        monkeypatch.setattr(
+            "hephaestus.automation.pipeline.worker_pool_sealed_runtime._active_process_count",
+            lambda: 500,
+        )
+        command = _linux_resource_limited_command(("/bin/true",), timeout_s=7)
+
+        assert int(command[_PROCESS_LIMIT_ARG_INDEX]) == 500 + HOST_VERIFICATION_PROCESS_HEADROOM
+
+    def test_active_process_count_covers_spawned_threads(self) -> None:
+        """The baseline counts threads, not only process leaders."""
+        from hephaestus.automation.pipeline.worker_pool_host import _active_process_count
+
+        stop = threading.Event()
+
+        def wait() -> None:
+            stop.wait(5)
+
+        baseline = _active_process_count()
+        threads = [threading.Thread(target=wait) for _ in range(32)]
+        for thread in threads:
+            thread.start()
+        try:
+            during = _active_process_count()
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join()
+
+        assert during >= baseline + 16
+
+    def test_linux_process_baseline_failure_fails_closed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unreadable /proc stops the wrapper instead of setting 65."""
+        from hephaestus.automation.pipeline.worker_pool_host import _active_process_count
+
+        def unreadable(_path: str) -> list[str]:
+            raise OSError("proc is hidden")
+
+        monkeypatch.setattr(
+            "hephaestus.automation.pipeline.worker_pool_host.os.listdir", unreadable
+        )
+        with pytest.raises(OSError, match="proc is hidden"):
+            _active_process_count()
+        with pytest.raises(_HostVerificationBoundaryError, match="process_baseline_unavailable"):
+            _linux_resource_limited_command(("/bin/true",), timeout_s=7)
+
+    def test_linux_process_baseline_rejects_an_empty_snapshot(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A /proc snapshot with no owned task fails closed, not 65."""
+        from hephaestus.automation.pipeline.worker_pool_host import _active_process_count
+
+        monkeypatch.setattr(
+            "hephaestus.automation.pipeline.worker_pool_host.os.listdir",
+            lambda _path: ["not-a-pid"],
+        )
+        with pytest.raises(OSError, match="no task for the current user"):
+            _active_process_count()
+        with pytest.raises(_HostVerificationBoundaryError, match="process_baseline_unavailable"):
+            _linux_resource_limited_command(("/bin/true",), timeout_s=7)
+
     def test_linux_resource_wrapper_executes_dash_with_exact_limits(self, tmp_path: Path) -> None:
         """Dash can run after the Python boundary applies every inherited limit."""
         dash = shutil.which("dash")
         if dash is None:
             pytest.skip("dash is unavailable")
-        probe = tmp_path / "limits.py"
-        probe.write_text(
-            "import resource\n"
-            "assert resource.getrlimit(resource.RLIMIT_CPU)[0] == 7\n"
-            "assert resource.getrlimit(resource.RLIMIT_FSIZE)[0] == 67108864\n"
-            "assert resource.getrlimit(resource.RLIMIT_NPROC)[0] == 64\n"
-            "assert resource.getrlimit(resource.RLIMIT_NOFILE)[0] == 1024\n",
-            encoding="utf-8",
-        )
         command = _linux_resource_limited_command(
             (
                 dash,
@@ -4442,14 +4504,25 @@ class TestWorkerPoolSubmitComplete:
                 'exec "$1" -I -S "$2"',
                 "dash",
                 sys.executable,
-                str(probe),
+                str(tmp_path / "limits.py"),
             ),
             timeout_s=7,
+        )
+        nproc_limit = int(command[_PROCESS_LIMIT_ARG_INDEX])
+        probe = tmp_path / "limits.py"
+        probe.write_text(
+            "import resource\n"
+            "assert resource.getrlimit(resource.RLIMIT_CPU)[0] == 7\n"
+            "assert resource.getrlimit(resource.RLIMIT_FSIZE)[0] == 67108864\n"
+            f"assert resource.getrlimit(resource.RLIMIT_NPROC)[0] == {nproc_limit}\n"
+            "assert resource.getrlimit(resource.RLIMIT_NOFILE)[0] == 1024\n",
+            encoding="utf-8",
         )
 
         result = subprocess.run(command, capture_output=True, text=True, check=False)
 
         assert result.returncode == 0, result.stderr
+        assert nproc_limit > 64
 
     def test_linux_resource_wrapper_rejects_a_lower_hard_limit(self, tmp_path: Path) -> None:
         """The boundary stops when the host cannot supply a required limit."""

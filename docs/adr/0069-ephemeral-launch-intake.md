@@ -56,6 +56,16 @@ The permanent path created cross-run coupling:
    detached, descendant-free proof must also pass. Durable state below it is
    migrated first.
 
+## Alternatives considered
+
+Keep one permanent intake worktree per repository and reconcile it on
+each launch. Rejected: a killed host leaves a stale checkout and its
+lock, and the next launch cannot prove the tree is clean.
+
+Allocate the intake under the state root and delete it only on a clean
+exit. Rejected: a crash keeps the worktree, so cleanup needs a manual
+step that the run cannot guarantee.
+
 ## Consequences
 
 - One launch owns one worktree for one run. A second launch prepares a second

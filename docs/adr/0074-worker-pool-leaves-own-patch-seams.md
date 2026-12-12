@@ -34,6 +34,16 @@ Leaves read some constants from other leaves.
 5. Each retargeted patch site carries a behavior assertion. A target change
    alone does not prove that the seam still fires.
 
+## Alternatives considered
+
+Keep one large `worker_pool.py` and tolerate the string-path patches.
+Rejected: a moved definition silently stops a patch from firing, and a
+test can pass without exercising the seam.
+
+Inject every collaborator through constructor seams. Rejected: it
+changes the public construction contract for callers that do not need
+the seam.
+
 ## Consequences
 
 Tests patch the module that the exercised call path reads. A moved call path

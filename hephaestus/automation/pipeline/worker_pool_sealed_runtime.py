@@ -37,6 +37,7 @@ from .worker_pool_host import (
     _HOST_VERIFICATION_SCRATCH_MAX_BYTES,
     _HOST_VERIFICATION_SETUP_TIMEOUT_S,
     _LINUX_RESOURCE_LIMIT_BOOTSTRAP,
+    _active_process_count,
 )
 from .worker_pool_locks import _interruptible_file_lock
 from .worker_pool_verification import (
@@ -310,6 +311,17 @@ def _linux_resource_limited_command(command: tuple[str, ...], *, timeout_s: int)
     if timeout_s < 1:
         raise _HostVerificationBoundaryError("host_verification_timeout_invalid")
     cpu_limit = min(timeout_s, _HOST_VERIFICATION_CPU_MAX_S)
+    # RLIMIT_NPROC is an absolute per-user ceiling on Linux. Add the fixed
+    # headroom to the live baseline so a busy shared host still lets the fixed
+    # command start its threads. An unreadable baseline fails closed; a low
+    # fallback ceiling would recreate the abort this wrapper prevents.
+    try:
+        baseline = _active_process_count()
+    except OSError as exc:
+        raise _HostVerificationBoundaryError(
+            "host_verification_process_baseline_unavailable"
+        ) from exc
+    process_limit = baseline + _HOST_VERIFICATION_PROCESS_HEADROOM
     return (
         sys.executable,
         "-I",
@@ -318,7 +330,7 @@ def _linux_resource_limited_command(command: tuple[str, ...], *, timeout_s: int)
         _LINUX_RESOURCE_LIMIT_BOOTSTRAP,
         str(cpu_limit),
         str(_HOST_VERIFICATION_OUTPUT_FILE_MAX_BLOCKS * 512),
-        str(_HOST_VERIFICATION_PROCESS_HEADROOM),
+        str(process_limit),
         str(_HOST_VERIFICATION_OPEN_FILES_MAX),
         *command,
     )
