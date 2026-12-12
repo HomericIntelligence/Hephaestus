@@ -89,7 +89,6 @@ from hephaestus.automation.pipeline.diagnostics import (
     redact_diagnostic_text,
 )
 from hephaestus.automation.pipeline.fleet_execution import (
-    MODE_LOCAL_SOURCE,
     FleetJobExecutor,
     is_initial_implementation,
 )
