@@ -808,7 +808,7 @@ def review_thread_snapshot_page_query(
         "pullRequest(number:$number){id number}}"
         "node(id:$threadId){... on PullRequestReviewThread{id isResolved path line side:diffSide "
         "pullRequest{id number repository{name owner{login}}} comments(first:100,after:$after){"
-        "pageInfo{hasNextPage endCursor} nodes{id body author{login}}}}}}"
+        "pageInfo{hasNextPage endCursor} nodes{id body viewerDidAuthor author{login}}}}}}"
     )
 
     def validate(data: dict[str, Any]) -> dict[str, Any]:
@@ -841,6 +841,9 @@ def review_thread_snapshot_page_query(
         for comment in connection["nodes"]:
             if not isinstance(comment.get("id"), str) or not isinstance(comment.get("body"), str):
                 raise ValueError("thread comment fields were malformed")
+            viewer_did_author = comment.get("viewerDidAuthor")
+            if viewer_did_author is not None and not isinstance(viewer_did_author, bool):
+                raise ValueError("thread comment authorship was malformed")
             author = comment.get("author")
             if author is not None and (
                 not isinstance(author, dict) or not isinstance(author.get("login"), str)

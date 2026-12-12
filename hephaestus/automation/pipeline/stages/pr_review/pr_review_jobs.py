@@ -1,3 +1,5 @@
+import contextlib
+
 from hephaestus.agents.execution_policy import (
     AgentOperation,
     AgentRole,
@@ -5,7 +7,11 @@ from hephaestus.agents.execution_policy import (
     SessionLifecycle,
 )
 from hephaestus.agents.workspace import SourceLane
-from hephaestus.automation.prompts.pr_review import build_bounded_pr_review_analysis_prompt
+from hephaestus.automation.review_contracts import (
+    AggregationRequest,
+    ParticipantReviewRequest,
+)
+from hephaestus.automation.review_panel import ReviewPanelDeadlineError, ReviewPanelError
 from hephaestus.git.source_worktree import SourceWorkspaceError
 from hephaestus.git.verification import (
     EMPTY_HOST_VERIFICATION_BOOTSTRAP_JSON as EMPTY_HOST_VERIFICATION_BOOTSTRAP_JSON,
@@ -13,10 +19,23 @@ from hephaestus.git.verification import (
     HOST_VERIFICATION_WORKSPACE_KEY as HOST_VERIFICATION_WORKSPACE_KEY,
 )
 
-from ...coordinator_sessions import agent_session_lifecycle
 from ...diagnostics import redact_diagnostic_text
-from ...stage_base import _terminal_pr_outcome, source_workspace_binding
+from ...stage_base import _terminal_pr_outcome
 from ...summary import record_review_run
+from .pr_review_panel import (
+    PANEL_PENDING_KEY,
+    PANEL_SCOPE_KEY,
+    PANEL_SCOPE_REVIEW,
+    PANEL_SCOPE_VALIDATION,
+    PanelSession,
+    aggregate_audit,
+    build_agent_job,
+    clear_panel,
+    load_session,
+    panel_now,
+    record_job_result,
+    start_or_resume_panel,
+)
 from .pr_review_threads import (
     _COMMENT_VALIDATION_ONLY,
     _THREAD_READ_RETRIES,
@@ -24,14 +43,15 @@ from .pr_review_threads import (
     AGENT_PR_REVIEWER,
     CLEANUP_REVIEW_WORKTREE_WAIT,
     ENTER,
+    EVAL,
     GIT_JOB_TIMEOUT_S,
+    PANEL_WAIT,
     POST,
     REVIEW_CHECKOUT_RETRY_CAP,
     REVIEW_CHECKOUT_WAIT,
     REVIEW_ERROR_RETRY_CAP,
     REVIEW_WAIT,
     VALIDATE_WAIT,
-    AgentJob,
     CompactJob,
     Continue,
     Disposition,
@@ -47,11 +67,9 @@ from .pr_review_threads import (
     _clear_round_review_state,
     _issue_number,
     _normalize_remediation_threads,
-    _parse_review_response,
     _ParsedReviewResponse,
     _PrReviewHost,
     _remediation_review_threads,
-    _review_context_kind,
     _scope_retraction_paths,
     _thread_snapshots,
     _worktree_path,
@@ -311,68 +329,113 @@ class PrReviewJobs(_PrReviewHost):
         empty_diff = empty_diff_outcome(item)
         if empty_diff:
             return self._cleanup_review_worktree_then(item, empty_diff)
-        return self._submit_review_job(item, ctx)
-
-    def _submit_review_job(self, item: WorkItem, ctx: StageContext) -> StepResult:
-        """Ask the reviewer to review the pull request."""
-        issue = _issue_number(item)
         logger.info(
-            "pr_review:%d: requesting review job (round %d, PR #%s)",
-            issue,
+            "pr_review:%d: starting review panel (round %d, PR #%s)",
+            _issue_number(item),
             item.payload.get("pr_review_round", 0),
             item.pr,
         )
         try:
-            workspace = source_workspace_binding(
-                item,
-                ctx,
-                SourceLane.REVIEW,
-                revision=str(item.payload.get("reviewed_pr_head_sha") or ""),
-            )
-        except (RuntimeError, SourceWorkspaceError) as error:
-            logger.warning("pr_review:%d: review source binding failed: %s", issue, error)
+            start_or_resume_panel(item, ctx, scope=PANEL_SCOPE_REVIEW)
+        except (ReviewPanelError, RuntimeError, SourceWorkspaceError) as error:
+            logger.warning("pr_review:%d: review panel start failed: %s", item.issue, error)
             return self._cleanup_review_worktree_then(
-                item, StageOutcome(Disposition.FINISH_FAIL, "review_source_binding_failed")
+                item, StageOutcome(Disposition.FINISH_FAIL, "review_panel_start_failed")
             )
-        reviewer_agent = agent_provider(ctx, "implementation-reviewer")
-        job = AgentJob(
-            repo=item.repo,
-            issue=issue,
-            agent=reviewer_agent,
-            model=stage_model(ctx, "implementation-reviewer", reviewer_model),
-            prompt_builder=build_bounded_pr_review_analysis_prompt,
-            cwd=workspace.cwd,
-            timeout_s=stage_timeout(ctx, "reviewer", pr_reviewer_claude_timeout),
-            workspace=workspace,
-            session_agent=AGENT_PR_REVIEWER,
-            resume_session_id=item.session_ids.get(AGENT_PR_REVIEWER),
-            execution_request=ExecutionRequest(
-                AgentRole.PR_REVIEWER,
-                AgentOperation.PR_REVIEW,
-                agent_session_lifecycle(item, AGENT_PR_REVIEWER),
-            ),
-            resume_binding=item.session_bindings.get(AGENT_PR_REVIEWER),
-            sandbox="read-only",
-            allowed_tools="Read,Glob,Grep,Bash,Skill,Agent,WebFetch",
-            prompt_kwargs={
-                "pr_number": item.pr,
-                "issue_number": item.issue,
-                "pr_diff": item.payload.get("pr_diff", ""),
-                "issue_body": item.payload.get("issue_body", ""),
-                "pr_description": item.payload.get("pr_description", ""),
-                "advise_findings": item.payload.get("advise_findings", ""),
-                "repository_validation_json": "",
-                "host_verifications_json": EMPTY_HOST_VERIFICATIONS_JSON,
-                "host_verification_bootstrap_json": EMPTY_HOST_VERIFICATION_BOOTSTRAP_JSON,
-                "include_nitpicks": ctx.config.nitpick,
-                "review_context_kind": _review_context_kind(item),
-                "reviewer_provider": reviewer_agent,
-            },
-            parse=_parse_review_response,
-            descr="review",
-        )
-        item.payload["review_job_pending"] = True
-        return JobRequest(job, on_done_state=POST)
+        return Continue(next_state=PANEL_WAIT)
+
+    @staticmethod
+    def _cancel_active_panel(item: WorkItem, ctx: StageContext, scope: str) -> None:
+        """Cancel the loaded round, then forget its journal and payload markers."""
+        session = load_session(item, ctx, scope=scope) if scope else None
+        if session is not None:
+            with contextlib.suppress(ReviewPanelError):
+                session.panel.cancel()
+        clear_panel(item, ctx)
+
+    def _panel_wait(self, item: WorkItem, ctx: StageContext) -> StepResult:
+        """Submit the next panel job, or move on when the round completes."""
+        scope = str(item.payload.get(PANEL_SCOPE_KEY) or "")
+        if item.payload.get("review_panel_cancelled") or ctx.cancellation.is_set():
+            self._cancel_active_panel(item, ctx, scope)
+            return StageOutcome(Disposition.RETRY, "review_panel_cancelled")
+        if scope not in {
+            PANEL_SCOPE_REVIEW,
+            PANEL_SCOPE_VALIDATION,
+        }:
+            item.payload["review_audit_failure"] = True
+            return Continue(next_state=EVAL)
+        session = load_session(item, ctx, scope=scope)
+        if session is None:
+            try:
+                session = start_or_resume_panel(item, ctx, scope=scope)
+            except (ReviewPanelError, RuntimeError) as error:
+                logger.warning("pr_review:%d: panel recovery failed: %s", item.issue, error)
+                item.payload["review_audit_failure"] = True
+                return Continue(next_state=EVAL)
+        phase = session.panel.progress.phase
+        if phase == "complete":
+            return self._complete_panel(item, ctx, session, scope)
+        if phase in {"failed", "cancelled"}:
+            item.payload["review_audit_failure"] = True
+            clear_panel(item, ctx)
+            return Continue(next_state=EVAL)
+        now = panel_now(item, ctx)
+        try:
+            job = session.panel.next_job(now_epoch_seconds=now)
+        except ReviewPanelDeadlineError:
+            item.payload["review_audit_failure"] = True
+            clear_panel(item, ctx)
+            return Continue(next_state=EVAL)
+        if job is None:
+            item.payload["review_audit_failure"] = True
+            clear_panel(item, ctx)
+            return Continue(next_state=EVAL)
+        request = job.request
+        pending: dict[str, object] = {
+            "kind": "aggregate" if isinstance(request, AggregationRequest) else "participant",
+            "round_id": session.panel.round_id,
+            "scope": scope,
+        }
+        if isinstance(request, ParticipantReviewRequest):
+            pending["slot_key"] = request.slot.slot_key
+        try:
+            agent_job = build_agent_job(item, ctx, session, job)
+        except (RuntimeError, SourceWorkspaceError) as error:
+            logger.warning("pr_review:%d: panel source binding failed: %s", item.issue, error)
+            item.payload["review_audit_failure"] = True
+            clear_panel(item, ctx)
+            return Continue(next_state=EVAL)
+        item.payload[PANEL_PENDING_KEY] = pending
+        return JobRequest(agent_job, on_done_state=PANEL_WAIT)
+
+    def _complete_panel(
+        self,
+        item: WorkItem,
+        ctx: StageContext,
+        session: PanelSession,
+        scope: str,
+    ) -> StepResult:
+        """Move a completed panel to publication or validation."""
+        review = session.panel.completed_round
+        if review is None:
+            item.payload["review_audit_failure"] = True
+            clear_panel(item, ctx)
+            return Continue(next_state=EVAL)
+        item.payload.pop(PANEL_PENDING_KEY, None)
+        if scope == PANEL_SCOPE_VALIDATION:
+            item.payload["validation_result"] = review.body
+            return Continue(next_state=POST)
+        audit = aggregate_audit(session)
+        if audit is None or not audit.valid:
+            item.payload["review_audit_failure"] = True
+            clear_panel(item, ctx)
+            return Continue(next_state=EVAL)
+        item.payload["review_audit"] = audit
+        item.payload["review_feedback"] = audit.raw_feedback
+        item.payload["review_threads"] = [dict(comment) for comment in audit.findings]
+        item.payload["review_panel_aggregate_ready"] = True
+        return Continue(next_state=POST)
 
     def _compact_reviewer_wait(self, item: WorkItem, ctx: StageContext) -> StepResult:
         """Compact the reviewer before the next retry continues its session."""
@@ -480,6 +543,10 @@ class PrReviewJobs(_PrReviewHost):
         """Store one completed job result for the state that submitted it."""
         if self._consume_review_worktree_cleanup_result(item, result):
             return
+        pending = item.payload.pop(PANEL_PENDING_KEY, None)
+        if isinstance(pending, dict):
+            self._on_panel_job_done(item, result, ctx, pending)
+            return
         if item.state == POST:
             self._on_reconciliation_done(item, result)
             return
@@ -501,6 +568,34 @@ class PrReviewJobs(_PrReviewHost):
                     record_review_run(item, reason="explicit-review", head_sha=reviewed_head)
         elif item.state == VALIDATE_WAIT and result.value is not None:
             item.payload["validation_result"] = result.value
+
+    def _on_panel_job_done(
+        self,
+        item: WorkItem,
+        result: JobResult,
+        ctx: StageContext,
+        pending: dict[str, object],
+    ) -> None:
+        """Record one panel job result in the durable controller state."""
+        scope = str(pending.get("scope") or "")
+        session = load_session(item, ctx, scope=scope)
+        if session is None:
+            logger.warning("pr_review:%s: panel result has no recorded round", item.issue)
+            item.payload["review_audit_failure"] = True
+            clear_panel(item, ctx)
+            return
+        if not result.ok:
+            logger.warning("pr_review:%s: panel job failed: %s", item.issue, result.error)
+        record_job_result(
+            item,
+            ctx,
+            session,
+            pending=pending,
+            ok=result.ok,
+            value=result.value,
+            error=result.error,
+            now_epoch=panel_now(item, ctx),
+        )
 
     @staticmethod
     def _consume_direct_worktree_result(item: WorkItem, result: JobResult) -> bool:
@@ -550,6 +645,11 @@ class PrReviewJobs(_PrReviewHost):
             base = value.get("base")
             if isinstance(base, str) and is_full_commit_sha(base):
                 item.payload["reviewed_pr_base_sha"] = base
+            changed = value.get("changed_paths")
+            if isinstance(changed, list):
+                item.payload["review_changed_paths"] = [
+                    path for path in changed if isinstance(path, str)
+                ]
             item.payload["review_checkout_ready"] = True
         return True
 

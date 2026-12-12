@@ -50,6 +50,13 @@ def valid_review_positions(diff_text: str) -> dict[str, set[int]]:
     return positions
 
 
+def _placeable(finding: dict[str, object], positions: dict[str, set[int]]) -> bool:
+    """Return whether the diff can anchor one finding inline."""
+    path = finding.get("path")
+    line = finding.get("line")
+    return isinstance(path, str) and isinstance(line, int) and line in positions.get(path, ())
+
+
 def place_findings(
     findings: Sequence[dict[str, object]], diff_text: str
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
@@ -64,13 +71,6 @@ def place_findings(
 
     """
     positions = valid_review_positions(diff_text)
-    inline: list[dict[str, object]] = []
-    body_only: list[dict[str, object]] = []
-    for finding in findings:
-        path = finding.get("path")
-        line = finding.get("line")
-        if isinstance(path, str) and isinstance(line, int) and line in positions.get(path, ()):
-            inline.append(finding)
-        else:
-            body_only.append(finding)
+    inline = [finding for finding in findings if _placeable(finding, positions)]
+    body_only = [finding for finding in findings if not _placeable(finding, positions)]
     return inline, body_only

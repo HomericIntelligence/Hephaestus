@@ -21,6 +21,11 @@ _ROUND_PAYLOAD_KEYS = (
     "reviewed_pr_base_sha",
     "review_diff_base_sha",
     "review_target_base_sha",
+    "review_panel_round_id",
+    "review_panel_scope",
+    "review_panel_job_pending",
+    "review_panel_aggregate_ready",
+    "review_changed_paths",
 )
 
 

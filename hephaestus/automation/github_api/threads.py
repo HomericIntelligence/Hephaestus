@@ -36,7 +36,7 @@ def _unresolved_thread_fact(  # noqa: C901 - malformed GraphQL facts fail closed
     first_comment = comment_nodes[0] if comment_nodes else {}
     if not isinstance(first_comment, dict):
         return None
-    comments: list[dict[str, str]] = []
+    comments: list[dict[str, object]] = []
     authors: list[str] = []
     for comment in comment_nodes:
         if not isinstance(comment, dict):
@@ -59,7 +59,11 @@ def _unresolved_thread_fact(  # noqa: C901 - malformed GraphQL facts fail closed
         body = comment.get("body")
         if not isinstance(body, str):
             return None
-        comments.append({"body": body, "author": comment_author})
+        entry: dict[str, object] = {"body": body, "author": comment_author}
+        viewer_did_author = comment.get("viewerDidAuthor")
+        if isinstance(viewer_did_author, bool):
+            entry["viewerDidAuthor"] = viewer_did_author
+        comments.append(entry)
     return {
         "id": thread_id,
         "path": node.get("path", ""),
