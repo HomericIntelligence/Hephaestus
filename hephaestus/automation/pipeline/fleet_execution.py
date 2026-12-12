@@ -743,7 +743,6 @@ class FleetExecutor:
             if channel is None:
                 _require(github is not None, "fleet_channel_required")
             else:
-                channel = channel
                 _require(github_reader is not None, "fleet_github_reader_required")
                 self._channel = channel
                 self._stage_executor = FleetStageExecutor(
