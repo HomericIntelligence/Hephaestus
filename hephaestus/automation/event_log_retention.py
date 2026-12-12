@@ -8,6 +8,7 @@ inactive sibling logs without allowing cleanup failures to affect routing.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import stat
 from collections.abc import Iterator
@@ -20,6 +21,7 @@ from hephaestus.automation.event_log_io import (
     EventLogCandidate,
     EventLogHandle,
     event_log_io_supported,
+    event_log_locking_supported,
     open_event_log_handle,
 )
 from hephaestus.utils.file_lock import LockUnavailableError, file_lock
@@ -42,8 +44,11 @@ DEFAULT_EVENT_LOG_ROTATE_BYTES = 50 * 1024 * 1024
 DEFAULT_EVENT_LOG_ROTATE_COUNT = 3
 
 _EVENT_LOG_NAME = re.compile(
-    r"\A(?P<active_name>pipeline-events-(?P<active_timestamp>\d{8}T\d{6}Z)-[1-9]\d*\.jsonl)"
+    r"\A(?P<active_name>pipeline-events-(?P<active_timestamp>\d{8}T\d{6}Z)-(?P<pid>[1-9]\d*)\.jsonl)"
     r"(?:\.(?P<rotation_timestamp>\d{8}T\d{6}Z)-[1-9]\d*\.\d+\.jsonl)?\Z"
+)
+_SIDECAR_NAME = re.compile(
+    r"\A\.pipeline-events-(?P<timestamp>\d{8}T\d{6}Z)-(?P<pid>[1-9]\d*)\.jsonl\.lock\Z"
 )
 _RETENTION_LOCK_NAME = ".pipeline-events-retention.lock"
 
@@ -53,6 +58,22 @@ def _event_log_lock_path(path: Path) -> Path:
     return path.with_name(f".{path.name}.lock")
 
 
+def _pid_running(pid: int) -> bool:
+    """Return whether ``pid`` names a live process, failing closed.
+
+    A missing process proves a stale sidecar. Any other error, including a
+    permission error, fails closed so the sweep never removes a claim it
+    cannot prove is stale.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 @dataclass(frozen=True)
 class _EventLog:
     """A recognized log, its retention timestamp, and its originating lock path."""
@@ -60,6 +81,7 @@ class _EventLog:
     path: Path
     timestamp: datetime
     lock_path: Path
+    pid: int
 
 
 def _parse_event_log(path: Path) -> _EventLog | None:
@@ -78,6 +100,7 @@ def _parse_event_log(path: Path) -> _EventLog | None:
         path=path,
         timestamp=timestamp.replace(tzinfo=UTC),
         lock_path=path.with_name(match.group("active_name")),
+        pid=int(match.group("pid")),
     )
 
 
@@ -112,8 +135,44 @@ def _unlink_event_log(handle: EventLogHandle, log: _EventLog) -> None:
     handle.unlink_name(log.path.name)
 
 
+def _unlink_sidecar(handle: EventLogHandle, log: _EventLog) -> None:
+    """Unlink one stale sidecar relative to the bound directory, best effort."""
+    try:
+        handle.unlink_name(_event_log_lock_path(log.lock_path).name)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        LOG.warning(
+            "pipeline event-log sidecar cleanup failed for %s: %s",
+            _event_log_lock_path(log.lock_path),
+            exc,
+        )
+
+
+def _sidecar_held(handle: EventLogHandle, log: _EventLog) -> bool:
+    """Return whether the log's sidecar exists and its pid is live.
+
+    An active run always has its sidecar. A missing sidecar makes the log
+    inert, so age and count retention can prune it even when the process
+    identifier was reused by an unrelated process. A sidecar with a live pid
+    is a claim: fail closed and keep the log.
+    """
+    try:
+        handle.stat_name(_event_log_lock_path(log.lock_path).name)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return _pid_running(log.pid)
+
+
 def _remove_event_log(handle: EventLogHandle, log: _EventLog, *, dry_run: bool) -> bool:
-    """Remove one inactive log while holding its non-blocking lock."""
+    """Remove one inactive log and its stale sidecar.
+
+    This path never takes an advisory lock, so it is safe on a shared
+    filesystem. A log is inactive when its sidecar is absent, or when its
+    sidecar pid does not name a live process.
+    """
     try:
         mode = handle.stat_name(log.path.name).st_mode
     except OSError as exc:
@@ -121,25 +180,17 @@ def _remove_event_log(handle: EventLogHandle, log: _EventLog, *, dry_run: bool) 
         return False
     if not stat.S_ISREG(mode):
         return False
-
-    try:
-        with handle.lock(_event_log_lock_path(log.lock_path).name, blocking=False):
-            try:
-                mode = handle.stat_name(log.path.name).st_mode
-            except OSError as exc:
-                LOG.warning("pipeline event-log stat failed for %s: %s", log.path, exc)
-                return False
-            if not stat.S_ISREG(mode):
-                return False
-            if dry_run:
-                LOG.info("[dry-run] would remove pipeline event log %s", log.path)
-                return True
-            _unlink_event_log(handle, log)
-            LOG.info("removed pipeline event log %s", log.path)
-            return True
-    except LockUnavailableError:
+    if _sidecar_held(handle, log):
         LOG.info("skipping active pipeline event log %s", log.path)
         return False
+    if dry_run:
+        LOG.info("[dry-run] would remove pipeline event log %s", log.path)
+        return True
+    try:
+        _unlink_event_log(handle, log)
+        _unlink_sidecar(handle, log)
+        LOG.info("removed pipeline event log %s", log.path)
+        return True
     except (OSError, RuntimeError) as exc:
         LOG.warning("pipeline event-log cleanup failed for %s: %s", log.path, exc)
         return False
@@ -169,6 +220,99 @@ def _count_candidates(
     ]
 
 
+def _sweep_orphan_sidecars(
+    handle: EventLogHandle, *, dry_run: bool, current_path: Path | None
+) -> None:
+    """Unlink sidecars whose run is dead and whose log is absent.
+
+    The sweep never removes the current sidecar, a sidecar whose log exists
+    (the prune pass owns it), or a sidecar whose pid is live. The pid probe,
+    not log absence, is the race-safe test: the log is created lazily at the
+    first append, so a live run's sidecar can appear before its log.
+    """
+    current_sidecar = _event_log_lock_path(current_path).name if current_path is not None else None
+    try:
+        names = handle.names()
+    except OSError as exc:
+        LOG.warning(
+            "pipeline event-log sidecar scan failed for %s: %s",
+            handle.path.parent,
+            exc,
+        )
+        return
+    for name in names:
+        match = _SIDECAR_NAME.fullmatch(name)
+        if match is None or name == current_sidecar:
+            continue
+        log_name = name[1 : -len(".lock")]
+        try:
+            handle.stat_name(log_name)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue
+        else:
+            # A matching log exists. The age and count passes own it.
+            continue
+        if _pid_running(int(match.group("pid"))):
+            continue
+        if dry_run:
+            LOG.info(
+                "[dry-run] would remove pipeline event-log sidecar %s",
+                handle.path.parent / name,
+            )
+            continue
+        try:
+            handle.unlink_name(name)
+            LOG.info("removed pipeline event-log sidecar %s", handle.path.parent / name)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            LOG.warning(
+                "pipeline event-log sidecar cleanup failed for %s: %s",
+                handle.path.parent / name,
+                exc,
+            )
+
+
+def _run_cleanup(
+    handle: EventLogHandle,
+    *,
+    retention_days: int,
+    retention_count: int,
+    dry_run: bool,
+    now: datetime,
+    current_path: Path | None,
+) -> None:
+    """Run the retention passes for a handle that owns its cleanup claim."""
+    logs = sorted(_scan_event_logs(handle), key=lambda log: log.timestamp)
+    current_name = current_path.name if current_path is not None else None
+    removed: set[Path] = set()
+    attempted: set[Path] = set()
+
+    cutoff = now - timedelta(days=retention_days) if retention_days > 0 else None
+    for log in _age_candidates(logs, cutoff, current_name):
+        attempted.add(log.path)
+        if _remove_event_log(handle, log, dry_run=dry_run):
+            removed.add(log.path)
+
+    if retention_count > 0:
+        for log in _count_candidates(
+            logs,
+            current_name=current_name,
+            removed=removed,
+            attempted=attempted,
+        ):
+            needed = max(0, len(logs) - len(removed) - retention_count)
+            if needed == 0:
+                break
+            attempted.add(log.path)
+            if _remove_event_log(handle, log, dry_run=dry_run):
+                removed.add(log.path)
+
+    _sweep_orphan_sidecars(handle, dry_run=dry_run, current_path=current_path)
+
+
 def _cleanup_event_logs(
     handle: EventLogHandle,
     *,
@@ -178,36 +322,35 @@ def _cleanup_event_logs(
     now: datetime,
     current_path: Path | None = None,
 ) -> None:
-    """Apply age and count retention under a directory-wide cleanup lock."""
+    """Apply age, count, and orphan-sidecar retention.
+
+    A node-local directory takes a nonblocking retention lock. A shared
+    directory takes no lock at all: the plan forbids a lock there, and each
+    unlink is already best effort and idempotent.
+    """
     if retention_days == 0 and retention_count == 0:
         return
 
     try:
+        if handle.exclusive_claim:
+            _run_cleanup(
+                handle,
+                retention_days=retention_days,
+                retention_count=retention_count,
+                dry_run=dry_run,
+                now=now,
+                current_path=current_path,
+            )
+            return
         with handle.lock(_RETENTION_LOCK_NAME, blocking=False):
-            logs = sorted(_scan_event_logs(handle), key=lambda log: log.timestamp)
-            current_name = current_path.name if current_path is not None else None
-            removed: set[Path] = set()
-            attempted: set[Path] = set()
-
-            cutoff = now - timedelta(days=retention_days) if retention_days > 0 else None
-            for log in _age_candidates(logs, cutoff, current_name):
-                attempted.add(log.path)
-                if _remove_event_log(handle, log, dry_run=dry_run):
-                    removed.add(log.path)
-
-            if retention_count > 0:
-                for log in _count_candidates(
-                    logs,
-                    current_name=current_name,
-                    removed=removed,
-                    attempted=attempted,
-                ):
-                    needed = max(0, len(logs) - len(removed) - retention_count)
-                    if needed == 0:
-                        break
-                    attempted.add(log.path)
-                    if _remove_event_log(handle, log, dry_run=dry_run):
-                        removed.add(log.path)
+            _run_cleanup(
+                handle,
+                retention_days=retention_days,
+                retention_count=retention_count,
+                dry_run=dry_run,
+                now=now,
+                current_path=current_path,
+            )
     except (LockUnavailableError, OSError, RuntimeError) as exc:
         LOG.warning("pipeline event-log cleanup skipped: %s", exc)
 
@@ -256,16 +399,19 @@ def event_log_lifecycle(
     now: datetime | None = None,
     candidates: tuple[EventLogCandidate, ...] = (),
 ) -> Iterator[EventLogHandle | None]:
-    """Protect the active log and prune only locked, recognized inactive logs.
+    """Protect the active log and prune only recognized inactive logs.
 
-    Cleanup is deliberately best effort.  Lock, scan, stat, and unlink
+    Cleanup is deliberately best effort. Lock, scan, stat, and unlink
     failures are logged and leave the pipeline's execution and exit status
     unchanged.
 
+    A node-local root claims the run with a blocking sidecar lock. A shared
+    root claims it with an exclusive create and takes no lock.
+
     Clean exit removes this run's lock sidecar and prunes rotated siblings of
-    the active log to ``rotate_count``.  A sibling that another run holds is
-    retained.  On an exception exit the lock sidecar stays in place so a later
-    run can still distinguish the interrupted log from an inactive one.
+    the active log to ``rotate_count``. A log whose pid is live is retained.
+    On an exception exit the lock sidecar stays in place so a later run can
+    still distinguish the interrupted log from an inactive one.
     """
     clean_exit = False
     if path is None:
@@ -280,6 +426,12 @@ def event_log_lifecycle(
     selected_stack: ExitStack | None = None
     handle: EventLogHandle | None = None
     for candidate in options:
+        if not candidate.exclusive_claim and not event_log_locking_supported():
+            LOG.warning(
+                "The host cannot lock a node-local event-log root; "
+                "set --diagnostics-dir to a node-local directory"
+            )
+            continue
         candidate_stack = ExitStack()
         try:
             candidate_handle = candidate_stack.enter_context(

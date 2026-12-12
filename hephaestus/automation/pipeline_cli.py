@@ -8,9 +8,7 @@ import math
 import os
 import subprocess
 import sys
-import tempfile
 from collections.abc import Callable, Iterator
-from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -72,6 +70,7 @@ from hephaestus.constants import (
     IMPLEMENTER_CHECKPOINT_INTERVAL_S,
     planner_timeout_for_provider,
 )
+from hephaestus.git.gh.rate_limit import node_local_runtime_candidates
 from hephaestus.utils.git import _is_full_commit_sha, run_git
 from hephaestus.utils.helpers import get_repo_root
 
@@ -259,21 +258,36 @@ def _parse_metrics_port(value: str) -> int:
     return port
 
 
+def _absolute_path(value: str) -> Path:
+    """Parse one absolute filesystem path."""
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise argparse.ArgumentTypeError(
+            text("expected an absolute path, got %(value)r", value=value)
+        )
+    return path
+
+
 def _pipeline_event_log_path(
-    projects_dir: Path, repos: list[str], *, has_repo_source: bool = False
+    projects_dir: Path,
+    repos: list[str],
+    *,
+    has_repo_source: bool = False,
+    diagnostics_dir: Path | None = None,
 ) -> Path | None:
     """Return the default diagnostic event-log path for a loop invocation.
 
     The coordinator writes ``run_start`` before repo discovery. Keeping the
-    log in a user diagnostic directory prevents registered worktrees and
-    repository clone destinations from containing pre-intake files. If that
-    directory is in a checkout, use the host temporary directory. Do not use
-    a candidate below the projects root or a Git worktree.
+    log in a node-local runtime directory prevents registered worktrees and
+    repository clone destinations from containing pre-intake files, and keeps
+    the run lock off shared storage. Do not use a candidate below the projects
+    root or in a Git worktree.
     """
     candidates = _pipeline_event_log_candidates(
         projects_dir,
         repos,
         has_repo_source=has_repo_source,
+        diagnostics_dir=diagnostics_dir,
     )
     return _select_pipeline_event_log_path(candidates)
 
@@ -283,6 +297,7 @@ def _pipeline_event_log_candidates(
     repos: list[str],
     *,
     has_repo_source: bool = False,
+    diagnostics_dir: Path | None = None,
 ) -> tuple[EventLogCandidate, ...]:
     """Return safe event-log candidates in preferred order."""
     if not repos and not has_repo_source:
@@ -294,14 +309,29 @@ def _pipeline_event_log_candidates(
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     name = f"pipeline-events-{stamp}-{os.getpid()}.jsonl"
     candidates: list[EventLogCandidate] = []
-    for root, private_root in _pipeline_diagnostics_roots():
-        diagnostics_dir = root / _PIPELINE_DIAGNOSTICS_DIR / projects_dir.name
-        if _is_safe_pipeline_diagnostics_dir(diagnostics_dir, projects_dir):
+    for root, private_root in _diagnostics_root_candidates(diagnostics_dir):
+        diagnostics_root = root / _PIPELINE_DIAGNOSTICS_DIR / projects_dir.name
+        if _is_safe_pipeline_diagnostics_dir(diagnostics_root, projects_dir):
+            shared = _is_shared_diagnostics_root(root)
+            if shared:
+                LOG.warning(
+                    "Event-log root %s is not provably node-local; the run takes no file "
+                    "lock there. Use --diagnostics-dir with a node-local directory to keep "
+                    "the flock posture.",
+                    root,
+                )
             candidates.append(
                 EventLogCandidate(
-                    path=diagnostics_dir / name,
+                    path=diagnostics_root / name,
                     private_root=private_root,
+                    exclusive_claim=shared,
                 )
+            )
+        else:
+            LOG.warning(
+                "Event-log directory %s is below the projects root or in a Git worktree; "
+                "use --diagnostics-dir to select another node-local directory",
+                diagnostics_root,
             )
     if not candidates:
         LOG.warning("No safe event-log path is available; event logging is disabled")
@@ -324,21 +354,116 @@ def _select_pipeline_event_log_path(
     return None
 
 
-def _pipeline_diagnostics_roots() -> Iterator[tuple[Path, Path]]:
-    """Yield each available default root without coupling provider failures."""
+def _diagnostics_root_candidates(
+    diagnostics_dir: Path | None,
+) -> list[tuple[Path, Path]]:
+    """Return ``(root, private_root)`` pairs in preference order.
+
+    An explicit ``--diagnostics-dir`` replaces the default roots. Otherwise the
+    roots are node-local runtime directories. Each default root gets a per-user
+    ``hephaestus-<uid>`` namespace that the event-log opener creates private.
+    """
     get_effective_uid = getattr(os, "geteuid", None)
     if not callable(get_effective_uid):
-        return
+        return []
     effective_uid = int(get_effective_uid())
-    with suppress(OSError, RuntimeError):
-        # The OS can supply a home through a public symlinked prefix. Resolve
-        # this trusted boundary before the managed private subtree starts.
-        home = Path.home().resolve(strict=True)
-        yield home, home / _PIPELINE_DIAGNOSTICS_DIR
-    with suppress(OSError, RuntimeError):
-        temporary_root = Path(tempfile.gettempdir()).resolve(strict=True)
-        namespace = temporary_root / f"hephaestus-{effective_uid}"
-        yield namespace, namespace
+    if diagnostics_dir is not None:
+        return [(diagnostics_dir, diagnostics_dir)]
+    roots: list[tuple[Path, Path]] = []
+    for root in _node_local_runtime_candidates():
+        namespace = root / f"hephaestus-{effective_uid}"
+        roots.append((namespace, namespace))
+    return roots
+
+
+def _node_local_runtime_candidates() -> list[Path]:
+    """Return node-local runtime roots in preference order.
+
+    The library owns the operating-system runtime locations and the one
+    ambient environment read. Automation receives the typed result, so it does
+    not read an ambient environment variable itself.
+    """
+    return node_local_runtime_candidates()
+
+
+_LINUX_LOCAL_FILESYSTEMS = frozenset(
+    {
+        "btrfs",
+        "ext2",
+        "ext3",
+        "ext4",
+        "f2fs",
+        "overlay",
+        "overlayfs",
+        "ramfs",
+        "tmpfs",
+        "virtiofs",
+        "xfs",
+    }
+)
+
+
+def _decode_mountinfo_path(value: str) -> str:
+    """Decode the octal path escapes used by Linux ``mountinfo`` records."""
+    decoded: list[str] = []
+    index = 0
+    while index < len(value):
+        if value[index] == "\\" and len(value) >= index + 4:
+            try:
+                decoded.append(chr(int(value[index + 1 : index + 4], 8)))
+            except ValueError:
+                decoded.append(value[index])
+                index += 1
+                continue
+            index += 4
+            continue
+        decoded.append(value[index])
+        index += 1
+    return "".join(decoded)
+
+
+def _linux_filesystem_type(path: Path) -> str:
+    """Return the filesystem type that contains ``path``."""
+    absolute_path = Path(os.path.abspath(path))
+    try:
+        mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+    except OSError as exc:
+        raise OSError("Unable to read /proc/self/mountinfo") from exc
+
+    selected: tuple[int, str] | None = None
+    for line in mountinfo.splitlines():
+        before_separator, separator, after_separator = line.partition(" - ")
+        fields = before_separator.split()
+        filesystem_fields = after_separator.split()
+        if not separator or len(fields) < 5 or not filesystem_fields:
+            continue
+        mount_path = Path(_decode_mountinfo_path(fields[4]))
+        try:
+            absolute_path.relative_to(mount_path)
+        except ValueError:
+            continue
+        candidate = (len(mount_path.parts), filesystem_fields[0])
+        if selected is None or candidate[0] > selected[0]:
+            selected = candidate
+    if selected is None:
+        raise OSError("Unable to match the path to a mount record")
+    return selected[1]
+
+
+def _is_shared_diagnostics_root(root: Path) -> bool:
+    """Return whether ``root`` cannot be proven node-local.
+
+    A node-local root keeps the flock posture. Any other result uses the
+    exclusive-create posture and takes no lock. macOS and a failed mount probe
+    therefore fail closed.
+    """
+    if not sys.platform.startswith("linux"):
+        return True
+    try:
+        filesystem = _linux_filesystem_type(root)
+    except OSError:
+        return True
+    return filesystem not in _LINUX_LOCAL_FILESYSTEMS
 
 
 def _is_safe_pipeline_diagnostics_dir(path: Path, projects_dir: Path) -> bool:
@@ -923,6 +1048,17 @@ def build_parser(*, profile: str = "full") -> argparse.ArgumentParser:
             ),
         )
     parser.add_argument(
+        "--diagnostics-dir",
+        type=_absolute_path,
+        default=None,
+        metavar="PATH",
+        help=text(
+            "Absolute node-local directory for event-log diagnostics, replacing the "
+            "runtime-directory default. Unsupported on a shared filesystem; the run then "
+            "takes no file lock. 0 or a relative path is rejected."
+        ),
+    )
+    parser.add_argument(
         "--event-log-snapshot-interval-s",
         dest="snapshot_min_interval_s",
         type=_parse_positive_float,
@@ -1162,6 +1298,7 @@ def build_config(
         projects_dir,
         repos,
         has_repo_source=repo_source_factory is not None,
+        diagnostics_dir=args.diagnostics_dir,
     )
     event_log_path = _select_pipeline_event_log_path(event_log_candidates)
     return PipelineConfig(

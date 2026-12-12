@@ -69,9 +69,10 @@ def _run_selected_repository(
     # Keep diagnostics outside repo intake without using an ambient user directory.
     monkeypatch.setattr(
         pipeline_cli,
-        "_pipeline_diagnostics_roots",
-        lambda: iter(((diagnostics_root, diagnostics_root),)),
+        "_diagnostics_root_candidates",
+        lambda diagnostics_dir: [(diagnostics_root, diagnostics_root)],
     )
+    monkeypatch.setattr(pipeline_cli, "_is_shared_diagnostics_root", lambda root: False)
     monkeypatch.setattr(pipeline_cli, "_preflight_token_scopes", lambda *args, **kwargs: None)
     monkeypatch.setattr("hephaestus.utils.terminal.install_sigtstp_only", lambda: None)
     monkeypatch.setattr(

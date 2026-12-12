@@ -71,6 +71,19 @@ def test_parse_args_rejects_negative_event_log_retention_limits(flag: str) -> No
         loop_runner.parse_args([flag, "-1"])
 
 
+def test_parse_args_accepts_absolute_diagnostics_dir(tmp_path: Path) -> None:
+    """--diagnostics-dir parses one absolute path."""
+    args = loop_runner.parse_args(["--diagnostics-dir", str(tmp_path)])
+
+    assert args.diagnostics_dir == tmp_path
+
+
+def test_parse_args_rejects_relative_diagnostics_dir() -> None:
+    """--diagnostics-dir rejects a relative path at the CLI boundary."""
+    with pytest.raises(SystemExit):
+        loop_runner.parse_args(["--diagnostics-dir", "relative/dir"])
+
+
 def test_main_wires_private_evidence_receipt_directory(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

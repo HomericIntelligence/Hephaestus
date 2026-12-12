@@ -3004,12 +3004,18 @@ Current learning records, issue-wave checkpoints, source ownership, and
 publication records supply the other durable state listed above. They do not
 restore current-process review authority.
 
-The loop runner owns event-log lifecycle outside the pure coordinator: it holds
-the current file's activity lock and prunes only recognized inactive siblings
-under configurable age/count limits. Configurable active-file size and rotated
+The loop runner owns event-log lifecycle outside the pure coordinator. The
+default root is a node-local runtime directory, not the home directory. It
+holds the current file's run claim and prunes only recognized inactive
+siblings under configurable age/count limits. A node-local root claims the run
+with a blocking advisory lock. A root that the mount probe cannot prove local
+uses an exclusive create and takes no advisory lock there. Age and count passes
+skip a log whose sidecar names a live process and remove a stale sidecar with
+its log. A separate pass removes a sidecar-shaped file whose log is absent and
+whose process identifier is dead. Configurable active-file size and rotated
 sibling limits bound each run's JSONL growth. An explicit clean-exit option can
 delete the active log, its strict rotated siblings, and its sidecar lock after
-a successful run. Dry-run preserves those files. Locking, cleanup, or deletion
+a successful run. Dry-run preserves those files. Claim, cleanup, or deletion
 failures emit warnings and do not affect pipeline routing. See
 [`observability.md`](observability.md#enabling-monitoring).
 

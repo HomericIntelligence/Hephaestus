@@ -12,7 +12,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -1066,15 +1065,12 @@ def test_nested_registered_writer_event_log_does_not_block_intake(
 ) -> None:
     """Pre-intake diagnostics stay outside a registered writer worktree."""
     caller, remote = _make_repository(tmp_path)
-    # A normal home is outside the inferred projects root. Keep the fixture
-    # independent of an ambient system temporary namespace.
-    user_home = tmp_path.with_name(f"{tmp_path.name}-user-home")
-    user_home.mkdir()
-    monkeypatch.setattr(
-        Path,
-        "home",
-        classmethod(lambda cls: user_home),
-    )
+    # Keep the runtime root outside the inferred projects root and the caller
+    # worktree, and prove it node-local for the test.
+    runtime = tmp_path.with_name(f"{tmp_path.name}-runtime")
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(pipeline_cli, "_is_shared_diagnostics_root", lambda root: False)
     writer = caller / writer_relative
     _run_git(caller, "worktree", "add", "--detach", str(writer), "HEAD")
     monkeypatch.chdir(writer)
@@ -1125,10 +1121,11 @@ def test_registered_home_event_log_does_not_dirty_or_block_intake(
     """Pre-intake diagnostics do not dirty a home directory that is a worktree."""
     caller, remote = _make_repository(tmp_path)
     projects_dir = tmp_path / "projects"
-    host_temp = tmp_path / "host-temp"
-    host_temp.mkdir()
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(pipeline_cli, "_is_shared_diagnostics_root", lambda root: False)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: caller))
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(host_temp))
     monkeypatch.chdir(caller)
     config = pipeline_cli.build_config(
         pipeline_cli.parse_args(["--projects-dir", str(projects_dir)]),
@@ -1157,7 +1154,7 @@ def test_registered_home_event_log_does_not_dirty_or_block_intake(
         )
 
     assert config.event_log_path.parent == (
-        host_temp
+        runtime
         / f"hephaestus-{os.geteuid()}"
         / ".hephaestus-diagnostics"
         / config.projects_dir.name

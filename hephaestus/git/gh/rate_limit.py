@@ -540,6 +540,15 @@ def _darwin_user_temp_dir() -> Path | None:
     return Path(value) if value else None
 
 
+def node_local_runtime_candidates() -> list[Path]:
+    """Return node-local runtime roots in preference order.
+
+    This public seam lets another owner reuse the operating-system runtime
+    locations without reading an ambient environment variable itself.
+    """
+    return _node_local_runtime_candidates()
+
+
 def _node_local_runtime_candidates() -> list[Path]:
     """Return node-local runtime roots in preference order.
 

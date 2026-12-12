@@ -40,8 +40,11 @@ are constructed only when a metrics port is configured.
   existing lifecycle fields.
 - **Structured event log (JSONL).** When a loop runs, the coordinator can append
   a best-effort JSONL diagnostic log (default:
-  `~/.hephaestus-diagnostics/<projects-root-name>/pipeline-events-<timestamp>-<pid>.jsonl`,
-  set via `PipelineConfig.event_log_path`). Metrics-snapshot records have a
+  `<node-local-runtime-root>/hephaestus-<effective-user-id>/.hephaestus-diagnostics/<projects-root-name>/pipeline-events-<timestamp>-<pid>.jsonl`,
+  set via `PipelineConfig.event_log_path`). The node-local runtime root is
+  `XDG_RUNTIME_DIR`, then `/run/user/<uid>`, then `/dev/shm` on Linux. On
+  macOS it is `os.confstr(65537)`. The code does not read `TMPDIR`.
+  Metrics-snapshot records have a
   minimum interval of 30 seconds. Use `--event-log-snapshot-interval-s` or
   `PipelineConfig.snapshot_min_interval_s` to set a different positive interval.
   Changes to `stalled_ticks` do not bypass this interval. After 5 seconds with
@@ -52,38 +55,48 @@ are constructed only when a metrics port is configured.
   recording, subject to the minimum interval. Every alert transition appends an
   `alert_fired` or `alert_resolved` record carrying the alert `name`,
   `severity`, and `message`. Local JSONL and the in-memory event window are
-  diagnostic only. The loop first tries the user-owned directory. It rejects a
-  directory below the resolved projects root or in a Git worktree. If that
-  directory is unsafe or unavailable, the loop tries a private
-  `hephaestus-<effective-user-id>` namespace below the system temporary
-  directory. The event-log directory in that namespace is
-  `.hephaestus-diagnostics/<projects-root-name>`.
-  If neither location is safe or available, the loop disables the optional
-  event log. The loop accepts only diagnostic directories that the effective
-  user owns with mode `0700`. It opens each directory component relative to a
-  held descriptor and does not follow symlinks in the managed subtree. The loop
-  first resolves the trusted home or system temporary provider root. It then
-  appends and validates the managed private subtree. It keeps the descriptor
-  for the complete run. Event writes, locks, and retention use that descriptor.
-  The loop creates event-log files with mode `0600`.
+  diagnostic only. The loop rejects a directory below the resolved projects
+  root or in a Git worktree. `--diagnostics-dir PATH` replaces the default root
+  with one absolute operator directory. If no location is safe or available,
+  the loop disables the optional event log. The loop accepts only diagnostic
+  directories that the effective user owns with mode `0700`. It opens each
+  directory component relative to a held descriptor and does not follow
+  symlinks in the managed subtree. It keeps the descriptor for the complete run.
+  Event writes and retention use that descriptor. The loop creates event-log
+  files with mode `0600`.
+
+  The run claim follows the root posture. A node-local root uses a blocking
+  advisory lock on the per-run sidecar. A root that the mount probe cannot prove
+  local uses an exclusive create (`O_EXCL`) and takes no advisory lock there.
+  A macOS root is therefore treated as shared and takes no lock. The mount probe
+  reads `/proc/self/mountinfo` on Linux and matches a known-local filesystem
+  set. An unknown filesystem or a failed probe fails closed to the
+  exclusive-create posture. `--diagnostics-dir` help text states that a shared
+  path is unsupported.
+
   This policy keeps pre-intake files outside repository clone destinations and
-  registered worktrees. It does not require write access to the projects-root
+  registered worktrees, and keeps the run lock off shared storage. It does not
+  require write access to the projects-root
   parent. A write failure disables further
   JSONL writes without changing routing, and restart always reconstructs from GitHub labels,
   comments, and PR state rather than this file. These are useful lines to cite
   when escalating, not a durable authority.
 
   The default path does not move diagnostics that already exist in registered
-  worktrees. Archive or reconcile those files with the recovery procedure
-  before the next intake run.
+  worktrees or in the old home directory. Archive or reconcile those files with
+  the recovery procedure before the next intake run.
 
   The automation-loop wrapper retains inactive event logs for 30 days and caps
   the recognized set at 100 files by default. Operators can override these
   limits with `--event-log-retention-days` and `--event-log-retention-count`; `0`
-  disables the corresponding limit. Active logs are protected by advisory locks
-  and may temporarily keep the directory above the count cap. `--dry-run`
-  reports prospective removals without deleting them. Cleanup failures are
-  warnings and never change pipeline routing or exit status.
+  disables the corresponding limit. Age and count passes skip a log whose
+  sidecar names a live process, and they remove the stale sidecar with the log.
+  A separate pass removes a sidecar-shaped file with no matching log whose
+  process identifier is dead; it never removes the current sidecar or the
+  retention-lock name. A live claim may temporarily keep the directory above
+  the count cap. Clean exit unlinks the run sidecar after lock release.
+  `--dry-run` reports prospective removals without deleting them. Cleanup
+  failures are warnings and never change pipeline routing or exit status.
 
 ## Agent-phase heartbeats
 
