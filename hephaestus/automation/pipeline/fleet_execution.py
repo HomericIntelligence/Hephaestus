@@ -1269,7 +1269,7 @@ class FleetExecutor:
         placement = _require_instance(attempt.placement, StagePlacement, "fleet_placement_required")
         private_spool = self.private_spool
         _require(private_spool is not None, "fleet_spool_required")
-        assert private_spool is not None  # noqa: S101 - required by the local route
+        private_spool = cast(Path, private_spool)
         _write_input(private_spool, attempt, prompt)
         if source_fence is not None:
             source_fence.arm()
