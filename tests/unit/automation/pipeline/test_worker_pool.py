@@ -4421,20 +4421,27 @@ class TestWorkerPoolSubmitComplete:
         assert "RLIMIT_NOFILE" in script
         assert command[-2:] == ("srun", "--flag")
 
+    def test_linux_process_limit_adds_headroom_to_the_live_baseline(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A busy host must still let the fixed command start its threads."""
+        from hephaestus.automation.pipeline.host_verification_pyxis import (
+            HOST_VERIFICATION_PROCESS_HEADROOM,
+        )
+
+        monkeypatch.setattr(
+            "hephaestus.automation.pipeline.worker_pool_sealed_runtime._active_process_count",
+            lambda: 500,
+        )
+        command = _linux_resource_limited_command(("/bin/true",), timeout_s=7)
+
+        assert int(command[7]) == 500 + HOST_VERIFICATION_PROCESS_HEADROOM
+
     def test_linux_resource_wrapper_executes_dash_with_exact_limits(self, tmp_path: Path) -> None:
         """Dash can run after the Python boundary applies every inherited limit."""
         dash = shutil.which("dash")
         if dash is None:
             pytest.skip("dash is unavailable")
-        probe = tmp_path / "limits.py"
-        probe.write_text(
-            "import resource\n"
-            "assert resource.getrlimit(resource.RLIMIT_CPU)[0] == 7\n"
-            "assert resource.getrlimit(resource.RLIMIT_FSIZE)[0] == 67108864\n"
-            "assert resource.getrlimit(resource.RLIMIT_NPROC)[0] == 64\n"
-            "assert resource.getrlimit(resource.RLIMIT_NOFILE)[0] == 1024\n",
-            encoding="utf-8",
-        )
         command = _linux_resource_limited_command(
             (
                 dash,
@@ -4442,14 +4449,25 @@ class TestWorkerPoolSubmitComplete:
                 'exec "$1" -I -S "$2"',
                 "dash",
                 sys.executable,
-                str(probe),
+                str(tmp_path / "limits.py"),
             ),
             timeout_s=7,
+        )
+        nproc_limit = int(command[7])
+        probe = tmp_path / "limits.py"
+        probe.write_text(
+            "import resource\n"
+            "assert resource.getrlimit(resource.RLIMIT_CPU)[0] == 7\n"
+            "assert resource.getrlimit(resource.RLIMIT_FSIZE)[0] == 67108864\n"
+            f"assert resource.getrlimit(resource.RLIMIT_NPROC)[0] == {nproc_limit}\n"
+            "assert resource.getrlimit(resource.RLIMIT_NOFILE)[0] == 1024\n",
+            encoding="utf-8",
         )
 
         result = subprocess.run(command, capture_output=True, text=True, check=False)
 
         assert result.returncode == 0, result.stderr
+        assert nproc_limit > 64
 
     def test_linux_resource_wrapper_rejects_a_lower_hard_limit(self, tmp_path: Path) -> None:
         """The boundary stops when the host cannot supply a required limit."""

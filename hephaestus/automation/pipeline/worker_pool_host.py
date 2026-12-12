@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from hephaestus.automation.host_capabilities import (
@@ -91,3 +92,30 @@ _LINUX_RESOURCE_LIMIT_BOOTSTRAP = (
     "    resource.setrlimit(resource_id, (required, hard))\n"
     "os.execvp(sys.argv[5], sys.argv[5:])\n"
 )
+
+
+def _active_process_count() -> int:
+    """Return the live thread count owned by this real user id.
+
+    ``RLIMIT_NPROC`` on Linux counts every thread of the real user, not only
+    the processes. It is therefore an absolute ceiling. A fixed ceiling below
+    the live baseline aborts tools that start worker threads, so the caller
+    adds the intended headroom to this baseline.
+    """
+    uid = os.getuid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return 1
+    count = 0
+    for name in entries:
+        if not name.isdigit():
+            continue
+        task_dir = f"/proc/{name}/task"
+        try:
+            if os.stat(f"/proc/{name}").st_uid != uid:
+                continue
+            count += len(os.listdir(task_dir))
+        except OSError:
+            continue
+    return max(count, 1)
