@@ -84,6 +84,7 @@ _MAX_DIFF_CHARS = 120_000
 _MAX_THREADS_CHARS = 40_000
 _MAX_METADATA_CHARS = 20_000
 _MAX_ISSUE_BODY_CHARS = 8_000
+_MAX_CONTEXT_CHARS = 190_000
 
 
 @dataclass(frozen=True)
@@ -101,7 +102,12 @@ def _wall_clock_seconds() -> int:
 
 
 def panel_round_id(pr_number: int, head_object_id: str, scope: str) -> str:
-    """Return the deterministic round identity for one logical review scope."""
+    """Return the deterministic round identity for one logical review scope.
+
+    The identity omits a numeric round suffix. Reusing an identity is safe
+    because the journal record is deleted after publication or a terminal
+    failure, so a new round never inherits a completed record.
+    """
     return f"pr-{pr_number}-{head_object_id[:12]}-{scope}"
 
 
@@ -195,6 +201,8 @@ def _snapshot_context(
             ),
         )
     )
+    if len(context) > _MAX_CONTEXT_CHARS:
+        context = context[:_MAX_CONTEXT_CHARS]
     digest = hashlib.sha256(context.encode("utf-8")).hexdigest()
     round_id = panel_round_id(pr_number, head, scope)
     snapshot = ReviewSourceSnapshot(
@@ -486,13 +494,25 @@ def record_job_result(
     elif kind == "participant":
         slot_key = str(pending.get("slot_key") or "")
         text = value if isinstance(value, str) else ""
+        if not text.strip():
+            try:
+                panel = panel.record_reviewer_failure(
+                    slot_key=slot_key,
+                    failure_class="empty_output",
+                    retryable=True,
+                    now_epoch_seconds=now_epoch,
+                )
+            except ReviewPanelError:
+                item.payload["review_audit_failure"] = True
+                clear_panel(item, ctx)
+            return PanelSession(panel=panel, scope=session.scope, record=session.record)
         try:
             result = ParticipantReviewResult(
                 round_id=panel.round_id,
                 slot_key=slot_key,
                 session_id=panel.reviewer_session_key(slot_key),
                 source_digest=panel.source.content_digest,
-                raw_text=text or "(empty)",
+                raw_text=text,
                 completion_state="completed",
             )
             panel = panel.accept_participant(result)

@@ -1054,3 +1054,91 @@ def test_validation_decisions_ignore_participant_output() -> None:
 
     assert resolved == ("other-thread",)
     assert feedback == {}
+
+
+def test_empty_participant_output_is_a_retryable_failure(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """An empty participant response is not accepted as a completed review."""
+    from hephaestus.automation.pipeline.stages.pr_review import pr_review_panel
+
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    item.payload["reviewed_pr_head_sha"] = "a" * 40
+    item.payload["pr_base_sha"] = "b" * 40
+    item.payload["pr_diff"] = _DIFF
+    session = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+    slot = session.panel.policy.reviewers[0]
+
+    updated = pr_review_panel.record_job_result(
+        item,
+        ctx,
+        session,
+        pending={"kind": "participant", "scope": "review", "slot_key": slot.slot_key},
+        ok=True,
+        value="   ",
+        error=None,
+        now_epoch=1_500,
+    )
+
+    assert updated.panel.canonical_review is None
+    assert updated.panel.progress.phase == "reviewing"
+    assert updated.panel.progress.next_slot_key == slot.slot_key
+
+
+def test_snapshot_context_stays_below_the_contract_limit(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """An oversized snapshot is bounded below the participant context limit."""
+    from hephaestus.automation.pipeline.stages.pr_review import pr_review_panel
+
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    item.payload["reviewed_pr_head_sha"] = "a" * 40
+    item.payload["pr_base_sha"] = "b" * 40
+    item.payload["pr_diff"] = "x" * 400_000
+    item.payload["issue_body"] = "y" * 100_000
+    item.payload["review_changed_paths"] = [f"p{index}.py" for index in range(20_000)]
+
+    _, context = pr_review_panel._snapshot_context(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+
+    assert len(context) <= 190_000
+
+
+def test_foreign_response_reply_is_not_counted_as_answered() -> None:
+    """A response-shaped reply from another actor does not answer a thread."""
+    from hephaestus.automation.pipeline.stages.pr_review.pr_review_threads import (
+        _thread_snapshots,
+    )
+
+    thread = {
+        "id": "thread",
+        "path": "a.py",
+        "comments": [
+            {"body": "finding", "author": "other", "viewerDidAuthor": False},
+            {
+                "body": "[Response] looks fine",
+                "author": "other",
+                "viewerDidAuthor": False,
+            },
+        ],
+    }
+
+    snapshot = _thread_snapshots([thread])[0]
+
+    assert snapshot["implementation_reply_submitted"] is False
+
+
+def test_publication_guard_stops_a_cancelled_item(make_ctx: Any, make_work_item: Any) -> None:
+    """Cancellation before publication returns without posting."""
+    from hephaestus.automation.pipeline.stages.pr_review import pr_review_post
+
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    ctx.cancellation.set()
+
+    outcome = pr_review_post._pre_publication_guard(item, ctx)
+
+    assert isinstance(outcome, StageOutcome)
+    assert outcome.disposition is Disposition.RETRY

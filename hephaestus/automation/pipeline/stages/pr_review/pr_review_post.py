@@ -1,5 +1,7 @@
+import contextlib
 import json
 from pathlib import Path
+from typing import cast
 
 from hephaestus.automation.pipeline_github_reviews import (
     ReviewBodyOverflowError,
@@ -71,21 +73,43 @@ def _review_summary_line(audit: ReviewAudit) -> str:
     return f"**Automated review.** {text} (informational)"
 
 
+def _pre_publication_guard(item: WorkItem, ctx: StageContext) -> StepResult | None:
+    """Stop before publication when there is no PR or the run was cancelled."""
+    if item.pr is None:
+        return StageOutcome(Disposition.FINISH_FAIL, "no_pr")
+    if ctx.cancellation.is_set():
+        _cancel_panel(item, ctx)
+        return StageOutcome(Disposition.RETRY, "review_panel_cancelled")
+    return None
+
+
+def _cancel_panel(item: WorkItem, ctx: StageContext) -> None:
+    """Cancel the active panel and clear its round before stopping."""
+    scope = str(item.payload.get(PANEL_SCOPE_KEY) or "")
+    session = load_session(item, ctx, scope=scope) if scope else None
+    if session is not None:
+        with contextlib.suppress(ReviewPanelError):
+            session.panel.cancel()
+    clear_panel(item, ctx)
+
+
 class PrReviewPost(_PrReviewHost):
     """Validate answered threads, post the review, and read GitHub back."""
 
     def _validate_wait(self, item: WorkItem, ctx: StageContext) -> StepResult:
         """Run the remediation panel against the same fresh thread snapshot."""
         issue = _issue_number(item)
-        if item.pr is None:
-            return StageOutcome(Disposition.FINISH_FAIL, "no_pr")
+        guard = _pre_publication_guard(item, ctx)
+        if guard is not None:
+            return guard
+        pr_number = cast(int, item.pr)
         try:
-            stored_review = ctx.reviews.read_open(item.pr)
+            stored_review = ctx.reviews.read_open(pr_number)
             live_threads = [
                 *stored_review.unresolved_threads,
                 *stored_review.body_only_findings,
             ]
-            pr_context = ctx.github.pr_review_context(item.pr)
+            pr_context = ctx.github.pr_review_context(pr_number)
         except Exception as error:
             logger.warning(
                 "pr_review:%s: could not read the threads to validate (%s)",
@@ -110,8 +134,10 @@ class PrReviewPost(_PrReviewHost):
 
     def _post(self, item: WorkItem, ctx: StageContext) -> StepResult:
         """Post the review's comments and apply the reviewer's decisions on the open threads."""
-        if item.pr is None:
-            return StageOutcome(Disposition.FINISH_FAIL, "no_pr")
+        guard = _pre_publication_guard(item, ctx)
+        if guard is not None:
+            return guard
+        pr_number = cast(int, item.pr)
         panel_scope = str(item.payload.get(PANEL_SCOPE_KEY) or "")
         panel_session = load_session(item, ctx, scope=panel_scope) if panel_scope else None
         if panel_session is not None and panel_session.record.pending_publication is not None:
@@ -175,13 +201,13 @@ class PrReviewPost(_PrReviewHost):
             if isinstance(pending, ReconcilePrReviewRequest)
             else stage_network_deadline(ctx)
         )
-        live_diff = ctx.github.pr_diff(item.pr)
+        live_diff = ctx.github.pr_diff(pr_number)
         review_diff = live_diff if isinstance(live_diff, str) and live_diff.strip() else ""
         if not review_diff:
             review_diff = str(item.payload.get("pr_diff") or "")
         request = ReconcilePrReviewRequest(
             issue_number=item.issue,
-            pr_number=item.pr,
+            pr_number=pr_number,
             findings=FrozenJson.snapshot(findings),
             review_diff=review_diff,
             deadline_s=deadline_s,
