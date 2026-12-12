@@ -488,6 +488,20 @@ class FakeStageGitHub(FakeGitHub):
             rows[self._open_pr] = "main"
         return sorted(rows.items())
 
+    def gh_branch_head(self, branch_name: str) -> str | None:
+        """Return the canned PR head for a known branch, or ``None`` when absent."""
+        if not self.open_prs_for_branch(branch_name):
+            return None
+        head = self._pr_state.get("headRefOid") if isinstance(self._pr_state, dict) else None
+        return head if isinstance(head, str) else None
+
+    def pr_changed_paths(self, pr_number: int) -> tuple[str, ...] | None:
+        """Return the recorded changed paths for one PR, or ``None`` when absent."""
+        pr = self.prs.get(pr_number)
+        if not isinstance(pr, dict):
+            return None
+        return tuple(pr.get("changed_paths") or ())
+
     def create_pr(
         self,
         issue_number: int,
