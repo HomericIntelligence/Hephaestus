@@ -460,9 +460,15 @@ client, provision the worker, create admission, or discover another issue.
 
    The placement form reads a `StagePlacement` from the controller record:
    worker, pool, host, allocation, generation, workspace key, and base revision.
-   It sets the branch and the accepted file reservation. It has no local
-   workspace and no source receipt, and it uses the controller `run-stage`
-   command. A local path is not admission evidence. The placement is.
+   It sets the branch. It has no local workspace and no source receipt, and it
+   uses the controller `run-stage` command. A local path is not admission
+   evidence. The placement is.
+
+   The accepted file reservation comes from the admitted plan scope. The
+   coordinator parses the source-file scope from the same authenticated
+   finalized plan that supplies `planSha256`. It replaces the caller's
+   `FleetAttempt.reserved_paths` hint with that scope before dispatch. An empty
+   plan scope accepts no changed path.
 2. Supply `PipelineConfig` for one repository, one direct issue, one worker,
    and one pass. Select Codex with empty model, fallback, and adapter overrides.
    Disable advice, learning, discovery sources, and the rate guard. Enable the
@@ -518,8 +524,9 @@ The placement form verifies the external record before it accepts a result. The
 stage-result digest must match. The branch must exist on GitHub and its head must
 equal `headRevision`. Exactly one open pull request must exist for the branch and
 target the recorded base revision. Its body must have a `Closes #<issue>` line on
-its own line. Every changed path must stay inside the accepted reservation. A
-mismatch withholds the result and holds the item for reconciliation.
+its own line. Every changed path must stay inside the admitted plan scope. A
+missing or incomplete changed-path read, or a path outside that scope, withholds
+the result and holds the item for reconciliation.
 
 The executor reads the recorded command at startup before it sends anything. A
 `pending` or `accepted` command is polled to its terminal state, and the executor

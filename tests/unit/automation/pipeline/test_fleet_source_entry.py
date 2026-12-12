@@ -182,6 +182,27 @@ def test_direct_intake_reaches_one_bound_implementation_without_source_preparati
         loop.close()
 
 
+def test_fleet_reservation_comes_from_the_admitted_plan_scope(tmp_path):
+    """The coordinator replaces the caller hint with the finalized plan scope."""
+    from hephaestus.automation.pipeline.coordinator_types import (
+        _IMPLEMENTATION_FILE_CLAIMS_PAYLOAD,
+    )
+
+    coordinator, executor, _, binding, loop, entry = _stage_case(tmp_path)
+    try:
+        assert executor.attempt.reserved_paths == frozenset()
+        item = coordinator._prepare_direct_item(entry, "Athena", binding.revision, "e" * 32)
+
+        assert item.result is None
+        assert item.payload[_IMPLEMENTATION_FILE_CLAIMS_PAYLOAD] == frozenset(
+            {(("HomericIntelligence", "Athena"), "tracked.txt")}
+        )
+        assert executor.attempt.reserved_paths == frozenset({"tracked.txt"})
+    finally:
+        coordinator._shutdown_pool()
+        loop.close()
+
+
 @pytest.mark.parametrize("plan_state", ["valid", "changed-body", "invalid-seal"])
 def test_fleet_plan_review_uses_the_authenticated_bound_body_without_comment_plan(
     tmp_path, plan_state

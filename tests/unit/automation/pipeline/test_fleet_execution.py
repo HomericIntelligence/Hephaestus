@@ -913,6 +913,73 @@ def test_changed_path_outside_reservation(tmp_path):
     assert case.result.fleet_hold == "reconciliation_required"
 
 
+def test_changed_path_read_failure_rejects_the_stage(tmp_path):
+    """An unreadable changed-path listing cannot prove the reservation."""
+    attempt = _placement_attempt()
+    recorded = _command_record(attempt, status="completed", stage_result=_stage_result(attempt))
+    case = asyncio.run(
+        _placement_case(tmp_path, recorded=recorded, github=_StageGitHub(changed=None))
+    )
+
+    assert case.result.ok is False
+    assert case.result.fleet_hold == "reconciliation_required"
+
+
+def test_reconcile_verifies_the_fresh_stage_result(tmp_path):
+    """The terminal check ignores the earlier stale record copy."""
+    attempt = _placement_attempt()
+    stale = _command_record(
+        attempt,
+        status="completed",
+        stage_result=_stage_result(attempt, head="d" * 40),
+    )
+    fresh = _command_record(attempt, status="completed", stage_result=_stage_result(attempt))
+
+    class _FreshResultController(_PlacementController):
+        def __init__(self, attempt, *, recorded, receipt_generation=None) -> None:
+            super().__init__(attempt, recorded=recorded)
+            self.serves = [dict(stale), dict(fresh)]
+
+        async def fleet_get(self, kind, identity):
+            if kind != "commands":
+                return await super().fleet_get(kind, identity)
+            self.command_reads += 1
+            return self.serves.pop(0)
+
+    case = asyncio.run(
+        _placement_case(tmp_path, recorded=stale, controller_factory=_FreshResultController)
+    )
+
+    assert case.result.ok is True
+    assert case.controller.command_reads == 2
+
+
+def test_fresh_dispatch_reaches_a_verified_success(tmp_path):
+    """No recorded command permits one fresh dispatch and a verified result."""
+    attempt = _placement_attempt()
+    pending = _command_record(attempt, status="pending")
+    completed = _command_record(attempt, status="completed", stage_result=_stage_result(attempt))
+
+    class _FreshDispatchController(_PlacementController):
+        def __init__(self, attempt, *, recorded, receipt_generation=None) -> None:
+            super().__init__(attempt, recorded=recorded)
+            self.serves = [{}, dict(pending), dict(completed)]
+
+        async def fleet_get(self, kind, identity):
+            if kind != "commands":
+                return await super().fleet_get(kind, identity)
+            self.command_reads += 1
+            return self.serves.pop(0)
+
+    case = asyncio.run(
+        _placement_case(tmp_path, recorded={}, controller_factory=_FreshDispatchController)
+    )
+
+    assert case.result.ok is True
+    assert len(case.controller.sent) == 1
+    assert case.controller.command_reads == 3
+
+
 def test_local_source_retained(tmp_path):
     """The single-host source form keeps its workspace binding."""
     manager, binding = _source(tmp_path)

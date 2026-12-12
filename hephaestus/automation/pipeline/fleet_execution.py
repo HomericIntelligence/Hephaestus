@@ -10,8 +10,8 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -170,6 +170,7 @@ class FleetAttempt:
     placement: StagePlacement | None = None
     local_source: bool = False
     branch: str = ""
+    # The coordinator replaces this caller hint with the admitted plan scope.
     reserved_paths: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
@@ -532,6 +533,10 @@ class FleetExecutor:
         self._used = False
         self._lock = threading.Lock()
 
+    def bind_reservation(self, paths: Iterable[str]) -> None:
+        """Bind the accepted file reservation to the admitted plan scope."""
+        self.attempt = replace(self.attempt, reserved_paths=frozenset(paths))
+
     def _remaining(self, deadline: float, shutdown: threading.Event) -> float:
         _require(not shutdown.is_set(), "fleet_shutdown_requires_reconciliation")
         remaining = deadline - self.monotonic()
@@ -780,22 +785,19 @@ class FleetExecutor:
             return None
         if "status" not in recorded and "commandId" not in recorded:
             return None
-        placement = _require_instance(attempt.placement, StagePlacement, "fleet_placement_required")
-        recorded_generation = recorded.get("generation")
+        _require_instance(attempt.placement, StagePlacement, "fleet_placement_required")
         _require(
-            type(recorded_generation) is int and recorded_generation == placement.generation,
+            recorded.get("status") in {"pending", "accepted", "completed", "failed"},
             "fleet_reconciliation_unknown",
         )
-        status = recorded.get("status")
-        _require(
-            status in {"pending", "accepted", "completed", "failed"},
-            "fleet_reconciliation_unknown",
-        )
-        self._read_command(deadline, shutdown)
+        # Bind every decision to the fresh record. The earlier read proves only
+        # that a command exists, not that its stage result is still current.
+        fresh = self._read_command(deadline, shutdown)
+        status = fresh["status"]
         if status in {"pending", "accepted"}:
             return self._await_stage(deadline, shutdown)
         if status == "completed":
-            result = _record(recorded.get("stageResult"))
+            result = _record(fresh.get("stageResult"))
             self._verify_stage(result, "completed", deadline, shutdown)
             return result
         raise FleetNewAdmissionRequiredError("fleet_stage_failed")

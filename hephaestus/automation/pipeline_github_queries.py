@@ -125,19 +125,52 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
     def pr_changed_paths(self, pr_number: int) -> tuple[str, ...] | None:
         """Read the repository-relative paths the pull request changes.
 
-        Returns ``None`` when the read fails so the fleet terminal check can
-        reject an unverified reservation instead of accepting it.
+        Returns ``None`` when the read fails or the listing is incomplete so
+        the fleet terminal check can reject an unverified reservation instead
+        of accepting it.
         """
         try:
             result = self._gh(
-                ["pr", "view", str(pr_number), "--json", "files", "--jq", ".files[].path"],
+                ["pr", "view", str(pr_number), "--json", "files,changedFiles"],
                 check=False,
             )
         except (subprocess.SubprocessError, RuntimeError, OSError) as exc:
             logger.warning("PR #%s: changed-path read failed: %s", pr_number, exc)
             return None
-        paths = tuple(line.strip() for line in (result.stdout or "").splitlines() if line.strip())
-        return paths or ()
+        if result.returncode != 0:
+            logger.warning(
+                "PR #%s: changed-path read exited with status %s",
+                pr_number,
+                result.returncode,
+            )
+            return None
+        try:
+            payload = json.loads(result.stdout or "")
+            files = payload["files"]
+            changed_count = payload["changedFiles"]
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            return None
+        if (
+            not isinstance(files, list)
+            or type(changed_count) is not int
+            or changed_count < 0
+            or any(
+                not isinstance(entry, dict) or not isinstance(entry.get("path"), str)
+                for entry in files
+            )
+        ):
+            return None
+        # gh pr view requests at most 100 files. A shorter list than the
+        # reported change count cannot prove the complete reservation.
+        if len(files) != changed_count:
+            logger.warning(
+                "PR #%s: changed-path listing is incomplete (%s of %s)",
+                pr_number,
+                len(files),
+                changed_count,
+            )
+            return None
+        return tuple(entry["path"] for entry in files)
 
     def _find_open_pr_for_branch(self, branch_name: str) -> int | None:
         """Select the unique ``main`` target among open head PRs."""

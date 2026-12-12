@@ -492,6 +492,9 @@ class Coordinator(
             ):
                 raise ValueError("fleet_intake_mismatch")
             executor.validate_plan(item.payload.get("issue_body"))
+            admitted_claims = self._read_implementation_file_claims(item)
+            executor.bind_reservation(path for _repo, path in admitted_claims)
+            attempt = executor.attempt
             if placement is not None:
                 item.payload["_fleet_placement"] = placement.to_dict()
             elif attempt.workspace is not None and attempt.source_receipt is not None:
@@ -507,10 +510,6 @@ class Coordinator(
             return item
         item.payload["_fleet_attempt_digest"] = attempt.binding_digest
         item.payload["_fleet_plan_sha256"] = attempt.plan_sha256
-        repo = (self.config.org, item.repo)
-        item.payload[ct._IMPLEMENTATION_FILE_CLAIMS_PAYLOAD] = frozenset(
-            (repo, path) for path in attempt.reserved_paths
-        )
         self._pass_work_count += 1
         return item
 

@@ -2909,6 +2909,50 @@ class TestGhPrState:
         assert adapter.gh_pr_state(7) is None
 
 
+class TestPrChangedPaths:
+    """The fleet reservation check requires a complete, successful path read."""
+
+    def test_complete_listing_returns_paths(
+        self, adapter: PipelineGitHub, command_runner: MagicMock
+    ) -> None:
+        calls: list[list[str]] = []
+        payload = {
+            "files": [{"path": "a.py"}, {"path": "b.py"}],
+            "changedFiles": 2,
+        }
+
+        def fake_gh_call(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+        command_runner.side_effect = fake_gh_call
+
+        assert adapter.pr_changed_paths(7) == ("a.py", "b.py")
+        assert calls == [["pr", "view", "7", "--json", "files,changedFiles"]]
+
+    def test_nonzero_exit_returns_none(
+        self, adapter: PipelineGitHub, command_runner: MagicMock
+    ) -> None:
+        def fake_gh_call(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="not found")
+
+        command_runner.side_effect = fake_gh_call
+
+        assert adapter.pr_changed_paths(7) is None
+
+    def test_capped_listing_returns_none(
+        self, adapter: PipelineGitHub, command_runner: MagicMock
+    ) -> None:
+        payload = {"files": [{"path": "a.py"}], "changedFiles": 2}
+
+        def fake_gh_call(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+        command_runner.side_effect = fake_gh_call
+
+        assert adapter.pr_changed_paths(7) is None
+
+
 def _check_run(
     name: str,
     conclusion: str | None,
