@@ -366,6 +366,11 @@ def capture_git_snapshot(
     except Exception:
         complete = False
 
+    # The effective PR change set is the merge base to the head. A two-dot
+    # base..head diff adds reverse changes for every path the base changed, so
+    # the content digest would drift on a base advance. The patch stays
+    # three-dot for the same reason.
+    diff_base = merge_base or base_object_id
     try:
         raw_output = run(
             [
@@ -377,7 +382,7 @@ def capture_git_snapshot(
                 "--raw",
                 "-z",
                 "--no-abbrev",
-                base_object_id,
+                diff_base,
                 head_object_id,
                 "--",
             ],
@@ -396,7 +401,7 @@ def capture_git_snapshot(
                 "--no-ext-diff",
                 "--numstat",
                 "-z",
-                base_object_id,
+                diff_base,
                 head_object_id,
                 "--",
             ],
@@ -430,7 +435,7 @@ def capture_git_snapshot(
                 "diff",
                 "--no-ext-diff",
                 "--binary",
-                f"{base_object_id}...{head_object_id}",
+                f"{diff_base}...{head_object_id}",
             ],
             cwd=worktree,
             timeout=timeout_s,

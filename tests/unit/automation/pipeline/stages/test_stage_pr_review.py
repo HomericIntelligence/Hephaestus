@@ -1323,3 +1323,103 @@ def test_unchanged_content_reuses_the_review_with_no_agent_job(
 
     assert outcome.disposition is Disposition.ADVANCE
     assert [job for job in seen if getattr(job, "descr", "").startswith("review_panel")] == []
+
+
+class _AdvanceCoverage:
+    """Record coverage advances made after publication."""
+
+    def __init__(self) -> None:
+        self.advanced: list[dict[str, Any]] = []
+
+    def read_record(self, pr_number: int) -> object | None:
+        return object()
+
+    def decide(self, snapshot: Any, *, canonical_readable: bool) -> Any:
+        from hephaestus.automation.review_contracts import ReviewCoverageDecision
+
+        return ReviewCoverageDecision(
+            decision="unchanged", reason="covered", covered_content_digest="f" * 64
+        )
+
+    def advance(self, snapshot: Any, **kwargs: Any) -> object:
+        self.advanced.append(kwargs)
+        return object()
+
+
+def _post_apply_item(make_work_item: Any) -> Any:
+    item = make_work_item(issue=1, pr=1001, stage=StageName.PR_REVIEW, state="POST_APPLY")
+    item.payload["review_coverage_snapshot"] = _coverage_snapshot()
+    item.payload["review_coverage_decision"] = "delta"
+    item.payload["review_panel_round_id"] = "round-1"
+    return item
+
+
+def _reconciled(request: Any) -> Any:
+    return PrReviewReconciled(
+        request=request,
+        unresolved_threads=FrozenJson.snapshot([]),
+        body_only_findings=FrozenJson.snapshot([]),
+        publication_id="native:1001",
+    )
+
+
+def test_coverage_advances_only_after_a_readable_publication(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """A readable canonical receipt advances the coverage record."""
+    service = _AdvanceCoverage()
+    ctx = replace(make_ctx(), review_coverage=service)
+    item = _post_apply_item(make_work_item)
+    request = ReconcilePrReviewRequest(
+        issue_number=1,
+        pr_number=1001,
+        findings=FrozenJson.snapshot([]),
+        review_diff=_DIFF,
+        deadline_s=60.0,
+        resolved_thread_ids=(),
+        feedback=FrozenJson.snapshot({}),
+        summary="ok",
+    )
+    item.payload[pr_review_post._PR_REVIEW_RECEIPT] = _reconciled(request)
+
+    PrReviewStage()._post_apply(item, ctx)
+
+    assert len(service.advanced) == 1
+
+
+def test_a_publication_failure_does_not_advance_coverage(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """A retryable publication failure leaves coverage unchanged."""
+    service = _AdvanceCoverage()
+    ctx = replace(make_ctx(), review_coverage=service)
+    item = _post_apply_item(make_work_item)
+    item.payload[pr_review_post._PR_REVIEW_RECEIPT_ERROR] = "retry"
+
+    PrReviewStage()._post_apply(item, ctx)
+
+    assert service.advanced == []
+
+
+def test_delta_review_context_carries_scope_and_change_set(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """A delta round tells participants to review only the change set."""
+    from hephaestus.automation.pipeline.stages.pr_review.pr_review_panel import (
+        PANEL_SCOPE_REVIEW,
+        _snapshot_context,
+    )
+
+    ctx = make_ctx()
+    item = make_work_item(issue=1, pr=1001, stage=StageName.PR_REVIEW, state="ENTER")
+    item.payload["reviewed_pr_head_sha"] = "a" * 40
+    item.payload["pr_base_sha"] = "b" * 40
+    item.payload["review_coverage_decision"] = "delta"
+    item.payload["review_coverage_snapshot"] = _coverage_snapshot()
+
+    _snapshot, context = _snapshot_context(item, ctx, scope=PANEL_SCOPE_REVIEW)
+
+    assert "REVIEW SCOPE" in context
+    assert "Decision: delta" in context
+    assert "DELTA CHANGE SET" in context
+    assert "a.py" in context

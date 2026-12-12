@@ -35,6 +35,7 @@ from hephaestus.automation.review_contracts import (
     AggregationRequest,
     CanonicalReview,
     ParticipantReviewResult,
+    ReviewCoverageSnapshot,
     ReviewPanelPolicy,
     ReviewSourceSnapshot,
 )
@@ -127,6 +128,63 @@ def _bounded(value: str, *, max_chars: int, label: str) -> str:
     return _truncate_review_text(value, max_chars=max_chars, label=label)
 
 
+def _review_scope_sections(item: WorkItem, threads: list[dict[str, object]]) -> tuple[str, ...]:
+    """Return the delta-review direction for a classifiable change.
+
+    A delta or base-interaction review keeps the earlier work and reviews only
+    the changed content and its interactions. The section carries the explicit
+    change set and the applicable earlier findings so participants do not
+    repeat a full review of unchanged content.
+    """
+    decision = str(item.payload.get("review_coverage_decision") or "")
+    if decision not in {"delta", "base_interaction"}:
+        return ()
+    coverage = item.payload.get("review_coverage_snapshot")
+    entries: list[dict[str, object]] = []
+    if isinstance(coverage, ReviewCoverageSnapshot):
+        entries = [
+            {
+                "path": change.path,
+                "status": change.status,
+                "old_mode": change.old_mode,
+                "new_mode": change.new_mode,
+                "old_object_id": change.old_object_id,
+                "new_object_id": change.new_object_id,
+                "previous_path": change.previous_path,
+                "binary": change.binary,
+                "submodule": change.submodule,
+            }
+            for change in coverage.changes.changes
+        ]
+    earlier = str(item.payload.get("review_coverage_prior_review") or "").strip()
+    direction = (
+        f"REVIEW SCOPE\nDecision: {decision}. Review only the changed content and "
+        "its interactions. Do not repeat a full review of unchanged content. "
+        f"{len(threads)} earlier open finding(s) appear under OPEN THREADS. "
+        "Address each applicable finding explicitly. A clean verdict does not "
+        "resolve an earlier finding."
+    )
+    sections: list[str] = [
+        direction,
+        "DELTA CHANGE SET\n"
+        + _bounded(
+            json.dumps(entries, ensure_ascii=False, sort_keys=True),
+            max_chars=_MAX_METADATA_CHARS,
+            label="delta change set",
+        ),
+    ]
+    if earlier:
+        sections.append(
+            "EARLIER CANONICAL REVIEW\n"
+            + _bounded(
+                earlier,
+                max_chars=_MAX_METADATA_CHARS,
+                label="earlier canonical review",
+            )
+        )
+    return tuple(sections)
+
+
 def _snapshot_context(
     item: WorkItem, ctx: StageContext, *, scope: str
 ) -> tuple[ReviewSourceSnapshot, str]:
@@ -171,6 +229,7 @@ def _snapshot_context(
         sort_keys=True,
     )
     changed_paths = item.payload.get("review_changed_paths")
+    scope_sections = _review_scope_sections(item, threads)
     context = "\n\n".join(
         (
             "SOURCE METADATA\n"
@@ -181,6 +240,7 @@ def _snapshot_context(
                 max_chars=_MAX_METADATA_CHARS,
                 label="changed paths",
             ),
+            *scope_sections,
             "OPEN THREADS\n"
             + _bounded(
                 json.dumps(threads, ensure_ascii=False, sort_keys=True),

@@ -672,3 +672,81 @@ def test_covered_content_keeps_normal_merge_admission() -> None:
 
     assert receipt.outcome == "auto_merge_enabled"
     assert github.enable_calls == [7]
+
+
+def _commit_file(repo: Path, path: str, text: str, message: str) -> str:
+    target = repo / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    _git(repo, "add", path)
+    _git(repo, "commit", "-qm", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def test_a_moved_base_keeps_the_effective_diff_and_selects_base_interaction(
+    tmp_path: Path,
+) -> None:
+    """A base advance touching a PR path is base_interaction, not delta.
+
+    The capture must use the merge base for the change set. A two-dot diff
+    would add reverse base changes and make the content digest drift.
+    """
+    repo = _init_repo(tmp_path)
+    base = _commit_file(repo, "src/app.py", "v0\n", "base")
+    _commit_file(repo, "docs.md", "docs\n", "docs")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "feature")
+    head = _commit_file(repo, "src/app.py", "v1\n", "feature")
+    _git(repo, "checkout", "-q", "--detach", base)
+    moved_base = _commit_file(repo, "src/app.py", "base2\n", "base touches pr path")
+
+    covered = capture_git_snapshot(
+        repository="org/repo",
+        pr_number=7,
+        worktree=repo,
+        base_object_id=base,
+        head_object_id=head,
+        open_threads_digest="e" * 64,
+    )
+    current = capture_git_snapshot(
+        repository="org/repo",
+        pr_number=7,
+        worktree=repo,
+        base_object_id=moved_base,
+        head_object_id=head,
+        open_threads_digest="e" * 64,
+    )
+
+    assert covered.complete is True and current.complete is True
+    assert content_digest(covered) == content_digest(current)
+    assert _classify(current, _record(covered)).decision == BASE_INTERACTION
+
+
+def test_a_moved_base_without_a_relevant_path_is_unchanged(tmp_path: Path) -> None:
+    """A base advance outside the PR content does not invalidate coverage."""
+    repo = _init_repo(tmp_path)
+    base = _commit_file(repo, "src/app.py", "v0\n", "base")
+    _git(repo, "checkout", "-q", "-b", "feature")
+    head = _commit_file(repo, "src/app.py", "v1\n", "feature")
+    _git(repo, "checkout", "-q", "--detach", base)
+    moved_base = _commit_file(repo, "docs.md", "docs\n", "unrelated base advance")
+
+    covered = capture_git_snapshot(
+        repository="org/repo",
+        pr_number=7,
+        worktree=repo,
+        base_object_id=base,
+        head_object_id=head,
+        open_threads_digest="e" * 64,
+    )
+    current = capture_git_snapshot(
+        repository="org/repo",
+        pr_number=7,
+        worktree=repo,
+        base_object_id=moved_base,
+        head_object_id=head,
+        open_threads_digest="e" * 64,
+    )
+
+    assert content_digest(covered) == content_digest(current)
+    assert _classify(current, _record(covered)).decision == UNCHANGED
