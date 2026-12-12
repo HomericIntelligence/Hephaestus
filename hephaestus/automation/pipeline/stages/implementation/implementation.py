@@ -3075,7 +3075,7 @@ class ImplementationStage(Stage):
         logger.info("implementation:%d: requesting implement job", issue)
         placement = item.payload.get("_fleet_placement")
         impl_workspace: WorkspaceBinding | None
-        if isinstance(placement, dict):
+        if isinstance(placement, dict) or item.payload.get("_stage_placement") is not None:
             impl_workspace = None
             work_dir = Path(ctx.paths.repo_root)
         else:

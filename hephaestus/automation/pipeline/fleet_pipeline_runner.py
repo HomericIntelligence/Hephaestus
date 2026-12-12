@@ -15,7 +15,7 @@ import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from hephaestus.automation.current_plan import read_current_plan
+from hephaestus.automation.current_plan import CurrentPlanRead, read_current_plan
 
 from .coordinator import _build_pipeline_coordinator, _github_accessor
 from .fleet_execution import (
@@ -35,23 +35,57 @@ async def run_fleet_pipeline(
     config: PipelineConfig,
     *,
     attempt: FleetAttempt,
-    private_spool: Path,
+    client: FleetController,
+    channel: StageChannel | None = None,
+    github_reader: GitHubPublicationReader | None = None,
+    reservation_paths: tuple[str, ...] | None = None,
+    private_spool: Path | None = None,
     worker_exchange: PrivateWorkerExchange | None = None,
     tests_command: str | None = None,
     target_id: str | None = None,
 ) -> int:
     """Run the normal coordinator with a caller-owned admitted Fleet connection."""
+
+    def read_attempt_plan() -> CurrentPlanRead:
+        ctx_for_repo = getattr(coordinator, "_ctx_for_repo", None)
+        if ctx_for_repo is None:
+            return read_current_plan(attempt.issue, github)
+        ctx = ctx_for_repo(attempt.repository.rsplit("/", 1)[-1])
+        return read_current_plan(
+            attempt.issue,
+            getattr(ctx, "artifact_journal", ctx.github),
+        )
+
     github, _ = _github_accessor(config)
+    if (
+        tests_command is None
+        and getattr(config, "run_pre_pr_tests", False)
+        and getattr(config, "pre_pr_test_argv", ())
+    ):
+        # The configured pre-PR tests ride the implementation run-stage
+        # message; an implementation intake without a nonblank testsCommand is
+        # refused by the worker.
+        tests_command = shlex.join(config.pre_pr_test_argv).strip() or None
     executor = FleetExecutor(
         attempt,
         client=client,
         loop=asyncio.get_running_loop(),
         private_spool=private_spool,
         worker_exchange=worker_exchange,
-        plan_reader=lambda: read_current_plan(attempt.issue, github),
+        plan_reader=read_attempt_plan,
         github=github,
+        channel=channel,
+        github_reader=github if github_reader is None else github_reader,
+        reservation_paths=reservation_paths,
+        tests_command=tests_command,
+        target_id=target_id,
     )
-    if attempt.mode == "placement":
+    mode = getattr(
+        attempt,
+        "mode",
+        "local-source" if getattr(attempt, "local_source", False) else "placement",
+    )
+    if mode == "placement":
         # Establish the stage session through the legacy intake before any
         # dispatch: the contained worker refuses a run-stage with a supplied
         # or derived targetId that is not a real admitted session. The

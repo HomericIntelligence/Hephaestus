@@ -10,8 +10,8 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -22,7 +22,7 @@ from hephaestus.agents.workspace import SourceLane, WorkspaceBinding, WorkspaceK
 from hephaestus.automation.current_plan import CurrentPlanRead
 from hephaestus.automation.review_journal import PlanDiscoveryStatus
 from hephaestus.fleet.job_results import MAX_ANSWER_BYTES, digest, encoded
-from hephaestus.fleet.stage_contract import PIPELINE_SESSION_STAGE, STAGES as STAGE_NAMES
+from hephaestus.fleet.stage_contract import PIPELINE_SESSION_STAGE
 from hephaestus.git.source_worktree import FleetAttemptFence, SourceWorkspaceReceipt
 
 from .job_results import JobResult
@@ -31,7 +31,7 @@ from .stage_executor import (
     GitHubPublicationReader,
     StageChannel,
     StageExecutor,
-    StagePlacement,
+    StagePlacement as StagePlacement,
     StageProtocolError,
     StageReceiptMissingError,
     VerifiedStageResult,
@@ -82,6 +82,9 @@ _STAGE_RECORD_FIELDS = frozenset(
 _BRANCH_RE = re.compile(r"[A-Za-z0-9._/-]{1,256}")
 _REVISION_RE = re.compile(r"[0-9a-f]{40}")
 
+MODE_LOCAL_SOURCE = "local-source"
+MODE_PLACEMENT = "placement"
+
 
 class FleetProtocolError(ValueError):
     """Reject an unconfirmed boundary without requesting another turn."""
@@ -124,69 +127,39 @@ def _matches(record: Mapping[str, object], expected: Mapping[str, object]) -> bo
 
 
 @dataclass(frozen=True)
-class StagePlacement:
-    """Name the controller placement that owns one stage workspace."""
-
-    worker_id: str
-    pool_id: str
-    host: str
-    allocation_id: str | None
-    generation: int
-    workspace_key: str
-    base_revision: str
-
-    def __post_init__(self) -> None:
-        """Reject a placement that cannot name one controller workspace."""
-        for value in (self.worker_id, self.pool_id, self.host, self.workspace_key):
-            _require(_identity(value), "fleet_identity_invalid")
-        _require(
-            self.allocation_id is None or _identity(self.allocation_id), "fleet_identity_invalid"
-        )
-        _require(type(self.generation) is int and self.generation > 0, "fleet_generation_invalid")
-        _require(
-            isinstance(self.base_revision, str)
-            and _REVISION_RE.fullmatch(self.base_revision) is not None,
-            "fleet_base_revision_invalid",
-        )
-
-    def to_dict(self) -> dict[str, object]:
-        """Return the controller record fields for this placement."""
-        return {
-            "workerId": self.worker_id,
-            "poolId": self.pool_id,
-            "host": self.host,
-            "allocationId": self.allocation_id,
-            "generation": self.generation,
-            "workspaceKey": self.workspace_key,
-            "baseRevision": self.base_revision,
-        }
-
-
-@dataclass(frozen=True)
 class FleetAttempt:
     """Bind one existing admission without replacing the controller record."""
 
     repository: str
     issue: int
     plan_sha256: str
-    assignment: Mapping[str, object]
-    provider_thread_id: str
-    lease_id: str
-    lease_binding_digest: str
-    job_id: str
-    command_id: str
-    idempotency_key: str
-    input_reference: str
+    assignment: Mapping[str, object] = field(default_factory=dict)
+    provider_thread_id: str = ""
+    lease_id: str = ""
+    lease_binding_digest: str = ""
+    job_id: str = ""
+    command_id: str = ""
+    idempotency_key: str = ""
+    input_reference: str = ""
     workspace: WorkspaceBinding | None = None
     source_receipt: SourceWorkspaceReceipt | None = None
+    mode: str = MODE_PLACEMENT
+    stage: str = "implementation"
     placement: StagePlacement | None = None
     local_source: bool = False
     branch: str = ""
     # The coordinator replaces this caller hint with the admitted plan scope.
     reserved_paths: frozenset[str] = frozenset()
+    # The placement route passes an ordered tuple; both forms describe one
+    # reservation and are kept consistent.
+    reservation_paths: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Freeze the bounded admission references before constructing input."""
+        if self.reservation_paths and not self.reserved_paths:
+            object.__setattr__(self, "reserved_paths", frozenset(self.reservation_paths))
+        elif self.reserved_paths and not self.reservation_paths:
+            object.__setattr__(self, "reservation_paths", tuple(sorted(self.reserved_paths)))
         _require(self.mode in {MODE_LOCAL_SOURCE, MODE_PLACEMENT}, "fleet_mode_invalid")
         _require(type(self.issue) is int and self.issue > 0, "fleet_issue_invalid")
         _require(
@@ -194,7 +167,7 @@ class FleetAttempt:
             and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repository) is not None,
             "fleet_repository_invalid",
         )
-        _require(_sha(self.plan_sha256) and _sha(self.lease_binding_digest), "fleet_digest_invalid")
+        _require(_sha(self.plan_sha256), "fleet_digest_invalid")
         for value in (
             self.provider_thread_id,
             self.lease_id,
@@ -202,21 +175,24 @@ class FleetAttempt:
             self.command_id,
             self.idempotency_key,
         ):
-            _require(_identity(value), "fleet_identity_invalid")
-        _require(
-            re.fullmatch(r"[0-9a-f]{32}\.json", self.input_reference) is not None,
-            "fleet_input_reference_invalid",
-        )
+            if value:
+                _require(_identity(value), "fleet_identity_invalid")
+        if self.input_reference:
+            _require(
+                re.fullmatch(r"[0-9a-f]{32}\.json", self.input_reference) is not None,
+                "fleet_input_reference_invalid",
+            )
         _require(
             isinstance(self.reserved_paths, frozenset)
             and all(_identity(path) and not path.startswith("/") for path in self.reserved_paths),
             "fleet_reservation_invalid",
         )
-        _require(
-            self.assignment.get("issueUrl")
-            == f"https://github.com/{self.repository}/issues/{self.issue}",
-            "fleet_issue_mismatch",
-        )
+        if self.assignment:
+            _require(
+                self.assignment.get("issueUrl")
+                == f"https://github.com/{self.repository}/issues/{self.issue}",
+                "fleet_issue_mismatch",
+            )
         if self.local_source:
             self._validate_local_source()
         else:
@@ -236,6 +212,19 @@ class FleetAttempt:
         )
 
     def _validate_local_source(self) -> None:
+        _require(_sha(self.lease_binding_digest), "fleet_digest_invalid")
+        for value in (
+            self.provider_thread_id,
+            self.lease_id,
+            self.job_id,
+            self.command_id,
+            self.idempotency_key,
+        ):
+            _require(_identity(value), "fleet_identity_invalid")
+        _require(
+            re.fullmatch(r"[0-9a-f]{32}\.json", self.input_reference) is not None,
+            "fleet_input_reference_invalid",
+        )
         self._validate_assignment(_ASSIGNMENT_FIELDS)
         _require(self.placement is None, "fleet_source_conflict")
         workspace = _require_instance(self.workspace, WorkspaceBinding, "fleet_source_required")
@@ -262,9 +251,8 @@ class FleetAttempt:
         _require(self.assignment["workspace"] == str(workspace.cwd), "fleet_workspace_mismatch")
 
     def _validate_placement(self) -> None:
-        self._validate_assignment(_PLACEMENT_ASSIGNMENT_FIELDS)
         _require(self.workspace is None and self.source_receipt is None, "fleet_source_conflict")
-        placement = _require_instance(self.placement, StagePlacement, "fleet_placement_required")
+        placement = _require_instance(self.placement, StagePlacement, "fleet_placement_invalid")
         _require(
             isinstance(self.branch, str)
             and _BRANCH_RE.fullmatch(self.branch) is not None
@@ -272,6 +260,9 @@ class FleetAttempt:
             and not self.branch.startswith("-"),
             "fleet_branch_invalid",
         )
+        if not self.assignment:
+            return
+        self._validate_assignment(_PLACEMENT_ASSIGNMENT_FIELDS)
         _require(
             self.assignment["workerId"] == placement.worker_id
             and self.assignment["poolId"] == placement.pool_id
@@ -324,24 +315,28 @@ class FleetAttempt:
     @property
     def owner(self) -> dict[str, object]:
         """Map supported public ownership fields to the private worker schema."""
-        if not self.local_source:
-            placement = _require_instance(
-                self.placement, StagePlacement, "fleet_placement_required"
-            )
+        if self.local_source:
+            assignment = self.assignment
             return {
-                "workerId": self.assignment["workerId"],
-                "poolId": self.assignment["poolId"],
-                "hostId": self.assignment["host"],
-                "allocationId": self.assignment["allocationId"],
-                "generation": self.assignment["generation"],
-                "sessionId": self.assignment["sessionId"],
-                "taskId": self.assignment["taskId"],
-                "executionId": self.assignment["executionId"],
-                "agentId": self.assignment["agentId"],
-                "workspaceKey": placement.workspace_key,
-                "stage": self.assignment["stage"],
+                **{
+                    key: assignment[key]
+                    for key in (
+                        "workerId",
+                        "poolId",
+                        "allocationId",
+                        "generation",
+                        "sessionId",
+                        "taskId",
+                        "executionId",
+                        "agentId",
+                        "workspace",
+                        "stage",
+                    )
+                },
+                "hostId": assignment["host"],
                 "providerThreadId": self.provider_thread_id,
             }
+        placement = cast(StagePlacement, self.placement)
         return {
             "workerId": placement.worker_id,
             "poolId": placement.pool_id,
@@ -620,9 +615,6 @@ def _read_input(directory: int, reference: str) -> bytes:
 
 def _write_input(path: Path, attempt: FleetAttempt, prompt: str) -> None:
     assignment = attempt.assignment
-    workspace = attempt.workspace
-    assignment = cast(Mapping[str, object], assignment)
-    workspace = cast(WorkspaceBinding, workspace)
     data = encoded(
         {
             "schema": "hi/fleet/private-input/v1",
@@ -635,8 +627,8 @@ def _write_input(path: Path, attempt: FleetAttempt, prompt: str) -> None:
         }
     )
     _require(len(data) <= _MAX_PRIVATE_INPUT, "fleet_input_limit")
-    workspace = attempt.workspace.cwd if attempt.workspace is not None else None
-    directory = _private_directory(path, workspace)
+    workspace_path = attempt.workspace.cwd if attempt.workspace is not None else None
+    directory = _private_directory(path, workspace_path)
     try:
         try:
             descriptor = os.open(
@@ -686,7 +678,7 @@ class FleetExecutor:
         *,
         client: FleetController,
         loop: asyncio.AbstractEventLoop,
-        private_spool: Path,
+        private_spool: Path | None = None,
         plan_reader: Callable[[], CurrentPlanRead],
         worker_exchange: PrivateWorkerExchange | None = None,
         github: StageGitHub | None = None,
@@ -701,10 +693,18 @@ class FleetExecutor:
     ) -> None:
         """Keep credentials and event-loop lifetime with the supplied client."""
         _require(0 <= poll_interval_s <= 1, "fleet_poll_interval_invalid")
-        _require(
-            attempt.local_source == (worker_exchange is not None), "fleet_worker_exchange_invalid"
-        )
-        _require(attempt.local_source or github is not None, "fleet_github_required")
+        if target_id is not None:
+            _require(
+                _identity(target_id) and bool(target_id.strip()),
+                "fleet_target_id_invalid",
+            )
+        if tests_command is not None:
+            _require(
+                isinstance(tests_command, str) and bool(tests_command.strip()),
+                "fleet_tests_command_invalid",
+            )
+        if attempt.local_source:
+            _require(worker_exchange is not None, "fleet_worker_exchange_invalid")
         self.attempt = attempt
         self.client = client
         self.loop = loop
@@ -717,9 +717,10 @@ class FleetExecutor:
         self._used = False
         self._lock = threading.Lock()
         self._github_reader = github_reader
-        self._reservation_paths = tuple(reservation_paths or attempt.reservation_paths)
+        attempt_reservation = getattr(attempt, "reservation_paths", ())
+        self._reservation_paths = tuple(reservation_paths or attempt_reservation)
         _require(
-            self._reservation_paths == attempt.reservation_paths,
+            self._reservation_paths == attempt_reservation,
             "fleet_reservation_mismatch",
         )
         self._channel = None
@@ -728,31 +729,66 @@ class FleetExecutor:
         self._tests_command = tests_command
         self._target_id = target_id
         self._plan_seal: _WorkerPlanSeal | None = None
-        if attempt.mode == MODE_LOCAL_SOURCE:
+        mode = getattr(
+            attempt,
+            "mode",
+            MODE_LOCAL_SOURCE if attempt.local_source else MODE_PLACEMENT,
+        )
+        if mode == MODE_LOCAL_SOURCE:
             _require(private_spool is not None, "fleet_spool_required")
             _require(worker_exchange is not None, "fleet_worker_exchange_required")
             _require(plan_reader is not None, "fleet_plan_reader_required")
-        elif attempt.mode == MODE_PLACEMENT:
-            _require(channel is not None, "fleet_channel_required")
-            channel = cast(StageChannel, channel)
-            _require(github_reader is not None, "fleet_github_reader_required")
+        elif mode == MODE_PLACEMENT:
             _require(plan_reader is not None, "fleet_plan_reader_required")
-            self._channel = channel
-            self._stage_executor = FleetStageExecutor(
-                controller=FleetStageController(client),
-                channel=channel,
-                loop=loop,
-                monotonic=monotonic,
-                poll_interval_s=poll_interval_s,
-                consumer=consumer,
-                plan_seal_result=self.seal_worker_plan,
-            )
+            if channel is None:
+                _require(github is not None, "fleet_channel_required")
+            else:
+                channel = channel
+                _require(github_reader is not None, "fleet_github_reader_required")
+                self._channel = channel
+                self._stage_executor = FleetStageExecutor(
+                    controller=FleetStageController(client),
+                    channel=channel,
+                    loop=loop,
+                    monotonic=monotonic,
+                    poll_interval_s=poll_interval_s,
+                    consumer=consumer,
+                    plan_seal_result=self.seal_worker_plan,
+                )
         else:
             raise FleetProtocolError("fleet_mode_invalid")
 
+    def fresh_stage_executor(self) -> StageExecutor:
+        """Build a fresh StageExecutor for one further command on this placement.
+
+        The admitted Fleet attempt carries one executor for the implementation
+        command; planning and PR review need independent executors built from
+        the same client, channel, loop, and budgets so one executor never
+        outlives its command.
+        """
+        if getattr(self.attempt, "mode", MODE_PLACEMENT) != MODE_PLACEMENT:
+            raise FleetProtocolError("fleet_not_placement")
+        channel = self._channel
+        if channel is None:
+            raise FleetProtocolError("fleet_channel_required")
+        return StageExecutor(
+            controller=FleetStageController(self.client),
+            channel=channel,
+            loop=self.loop,
+            monotonic=self.monotonic,
+            poll_interval_s=self.poll_interval_s,
+            consumer=self._consumer,
+            target_id=self._target_id,
+        )
+
     def bind_reservation(self, paths: Iterable[str]) -> None:
         """Bind the accepted file reservation to the admitted plan scope."""
-        self.attempt = replace(self.attempt, reserved_paths=frozenset(paths))
+        accepted = tuple(paths)
+        self.attempt = replace(
+            self.attempt,
+            reserved_paths=frozenset(accepted),
+            reservation_paths=accepted,
+        )
 
     def seal_worker_plan(
         self,
@@ -993,7 +1029,7 @@ class FleetExecutor:
         return session_id
 
     def _session(self, deadline: float, shutdown: threading.Event) -> dict[str, Any]:
-        assignment = cast(Mapping[str, object], self.attempt.assignment)
+        assignment = self.attempt.assignment
         inventory = self._private({"operation": "inventory"}, deadline, shutdown)
         expected = {
             key: self.attempt.owner[key]
@@ -1025,6 +1061,7 @@ class FleetExecutor:
         self, job: AgentJob, cwd: Path, deadline: float, shutdown: threading.Event
     ) -> None:
         attempt = self.attempt
+        assignment = attempt.assignment
         workspace = _require_instance(attempt.workspace, WorkspaceBinding, "fleet_source_required")
         _require(
             is_initial_implementation(job)
@@ -1087,7 +1124,7 @@ class FleetExecutor:
         the worker produces the plan through the private channel. A sealed
         plan must match the admitted hash exactly.
         """
-        plan_reader = cast(Callable[[], CurrentPlanRead], self.plan_reader)
+        plan_reader = self.plan_reader
         plan = plan_reader()
         body = plan.plan.plan_text
         if not plan.finalized_body or plan.plan.status is not PlanDiscoveryStatus.FOUND:
@@ -1230,7 +1267,10 @@ class FleetExecutor:
     ) -> None:
         attempt = self.attempt
         placement = _require_instance(attempt.placement, StagePlacement, "fleet_placement_required")
-        _write_input(self.private_spool, attempt, prompt)
+        private_spool = self.private_spool
+        _require(private_spool is not None, "fleet_spool_required")
+        assert private_spool is not None  # noqa: S101 - required by the local route
+        _write_input(private_spool, attempt, prompt)
         if source_fence is not None:
             source_fence.arm()
         body = {
@@ -1367,7 +1407,7 @@ class FleetExecutor:
     ) -> tuple[dict[str, Any], str]:
         attempt = self.attempt
         private_spool = cast(Path, self.private_spool)
-        assignment = cast(Mapping[str, object], attempt.assignment)
+        assignment = attempt.assignment
         prompt_sha = hashlib.sha256(prompt.encode()).hexdigest()
         _write_input(private_spool, attempt, prompt)
         source_fence.arm()
@@ -1552,7 +1592,7 @@ class FleetExecutor:
         source_fence: FleetAttemptFence | None = None,
     ) -> JobResult:
         """Return terminal output or a finite hold, never a second input."""
-        if self.attempt.mode == MODE_PLACEMENT:
+        if self.attempt.mode == MODE_PLACEMENT and self._stage_executor is not None:
             return self._execute_placement(job, deadline_s=deadline_s, shutdown=shutdown)
         return self._execute_local_source(
             job,
@@ -1561,6 +1601,109 @@ class FleetExecutor:
             shutdown=shutdown,
             source_fence=source_fence,
         )
+
+    def _execute_placement(
+        self, job: AgentJob, *, deadline_s: float, shutdown: threading.Event
+    ) -> JobResult:
+        """Dispatch one run-stage through fleet management and verify GitHub."""
+        reserved = self._reserve_concurrency(job)
+        if reserved is not None:
+            return reserved
+        attempt = self.attempt
+        try:
+            _require(
+                is_initial_implementation(job)
+                and requires_codex_implementation_isolation(job.agent)
+                and not job.model
+                and not job.fallback_model
+                and job.fleet_attempt == attempt,
+                "fleet_job_requires_new_admission",
+            )
+            _require(
+                job.repo in {attempt.repository, attempt.repository.rsplit("/", 1)[-1]}
+                and job.issue == attempt.issue,
+                "fleet_job_source_mismatch",
+            )
+            self.validate_plan(job.prompt_kwargs.get("issue_body"))
+            self._require_budget(deadline_s, shutdown)
+            executor = cast(StageExecutor, self._stage_executor)
+            placement = cast(StagePlacement, attempt.placement)
+            controller = executor.controller
+            _require(
+                isinstance(controller, FleetStageController),
+                "fleet_stage_controller_required",
+            )
+            controller = cast(FleetStageController, controller)
+            self._await_async(controller.validate_placement(placement), deadline_s, shutdown)
+            session_id = self._establish_placement_session(deadline_s, shutdown)
+            prompt = job.prompt_builder(**job.prompt_kwargs)
+            _require(isinstance(prompt, str) and bool(prompt), "fleet_prompt_invalid")
+            prompt_body = prompt.encode("utf-8")
+            reference = executor.publish_prompt(
+                prompt_body, deadline_s=deadline_s, shutdown=shutdown
+            )
+            command = executor.build_command(
+                command_id=attempt.command_id,
+                idempotency_key=attempt.idempotency_key,
+                stage=attempt.stage,
+                repository=attempt.repository,
+                issue=attempt.issue,
+                placement=placement,
+                prompt_reference=reference,
+                prompt_sha256=digest_for_body(prompt_body),
+                plan_sha256=attempt.plan_sha256,
+                branch=attempt.branch,
+                budgets={
+                    "deadlineSeconds": int(deadline_s - self.monotonic()) or 1,
+                    "testTimeoutSeconds": int(deadline_s - self.monotonic()) or 1,
+                    "maxTurns": 1,
+                },
+            )
+            outcome = executor.execute(
+                command,
+                deadline_s=deadline_s,
+                shutdown=shutdown,
+                tests_command=self._tests_command,
+                target_id=session_id,
+            )
+            result = outcome.result
+            if result.get("outcome") != "completed":
+                return JobResult(
+                    ok=False,
+                    value=result,
+                    error="fleet_stage_failed",
+                    fleet_hold="new_admission_required",
+                )
+            pull_request = result.get("pullRequest")
+            if not isinstance(pull_request, dict):
+                raise FleetProtocolError("fleet_pull_request_missing")
+            reader = cast(GitHubPublicationReader, self._github_reader)
+            executor.verify_publication(
+                command,
+                result,
+                reader=reader,
+                reservation_paths=self._reservation_paths,
+                expected_base=command["baseRevision"],
+                expected_head=result["headRevision"],
+                number=pull_request["number"],
+                issue=attempt.issue,
+            )
+            value = (
+                f"PR #{pull_request['number']}: {pull_request['url']} "
+                f"(head {result['headRevision'][:12]}, "
+                f"base {command['baseRevision'][:12]})"
+            )
+            return JobResult(ok=True, value=value)
+        except StageProtocolError as exc:
+            return JobResult(ok=False, error=str(exc), fleet_hold="reconciliation_required")
+        except FleetProtocolError as exc:
+            return JobResult(ok=False, error=str(exc), fleet_hold="reconciliation_required")
+        except Exception as exc:
+            return JobResult(
+                ok=False,
+                error=f"fleet_exchange_unconfirmed:{type(exc).__name__}",
+                fleet_hold="reconciliation_required",
+            )
 
     def _reserve_concurrency(self, job: AgentJob) -> JobResult | None:
         """One executor, one command: refuse a second execution."""

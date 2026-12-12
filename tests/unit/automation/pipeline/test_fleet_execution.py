@@ -1383,7 +1383,7 @@ def test_public_route_reads_the_plan_from_the_shared_github_record(tmp_path, mon
 
     result = asyncio.run(
         fleet_pipeline_runner.run_fleet_pipeline(
-            config,
+            SimpleNamespace(),
             client=Mock(),
             attempt=attempt,
             private_spool=tmp_path / "unused-private-spool",
@@ -1469,29 +1469,6 @@ class _CoordinatorStub:
         return 0
 
 
-def _placement_attempt():
-    from hephaestus.automation.pipeline.stage_executor import StagePlacement
-
-    return fleet_execution.FleetAttempt(
-        mode="placement",
-        repository="HomericIntelligence/Athena",
-        issue=265,
-        plan_sha256="a" * 64,
-        command_id="command-1",
-        idempotency_key="key-1",
-        branch="265-auto-impl",
-        placement=StagePlacement(
-            worker_id="worker-1",
-            pool_id="pool-1",
-            host="laptop",
-            allocation_id="allocation-1",
-            generation=1,
-            workspace_key="ws-1",
-            base_revision="a" * 40,
-        ),
-    )
-
-
 def _placement_config(tmp_path, **overrides):
     from hephaestus.automation.pipeline.coordinator_types import PipelineConfig
 
@@ -1519,7 +1496,7 @@ def test_public_async_route_derives_the_configured_tests_command(tmp_path, monke
     attempt = _placement_attempt()
     built = {}
 
-    def build(_config, *, fleet_executor, install_signals):
+    def build(_config, *, fleet_executor, install_signals, github=None):
         built["executor"] = fleet_executor
         return _CoordinatorStub()
 
@@ -1552,7 +1529,7 @@ def test_public_async_route_establishes_the_session_before_dispatch(tmp_path, mo
     attempt = _placement_attempt()
     built = {}
 
-    def build(_config, *, fleet_executor, install_signals):
+    def build(_config, *, fleet_executor, install_signals, github=None):
         built["executor"] = fleet_executor
         return _CoordinatorStub()
 
@@ -1577,9 +1554,10 @@ def test_public_async_route_establishes_the_session_before_dispatch(tmp_path, mo
     executor = built["executor"]
     # The session identity is derived from the immutable command, never
     # blindly trusted — the runner establishes the real admitted session.
-    assert executor._target_id == "stage-command-1"
-    assert executor._target_id != "command-1"
-    assert client._sessions["stage-command-1"]["stage"] == "pipeline"
+    expected_session = f"stage-{attempt.command_id}"
+    assert executor._target_id == expected_session
+    assert executor._target_id != attempt.command_id
+    assert client._sessions[expected_session]["stage"] == "pipeline"
 
 
 def test_async_route_cancellation_waits_for_the_owned_coordinator_thread(tmp_path, monkeypatch):

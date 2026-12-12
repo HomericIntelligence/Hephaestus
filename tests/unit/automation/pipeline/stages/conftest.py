@@ -101,6 +101,7 @@ class FakeStageGitHub(FakeGitHub):
         journal_read_error: str | None = None,
         dependency_fact_batches: list[tuple[DependencyFact, ...] | Exception] | None = None,
         branch_heads: dict[str, str] | None = None,
+        stage_pr_review_contexts: list[dict[str, Any] | None] | None = None,
     ) -> None:
         """Initialize the fake with canned read answers.
 
