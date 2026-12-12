@@ -96,6 +96,10 @@ keeps its installed packages. It validates the executable target separately.
     "gateway": "/srv/fleet/gateway",
     "spool": "/srv/fleet/spool"
   },
+  "toolchain": {
+    "root": "/srv/fleet/toolchain",
+    "interpreter": "bin/python3.13"
+  },
   "provider": {
     "command": ["/home/fleet/.local/bin/codex"],
     "stateRoot": "/home/fleet/.config/odysseus",
@@ -121,6 +125,29 @@ keeps its installed packages. It validates the executable target separately.
   ]
 }
 ```
+
+The optional top-level `toolchain` object exposes a host Python toolchain in
+both `v1` and `v2` containers. `root` is an absolute directory outside the host
+home and all protected roots. The worker user must own this directory, and
+group and other users must not have write access. `interpreter` is a path
+relative to the root and names an executable final CPython 3.13 release. Put an
+executable `uv` beside the interpreter. The same ownership and write-access
+restrictions apply to both files. Do not use a colon, comma, newline, or `..`
+path component in the root or interpreter path. The root can contain only the
+declared interpreter, its adjacent `uv`, and their parent directories. No other
+descendant is permitted, including `cache/uv`, `.codex/auth.json`,
+`credentials.json`, session, history, confidential, or home content. Every
+declared path must resolve inside the root.
+
+At startup, the runtime requires a final numeric `uv X.Y.Z` version and queries
+the interpreter in isolated mode for structured implementation and version
+information. Both processes use private environments and 10-second limits. The
+runtime mounts the root read-only at `/opt/toolchain` and prefixes
+the container `PATH` with the interpreter's mapped bin directory. For this
+example, the prefix is `/opt/toolchain/bin`. Provider mounts cannot overlap or
+shadow `/opt/toolchain`. The container environment does not contain the host
+toolchain path. Omit the `toolchain` key to keep the original mounts and
+environment.
 
 The `provider.command` entry can be the installed launcher or a native Codex
 executable. The runtime resolves the launcher on the host, finds its native

@@ -16,6 +16,11 @@ from typing import Any
 import pytest
 
 import hephaestus.fleet.worker as worker_module
+from hephaestus.fleet.containment import TOOL_ENVIRONMENT
+from tests.unit.fleet.test_fleet_containment import (
+    make_toolchain,
+    trusted_toolchain_home_fixture,  # noqa: F401 - pytest fixture
+)
 
 pytestmark = pytest.mark.precommit
 FIXTURE = Path(__file__).parents[2] / "fixtures" / "fleet_provider.py"
@@ -1201,3 +1206,32 @@ def test_late_item_or_approval_cannot_reactivate_a_finished_turn(worker, active_
     expected = "tool_running" if active_next_turn else "idle"
     activity = worker.inventory()["sessions"][0]["activity"]
     assert activity == ("unknown" if disconnected else expected)
+
+
+def test_toolchain_thread_parameters_prefix_only_contained_tool_environments(
+    worker, trusted_toolchain_home: Path, tmp_path: Path
+) -> None:
+    """Leave host-native sessions unchanged and copy each selected base environment."""
+    toolchain = make_toolchain(tmp_path / "toolchain")
+    worker.toolchain = toolchain
+    session = {"workspace": str(worker.workspace_root / "one")}
+
+    class Registry:
+        def parameters(self, selected, operation):
+            assert selected == session
+            assert operation == "thread/start"
+            return {"environments": [{"cwd": session["workspace"]}]}
+
+    worker.environment_registry = Registry()
+    parameters = worker._thread_parameters(session)
+    assert parameters["config"]["shell_environment_policy"]["set"] == {
+        **TOOL_ENVIRONMENT,
+        "PATH": f"{toolchain.container_bin}:{TOOL_ENVIRONMENT['PATH']}",
+    }
+    assert TOOL_ENVIRONMENT["PATH"] == "/usr/bin:/bin"
+
+    worker.environment_registry = None
+    host_parameters = worker._thread_parameters(session)
+    host_environment = host_parameters["config"]["shell_environment_policy"]["set"]
+    assert not host_environment["PATH"].startswith(f"{toolchain.container_bin}:")
+    assert host_parameters["cwd"] == session["workspace"]

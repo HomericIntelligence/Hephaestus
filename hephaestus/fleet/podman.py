@@ -18,6 +18,7 @@ from hephaestus.fleet.containment import (
     AGENT_ENVIRONMENT,
     CONTAINER_CODEX_BIN,
     CONTAINER_CODEX_HOME,
+    CONTAINER_TOOLCHAIN_ROOT,
     CONTAINER_WORKSPACE,
     PROVIDER_APP_SERVER_ARGS,
     SELINUX_TOOL_TYPE,
@@ -25,6 +26,7 @@ from hephaestus.fleet.containment import (
     SINGLE_ID_SANDBOX_ARGS,
     TOOL_ENVIRONMENT,
     ContainerSpec,
+    container_environment,
     container_selinux_labels,
 )
 
@@ -94,6 +96,8 @@ def _bind_mount(
     source: str, destination: str, *, writable: bool = False, relabel: bool = False
 ) -> str:
     """Return one explicit bind mount; provider configuration stays read-only."""
+    if any(character in source + destination for character in (",", "\n", "\r")):
+        raise ValueError("unsupported_container_mount")
     options = ["rw" if writable else "ro", "bind-propagation=rprivate"]
     if relabel:
         options.append("relabel=private")
@@ -191,8 +195,9 @@ class PodmanEngine:
                 *(mount.source for mount in spec.provider.mounts),
             )
         )
+        toolchain_paths = () if spec.toolchain is None else (spec.toolchain.root,)
         for protected in (self.home, self.socket_path.resolve(strict=True), self.executable):
-            for path in (spec.workspace, *provider_paths):
+            for path in (spec.workspace, *provider_paths, *toolchain_paths):
                 if path.is_relative_to(protected) or protected.is_relative_to(path):
                     raise ValueError("engine_authority_overlap")
         if any(character in str(spec.workspace) for character in (",", "\n", "\r")):
@@ -203,7 +208,8 @@ class PodmanEngine:
         self._validate_create_request(spec, lease_id)
         source = str(spec.workspace)
         selinux_enabled = _selinux_enabled()
-        environment = TOOL_ENVIRONMENT if spec.provider is None else AGENT_ENVIRONMENT
+        base_environment = TOOL_ENVIRONMENT if spec.provider is None else AGENT_ENVIRONMENT
+        environment = container_environment(base_environment, spec.toolchain)
         hostname = environment["HOSTNAME"]
         profile = _execution_profile()
         arguments = [
@@ -232,6 +238,13 @@ class PodmanEngine:
             "--mount",
             _bind_mount(source, CONTAINER_WORKSPACE, writable=True, relabel=True),
         ]
+        if spec.toolchain is not None:
+            arguments.extend(
+                [
+                    "--mount",
+                    _bind_mount(str(spec.toolchain.root), CONTAINER_TOOLCHAIN_ROOT),
+                ]
+            )
         if profile.startswith("single-id-"):
             arguments.extend(f"--cap-add={capability}" for capability in SINGLE_ID_CAPABILITIES)
         if profile.startswith("keep-id-"):

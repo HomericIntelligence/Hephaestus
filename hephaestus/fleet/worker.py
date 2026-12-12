@@ -18,6 +18,8 @@ from hephaestus.fleet.containment import (
     CONTAINER_WORKSPACE,
     TOOL_ENVIRONMENT,
     ContainedExecSupervisor,
+    ContainerToolchain,
+    container_environment,
 )
 from hephaestus.fleet.environments import EnvironmentRegistry
 from hephaestus.fleet.isolation import (
@@ -121,6 +123,7 @@ class FleetWorker:
         self.provider_container = False
         self.environment_registry = environment_registry
         self.containment_supervisor = containment_supervisor
+        self.toolchain: ContainerToolchain | None = None
         self.pending: dict[str | int, dict[str, Any]] = {}
         self._pending_bytes = 0
         self._pending_sizes: dict[str | int, int] = {}
@@ -399,7 +402,7 @@ class FleetWorker:
                 "inherit": "none",
                 "ignore_default_excludes": False,
                 "experimental_use_profile": False,
-                "set": dict(AGENT_ENVIRONMENT),
+                "set": container_environment(AGENT_ENVIRONMENT, self.toolchain),
             }
             return {
                 "cwd": CONTAINER_WORKSPACE,
@@ -435,7 +438,10 @@ class FleetWorker:
         if selection:
             workspace = selection["environments"][0]["cwd"]
             filesystem = {":minimal": "read", workspace: "write"}
-            tool_environment = {**tool_environment, "set": dict(TOOL_ENVIRONMENT)}
+            tool_environment = {
+                **tool_environment,
+                "set": container_environment(TOOL_ENVIRONMENT, self.toolchain),
+            }
         profile = {
             "filesystem": filesystem,
             "network": {"enabled": self.containment_supervisor is not None},

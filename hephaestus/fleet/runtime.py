@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from hephaestus.agents.pi_plugins import run_bounded_command
 from hephaestus.fleet import podman
 from hephaestus.fleet.attachment import AttachmentEndpoint
 from hephaestus.fleet.containment import (
@@ -22,6 +23,7 @@ from hephaestus.fleet.containment import (
     ContainedExecSupervisor,
     ContainerProvider,
     ContainerSpec,
+    ContainerToolchain,
     ProviderMount,
     provider_file_is_trusted,
 )
@@ -40,6 +42,11 @@ from hephaestus.fleet.worker import FleetWorker
 _IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _READY_TIMEOUT = 5.0
 _JOIN_TIMEOUT = 45.0
+_TOOLCHAIN_INTERPRETER_PROBE = (
+    "import json,platform,sys;"
+    "print(json.dumps({'implementation':platform.python_implementation(),"
+    "'versionInfo':list(sys.version_info)}))"
+)
 
 
 def _path(value: Any) -> Path:
@@ -309,11 +316,104 @@ def _measure_provider(provider: ProviderConfiguration, codex_home: Path) -> str:
     return provider_version_number(launcher)
 
 
+def _measure_toolchain(toolchain: ContainerToolchain, codex_home: Path) -> None:
+    """Fail before engine acquisition unless both declared Python tools are usable."""
+    env = provider_environment(codex_home)
+    try:
+        uv = run_bounded_command(
+            (str(toolchain.uv), "--version"),
+            env=env,
+            timeout=10,
+        )
+    except OSError as error:
+        raise ValueError("toolchain_uv_unavailable") from error
+    if (
+        uv.returncode
+        or uv.timed_out
+        or uv.output_overflow
+        or re.fullmatch(r"uv [0-9]+\.[0-9]+\.[0-9]+", uv.stdout.strip()) is None
+    ):
+        raise ValueError("toolchain_uv_unavailable")
+    try:
+        interpreter = run_bounded_command(
+            (str(toolchain.interpreter), "-I", "-c", _TOOLCHAIN_INTERPRETER_PROBE),
+            env=env,
+            timeout=10,
+        )
+    except OSError as error:
+        raise ValueError("toolchain_interpreter_unavailable") from error
+    if interpreter.returncode or interpreter.timed_out or interpreter.output_overflow:
+        raise ValueError("toolchain_interpreter_unavailable")
+    try:
+        measured = json.loads(interpreter.stdout)
+        version = measured["versionInfo"]
+    except (json.JSONDecodeError, KeyError, TypeError) as error:
+        raise ValueError("toolchain_interpreter_version_mismatch") from error
+    if (
+        not isinstance(measured, dict)
+        or set(measured) != {"implementation", "versionInfo"}
+        or measured["implementation"] != "CPython"
+        or not isinstance(version, list)
+        or len(version) != 5
+        or any(type(value) is not int or value < 0 for value in version[:3] + version[4:])
+        or version[:2] != [3, 13]
+        or version[3] != "final"
+    ):
+        raise ValueError("toolchain_interpreter_version_mismatch")
+
+
+def _validate_runtime_assignment(identity: Any, spec: ContainerSpec, worker: FleetWorker) -> None:
+    """Bind one declared environment to the current worker and a distinct workspace."""
+    if (
+        not isinstance(identity, str)
+        or not _IDENTITY.fullmatch(identity)
+        or not _IDENTITY.fullmatch(spec.worker_id)
+        or not _IDENTITY.fullmatch(spec.session_id)
+        or spec.worker_id != worker.identity["workerId"]
+        or spec.generation != worker.generation
+        or not spec.workspace.is_relative_to(worker.workspace_root)
+        or spec.workspace == worker.workspace_root
+    ):
+        raise ValueError("runtime_assignment_mismatch")
+
+
+def _validate_environment_lease(
+    identity: str,
+    spec: ContainerSpec,
+    environments: list[tuple[str, ContainerSpec]],
+) -> None:
+    """Keep environment identities, workspaces, and provider state disjoint."""
+    for other_id, other in environments:
+        if (
+            identity == other_id
+            or spec.session_id == other.session_id
+            or spec.execution_id == other.execution_id
+            or (
+                spec.agent_id is not None
+                and other.agent_id is not None
+                and spec.agent_id == other.agent_id
+            )
+            or spec.workspace.is_relative_to(other.workspace)
+            or other.workspace.is_relative_to(spec.workspace)
+        ):
+            raise ValueError("environment_lease_overlap")
+        if (
+            spec.provider is not None
+            and other.provider is not None
+            and (
+                spec.provider.state.is_relative_to(other.provider.state)
+                or other.provider.state.is_relative_to(spec.provider.state)
+            )
+        ):
+            raise ValueError("environment_lease_overlap")
+
+
 def _environments(
     entries: Any,
     worker: FleetWorker,
     protected: tuple[Path, ...],
     provider: ProviderConfiguration | None = None,
+    toolchain: ContainerToolchain | None = None,
 ) -> tuple[tuple[str, ContainerSpec], ...]:
     if not isinstance(entries, list) or not 1 <= len(entries) <= worker.capacity:
         raise ValueError("invalid_environment_capacity")
@@ -321,19 +421,13 @@ def _environments(
     for entry in entries:
         identity = entry["environmentId"]
         spec = ContainerSpec.from_document(entry["spec"])
+        if spec.toolchain is not None:
+            raise ValueError("invalid_toolchain_document")
+        if toolchain is not None:
+            spec = replace(spec, toolchain=toolchain)
         if any(character in str(spec.workspace) for character in (",", "\n", "\r")):
             raise ValueError("unsupported_container_workspace")
-        if (
-            not isinstance(identity, str)
-            or not _IDENTITY.fullmatch(identity)
-            or not _IDENTITY.fullmatch(spec.worker_id)
-            or not _IDENTITY.fullmatch(spec.session_id)
-            or spec.worker_id != worker.identity["workerId"]
-            or spec.generation != worker.generation
-            or not spec.workspace.is_relative_to(worker.workspace_root)
-            or spec.workspace == worker.workspace_root
-        ):
-            raise ValueError("runtime_assignment_mismatch")
+        _validate_runtime_assignment(identity, spec, worker)
         if provider is None:
             if "agentId" in entry:
                 raise ValueError("provider_agent_without_provider")
@@ -347,29 +441,7 @@ def _environments(
             for root in protected
         ):
             raise ValueError("runtime_authority_overlap")
-        for other_id, other in environments:
-            if (
-                identity == other_id
-                or spec.session_id == other.session_id
-                or spec.execution_id == other.execution_id
-                or (
-                    spec.agent_id is not None
-                    and other.agent_id is not None
-                    and spec.agent_id == other.agent_id
-                )
-                or spec.workspace.is_relative_to(other.workspace)
-                or other.workspace.is_relative_to(spec.workspace)
-            ):
-                raise ValueError("environment_lease_overlap")
-            if (
-                spec.provider is not None
-                and other.provider is not None
-                and (
-                    spec.provider.state.is_relative_to(other.provider.state)
-                    or other.provider.state.is_relative_to(spec.provider.state)
-                )
-            ):
-                raise ValueError("environment_lease_overlap")
+        _validate_environment_lease(identity, spec, environments)
         environments.append((identity, spec))
     return tuple(environments)
 
@@ -386,6 +458,7 @@ class RuntimeConfiguration:
     protected_roots: tuple[Path, ...]
     environments: tuple[tuple[str, ContainerSpec], ...]
     provider: ProviderConfiguration | None = None
+    toolchain: ContainerToolchain | None = None
 
     @classmethod
     def load(  # noqa: C901 - one complete private inventory is checked in order
@@ -418,6 +491,16 @@ class RuntimeConfiguration:
         )
         if value["schema"] == "hi/fleet/contained-runtime/v1" and "provider" in value:
             raise ValueError("unsupported_runtime_configuration")
+        toolchain = None
+        if "toolchain" in value:
+            declaration = value["toolchain"]
+            if (
+                isinstance(declaration, dict)
+                and isinstance(declaration.get("interpreter"), str)
+                and Path(declaration["interpreter"]).is_absolute()
+            ):
+                raise ValueError("invalid_toolchain_document")
+            toolchain = ContainerToolchain.from_document(declaration)
         supervisor_state = _private_root(value["supervisorState"])
         engine = value["engine"]
         engine_executable = _path(engine["executable"]).resolve(strict=True)
@@ -467,7 +550,14 @@ class RuntimeConfiguration:
                         continue
                     raise ValueError("runtime_authority_overlap")
             protected = (*protected, *provider_paths)
-        environments = _environments(value["environments"], worker, protected, provider)
+        if toolchain is not None:
+            if any(
+                toolchain.root.is_relative_to(root) or root.is_relative_to(toolchain.root)
+                for root in protected
+            ):
+                raise ValueError("runtime_authority_overlap")
+            protected = (*protected, toolchain.root)
+        environments = _environments(value["environments"], worker, protected, provider, toolchain)
         if provider is not None and len(environments) != 1:
             raise ValueError("provider_container_requires_one_agent")
         return cls(
@@ -479,6 +569,7 @@ class RuntimeConfiguration:
             protected_roots=protected,
             environments=environments,
             provider=provider,
+            toolchain=toolchain,
         )
 
 
@@ -551,6 +642,8 @@ class ContainedRuntime:
             if config.provider is None
             else _measure_provider(config.provider, self.worker.codex_home)
         )
+        if config.toolchain is not None:
+            _measure_toolchain(config.toolchain, self.worker.codex_home)
         self.engine = podman.PodmanEngine(
             executable=config.engine_executable,
             socket_path=config.engine_socket,
@@ -582,6 +675,7 @@ class ContainedRuntime:
             )
         self.worker.environment_registry = EnvironmentRegistry(self.worker.codex_home, leases)
         self.worker.containment_supervisor = self.supervisor
+        self.worker.toolchain = config.toolchain
         if config.provider is not None:
             if len(self.endpoints) != 1:
                 raise ValueError("provider_container_requires_one_agent")

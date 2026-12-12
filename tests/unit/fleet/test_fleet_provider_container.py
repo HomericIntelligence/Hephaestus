@@ -27,7 +27,11 @@ from hephaestus.fleet.containment import (
     validate_container,
 )
 from hephaestus.fleet.worker import FleetWorker
-from tests.unit.fleet.test_fleet_containment import Kernel
+from tests.unit.fleet.test_fleet_containment import (
+    Kernel,
+    make_toolchain,
+    trusted_toolchain_home_fixture,  # noqa: F401 - pytest fixture
+)
 from tests.unit.fleet.test_fleet_runtime import private_attachment_program
 
 pytestmark = pytest.mark.precommit
@@ -137,6 +141,43 @@ def test_provider_spec_rejects_cross_agent_state_and_global_history(tmp_path: Pa
     writable.chmod(0o666)
     with pytest.raises(ValueError, match="provider_mount_not_private"):
         ProviderMount(writable, f"{CONTAINER_CODEX_HOME}/config.toml")
+
+
+@pytest.mark.parametrize(
+    ("destination", "error"),
+    [
+        ("/", "invalid_container_destination"),
+        ("/opt", "invalid_provider_mount_destination"),
+        ("/opt/toolchain", "invalid_provider_mount_destination"),
+        ("/opt/toolchain/bin/uv", "invalid_provider_mount_destination"),
+        ("/opt/.", "invalid_container_destination"),
+        ("/opt/./toolchain", "invalid_container_destination"),
+    ],
+)
+def test_provider_mount_destinations_cannot_shadow_the_toolchain(
+    tmp_path: Path, destination: str, error: str
+) -> None:
+    """Reserve the complete toolchain destination against later provider mounts."""
+    source = tmp_path / "provider-file"
+    source.write_text("read only\n")
+    source.chmod(0o600)
+    spec = _provider_spec(tmp_path, "agent-1")
+    assert spec.provider is not None
+    with pytest.raises(ValueError, match=error):
+        replace(
+            spec.provider,
+            mounts=(*spec.provider.mounts, ProviderMount(source, destination)),
+        )
+
+
+@pytest.mark.parametrize("delimiter", [",", "\n", "\r"])
+def test_provider_mount_destination_rejects_mount_grammar(tmp_path: Path, delimiter: str) -> None:
+    """Keep provider destinations out of Podman mount grammar."""
+    source = tmp_path / "provider-file"
+    source.write_text("read only\n")
+    source.chmod(0o600)
+    with pytest.raises(ValueError, match="invalid_container_destination"):
+        ProviderMount(source, f"{CONTAINER_CODEX_HOME}/config.toml{delimiter}rw")
 
 
 def _provider_snapshot(
@@ -342,6 +383,27 @@ def _prepare_runtime_root(root: Path) -> None:
         (root / name).mkdir(mode=0o700, exist_ok=True)
 
 
+def test_v2_runtime_loads_top_level_toolchain_into_provider_specs(
+    tmp_path: Path, trusted_toolchain_home: Path
+) -> None:
+    """Use the same top-level declaration for v2 provider containers."""
+    root = tmp_path.resolve()
+    _prepare_runtime_root(root)
+    value = _runtime_configuration(root)
+    toolchain = make_toolchain(root / "toolchain")
+    value["toolchain"] = {"root": str(toolchain.root), "interpreter": "bin/python3.13"}
+    path = _write_runtime_configuration(root, value)
+    instance = _runtime_worker(root)
+    try:
+        configuration = runtime.RuntimeConfiguration.load(path, instance)
+    finally:
+        instance.close()
+
+    assert configuration.toolchain == toolchain
+    assert [spec.toolchain for _identity, spec in configuration.environments] == [toolchain]
+    assert configuration.environments[0][1].document()["toolchain"] == toolchain.document()
+
+
 def test_runtime_v2_creates_one_private_agent_state_and_read_only_mounts(
     tmp_path: Path,
 ) -> None:
@@ -543,6 +605,26 @@ def test_provider_container_thread_parameters_use_outbound_network(
     assert parameters["runtimeWorkspaceRoots"] == ["/workspace"]
     assert parameters["config"]["permissions"]["fleet"]["network"] == {"enabled": True}
     assert parameters["config"]["shell_environment_policy"]["set"] == AGENT_ENVIRONMENT
+
+
+def test_toolchain_provider_thread_parameters_prefix_agent_path(
+    tmp_path: Path, trusted_toolchain_home: Path
+) -> None:
+    """Prefix the container toolchain bin directory for provider worker sessions."""
+    instance = _runtime_worker(tmp_path)
+    toolchain = make_toolchain(tmp_path / "toolchain")
+    try:
+        instance.toolchain = toolchain
+        instance.provider_container = True
+        parameters = instance._thread_parameters({"workspace": str(instance.workspace_root)})
+    finally:
+        instance.close()
+
+    assert parameters["config"]["shell_environment_policy"]["set"] == {
+        **AGENT_ENVIRONMENT,
+        "PATH": f"{toolchain.container_bin}:{AGENT_ENVIRONMENT['PATH']}",
+    }
+    assert AGENT_ENVIRONMENT["PATH"] == "/usr/bin:/bin"
 
 
 class ProviderRuntimeEngine:

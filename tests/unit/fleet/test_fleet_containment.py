@@ -526,3 +526,344 @@ def test_disposal_preserves_original_process_identities(tmp_path):
         ]
     finally:
         owner.close()
+
+
+def toolchain_files(root: Path, directory_name: str = "bin") -> None:
+    """Create a trusted interpreter and uv pair below one declared root."""
+    directory = root / directory_name
+    directory.mkdir(parents=True, exist_ok=True)
+    root.chmod(0o700)
+    for name in ("python3.13", "uv"):
+        executable = directory / name
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o700)
+
+
+@pytest.fixture(name="trusted_toolchain_home")
+def trusted_toolchain_home_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep temporary toolchains outside the simulated host home."""
+    home = tmp_path / "host-home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    return home
+
+
+def make_toolchain(root: Path):
+    """Construct the declared toolchain after creating its executable files."""
+    from hephaestus.fleet.containment import ContainerToolchain
+
+    toolchain_files(root)
+    return ContainerToolchain(root=root, interpreter=Path("bin/python3.13"))
+
+
+def add_toolchain_snapshot(snapshot: dict, spec) -> None:
+    """Give an engine snapshot the declared read-only mount and container PATH."""
+    snapshot["Mounts"].append(
+        {
+            "Type": "bind",
+            "Source": str(spec.toolchain.root),
+            "Destination": "/opt/toolchain",
+            "RW": False,
+        }
+    )
+    snapshot["Config"]["Env"] = [
+        entry if not entry.startswith("PATH=") else "PATH=/opt/toolchain/bin:/usr/bin:/bin"
+        for entry in snapshot["Config"]["Env"]
+    ]
+
+
+def test_toolchain_spec_round_trips_and_inspection_accepts_exact_mount(
+    tmp_path: Path, trusted_toolchain_home: Path
+) -> None:
+    """Retain and inspect only the declared read-only toolchain and finite PATH."""
+    from dataclasses import replace
+
+    from hephaestus.fleet.containment import TOOL_ENVIRONMENT, ContainerSpec
+
+    toolchain = make_toolchain(tmp_path / "toolchain")
+    spec = replace(specification(tmp_path), toolchain=toolchain)
+    document = json.loads(json.dumps(spec.document()))
+    assert document["toolchain"] == {
+        "root": str(toolchain.root),
+        "interpreter": str(toolchain.interpreter),
+    }
+    retained = ContainerSpec.from_document(document)
+    assert retained.toolchain == toolchain
+    assert toolchain.container_bin == "/opt/toolchain/bin"
+
+    engine = Engine()
+    engine.mutate = lambda snapshot: add_toolchain_snapshot(snapshot, spec)
+    owner = supervisor(tmp_path, engine)
+    try:
+        lease = owner.create(spec)
+        assert lease["spec"]["toolchain"] == document["toolchain"]
+        assert TOOL_ENVIRONMENT["PATH"] == "/usr/bin:/bin"
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize("shape", ["missing", "extra", "writable", "environment", "shadow"])
+def test_toolchain_inspection_rejects_undeclared_or_mutable_mounts(
+    tmp_path: Path, trusted_toolchain_home: Path, shape: str
+) -> None:
+    """Reject a missing, additional, writable, or wrongly exposed toolchain."""
+    from dataclasses import replace
+
+    spec = replace(specification(tmp_path), toolchain=make_toolchain(tmp_path / "toolchain"))
+    engine = Engine()
+
+    def mutate(snapshot: dict) -> None:
+        if shape != "missing":
+            add_toolchain_snapshot(snapshot, spec)
+        if shape == "extra":
+            snapshot["Mounts"].append(
+                {"Type": "bind", "Source": "/bin", "Destination": "/extra", "RW": False}
+            )
+        elif shape == "writable":
+            snapshot["Mounts"][-1]["RW"] = True
+        elif shape == "environment":
+            snapshot["Config"]["Env"] = [
+                entry if not entry.startswith("PATH=") else "PATH=/usr/bin:/bin"
+                for entry in snapshot["Config"]["Env"]
+            ]
+        elif shape == "shadow":
+            snapshot["Mounts"].append(
+                {
+                    "Type": "bind",
+                    "Source": str(spec.toolchain.root / "bin" / "uv"),
+                    "Destination": "/opt/toolchain/bin/uv",
+                    "RW": False,
+                }
+            )
+
+    engine.mutate = mutate
+    owner = supervisor(tmp_path, engine)
+    try:
+        with pytest.raises(ValueError, match="container_policy_mismatch"):
+            owner.create(spec)
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize(
+    "case,error",
+    [
+        ("root-writable", "invalid_toolchain_root"),
+        ("interpreter-missing", "invalid_toolchain_interpreter"),
+        ("interpreter-not-executable", "invalid_toolchain_interpreter"),
+        ("interpreter-writable", "invalid_toolchain_interpreter"),
+        ("interpreter-outside", "invalid_toolchain_interpreter"),
+        ("uv-missing", "invalid_toolchain_uv"),
+        ("uv-not-executable", "invalid_toolchain_uv"),
+        ("uv-writable", "invalid_toolchain_uv"),
+    ],
+)
+def test_toolchain_rejects_untrusted_executables(
+    tmp_path: Path, trusted_toolchain_home: Path, case: str, error: str
+) -> None:
+    """Require an owned, non-writable interpreter and adjacent uv inside the root."""
+    from hephaestus.fleet.containment import ContainerToolchain
+
+    root = tmp_path / "toolchain"
+    toolchain_files(root)
+    interpreter = Path("bin/python3.13")
+    if case == "root-writable":
+        root.chmod(0o775)
+    elif case == "interpreter-missing":
+        (root / interpreter).unlink()
+    elif case == "interpreter-not-executable":
+        (root / interpreter).chmod(0o600)
+    elif case == "interpreter-writable":
+        (root / interpreter).chmod(0o720)
+    elif case == "interpreter-outside":
+        outside = tmp_path / "python3.13"
+        outside.write_text("#!/bin/sh\nexit 0\n")
+        outside.chmod(0o700)
+        assert outside.is_file()
+        assert outside.stat().st_mode & 0o111
+        assert not outside.resolve().is_relative_to(root.resolve())
+        interpreter = Path("../python3.13")
+    elif case == "uv-missing":
+        (root / "bin/uv").unlink()
+    elif case == "uv-not-executable":
+        (root / "bin/uv").chmod(0o600)
+    elif case == "uv-writable":
+        (root / "bin/uv").chmod(0o720)
+    with pytest.raises(ValueError, match=error):
+        ContainerToolchain(root=root, interpreter=interpreter)
+
+
+@pytest.mark.parametrize("delimiter", [":", ",", "\n", "\r"])
+def test_toolchain_rejects_mount_and_path_grammar_delimiters(
+    tmp_path: Path, trusted_toolchain_home: Path, delimiter: str
+) -> None:
+    """Do not turn declared paths into Podman fields or additional PATH entries."""
+    from hephaestus.fleet.containment import ContainerToolchain
+
+    root = tmp_path / f"toolchain{delimiter}suffix"
+    toolchain_files(root)
+    with pytest.raises(ValueError, match="invalid_toolchain_root"):
+        ContainerToolchain(root=root, interpreter=Path("bin/python3.13"))
+
+    root = tmp_path / "toolchain"
+    directory_name = f"bin{delimiter}workspace"
+    toolchain_files(root, directory_name)
+    with pytest.raises(ValueError, match="invalid_toolchain_interpreter"):
+        ContainerToolchain(
+            root=root,
+            interpreter=Path(directory_name) / "python3.13",
+        )
+
+
+def test_retained_toolchain_cannot_add_an_agent_writable_path_entry(
+    tmp_path: Path, trusted_toolchain_home: Path
+) -> None:
+    """Reject an interpreter bin directory that would append /workspace to PATH."""
+    from hephaestus.fleet.containment import TOOL_ENVIRONMENT, container_environment
+
+    root = tmp_path / "toolchain"
+    toolchain_files(root, "bin:/workspace")
+    document = {
+        "root": str(root),
+        "interpreter": str(root / "bin:/workspace/python3.13"),
+    }
+    with pytest.raises(ValueError, match="invalid_toolchain_interpreter"):
+        container_environment(TOOL_ENVIRONMENT, document)
+
+
+def test_retained_toolchain_rejects_parent_components_in_environment_and_inspection(
+    tmp_path: Path, trusted_toolchain_home: Path
+) -> None:
+    """Reject retained traversal before PATH mapping and retained-spec inspection."""
+    from hephaestus.fleet.containment import TOOL_ENVIRONMENT, ContainerSpec, container_environment
+
+    root = tmp_path / "toolchain"
+    toolchain_files(root)
+    outside = specification(tmp_path).workspace / "python3.13"
+    outside.write_text("#!/bin/sh\nexit 0\n")
+    outside.chmod(0o700)
+    document = {
+        "root": str(root),
+        "interpreter": str(root / "bin/../../workspace/python3.13"),
+    }
+    with pytest.raises(ValueError, match="invalid_toolchain_interpreter"):
+        container_environment(TOOL_ENVIRONMENT, document)
+
+    retained = specification(tmp_path).document()
+    retained["toolchain"] = document
+    with pytest.raises(ValueError, match="invalid_toolchain_interpreter"):
+        ContainerSpec.from_document(retained)
+
+
+@pytest.mark.parametrize("name", [".cache", "sessions", "history", "confidential"])
+def test_toolchain_rejects_private_descendant_paths(
+    tmp_path: Path, trusted_toolchain_home: Path, name: str
+) -> None:
+    """Do not disclose agent cache, session, history, or confidential descendants."""
+    from hephaestus.fleet.containment import ContainerToolchain
+
+    root = tmp_path / "toolchain"
+    toolchain_files(root)
+    private = root / name / "state.json"
+    private.parent.mkdir()
+    private.write_text("{}")
+    with pytest.raises(ValueError, match="invalid_toolchain_root"):
+        ContainerToolchain(root=root, interpreter=Path("bin/python3.13"))
+
+
+@pytest.mark.parametrize("relative", ["cache/uv", ".codex/auth.json", "credentials.json"])
+def test_toolchain_rejects_undeclared_descendant_payloads(
+    tmp_path: Path, trusted_toolchain_home: Path, relative: str
+) -> None:
+    """Expose no payload beyond the declared interpreter, uv, and their parent directories."""
+    from hephaestus.fleet.containment import ContainerToolchain
+
+    root = tmp_path / "toolchain"
+    toolchain_files(root)
+    descendant = root / relative
+    descendant.parent.mkdir(parents=True, exist_ok=True)
+    descendant.write_text("synthetic credential or cached executable\n")
+    with pytest.raises(ValueError, match="invalid_toolchain_root"):
+        ContainerToolchain(root=root, interpreter=Path("bin/python3.13"))
+
+
+def test_toolchain_rejects_a_descendant_that_resolves_outside_the_root(
+    tmp_path: Path, trusted_toolchain_home: Path
+) -> None:
+    """Reject a toolchain link that can expose an agent-writable external path."""
+    from hephaestus.fleet.containment import ContainerToolchain
+
+    root = tmp_path / "toolchain"
+    toolchain_files(root)
+    outside = tmp_path / "workspace"
+    outside.mkdir()
+    (root / "bin" / "agent-state").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="invalid_toolchain_root"):
+        ContainerToolchain(root=root, interpreter=Path("bin/python3.13"))
+
+
+@pytest.mark.parametrize("location", ["root", "interpreter"])
+def test_toolchain_history_paths_use_toolchain_error_codes(
+    tmp_path: Path, trusted_toolchain_home: Path, location: str
+) -> None:
+    """Classify history-bearing declarations by the rejected toolchain component."""
+    from hephaestus.fleet.containment import ContainerToolchain
+
+    root = tmp_path / ("sessions" if location == "root" else "toolchain")
+    toolchain_files(root)
+    interpreter = Path("bin/python3.13")
+    if location == "interpreter":
+        (root / "bin").rename(root / "sessions")
+        interpreter = Path("sessions/python3.13")
+    error = f"invalid_toolchain_{location}"
+    with pytest.raises(ValueError, match=error):
+        ContainerToolchain(root=root, interpreter=interpreter)
+
+
+@pytest.mark.parametrize("overlap", ["equal", "inside", "outside"])
+def test_toolchain_rejects_every_home_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overlap: str
+) -> None:
+    """Expose neither the host home nor a parent that contains it."""
+    from hephaestus.fleet.containment import ContainerToolchain
+
+    home = tmp_path / "home"
+    root = home if overlap == "equal" else home / "toolchain"
+    if overlap == "outside":
+        root = tmp_path / "toolchain"
+        home = root / "home"
+    toolchain_files(root)
+    home.mkdir(exist_ok=True)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    with pytest.raises(ValueError, match="invalid_toolchain_root"):
+        ContainerToolchain(root=root, interpreter=Path("bin/python3.13"))
+
+
+def test_toolchain_rejects_a_symlink_root_and_workspace_overlap(
+    tmp_path: Path, trusted_toolchain_home: Path
+) -> None:
+    """Do not redirect the root or overlap its read-only mount with the workspace."""
+    from dataclasses import replace
+
+    from hephaestus.fleet.containment import ContainerToolchain
+
+    root = tmp_path / "toolchain"
+    toolchain_files(root)
+    link = tmp_path / "toolchain-link"
+    link.symlink_to(root, target_is_directory=True)
+    with pytest.raises(ValueError, match="invalid_toolchain_root"):
+        ContainerToolchain(root=link, interpreter=Path("bin/python3.13"))
+    with pytest.raises(ValueError, match="toolchain_workspace_overlap"):
+        replace(specification(tmp_path), toolchain=make_toolchain(tmp_path / "workspace"))
+
+    other = tmp_path / "other"
+    other.mkdir()
+    spec = specification(other)
+    with pytest.raises(ValueError, match="toolchain_workspace_overlap"):
+        replace(spec, toolchain=make_toolchain(other / "workspace/toolchain"))
+
+    parent = tmp_path / "parent"
+    toolchain = make_toolchain(parent)
+    parent_spec = replace(specification(tmp_path), workspace=parent / "bin")
+    with pytest.raises(ValueError, match="toolchain_workspace_overlap"):
+        replace(parent_spec, toolchain=toolchain)
