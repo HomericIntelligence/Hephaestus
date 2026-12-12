@@ -4110,6 +4110,40 @@ class TestPlanReviewPanelFollowups:
         assert recovered.canonical_review is None
         assert recovered.progress.phase == "aggregating"
 
+    def test_stream_policy_check_covers_effective_selection(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        """Recovery compares the stream's effective provider and model."""
+        from hephaestus.automation.pipeline.stages.plan_review import plan_review as pr_module
+
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 724, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        ctx = _panel_ctx(make_ctx, github, store)
+        item = make_work_item(
+            issue=724, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        policy = ctx.config.plan_review_panel
+        config = pr_module._panel_stream_config(policy, "aggregate")
+        stale = SimpleNamespace(
+            reviewer_config=config, provider="claude", model="old-effective-model"
+        )
+        assert (
+            stage._panel_stream_matches_policy(stale, policy, "aggregate", item=item, ctx=ctx)
+            is False
+        )
+        selection = policy.aggregator
+        provider = selection.agent or pr_module.agent_provider(ctx, "plan-reviewer")
+        model = selection.model_reference() or pr_module._selected_reviewer_model(item, ctx)
+        stored_model, _ = pr_module._durable_reviewer_selection(provider, model)
+        current = SimpleNamespace(reviewer_config=config, provider=provider, model=stored_model)
+        assert (
+            stage._panel_stream_matches_policy(current, policy, "aggregate", item=item, ctx=ctx)
+            is True
+        )
+
     def test_over_limit_aggregate_input_does_not_poison_the_item(
         self, make_ctx: Any, make_work_item: Any, tmp_path: Path
     ) -> None:

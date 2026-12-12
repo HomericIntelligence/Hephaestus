@@ -2119,12 +2119,30 @@ class PlanReviewStage(Stage):
         return JobRequest(job, on_done_state="REVIEW_WAIT")
 
     @staticmethod
-    def _panel_stream_matches_policy(stream: Any, policy: Any, role: str) -> bool:
-        """Return whether a stored stream matches the configured panel policy."""
+    def _panel_stream_matches_policy(
+        stream: Any,
+        policy: Any,
+        role: str,
+        *,
+        item: WorkItem,
+        ctx: StageContext,
+        slot_key: str = "",
+    ) -> bool:
+        """Return whether a stored stream matches the effective panel policy."""
         expected = _panel_stream_config(policy, role)
-        return bool(
-            all(stream.reviewer_config.get(key) == value for key, value in expected.items())
-        )
+        if not all(stream.reviewer_config.get(key) == value for key, value in expected.items()):
+            return False
+        if role == "participant":
+            slot = next((slot for slot in policy.reviewers if slot.slot_key == slot_key), None)
+            if slot is None:
+                return False
+            selection = slot.selection
+        else:
+            selection = policy.aggregator
+        provider = selection.agent or agent_provider(ctx, "plan-reviewer")
+        model = selection.model_reference() or _selected_reviewer_model(item, ctx)
+        stored_model, _ = _durable_reviewer_selection(provider, model)
+        return bool(stream.provider == provider and stream.model == stored_model)
 
     def _panel_recover_completed_streams(
         self,
@@ -2144,6 +2162,7 @@ class PlanReviewStage(Stage):
                 stream_key = self._panel_stream_key(item, role="participant", slot_key=slot_key)
             elif panel.progress.phase == "aggregating":
                 role = "aggregate"
+                slot_key = ""
                 stream_key = self._panel_stream_key(item, role="aggregate")
             else:
                 return panel
@@ -2155,7 +2174,9 @@ class PlanReviewStage(Stage):
             # The panel state restart does not itself reset the stored stream.
             if (
                 stream is None
-                or not self._panel_stream_matches_policy(stream, policy, role)
+                or not self._panel_stream_matches_policy(
+                    stream, policy, role, item=item, ctx=ctx, slot_key=slot_key
+                )
                 or stream.state != "completed"
                 or not stream.session_id
             ):
