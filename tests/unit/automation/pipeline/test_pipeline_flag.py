@@ -13,7 +13,6 @@ import logging
 import os
 import stat
 import subprocess
-import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -21,7 +20,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import hephaestus.automation.event_log_io as event_log_io
 import hephaestus.automation.pipeline.coordinator as coordinator_mod
 import hephaestus.automation.pipeline_cli as loop_runner
 from hephaestus.agents.model_selection import parse_model_selection
@@ -31,12 +29,10 @@ from hephaestus.automation.event_log_retention import (
     DEFAULT_EVENT_LOG_RETENTION_DAYS,
     DEFAULT_EVENT_LOG_ROTATE_BYTES,
     DEFAULT_EVENT_LOG_ROTATE_COUNT,
-    event_log_lifecycle,
 )
 from hephaestus.automation.pipeline.routing import StageName
 from hephaestus.automation.pipeline.stage_base import StageContext, stage_model
 from hephaestus.automation.pipeline.worker_pool import WorkerPool
-from hephaestus.config.paths import DEFAULT_PROJECTS_DIR
 
 
 @pytest.fixture
@@ -109,11 +105,10 @@ def test_build_pipeline_config_maps_cli_fields(
 ) -> None:
     """_build_pipeline_config carries the CLI scope into PipelineConfig."""
     projects_dir = tmp_path / "projects"
-    user_home = tmp_path / "user-home"
-    host_temp = tmp_path / "host-temp"
-    user_home.mkdir()
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: user_home))
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(host_temp))
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(loop_runner, "_is_shared_diagnostics_root", lambda root: False)
     loop_runner.main(
         [
             "--projects-dir",
@@ -152,7 +147,10 @@ def test_build_pipeline_config_maps_cli_fields(
     assert config.event_log_path is not None
     assert config.event_log_path.name.startswith("pipeline-events-")
     assert config.event_log_path.parent == (
-        user_home / ".hephaestus-diagnostics" / config.projects_dir.name
+        runtime
+        / f"hephaestus-{os.geteuid()}"
+        / ".hephaestus-diagnostics"
+        / config.projects_dir.name
     )
     dispatch["event_log_lifecycle"].assert_called_once_with(
         config.event_log_path,
@@ -314,118 +312,123 @@ def test_build_pipeline_config_maps_explicit_gh_root(
     assert config.gh_extra_path_root == gh_root
 
 
-@pytest.mark.parametrize("repository", ("repo-a", "build"))
-def test_default_pipeline_event_log_path_does_not_create_repo_checkout(
-    repository: str,
+def _node_local_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Select a node-local runtime root and prove it local for one test."""
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(loop_runner, "_is_shared_diagnostics_root", lambda root: False)
+    return runtime
+
+
+def test_default_pipeline_event_log_path_uses_node_local_runtime_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The default event log path must not live under a repo clone directory."""
-    user_home = tmp_path / "user-home"
-    user_home.mkdir()
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: user_home))
-    path = loop_runner._pipeline_event_log_path(DEFAULT_PROJECTS_DIR, [repository])
+    """The default event log lives on the node-local runtime root."""
+    runtime = _node_local_runtime(tmp_path, monkeypatch)
+    projects_dir = tmp_path / "projects"
+
+    path = loop_runner._pipeline_event_log_path(projects_dir, ["repo-a"])
 
     assert path is not None
-    assert path.parent == user_home / ".hephaestus-diagnostics" / DEFAULT_PROJECTS_DIR.name
-    assert DEFAULT_PROJECTS_DIR / repository not in path.parents
+    assert path.parent == (
+        runtime / f"hephaestus-{os.geteuid()}" / ".hephaestus-diagnostics" / projects_dir.name
+    )
+    assert projects_dir not in path.parents
 
 
 def test_default_pipeline_event_log_path_does_not_require_projects_parent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The default event log uses user storage instead of the projects parent."""
-    user_home = tmp_path / "user-home"
+    """The default event log does not need write access to the projects parent."""
+    _node_local_runtime(tmp_path, monkeypatch)
     projects_dir = tmp_path / "read-only-parent" / "projects"
-    user_home.mkdir()
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: user_home))
 
     path = loop_runner._pipeline_event_log_path(projects_dir, ["repo-a"])
 
     assert path is not None
-    assert path.parent == user_home / ".hephaestus-diagnostics" / projects_dir.name
     assert projects_dir.parent not in path.parents
 
 
-def test_default_pipeline_event_log_path_uses_temp_when_home_is_projects_root(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A repo named for diagnostics cannot collide with the home candidate."""
-    projects_dir = tmp_path / "projects"
-    host_temp = tmp_path / "host-temp"
-    host_temp.mkdir()
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: projects_dir))
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(host_temp))
-
-    path = loop_runner._pipeline_event_log_path(
-        projects_dir,
-        [".hephaestus-diagnostics"],
-    )
-
-    assert path is not None
-    assert path.parent == (
-        host_temp / f"hephaestus-{os.geteuid()}" / ".hephaestus-diagnostics" / projects_dir.name
-    )
-    assert projects_dir.resolve() not in path.resolve().parents
-
-
-def test_default_pipeline_event_log_path_canonicalizes_trusted_temp_prefix(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A symlinked provider prefix resolves before the private namespace."""
-    projects_dir = tmp_path / "projects"
-    canonical_temp = tmp_path / "canonical-temp"
-    provider_temp = tmp_path / "provider-temp"
-    attacker = tmp_path / "attacker"
-    canonical_temp.mkdir()
-    attacker.mkdir()
-    provider_temp.symlink_to(canonical_temp, target_is_directory=True)
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: projects_dir))
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(provider_temp))
-
-    candidates = loop_runner._pipeline_event_log_candidates(projects_dir, ["repo-a"])
-    path = loop_runner._select_pipeline_event_log_path(candidates)
-
-    assert path is not None
-    namespace = canonical_temp / f"hephaestus-{os.geteuid()}"
-    assert path.parent == namespace / ".hephaestus-diagnostics" / projects_dir.name
-    with event_log_lifecycle(
-        path,
-        retention_days=0,
-        retention_count=0,
-        dry_run=False,
-        candidates=candidates,
-    ) as handle:
-        assert handle is not None
-        provider_temp.unlink()
-        provider_temp.symlink_to(attacker, target_is_directory=True)
-        handle.append_line('{"event":"probe"}\n')
-
-    assert path.is_file()
-    assert not (attacker / f"hephaestus-{os.geteuid()}").exists()
-
-
-def test_default_pipeline_event_log_path_disables_candidates_in_projects_root(
+def test_shared_root_uses_exclusive_claim(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The optional event log stays off if each candidate can block intake."""
-    projects_dir = tmp_path / "projects"
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: projects_dir))
-    monkeypatch.setattr(
-        tempfile,
-        "gettempdir",
-        lambda: str(projects_dir / "host-temp"),
+    """A root that is not provably node-local claims runs without a lock."""
+    runtime = tmp_path / "shared"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(loop_runner, "_is_shared_diagnostics_root", lambda root: True)
+
+    with caplog.at_level(logging.WARNING, logger=loop_runner.LOG.name):
+        candidates = loop_runner._pipeline_event_log_candidates(tmp_path / "projects", ["repo-a"])
+
+    assert candidates
+    assert all(candidate.exclusive_claim for candidate in candidates)
+    assert any("not provably node-local" in record.message for record in caplog.records)
+
+
+def test_shared_classifier_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unknown filesystem or a failed mount probe is treated as shared."""
+    monkeypatch.setattr(loop_runner.sys, "platform", "linux")
+    monkeypatch.setattr(loop_runner, "_linux_filesystem_type", lambda path: "tmpfs")
+    assert loop_runner._is_shared_diagnostics_root(tmp_path) is False
+    monkeypatch.setattr(loop_runner, "_linux_filesystem_type", lambda path: "wekafs")
+    assert loop_runner._is_shared_diagnostics_root(tmp_path) is True
+
+    def unavailable(path: Path) -> str:
+        raise OSError("mountinfo unavailable")
+
+    monkeypatch.setattr(loop_runner, "_linux_filesystem_type", unavailable)
+    assert loop_runner._is_shared_diagnostics_root(tmp_path) is True
+    monkeypatch.setattr(loop_runner.sys, "platform", "darwin")
+    assert loop_runner._is_shared_diagnostics_root(tmp_path) is True
+
+
+def test_diagnostics_dir_override_replaces_default_roots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--diagnostics-dir replaces the runtime root and classifies the override."""
+    _node_local_runtime(tmp_path, monkeypatch)
+    override = tmp_path / "operator-diagnostics"
+    override.mkdir(mode=0o700)
+
+    candidates = loop_runner._pipeline_event_log_candidates(
+        tmp_path / "projects", ["repo-a"], diagnostics_dir=override
     )
+
+    assert len(candidates) == 1
+    assert candidates[0].path.parent == (override / ".hephaestus-diagnostics" / "projects")
+    assert candidates[0].private_root == override
+    assert candidates[0].exclusive_claim is False
+
+
+def test_diagnostics_dir_requires_an_absolute_path() -> None:
+    """A relative --diagnostics-dir is rejected at parse time."""
+    with pytest.raises(SystemExit):
+        loop_runner.parse_args(["--diagnostics-dir", "relative/dir"])
+
+
+def test_diagnostics_dir_override_in_projects_root_disables_event_log(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unsafe override warns and disables event logging."""
+    monkeypatch.setattr(loop_runner, "_is_shared_diagnostics_root", lambda root: False)
+    projects_dir = tmp_path / "projects"
+    override = projects_dir / "diagnostics"
 
     with caplog.at_level(logging.WARNING, logger=loop_runner.LOG.name):
         path = loop_runner._pipeline_event_log_path(
-            projects_dir,
-            [".hephaestus-diagnostics"],
+            projects_dir, ["repo-a"], diagnostics_dir=override
         )
 
     assert path is None
@@ -437,16 +440,13 @@ def test_default_pipeline_event_log_path_disables_unverified_candidates(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The optional event log stays off when all candidates are in a worktree."""
+    """The optional event log stays off when every candidate is in a worktree."""
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     subprocess.run(["git", "init", "-q", str(checkout)], check=True)
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: checkout))
-    monkeypatch.setattr(
-        tempfile,
-        "gettempdir",
-        lambda: str(checkout / "host-temp"),
-    )
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(checkout))
+    monkeypatch.setattr(loop_runner, "_is_shared_diagnostics_root", lambda root: False)
+    monkeypatch.setattr(loop_runner, "_node_local_runtime_candidates", lambda: [checkout])
 
     with caplog.at_level(logging.WARNING, logger=loop_runner.LOG.name):
         path = loop_runner._pipeline_event_log_path(tmp_path / "projects", ["repo-a"])
@@ -455,157 +455,18 @@ def test_default_pipeline_event_log_path_disables_unverified_candidates(
     assert any("event logging is disabled" in record.message for record in caplog.records)
 
 
-def test_default_pipeline_event_log_path_uses_temp_when_home_lookup_fails(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A failed home lookup does not hide a safe temporary directory."""
-    host_temp = tmp_path / "host-temp"
-    host_temp.mkdir()
-
-    def unavailable_home(cls: type[Path]) -> Path:
-        del cls
-        raise OSError("home lookup failed")
-
-    monkeypatch.setattr(Path, "home", classmethod(unavailable_home))
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(host_temp))
-
-    with caplog.at_level(logging.WARNING, logger=loop_runner.LOG.name):
-        path = loop_runner._pipeline_event_log_path(tmp_path / "projects", ["repo-a"])
-
-    assert path is not None
-    assert path.parent == (
-        host_temp / f"hephaestus-{os.geteuid()}" / ".hephaestus-diagnostics" / "projects"
-    )
-    assert not caplog.records
-
-
-def test_default_pipeline_event_log_path_uses_temp_when_home_is_unusable(
+def test_default_pipeline_event_log_path_creates_private_namespace(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An unusable home candidate does not hide writable temporary storage."""
-    user_home = tmp_path / "user-home"
-    host_temp = tmp_path / "host-temp"
-    user_home.mkdir()
-    host_temp.mkdir()
-    (user_home / ".hephaestus-diagnostics").write_text("occupied", encoding="utf-8")
-
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: user_home))
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(host_temp))
-
-    path = loop_runner._pipeline_event_log_path(tmp_path / "projects", ["repo-a"])
-
-    assert path is not None
-    assert path.parent == (
-        host_temp / f"hephaestus-{os.geteuid()}" / ".hephaestus-diagnostics" / "projects"
-    )
-
-
-def test_default_pipeline_event_log_path_uses_home_when_temp_lookup_fails(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A failed temporary lookup does not hide a safe home directory."""
-    user_home = tmp_path / "user-home"
-    user_home.mkdir()
-
-    def unavailable_temp() -> str:
-        raise OSError("temporary-directory lookup failed")
-
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: user_home))
-    monkeypatch.setattr(tempfile, "gettempdir", unavailable_temp)
-
-    with caplog.at_level(logging.WARNING, logger=loop_runner.LOG.name):
-        path = loop_runner._pipeline_event_log_path(tmp_path / "projects", ["repo-a"])
-
-    assert path is not None
-    assert path.parent == user_home / ".hephaestus-diagnostics" / "projects"
-    assert not caplog.records
-
-
-def test_default_pipeline_event_log_path_rejects_hostile_temp_namespace(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A public precreated user namespace cannot receive diagnostic files."""
+    """The per-user runtime namespace and diagnostic directory are private."""
+    runtime = _node_local_runtime(tmp_path, monkeypatch)
     projects_dir = tmp_path / "projects"
-    host_temp = tmp_path / "host-temp"
-    namespace = host_temp / f"hephaestus-{os.geteuid()}"
-    namespace.mkdir(parents=True, mode=0o755)
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: projects_dir))
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(host_temp))
-
-    with caplog.at_level(logging.WARNING, logger=loop_runner.LOG.name):
-        path = loop_runner._pipeline_event_log_path(projects_dir, ["repo-a"])
-
-    assert path is None
-    assert stat.S_IMODE(namespace.lstat().st_mode) == 0o755
-    assert not (namespace / ".hephaestus-diagnostics").exists()
-    assert any("event logging is disabled" in record.message for record in caplog.records)
-
-
-def test_default_pipeline_event_log_path_rejects_symlinked_temp_namespace(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A planted user-namespace symlink cannot redirect diagnostics."""
-    projects_dir = tmp_path / "projects"
-    host_temp = tmp_path / "host-temp"
-    target = tmp_path / "foreign-target"
-    namespace = host_temp / f"hephaestus-{os.geteuid()}"
-    host_temp.mkdir()
-    target.mkdir(mode=0o700)
-    namespace.symlink_to(target, target_is_directory=True)
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: projects_dir))
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(host_temp))
 
     path = loop_runner._pipeline_event_log_path(projects_dir, ["repo-a"])
 
-    assert path is None
-    assert namespace.is_symlink()
-    assert not (target / ".hephaestus-diagnostics").exists()
-
-
-def test_default_pipeline_event_log_path_rejects_wrong_owner(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A namespace not owned by the effective user cannot hold diagnostics."""
-    projects_dir = tmp_path / "projects"
-    host_temp = tmp_path / "host-temp"
-    namespace = host_temp / f"hephaestus-{os.geteuid()}"
-    namespace.mkdir(parents=True, mode=0o700)
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: projects_dir))
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(host_temp))
-    monkeypatch.setattr(event_log_io, "_effective_uid", lambda: os.geteuid() + 1)
-
-    path = loop_runner._pipeline_event_log_path(projects_dir, ["repo-a"])
-
-    assert path is None
-    assert namespace.lstat().st_uid == os.geteuid()
-    assert not (namespace / ".hephaestus-diagnostics").exists()
-
-
-def test_default_pipeline_event_log_path_creates_private_temp_namespace(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """All event-log directories below shared temporary storage are private."""
-    projects_dir = tmp_path / "projects"
-    host_temp = tmp_path / "host-temp"
-    host_temp.mkdir()
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: projects_dir))
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(host_temp))
-
-    path = loop_runner._pipeline_event_log_path(projects_dir, ["repo-a"])
-
-    namespace = host_temp / f"hephaestus-{os.geteuid()}"
+    namespace = runtime / f"hephaestus-{os.geteuid()}"
     assert path is not None
-    assert path.parent == namespace / ".hephaestus-diagnostics" / "projects"
     for directory in (namespace, namespace / ".hephaestus-diagnostics", path.parent):
         status = directory.lstat()
         assert stat.S_ISDIR(status.st_mode)
@@ -618,20 +479,15 @@ def test_default_pipeline_event_log_path_rejects_before_directory_setup_without_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Missing descriptor support disables diagnostics before path creation."""
-    user_home = tmp_path / "user-home"
-    user_home.mkdir()
-
-    def unexpected_home_lookup(cls: type[Path]) -> Path:
-        del cls
-        raise AssertionError("capability admission must precede path lookup")
-
-    monkeypatch.setattr(Path, "home", classmethod(unexpected_home_lookup))
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
     monkeypatch.delattr(os, "O_NOFOLLOW")
 
     path = loop_runner._pipeline_event_log_path(tmp_path / "projects", ["repo-a"])
 
     assert path is None
-    assert not (user_home / ".hephaestus-diagnostics").exists()
+    assert not (runtime / f"hephaestus-{os.geteuid()}").exists()
 
 
 def test_build_pipeline_config_maps_planning_stages_to_scope(

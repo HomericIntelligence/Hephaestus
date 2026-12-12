@@ -35,7 +35,12 @@ _ROTATED_SUFFIX = re.compile(
 
 
 def event_log_io_supported() -> bool:
-    """Return whether the host supports the required descriptor operations."""
+    """Return whether the host supports the required descriptor operations.
+
+    This is descriptor-level admission only. A root on a shared filesystem
+    uses an exclusive-create claim and needs no advisory lock, so this check
+    does not require ``fcntl``. See ``event_log_locking_supported``.
+    """
     required_dir_fd = (os.mkdir, os.open, os.rename, os.stat, os.unlink)
     return (
         os.name == "posix"
@@ -46,8 +51,16 @@ def event_log_io_supported() -> bool:
         and os.listdir in os.supports_fd
         and callable(getattr(os, "ftruncate", None))
         and callable(getattr(os, "geteuid", None))
-        and fcntl is not None
     )
+
+
+def event_log_locking_supported() -> bool:
+    """Return whether the host can take an advisory ``flock``.
+
+    Only a node-local root uses the flock posture. A shared root claims a run
+    with an exclusive create and never takes a lock.
+    """
+    return event_log_io_supported() and fcntl is not None
 
 
 def _effective_uid() -> int:
@@ -91,10 +104,16 @@ _STABLE_LOCK_STATES_GUARD = Lock()
 
 @dataclass(frozen=True)
 class EventLogCandidate:
-    """Describe one event-log path and its first private directory."""
+    """Describe one event-log path and its first private directory.
+
+    ``exclusive_claim`` selects the run-claim posture. The default ``False``
+    keeps the node-local flock posture. A shared root sets it to ``True`` and
+    claims the run with an exclusive create instead of an advisory lock.
+    """
 
     path: Path
     private_root: Path
+    exclusive_claim: bool = False
 
 
 class EventLogHandle:
@@ -107,18 +126,21 @@ class EventLogHandle:
         *,
         rotate_bytes: int = 0,
         rotate_count: int = 0,
+        exclusive_claim: bool = False,
     ) -> None:
         """Bind the display path, a directory descriptor, and rotation limits.
 
         ``rotate_bytes == 0`` disables size rotation. ``rotate_count`` bounds
         the rotated siblings retained next to the active log. All file
         operations use the bound descriptor, so a renamed parent cannot
-        redirect a rename, append, or unlink.
+        redirect a rename, append, or unlink. ``exclusive_claim`` selects the
+        shared-root claim posture, which never takes an advisory lock.
         """
         self.path = path
         self._directory_descriptor = directory_descriptor
         self.rotate_bytes = rotate_bytes
         self.rotate_count = rotate_count
+        self.exclusive_claim = exclusive_claim
         self._stable_lock_name = f".{path.name}.lock"
         lock_key = os.fspath(_absolute_path(path).parent / self._stable_lock_name)
         with _STABLE_LOCK_STATES_GUARD:
@@ -385,6 +407,13 @@ class EventLogHandle:
     def _append_lock(self) -> Iterator[None]:
         """Serialize one append without holding a thread lock for the whole run."""
         state = self._stable_lock_state
+        if self.exclusive_claim:
+            # A shared root takes no advisory lock. The exclusive-create run
+            # claim already excludes other processes; this mutex serializes
+            # threads in this process.
+            with state.append_mutex:
+                yield
+            return
         descriptor: int | None = None
         with state.append_mutex:
             if not state.run_active:
@@ -403,6 +432,19 @@ class EventLogHandle:
                             fcntl.flock(descriptor, fcntl.LOCK_UN)
                     finally:
                         os.close(descriptor)
+
+    def _claim_exclusive(self, name: str) -> None:
+        """Claim one name with an exclusive create and keep the inode.
+
+        The created file is the cross-process claim. The lifecycle unlinks a
+        per-run claim on clean exit; a crash leaves it for the pid-liveness
+        reclaim sweep.
+        """
+        try:
+            descriptor = self._open_file(name, exclusive=True)
+        except FileExistsError as exc:
+            raise LockUnavailableError(f"Lock already held: {self.path.parent / name}") from exc
+        os.close(descriptor)
 
     @contextmanager
     def _stable_lock(self, *, blocking: bool) -> Iterator[None]:
@@ -445,7 +487,11 @@ class EventLogHandle:
 
     @contextmanager
     def lock(self, name: str, *, blocking: bool) -> Iterator[None]:
-        """Hold one exclusive advisory lock in the bound directory."""
+        """Hold an exclusive claim or advisory lock in the bound directory."""
+        if self.exclusive_claim:
+            self._claim_exclusive(name)
+            yield
+            return
         if name == self._stable_lock_name:
             with self._stable_lock(blocking=blocking):
                 yield
@@ -526,6 +572,7 @@ def open_event_log_handle(
             descriptor,
             rotate_bytes=rotate_bytes,
             rotate_count=rotate_count,
+            exclusive_claim=candidate.exclusive_claim,
         )
     finally:
         os.close(descriptor)

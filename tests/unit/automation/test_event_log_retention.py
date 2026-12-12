@@ -202,10 +202,10 @@ def test_only_recognized_regular_logs_are_candidates(tmp_path: Path) -> None:
 
 
 def test_active_log_is_not_removed_by_concurrent_cleanup(tmp_path: Path) -> None:
-    """A lock held by another lifecycle makes a candidate ineligible."""
+    """A live sidecar claim makes a candidate ineligible."""
     now = datetime(2026, 1, 31, tzinfo=UTC)
-    active = _event_log(tmp_path, now - timedelta(days=31), 101)
-    current = _event_log(tmp_path, now, 102)
+    active = _event_log(tmp_path, now - timedelta(days=31), os.getpid())
+    current = _event_log(tmp_path, now, os.getpid())
 
     with event_log_lifecycle(
         active,
@@ -226,12 +226,14 @@ def test_active_log_is_not_removed_by_concurrent_cleanup(tmp_path: Path) -> None
     assert active.exists()
 
 
-def test_candidate_deletion_uses_stable_sidecar_lock(tmp_path: Path) -> None:
-    """Deleting a candidate never unlinks the inode used for activity locking."""
+def test_pruning_removes_one_stale_sidecar(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An expired log with a dead-pid sidecar loses both files."""
+    monkeypatch.setattr(event_log_retention, "_pid_running", lambda pid: False)
     now = datetime(2026, 1, 31, tzinfo=UTC)
     old = _event_log(tmp_path, now - timedelta(days=31), 101)
     current = _event_log(tmp_path, now, 102)
     old_lock = event_log_retention._event_log_lock_path(old)
+    old_lock.write_text("", encoding="utf-8")
 
     with event_log_lifecycle(
         current,
@@ -243,63 +245,29 @@ def test_candidate_deletion_uses_stable_sidecar_lock(tmp_path: Path) -> None:
         pass
 
     assert not old.exists()
-    assert old_lock.exists()
+    assert not old_lock.exists()
 
 
-def test_cleaner_first_interleaving_protects_recreated_log(
+def test_live_sidecar_blocks_count_retention(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A lifecycle waits on the stable lock while a cleaner deletes its old log."""
+    """A sidecar whose pid is live keeps its log above the count cap."""
+    monkeypatch.setattr(event_log_retention, "_pid_running", lambda pid: True)
     now = datetime(2026, 1, 31, tzinfo=UTC)
-    reused = _event_log(tmp_path, now - timedelta(days=31), 101)
-    cleaner_current = _event_log(tmp_path, now, 102)
-    cleaner_reached_unlink = Event()
-    allow_unlink = Event()
-    lifecycle_entered = Event()
-    original_unlink = event_log_retention._unlink_event_log
+    active = _event_log(tmp_path, now - timedelta(days=3), 101)
+    current = _event_log(tmp_path, now, 102)
+    event_log_retention._event_log_lock_path(active).write_text("", encoding="utf-8")
 
-    def paused_unlink(handle: EventLogHandle, log: event_log_retention._EventLog) -> None:
-        if log.path == reused:
-            cleaner_reached_unlink.set()
-            assert allow_unlink.wait(timeout=5)
-        original_unlink(handle, log)
+    with event_log_lifecycle(
+        current,
+        retention_days=0,
+        retention_count=1,
+        dry_run=False,
+        now=now,
+    ):
+        pass
 
-    def clean() -> None:
-        with event_log_lifecycle(
-            cleaner_current,
-            retention_days=30,
-            retention_count=0,
-            dry_run=False,
-            now=now,
-        ):
-            pass
-
-    def reuse() -> None:
-        with event_log_lifecycle(
-            reused,
-            retention_days=0,
-            retention_count=0,
-            dry_run=False,
-            now=now,
-        ):
-            reused.write_text("new run\n", encoding="utf-8")
-            lifecycle_entered.set()
-
-    monkeypatch.setattr(event_log_retention, "_unlink_event_log", paused_unlink)
-    cleaner = Thread(target=clean)
-    lifecycle = Thread(target=reuse)
-    cleaner.start()
-    assert cleaner_reached_unlink.wait(timeout=5)
-    lifecycle.start()
-    assert not lifecycle_entered.wait(timeout=0.1)
-    allow_unlink.set()
-    cleaner.join(timeout=5)
-    lifecycle.join(timeout=5)
-
-    assert not cleaner.is_alive()
-    assert not lifecycle.is_alive()
-    assert lifecycle_entered.is_set()
-    assert reused.read_text(encoding="utf-8") == "new run\n"
+    assert active.exists()
 
 
 def test_held_cleanup_lock_does_not_block_lifecycle(tmp_path: Path) -> None:
@@ -952,3 +920,191 @@ def test_probe_requires_effective_directory_relative_rename(
             handle.probe_write()
 
     assert list(tmp_path.iterdir()) == []
+
+
+def _orphan_sidecar(directory: Path, timestamp: datetime, pid: int) -> Path:
+    """Create a sidecar-shaped file with no matching log."""
+    sidecar = directory / (
+        f".pipeline-events-{timestamp.strftime('%Y%m%dT%H%M%SZ')}-{pid}.jsonl.lock"
+    )
+    sidecar.write_text("", encoding="utf-8")
+    return sidecar
+
+
+def test_orphan_sidecar_sweep_unlinks_dead_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sidecar with no log and a dead pid is removed."""
+    monkeypatch.setattr(event_log_retention, "_pid_running", lambda pid: False)
+    now = datetime(2026, 1, 31, tzinfo=UTC)
+    current = _event_log(tmp_path, now, 102)
+    orphan = _orphan_sidecar(tmp_path, now - timedelta(days=40), 101)
+
+    with event_log_lifecycle(
+        current, retention_days=0, retention_count=100, dry_run=False, now=now
+    ):
+        pass
+
+    assert not orphan.exists()
+
+
+def test_orphan_sidecar_sweep_skips_live_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sidecar whose pid is live is never removed."""
+    monkeypatch.setattr(event_log_retention, "_pid_running", lambda pid: True)
+    now = datetime(2026, 1, 31, tzinfo=UTC)
+    current = _event_log(tmp_path, now, 102)
+    orphan = _orphan_sidecar(tmp_path, now - timedelta(days=40), 101)
+
+    with event_log_lifecycle(
+        current, retention_days=0, retention_count=100, dry_run=False, now=now
+    ):
+        pass
+
+    assert orphan.exists()
+
+
+def test_orphan_sidecar_sweep_skips_sidecar_with_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sidecar with a matching log belongs to the prune passes."""
+    monkeypatch.setattr(event_log_retention, "_pid_running", lambda pid: False)
+    now = datetime(2026, 1, 31, tzinfo=UTC)
+    current = _event_log(tmp_path, now, 102)
+    kept = _event_log(tmp_path, now - timedelta(days=1), 101)
+    sidecar = event_log_retention._event_log_lock_path(kept)
+    sidecar.write_text("", encoding="utf-8")
+
+    with event_log_lifecycle(
+        current, retention_days=0, retention_count=100, dry_run=False, now=now
+    ):
+        pass
+
+    assert kept.exists()
+    assert sidecar.exists()
+
+
+def test_orphan_sidecar_sweep_never_touches_retention_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The retention-lock name does not match the sidecar shape."""
+    monkeypatch.setattr(event_log_retention, "_pid_running", lambda pid: False)
+    now = datetime(2026, 1, 31, tzinfo=UTC)
+    current = _event_log(tmp_path, now, 102)
+    retention_lock = tmp_path / event_log_retention._RETENTION_LOCK_NAME
+    retention_lock.write_text("", encoding="utf-8")
+
+    with event_log_lifecycle(
+        current, retention_days=0, retention_count=100, dry_run=False, now=now
+    ):
+        pass
+
+    assert retention_lock.exists()
+
+
+def test_orphan_sidecar_sweep_dry_run_preserves_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dry run reports the sidecar without removing it."""
+    monkeypatch.setattr(event_log_retention, "_pid_running", lambda pid: False)
+    now = datetime(2026, 1, 31, tzinfo=UTC)
+    current = _event_log(tmp_path, now, 102)
+    orphan = _orphan_sidecar(tmp_path, now - timedelta(days=40), 101)
+
+    with event_log_lifecycle(current, retention_days=0, retention_count=100, dry_run=True, now=now):
+        pass
+
+    assert orphan.exists()
+
+
+def test_orphan_sidecar_sweep_is_disabled_when_both_limits_are_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both zero limits disable retention and the orphan sweep."""
+    monkeypatch.setattr(event_log_retention, "_pid_running", lambda pid: False)
+    now = datetime(2026, 1, 31, tzinfo=UTC)
+    current = _event_log(tmp_path, now, 102)
+    orphan = _orphan_sidecar(tmp_path, now - timedelta(days=40), 101)
+
+    with event_log_lifecycle(current, retention_days=0, retention_count=0, dry_run=False, now=now):
+        pass
+
+    assert orphan.exists()
+
+
+def test_shared_candidate_claims_without_flock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shared candidate claims with an exclusive create and never locks."""
+    now = datetime(2026, 1, 31, tzinfo=UTC)
+    current = tmp_path / f"pipeline-events-{now.strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}.jsonl"
+    candidate = EventLogCandidate(path=current, private_root=tmp_path, exclusive_claim=True)
+    sidecar = event_log_retention._event_log_lock_path(current)
+
+    class _NoFlock:
+        def flock(self, *args: object, **kwargs: object) -> None:
+            raise AssertionError("a shared root must not call flock")
+
+    monkeypatch.setattr(event_log_io, "fcntl", _NoFlock())
+
+    with event_log_lifecycle(
+        current,
+        retention_days=0,
+        retention_count=0,
+        dry_run=False,
+        now=now,
+        candidates=(candidate,),
+    ) as handle:
+        assert handle is not None
+        assert sidecar.is_file()
+        handle.append_line('{"event":"probe"}\n')
+
+    assert not sidecar.exists()
+
+
+def test_shared_candidate_rejects_an_existing_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An existing sidecar makes the exclusive-create candidate unavailable."""
+    now = datetime(2026, 1, 31, tzinfo=UTC)
+    current = tmp_path / f"pipeline-events-{now.strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}.jsonl"
+    candidate = EventLogCandidate(path=current, private_root=tmp_path, exclusive_claim=True)
+    event_log_retention._event_log_lock_path(current).write_text("", encoding="utf-8")
+
+    with event_log_lifecycle(
+        current,
+        retention_days=0,
+        retention_count=0,
+        dry_run=False,
+        now=now,
+        candidates=(candidate,),
+    ) as handle:
+        assert handle is None
+
+
+def test_lock_admission_is_required_only_for_the_flock_posture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host without fcntl keeps the descriptor path for shared candidates."""
+    now = datetime(2026, 1, 31, tzinfo=UTC)
+    monkeypatch.setattr(event_log_io, "fcntl", None)
+    assert event_log_io.event_log_io_supported() is True
+    assert event_log_io.event_log_locking_supported() is False
+
+    local = tmp_path / f"pipeline-events-{now.strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}.jsonl"
+    with event_log_lifecycle(
+        local, retention_days=0, retention_count=0, dry_run=False, now=now
+    ) as handle:
+        assert handle is None
+
+    shared = EventLogCandidate(path=local, private_root=tmp_path, exclusive_claim=True)
+    with event_log_lifecycle(
+        local,
+        retention_days=0,
+        retention_count=0,
+        dry_run=False,
+        now=now,
+        candidates=(shared,),
+    ) as handle:
+        assert handle is not None
