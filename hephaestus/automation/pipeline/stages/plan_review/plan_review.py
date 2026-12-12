@@ -1696,7 +1696,7 @@ class PlanReviewStage(Stage):
             return StageOutcome(Disposition.FAIL_BACK, "plan_changed")
         return self._panel_aggregate_job(item, ctx, policy, request)
 
-    def _panel_apply_result(
+    def _panel_apply_result(  # noqa: C901 - participant and aggregate results share bounds
         self,
         item: WorkItem,
         ctx: StageContext,
@@ -1734,6 +1734,20 @@ class PlanReviewStage(Stage):
         if raw is None:
             return panel
         text = str(raw)
+        if kind == "participant" and not text.strip():
+            slot_key = str(current.get("slot_key") or "")
+            return panel.record_reviewer_failure(
+                slot_key=slot_key,
+                failure_class="empty_output",
+                retryable=True,
+                now_epoch_seconds=int(ctx.now()),
+            )
+        if kind != "participant" and len(text) > policy.aggregate_output_max_chars:
+            return panel.record_aggregator_failure(
+                failure_class="aggregate_output_too_large",
+                retryable=True,
+                now_epoch_seconds=int(ctx.now()),
+            )
         plan_revision = int(item.payload.get("plan_revision") or 1)
         fingerprint = plan_fingerprint(str(item.payload.get("plan_text") or ""))
         round_index = int(item.payload.get("review_round") or 0)
@@ -1769,14 +1783,16 @@ class PlanReviewStage(Stage):
             attempt = int(item.payload.get(_PANEL_CLARIFICATION_KEY, 0) or 0)
             stripped = text.strip()
             if stripped and attempt < REVIEW_VERDICT_CLARIFICATION_ATTEMPTS:
-                item.payload[_PANEL_CLARIFICATION_KEY] = attempt + 1
+                attempt += 1
+                item.payload[_PANEL_CLARIFICATION_KEY] = attempt
+                item.payload[_REVIEW_VERDICT_CLARIFICATION_KEY] = attempt
                 item.payload["unclassified_review_text"] = stripped
                 item.payload.setdefault(_ORIGINAL_REVIEW_TEXT_KEY, stripped)
                 logger.warning(
                     "plan_review:%s: invalid aggregate plan review verdict; "
                     "clarification attempt %d/%d requested",
                     item.issue,
-                    attempt + 1,
+                    attempt,
                     REVIEW_VERDICT_CLARIFICATION_ATTEMPTS,
                 )
                 return panel
@@ -1786,8 +1802,11 @@ class PlanReviewStage(Stage):
                 now_epoch_seconds=int(ctx.now()),
             )
         panel = self._panel_accept_aggregate_text(item, panel, text)
-        if panel.progress.phase == "complete" and store is not None and stream_key:
-            store.complete_stream(stream_key)
+        if panel.progress.phase == "complete":
+            if parsed.verdict == "NOGO":
+                item.payload["prior_review"] = text
+            if store is not None and stream_key:
+                store.complete_stream(stream_key)
         return panel
 
     def _start_panel(
@@ -2084,6 +2103,12 @@ class PlanReviewStage(Stage):
                 )
                 panel = panel.accept_participant(result)
             else:
+                if len(text) > policy.aggregate_output_max_chars:
+                    return panel.record_aggregator_failure(
+                        failure_class="aggregate_output_too_large",
+                        retryable=True,
+                        now_epoch_seconds=int(ctx.now()),
+                    )
                 panel = self._panel_accept_aggregate_text(item, panel, text)
                 if panel.progress.phase == "aggregating":
                     return panel
@@ -2097,7 +2122,7 @@ class PlanReviewStage(Stage):
     ) -> ReviewPanel:
         """Parse one aggregate body and accept it when it carries a verdict."""
         parsed = parse_plan_review_verdict(text)
-        if parsed.is_error:
+        if parsed.is_error or len(text) > panel.policy.aggregate_output_max_chars:
             return panel
         canonical = CanonicalReview(
             stage="plan_review",
@@ -2117,6 +2142,8 @@ class PlanReviewStage(Stage):
         parsed = parse_plan_review_verdict(canonical.body)
         if parsed.is_error:
             return _reviewer_failure(item, "invalid aggregate plan review verdict")
+        if parsed.verdict == "NOGO":
+            item.payload["prior_review"] = canonical.body
         item.payload["review_verdict"] = parsed
         logger.info(
             "plan_review:%s: accepted panel aggregate verdict=%s",
@@ -3297,17 +3324,6 @@ class PlanReviewStage(Stage):
             ctx: Stage context.
 
         """
-        if (
-            not result.ok
-            and result.pre_agent_failure
-            and item.state in {REVIEW_WAIT, DECOMP_GEN_WAIT}
-        ):
-            _record_pre_agent_failure(
-                item,
-                "review" if item.state == REVIEW_WAIT else "decomposition",
-                result,
-            )
-            return
         panel_current = item.payload.get(_PANEL_CURRENT_KEY)
         if item.state == REVIEW_WAIT and isinstance(panel_current, dict):
             stream_key = str(panel_current.get("stream_key") or "")
@@ -3332,11 +3348,26 @@ class PlanReviewStage(Stage):
                     return
             if not result.ok:
                 item.payload[_PANEL_FAILURE_KEY] = {
-                    "class": _panel_failure_class(result.error),
+                    "class": (
+                        "pre_agent_failure"
+                        if result.pre_agent_failure
+                        else _panel_failure_class(result.error)
+                    ),
                     "error": result.error or "agent job failed",
                 }
                 return
             item.payload[_PANEL_RAW_KEY] = result.value if isinstance(result.value, str) else ""
+            return
+        if (
+            not result.ok
+            and result.pre_agent_failure
+            and item.state in {REVIEW_WAIT, DECOMP_GEN_WAIT}
+        ):
+            _record_pre_agent_failure(
+                item,
+                "review" if item.state == REVIEW_WAIT else "decomposition",
+                result,
+            )
             return
         if _checkpoint_review_identity(item, result, ctx):
             return

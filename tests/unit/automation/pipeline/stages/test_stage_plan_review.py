@@ -3736,3 +3736,458 @@ class TestPlanReviewPanel:
         assert clarified.job.resume_session_id == "agg"
         assert clarified.job.prompt_kwargs["verdict_followup"] is True
         assert clarified.job.prompt_kwargs["participant_reviews"] == ["p0", "p1"]
+
+
+class TestPlanReviewPanelFollowups:
+    """Regression coverage for panel review findings."""
+
+    def _drive_to_aggregate(
+        self,
+        stage: PlanReviewStage,
+        item: Any,
+        ctx: Any,
+        *,
+        participant_text: str = "participant finding",
+    ) -> JobRequest:
+        item.state = "REVIEW_WAIT"
+        stage.step(item, ctx)
+        stage.on_job_done(item, JobResult(ok=True, value=participant_text, session_id="p0"), ctx)
+        stage.step(item, ctx)
+        stage.on_job_done(
+            item, JobResult(ok=True, value="second participant", session_id="p1"), ctx
+        )
+        aggregate = stage.step(item, ctx)
+        assert isinstance(aggregate, JobRequest)
+        return aggregate
+
+    def test_panel_nogo_sets_aggregate_prior_review(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 710, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        ctx = _panel_ctx(make_ctx, github, store)
+        item = make_work_item(
+            issue=710, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        self._drive_to_aggregate(stage, item, ctx)
+        aggregate_text = "aggregate findings\n\nstate:plan-no-go"
+        stage.on_job_done(item, JobResult(ok=True, value=aggregate_text, session_id="agg"), ctx)
+        assert stage.step(item, ctx) == Continue(next_state="EVAL")
+        item.state = "EVAL"
+        assert stage.step(item, ctx) == Continue(next_state="AMEND_WAIT")
+
+        assert item.payload["prior_review"] == aggregate_text
+        item.state = "AMEND_WAIT"
+        amend = stage.step(item, ctx)
+        assert isinstance(amend, JobRequest)
+        assert amend.job.prompt_builder is build_amend_prompt
+        assert amend.job.prompt_kwargs["prior_review"] == aggregate_text
+
+    def test_aggregator_failure_writes_no_label_and_charges_no_round(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 711, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        ctx = _panel_ctx(make_ctx, github, store)
+        item = make_work_item(
+            issue=711, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        self._drive_to_aggregate(stage, item, ctx)
+        stage.on_job_done(item, JobResult(ok=False, error="aggregate failed"), ctx)
+        retry = stage.step(item, ctx)
+        assert isinstance(retry, JobRequest)
+        stage.on_job_done(item, JobResult(ok=False, error="aggregate failed"), ctx)
+        outcome = stage.step(item, ctx)
+
+        assert isinstance(outcome, StageOutcome)
+        assert item.payload["review_round"] == 0
+        assert STATE_PLAN_GO not in github.labels.get(711, set())
+        assert STATE_PLAN_NO_GO not in github.labels.get(711, set())
+
+    def test_cancellation_before_publication_writes_nothing(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 712, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        ctx = _panel_ctx(make_ctx, github, store)
+        item = make_work_item(
+            issue=712, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        self._drive_to_aggregate(stage, item, ctx)
+        stage.on_job_done(
+            item,
+            JobResult(ok=True, value="aggregate\n\nstate:plan-go", session_id="agg"),
+            ctx,
+        )
+        assert stage.step(item, ctx) == Continue(next_state="EVAL")
+        item.state = "EVAL"
+        ctx.cancellation.set()
+
+        outcome = stage.step(item, ctx)
+
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition is Disposition.BLOCKED
+        assert STATE_PLAN_GO not in github.labels.get(712, set())
+        assert not any(
+            entry[0] == "gh_issue_upsert_comment" and entry[1][1] == PLAN_REVIEW_CANONICAL_MARKER
+            for entry in github.mutation_log
+        )
+
+    def test_publication_retry_does_not_rerun_panel(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        class FailOnceGithub(FakeStageGitHub):
+            def __init__(self) -> None:
+                super().__init__(labels=[STATE_NEEDS_PLAN])
+                self.failed = False
+
+            def upsert_issue_comment(
+                self,
+                issue_number: int,
+                marker: str,
+                body: str,
+                *,
+                legacy_marker: str | None = None,
+            ) -> None:
+                if not self.failed:
+                    self.failed = True
+                    raise RuntimeError("temporary publication failure")
+                super().upsert_issue_comment(
+                    issue_number, marker, body, legacy_marker=legacy_marker
+                )
+
+        github = FailOnceGithub()
+        _seed_canonical_plan(github, 713, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        ctx = _panel_ctx(make_ctx, github, store)
+        item = make_work_item(
+            issue=713, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        self._drive_to_aggregate(stage, item, ctx)
+        stage.on_job_done(
+            item,
+            JobResult(ok=True, value="aggregate\n\nstate:plan-go", session_id="agg"),
+            ctx,
+        )
+        assert stage.step(item, ctx) == Continue(next_state="EVAL")
+        item.state = "EVAL"
+        first = stage.step(item, ctx)
+        assert isinstance(first, StageOutcome) and first.disposition is Disposition.RETRY
+
+        item.state = "EVAL"
+        second = stage.step(item, ctx)
+
+        assert isinstance(second, StageOutcome)
+        assert second.disposition is Disposition.ADVANCE
+        assert item.payload["review_round"] == 1
+        assert github.labels[713] == {STATE_PLAN_GO}
+        canonical_upserts = [
+            entry
+            for entry in github.mutation_log
+            if entry[0] == "gh_issue_upsert_comment" and entry[1][1] == PLAN_REVIEW_CANONICAL_MARKER
+        ]
+        assert len(canonical_upserts) == 1
+
+    def test_panel_recovers_completed_participant_stream(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 714, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        ctx = _panel_ctx(make_ctx, github, store)
+        item = make_work_item(
+            issue=714, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        item.state = "REVIEW_WAIT"
+        first = stage.step(item, ctx)
+        assert isinstance(first, JobRequest)
+        stream_key = f"plan-review:{item.payload['plan_review_cycle_id']}:participant:slot-0"
+        store.bind_stream_session(stream_key, "p0")
+        store.append_stream_artifact(
+            stream_key,
+            kind="review",
+            content="recovered participant finding",
+            round_index=0,
+            plan_revision=1,
+            plan_fingerprint=plan_fingerprint("Plan v1"),
+        )
+        store.complete_stream(stream_key)
+
+        second = stage.step(item, ctx)
+
+        assert isinstance(second, JobRequest)
+        assert second.job.descr == "panel-participant-slot-1"
+
+    def test_panel_recovers_completed_aggregate_stream(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 715, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        ctx = _panel_ctx(make_ctx, github, store)
+        item = make_work_item(
+            issue=715, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        self._drive_to_aggregate(stage, item, ctx)
+        stream_key = f"plan-review:{item.payload['plan_review_cycle_id']}:round:1:aggregate"
+        store.bind_stream_session(stream_key, "agg")
+        store.append_stream_artifact(
+            stream_key,
+            kind="review",
+            content="recovered aggregate\n\nstate:plan-go",
+            round_index=0,
+            plan_revision=1,
+            plan_fingerprint=plan_fingerprint("Plan v1"),
+        )
+        store.complete_stream(stream_key)
+
+        recovered = stage.step(item, ctx)
+
+        assert recovered == Continue(next_state="EVAL")
+
+    def test_roster_provider_change_starts_fresh_participant_session(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 716, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        ctx = _panel_ctx(make_ctx, github, store)
+        item = make_work_item(
+            issue=716, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        item.state = "REVIEW_WAIT"
+        first = stage.step(item, ctx)
+        assert isinstance(first, JobRequest)
+        stage.on_job_done(item, JobResult(ok=True, value="p0", session_id="p0"), ctx)
+        assert isinstance(stage.step(item, ctx), JobRequest)
+        changed_spec = AgentSpec(agent="codex")
+        changed_policy = ReviewPanelPolicy(
+            reviewers=(
+                ReviewerSlot(slot_key="slot-0", selection=changed_spec),
+                ReviewerSlot(slot_key="slot-1", selection=changed_spec),
+            ),
+            aggregator=changed_spec,
+        )
+        changed_ctx = replace(ctx, config=replace(ctx.config, plan_review_panel=changed_policy))
+
+        fresh = stage.step(item, changed_ctx)
+
+        assert isinstance(fresh, JobRequest)
+        assert fresh.job.agent == "codex"
+        assert fresh.job.resume_session_id is None
+
+    def test_over_limit_aggregate_does_not_poison_the_item(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 717, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        spec = AgentSpec(agent="claude")
+        policy = ReviewPanelPolicy(
+            reviewers=(
+                ReviewerSlot(slot_key="slot-0", selection=spec),
+                ReviewerSlot(slot_key="slot-1", selection=spec),
+            ),
+            aggregator=spec,
+            aggregate_output_max_chars=20,
+        )
+        ctx = make_ctx(
+            github=github,
+            plan_review_sessions=store,
+            config_overrides={
+                "agent": "claude",
+                "plan_reviewer_spec": AgentSpec(agent="claude"),
+                "plan_review_panel": policy,
+            },
+        )
+        item = make_work_item(
+            issue=717, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        self._drive_to_aggregate(stage, item, ctx)
+        stage.on_job_done(
+            item,
+            JobResult(
+                ok=True,
+                value="x" * 30 + "\n\nstate:plan-go",
+                session_id="agg",
+            ),
+            ctx,
+        )
+
+        retry = stage.step(item, ctx)
+
+        assert isinstance(retry, JobRequest)
+        assert retry.job.descr == "panel-aggregate"
+        assert STATE_PLAN_GO not in github.labels.get(717, set())
+
+    def test_one_aggregate_charges_one_round(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 718, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        ctx = _panel_ctx(make_ctx, github, store)
+        item = make_work_item(
+            issue=718, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        self._drive_to_aggregate(stage, item, ctx)
+        stage.on_job_done(
+            item,
+            JobResult(ok=True, value="aggregate\n\nstate:plan-go", session_id="agg"),
+            ctx,
+        )
+        assert stage.step(item, ctx) == Continue(next_state="EVAL")
+        item.state = "EVAL"
+        stage.step(item, ctx)
+
+        assert item.payload["review_round"] == 1
+        assert item.attempts["plan_review_iter"] == 1
+
+    def test_go_feedback_receives_only_the_aggregate(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 719, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        ctx = _panel_ctx(make_ctx, github, store)
+        item = make_work_item(
+            issue=719, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        self._drive_to_aggregate(stage, item, ctx, participant_text="participant-only finding")
+        aggregate_text = "Medium: aggregate-only finding\n\nstate:plan-go"
+        stage.on_job_done(item, JobResult(ok=True, value=aggregate_text, session_id="agg"), ctx)
+        assert stage.step(item, ctx) == Continue(next_state="EVAL")
+        item.state = "EVAL"
+
+        assert stage.step(item, ctx) == Continue(next_state="FEEDBACK_WAIT")
+        assert item.payload["plan_review_findings"] == aggregate_text
+        assert "participant-only finding" not in item.payload["plan_review_findings"]
+
+    def test_aggregate_prompt_carries_writing_standard(self) -> None:
+        from hephaestus.automation.prompts.planning import get_plan_review_aggregate_prompt
+
+        prompt = get_plan_review_aggregate_prompt(
+            issue_number=1,
+            issue_title="T",
+            issue_body="B",
+            plan_text="P",
+            learnings="",
+            iteration=0,
+            prior_review=None,
+            participant_reviews=["one", "two"],
+        )
+
+        assert "ASD-STE100 Simplified Technical English, Issue 9" in prompt
+        assert "PARTICIPANT_REVIEW_1" in prompt
+        assert "PARTICIPANT_REVIEW_2" in prompt
+
+
+def test_panel_clarification_keeps_the_aggregate_body(
+    make_ctx: Any, make_work_item: Any, tmp_path: Path
+) -> None:
+    """A clarified aggregate publishes the aggregate body, not only the verdict."""
+    github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+    _seed_canonical_plan(github, 720, "Plan v1")
+    store = PlanReviewSessionStore(lambda: tmp_path)
+    ctx = _panel_ctx(make_ctx, github, store)
+    item = make_work_item(issue=720, state="ENTER", payload={"issue_title": "T", "issue_body": "B"})
+    stage = PlanReviewStage()
+    assert stage.on_enter(item, ctx) is None
+    item.state = "REVIEW_WAIT"
+    stage.step(item, ctx)
+    stage.on_job_done(item, JobResult(ok=True, value="p0", session_id="p0"), ctx)
+    stage.step(item, ctx)
+    stage.on_job_done(item, JobResult(ok=True, value="p1", session_id="p1"), ctx)
+    stage.step(item, ctx)
+    stage.on_job_done(
+        item,
+        JobResult(ok=True, value="aggregate prose with no verdict", session_id="agg"),
+        ctx,
+    )
+    clarified = stage.step(item, ctx)
+    assert isinstance(clarified, JobRequest)
+    stage.on_job_done(item, JobResult(ok=True, value="state:plan-go", session_id="agg"), ctx)
+    assert stage.step(item, ctx) == Continue(next_state="EVAL")
+    item.state = "EVAL"
+    stage.step(item, ctx)
+
+    published = github.comments[720][-1]
+    body = published.body if isinstance(published, IssueComment) else published
+    assert "aggregate prose with no verdict" in body
+    assert "state:plan-go" in body
+
+
+def test_panel_pre_agent_failure_is_bounded(
+    make_ctx: Any, make_work_item: Any, tmp_path: Path
+) -> None:
+    """A workspace preparation failure does not resubmit the same panel job forever."""
+    github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+    _seed_canonical_plan(github, 721, "Plan v1")
+    store = PlanReviewSessionStore(lambda: tmp_path)
+    ctx = _panel_ctx(make_ctx, github, store)
+    item = make_work_item(issue=721, state="ENTER", payload={"issue_title": "T", "issue_body": "B"})
+    stage = PlanReviewStage()
+    assert stage.on_enter(item, ctx) is None
+    item.state = "REVIEW_WAIT"
+    stage.step(item, ctx)
+    failure = JobResult(
+        ok=False,
+        error="source workspace preparation failed",
+        pre_agent_failure="source_workspace_preparation",
+    )
+    stage.on_job_done(item, failure, ctx)
+    retry = stage.step(item, ctx)
+    assert isinstance(retry, JobRequest)
+    stage.on_job_done(item, failure, ctx)
+    outcome = stage.step(item, ctx)
+
+    assert isinstance(outcome, StageOutcome)
+    assert outcome.disposition is not Disposition.ADVANCE
+    assert item.payload["review_round"] == 0
+
+
+def test_empty_participant_output_retries_within_the_panel_budget(
+    make_ctx: Any, make_work_item: Any, tmp_path: Path
+) -> None:
+    """An empty participant result is a bounded failure, not a contract error."""
+    github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+    _seed_canonical_plan(github, 722, "Plan v1")
+    store = PlanReviewSessionStore(lambda: tmp_path)
+    ctx = _panel_ctx(make_ctx, github, store)
+    item = make_work_item(issue=722, state="ENTER", payload={"issue_title": "T", "issue_body": "B"})
+    stage = PlanReviewStage()
+    assert stage.on_enter(item, ctx) is None
+    item.state = "REVIEW_WAIT"
+    stage.step(item, ctx)
+    stage.on_job_done(item, JobResult(ok=True, value="", session_id="p0"), ctx)
+    retry = stage.step(item, ctx)
+    assert isinstance(retry, JobRequest)
+    assert retry.job.descr == "panel-participant-slot-0"
+    stage.on_job_done(item, JobResult(ok=True, value="", session_id="p0"), ctx)
+    outcome = stage.step(item, ctx)
+
+    assert isinstance(outcome, StageOutcome)
+    assert item.payload["review_round"] == 0
