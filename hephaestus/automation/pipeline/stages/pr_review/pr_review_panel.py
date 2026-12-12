@@ -505,21 +505,22 @@ def record_job_result(
             except ReviewPanelError:
                 item.payload["review_audit_failure"] = True
                 clear_panel(item, ctx)
-            return PanelSession(panel=panel, scope=session.scope, record=session.record)
-        try:
-            result = ParticipantReviewResult(
-                round_id=panel.round_id,
-                slot_key=slot_key,
-                session_id=panel.reviewer_session_key(slot_key),
-                source_digest=panel.source.content_digest,
-                raw_text=text,
-                completion_state="completed",
-            )
-            panel = panel.accept_participant(result)
-        except (ReviewPanelError, ValueError):
-            item.payload["review_audit_failure"] = True
-            clear_panel(item, ctx)
-            return PanelSession(panel=panel, scope=session.scope, record=session.record)
+                return PanelSession(panel=panel, scope=session.scope, record=session.record)
+        else:
+            try:
+                result = ParticipantReviewResult(
+                    round_id=panel.round_id,
+                    slot_key=slot_key,
+                    session_id=panel.reviewer_session_key(slot_key),
+                    source_digest=panel.source.content_digest,
+                    raw_text=text,
+                    completion_state="completed",
+                )
+                panel = panel.accept_participant(result)
+            except (ReviewPanelError, ValueError):
+                item.payload["review_audit_failure"] = True
+                clear_panel(item, ctx)
+                return PanelSession(panel=panel, scope=session.scope, record=session.record)
     else:
         text = value if isinstance(value, str) else ""
         try:

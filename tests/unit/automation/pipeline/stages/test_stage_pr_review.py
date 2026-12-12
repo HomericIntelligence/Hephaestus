@@ -1142,3 +1142,36 @@ def test_publication_guard_stops_a_cancelled_item(make_ctx: Any, make_work_item:
 
     assert isinstance(outcome, StageOutcome)
     assert outcome.disposition is Disposition.RETRY
+
+
+def test_empty_participant_retry_is_durable_and_bounded(make_ctx: Any, make_work_item: Any) -> None:
+    """An empty participant response increments the persisted retry count."""
+    from hephaestus.automation.pipeline.stages.pr_review import pr_review_panel
+
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    item.payload["reviewed_pr_head_sha"] = "a" * 40
+    item.payload["pr_base_sha"] = "b" * 40
+    item.payload["pr_diff"] = _DIFF
+    session = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+    slot = session.panel.policy.reviewers[0]
+    pending = {"kind": "participant", "scope": "review", "slot_key": slot.slot_key}
+
+    pr_review_panel.record_job_result(
+        item, ctx, session, pending=pending, ok=True, value=" ", error=None, now_epoch=1_500
+    )
+    reloaded = pr_review_panel.load_session(item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW)
+
+    assert reloaded is not None
+    attempts = {
+        attempt.slot_key: attempt.attempt_count for attempt in reloaded.panel.progress.slot_attempts
+    }
+    assert attempts[slot.slot_key] == 2
+
+    failed = pr_review_panel.record_job_result(
+        item, ctx, reloaded, pending=pending, ok=True, value=" ", error=None, now_epoch=1_500
+    )
+
+    assert failed.panel.canonical_review is None
+    assert item.payload.get("review_audit_failure") is True
