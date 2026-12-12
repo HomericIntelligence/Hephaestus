@@ -9,10 +9,12 @@ production queue, and without GitHub or label authority.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
 from hephaestus.automation.review_contracts import (
+    AggregationRequest,
     ParticipantReviewRequest,
     ParticipantReviewResult,
     StageRequest,
@@ -37,8 +39,12 @@ from tests.unit.automation._review_composition_fixture import (
     make_pr_policy,
     make_pr_source,
     network_findings,
-    reference_transcript,
     serialize_request,
+)
+from tests.unit.automation._review_composition_reference import (
+    parse_plan_verdict,
+    production_round_id,
+    reference_transcript,
 )
 
 _PLAN_CONTEXT = "Review the plan and report concrete findings."
@@ -57,6 +63,8 @@ def _driver(
         source_capture=FakeSourceCapture(),
         publisher=publisher,
         clock=FakeClock(),
+        round_id_for_source=production_round_id,
+        parse_plan_verdict=parse_plan_verdict,
     )
     return driver, agent, publisher
 
@@ -106,8 +114,28 @@ class FailingParticipantExecutor(FakeAgentExecutor):
         raise CompositionError("participant failed")
 
 
-class FailedResultExecutor(FakeAgentExecutor):
-    """Return one failed participant result for the second slot."""
+class GoAggregateExecutor(FakeAgentExecutor):
+    """Return a GO aggregate body that the production parser must read."""
+
+    def run_aggregation(
+        self,
+        request: AggregationRequest,
+        *,
+        deadline_epoch_seconds: int,
+    ) -> str:
+        """Return one deterministic GO aggregate body."""
+        self.aggregation_requests.append(request)
+        self.calls.append(("aggregate", "aggregator"))
+        findings = "\n".join(result.raw_text for result in request.participants)
+        return f"{findings}\nstate:plan-go"
+
+
+class LastParticipantFailsExecutor(FakeAgentExecutor):
+    """Complete the first participant and fail the last participant."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._seen_participants = 0
 
     def run_participant(
         self,
@@ -115,17 +143,27 @@ class FailedResultExecutor(FakeAgentExecutor):
         *,
         deadline_epoch_seconds: int,
     ) -> ParticipantReviewResult:
-        """Return one incomplete participant result for one slot."""
+        """Return one incomplete result for the last reviewer slot."""
         self.participant_requests.append(request)
         self.calls.append(("participant", request.slot.slot_key))
+        self._seen_participants += 1
+        if self._seen_participants == 2:
+            return ParticipantReviewResult(
+                round_id=request.round_id,
+                slot_key=request.slot.slot_key,
+                session_id=request.session_id,
+                source_digest=request.source.content_digest,
+                raw_text="",
+                completion_state="failed",
+                failure_class="agent_job_failed",
+            )
         return ParticipantReviewResult(
             round_id=request.round_id,
             slot_key=request.slot.slot_key,
             session_id=request.session_id,
             source_digest=request.source.content_digest,
-            raw_text="",
-            completion_state="failed",
-            failure_class="agent_job_failed",
+            raw_text=f"finding from {request.slot.slot_key}",
+            completion_state="completed",
         )
 
 
@@ -193,7 +231,29 @@ def test_plan_canonical_review_and_slot_order_match_reference() -> None:
     assert transcript.participant_session_keys == reference.participant_session_keys
     assert transcript.canonical_body == reference.canonical_body
     assert transcript.canonical_stage == reference.canonical_stage
+    source = make_plan_source()
+    assert transcript.round_id == reference.round_id
+    assert transcript.round_id == f"{source.content_digest[:16]}-r{source.plan_revision}"
+    assert transcript.plan_verdict == reference.plan_verdict
+    assert transcript.plan_verdict == "NOGO"
     assert transcript.stage_result_shape == reference.stage_result_shape
+    assert tuple(result.to_dict().keys()) == reference.stage_result_shape
+
+
+def test_plan_verdict_is_parsed_from_the_aggregate() -> None:
+    """The stored plan verdict comes from the aggregate text, not the source kind."""
+    driver, _, _, result = _run_plan(executor=GoAggregateExecutor())
+    reference = reference_transcript(
+        policy=make_plan_policy(),
+        source=make_plan_source(),
+        context=_PLAN_CONTEXT,
+        executor=GoAggregateExecutor(),
+        clock=FakeClock(),
+    )
+    assert result.status == "completed"
+    assert driver.canonical is not None
+    assert driver.canonical.plan_verdict == "GO"
+    assert driver.transcript().plan_verdict == reference.plan_verdict == "GO"
 
 
 def test_pr_canonical_review_and_slot_order_match_reference() -> None:
@@ -212,6 +272,10 @@ def test_pr_canonical_review_and_slot_order_match_reference() -> None:
     assert transcript.participant_session_keys == reference.participant_session_keys
     assert transcript.canonical_body == reference.canonical_body
     assert transcript.canonical_stage == reference.canonical_stage
+    assert transcript.round_id == reference.round_id
+    assert transcript.plan_verdict == reference.plan_verdict
+    assert transcript.stage_result_shape == reference.stage_result_shape
+    assert tuple(result.to_dict().keys()) == reference.stage_result_shape
 
 
 def test_identical_source_snapshot() -> None:
@@ -233,10 +297,11 @@ def test_aggregator_gating() -> None:
     assert len(agent.aggregation_requests) == 1
 
 
-def test_aggregator_does_not_start_after_a_failed_participant() -> None:
-    """A failed participant stops the panel before aggregation."""
-    driver, agent, publisher, result = _run_plan(executor=FailedResultExecutor())
+def test_aggregator_does_not_start_after_the_last_participant_fails() -> None:
+    """The last participant can fail, and aggregation still never starts."""
+    driver, agent, publisher, result = _run_plan(executor=LastParticipantFailsExecutor())
     assert result.status == "failed"
+    assert [kind for kind, _ in agent.calls] == ["participant", "participant"]
     assert agent.aggregation_requests == []
     assert publisher.publications == []
     assert driver.canonical is None
@@ -264,11 +329,13 @@ def test_no_participant_publication() -> None:
 
 
 def test_driver_has_no_production_authority() -> None:
-    """The driver has no queue, GitHub, label, or recovery authority."""
-    driver, _, publisher, _ = _run_plan()
-    attributes = {name.lower() for name in vars(driver)}
-    forbidden = ("github", "label", "queue", "journal", "recover", "thread")
-    assert not [name for name in attributes if any(part in name for part in forbidden)]
+    """The driver's import closure reaches no publisher, label, or recovery code."""
+    closure = collect_import_closure((*fixture_module_names(), *contract_module_names()))
+    authority = [
+        finding for finding in forbidden_module_findings(closure) if "authority" in finding
+    ]
+    assert authority == []
+    _, _, publisher, _ = _run_plan()
     assert publisher.thread_resolutions == []
     assert all(publication.stage == "plan_review" for publication in publisher.publications)
 
@@ -291,6 +358,20 @@ def test_static_import_guard_rejects_coordinator_internals() -> None:
     assert closure
     findings = forbidden_module_findings(closure)
     assert any("coordinator" in finding for finding in findings)
+
+
+def test_guard_fails_closed_on_an_unresolved_hephaestus_import() -> None:
+    """A missing hephaestus module stops the guard instead of being skipped."""
+    with pytest.raises(CompositionError, match="does_not_exist_coordinator_secret"):
+        collect_import_closure(("hephaestus.automation.does_not_exist_coordinator_secret",))
+
+
+def test_guard_rejects_getattr_on_a_module_object(tmp_path: Path) -> None:
+    """A literal getattr attribute on an imported module is fail-closed."""
+    fixture = tmp_path / "dynamic_attribute.py"
+    fixture.write_text("import os\n\ngetattr(os, 'system')\n", encoding="utf-8")
+    findings = dynamic_import_findings((fixture,))
+    assert any("getattr" in finding for finding in findings)
 
 
 def test_fixture_import_closure_is_clean() -> None:

@@ -11,7 +11,7 @@ The module is test-only. It is not a production transport.
 from __future__ import annotations
 
 import ast
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -31,6 +31,10 @@ from hephaestus.automation.review_contracts import (
     StageResult,
 )
 from hephaestus.automation.review_panel import ReviewPanel, ReviewPanelError
+from hephaestus.automation.review_types import ReviewVerdict
+
+RoundIdFactory = Callable[[ReviewSourceSnapshot], str]
+PlanVerdictParser = Callable[[str], ReviewVerdict]
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _TEST_MODULE_DIR = Path(__file__).resolve().parent
@@ -47,6 +51,21 @@ FORBIDDEN_MODULE_PARTS: tuple[str, ...] = (
     "session_store",
     "coordinator_session",
     "coordinator_store",
+)
+# The external driver may not reach code that publishes, labels, or recovers.
+AUTHORITY_MODULE_PREFIXES: tuple[str, ...] = (
+    "hephaestus.automation.github_api",
+    "hephaestus.automation.label_taxonomy",
+    "hephaestus.automation.pipeline.stages",
+    "hephaestus.automation.pipeline_github",
+    "hephaestus.automation.state_labels",
+    "hephaestus.git.github",
+)
+AUTHORITY_MODULE_PARTS: tuple[str, ...] = (
+    "publication",
+    "publisher",
+    "recovery",
+    "state_labels",
 )
 TRANSPORT_MODULE_PARTS: tuple[str, ...] = (
     "nats",
@@ -115,6 +134,8 @@ class FakeAgentExecutor:
         self.aggregation_requests.append(request)
         self.calls.append(("aggregate", "aggregator"))
         findings = "\n".join(result.raw_text for result in request.participants)
+        if request.source.source_kind == "plan":
+            return f"{findings}\nstate:plan-no-go"
         return f"NOGO\n{findings}"
 
 
@@ -201,6 +222,8 @@ class Transcript:
     aggregation_after_all_participants: bool
     canonical_body: str | None
     canonical_stage: str | None
+    round_id: str | None
+    plan_verdict: str | None
     stage_result_shape: tuple[str, ...]
 
 
@@ -278,16 +301,21 @@ class ExternalCompositionDriver:
         source_capture: ReviewSourceCapture,
         publisher: FakeHostPublicationPort,
         clock: FakeClock,
+        round_id_for_source: RoundIdFactory,
+        parse_plan_verdict: PlanVerdictParser,
     ) -> None:
         self.executor = executor
         self.source_capture = source_capture
         self.publisher = publisher
         self.clock = clock
+        self.round_id_for_source = round_id_for_source
+        self.parse_plan_verdict = parse_plan_verdict
         self.slot_order: tuple[str, ...] = ()
         self.participant_sessions: list[str] = []
         self.participant_digests: list[str] = []
         self.aggregation_started_after: int = -1
         self.canonical: CanonicalReview | None = None
+        self.result: StageResult | None = None
 
     def run(self, request_payload: object) -> StageResult:
         """Run one serialized request and return a serialized stage result."""
@@ -300,7 +328,7 @@ class ExternalCompositionDriver:
             canonical = self._run_panel(request.stage, policy, source, context)
             publication_id = self.publisher.publish_canonical_review(canonical)
             self.canonical = canonical
-            return StageResult(
+            result = StageResult(
                 request_id=request.request_id,
                 stage=request.stage,
                 status="completed",
@@ -310,6 +338,8 @@ class ExternalCompositionDriver:
                     "slot_order": list(self.slot_order),
                 },
             )
+            self.result = result
+            return result
         except (
             ReviewContractError,
             ReviewPanelError,
@@ -328,7 +358,7 @@ class ExternalCompositionDriver:
     ) -> CanonicalReview:
         self.slot_order = tuple(slot.slot_key for slot in policy.reviewers)
         panel = ReviewPanel.start(
-            round_id=f"{source.snapshot_id}-r1",
+            round_id=self.round_id_for_source(source),
             policy=policy,
             source=source,
             context=context,
@@ -361,13 +391,19 @@ class ExternalCompositionDriver:
                 request,
                 deadline_epoch_seconds=job.deadline_epoch_seconds,
             )
+            plan_verdict = None
+            if source.source_kind == "plan":
+                parsed = self.parse_plan_verdict(body)
+                if parsed.is_error:
+                    raise CompositionError("The aggregate text has no plan-review verdict.")
+                plan_verdict = parsed.verdict
             canonical = CanonicalReview(
                 stage="plan_review" if source.source_kind == "plan" else "pr_review",
                 round_id=panel.round_id,
                 source_digest=panel.source.content_digest,
                 aggregator_session_id=panel.aggregator_session_key(),
                 body=body,
-                plan_verdict="NOGO" if source.source_kind == "plan" else None,
+                plan_verdict=plan_verdict,
             )
             panel = panel.accept_aggregate(canonical)
         completed = panel.completed_round
@@ -416,75 +452,10 @@ class ExternalCompositionDriver:
             ),
             canonical_body=None if canonical is None else canonical.body,
             canonical_stage=None if canonical is None else canonical.stage,
-            stage_result_shape=("request_id", "stage", "status", "payload", "failure_class"),
+            round_id=None if canonical is None else canonical.round_id,
+            plan_verdict=None if canonical is None else canonical.plan_verdict,
+            stage_result_shape=(() if self.result is None else tuple(self.result.to_dict().keys())),
         )
-
-
-def reference_transcript(
-    *,
-    policy: ReviewPanelPolicy,
-    source: ReviewSourceSnapshot,
-    context: str,
-    executor: FakeAgentExecutor,
-    clock: FakeClock,
-) -> Transcript:
-    """Return the transcript of the shared reference composition path.
-
-    The reference composition uses the same public panel controller, the same
-    contracts, and the same session-key rules. The coordinator only wires
-    agent jobs and publication around these values.
-    """
-    slot_order = tuple(slot.slot_key for slot in policy.reviewers)
-    panel = ReviewPanel.start(
-        round_id=f"{source.snapshot_id}-r1",
-        policy=policy,
-        source=source,
-        context=context,
-        now_epoch_seconds=clock.now_epoch_seconds(),
-    )
-    sessions: list[str] = []
-    digests: list[str] = []
-    aggregation_after = -1
-    canonical: CanonicalReview | None = None
-    while True:
-        job = panel.next_job(now_epoch_seconds=clock.now_epoch_seconds())
-        if job is None:
-            break
-        request = job.request
-        if isinstance(request, ParticipantReviewRequest):
-            result = executor.run_participant(
-                request,
-                deadline_epoch_seconds=job.deadline_epoch_seconds,
-            )
-            sessions.append(result.session_id)
-            digests.append(result.source_digest)
-            panel = panel.accept_participant(result)
-            continue
-        if not isinstance(request, AggregationRequest):
-            raise CompositionError("The reference panel returned an unknown job request.")
-        aggregation_after = len(sessions)
-        body = executor.run_aggregation(
-            request,
-            deadline_epoch_seconds=job.deadline_epoch_seconds,
-        )
-        canonical = CanonicalReview(
-            stage="plan_review" if source.source_kind == "plan" else "pr_review",
-            round_id=panel.round_id,
-            source_digest=panel.source.content_digest,
-            aggregator_session_id=panel.aggregator_session_key(),
-            body=body,
-            plan_verdict="NOGO" if source.source_kind == "plan" else None,
-        )
-        panel = panel.accept_aggregate(canonical)
-    return Transcript(
-        slot_order=slot_order,
-        participant_session_keys=tuple(sessions),
-        participant_source_digests=tuple(digests),
-        aggregation_after_all_participants=aggregation_after == len(slot_order),
-        canonical_body=None if canonical is None else canonical.body,
-        canonical_stage=None if canonical is None else canonical.stage,
-        stage_result_shape=("request_id", "stage", "status", "payload", "failure_class"),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -531,7 +502,9 @@ def collect_import_closure(seed_modules: tuple[str, ...]) -> dict[str, Path]:
     """Return the resolved import closure of the seed modules.
 
     The walk is cycle-safe. It follows only the imports written in each
-    resolved module, so the closure is the import graph a caller reaches.
+    resolved module, so the closure is the import graph a caller reaches. A
+    ``hephaestus`` import that does not resolve to a file fails closed. A
+    future or renamed coordinator module must stop the guard, not disappear.
     """
     closure: dict[str, Path] = {}
     pending = list(seed_modules)
@@ -541,6 +514,8 @@ def collect_import_closure(seed_modules: tuple[str, ...]) -> dict[str, Path]:
             continue
         path = _module_path(module)
         if path is None:
+            if module.split(".")[0] == "hephaestus":
+                raise CompositionError(f"unresolved hephaestus import: {module}")
             continue
         closure[module] = path
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -559,6 +534,10 @@ def forbidden_module_findings(closure: Mapping[str, Path]) -> list[str]:
             findings.append(f"coordinator internal: {module}")
         if any(part in module for part in FORBIDDEN_MODULE_PARTS):
             findings.append(f"queue or session store: {module}")
+        if module.startswith(AUTHORITY_MODULE_PREFIXES) or any(
+            part in module for part in AUTHORITY_MODULE_PARTS
+        ):
+            findings.append(f"production authority: {module}")
         base = module.rsplit(".", 1)[-1]
         if any(part in base for part in TRANSPORT_MODULE_PARTS):
             findings.append(f"production transport: {module}")
@@ -584,17 +563,58 @@ def network_findings(closure: Mapping[str, Path]) -> list[str]:
 
 
 def dynamic_import_findings(paths: tuple[Path, ...]) -> list[str]:
-    """Return every dynamic import form in the given fixture files."""
+    """Return every dynamic import form in the given fixture files.
+
+    ``getattr`` on a module object with a string literal is fail-closed. A
+    literal attribute name can bypass a static import scan, so the guard
+    treats it as dynamic import machinery.
+    """
     findings: list[str] = []
     for path in paths:
         tree = ast.parse(path.read_text(encoding="utf-8"))
+        module_aliases = _module_aliases(tree)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             name = _call_name(node)
             if name in DYNAMIC_IMPORT_NAMES:
                 findings.append(f"dynamic import {name} in {path.name}")
+                continue
+            if name != "getattr" or len(node.args) < 2:
+                continue
+            attribute = node.args[1]
+            if (
+                isinstance(attribute, ast.Constant)
+                and isinstance(attribute.value, str)
+                and _is_module_object(node.args[0], module_aliases)
+            ):
+                findings.append(f"dynamic getattr attribute in {path.name}")
     return findings
+
+
+def _module_aliases(tree: ast.AST) -> set[str]:
+    """Return every local name that can refer to an imported module."""
+    aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                aliases.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                aliases.add(alias.asname or alias.name)
+    return aliases
+
+
+def _is_module_object(node: ast.expr, module_aliases: set[str]) -> bool:
+    """Return whether one expression is an imported module object."""
+    if isinstance(node, ast.Name):
+        return node.id in module_aliases
+    if isinstance(node, ast.Attribute):
+        root: ast.expr = node
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        return isinstance(root, ast.Name) and root.id in module_aliases
+    return False
 
 
 def _call_name(node: ast.Call) -> str:
@@ -608,17 +628,20 @@ def _call_name(node: ast.Call) -> str:
 
 
 def fixture_module_names() -> tuple[str, ...]:
-    """Return the seed modules owned by this fixture and its test."""
-    return (
-        "tests.unit.automation._review_composition_fixture",
-        "tests.unit.automation.test_review_composition_conformance",
-    )
+    """Return the external driver module under conformance test.
+
+    The production-backed reference module is deliberately outside this seed.
+    It imports the production plan-review stage, so it is the reference path,
+    not the external composition.
+    """
+    return ("tests.unit.automation._review_composition_fixture",)
 
 
 def fixture_file_paths() -> tuple[Path, ...]:
     """Return the fixture-owned files that the dynamic-import rule checks."""
     return (
         _TEST_MODULE_DIR / "_review_composition_fixture.py",
+        _TEST_MODULE_DIR / "_review_composition_reference.py",
         _TEST_MODULE_DIR / "test_review_composition_conformance.py",
     )
 
