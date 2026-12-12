@@ -258,6 +258,9 @@ class _FakeGitHubReader:
             "headRefOid": self.head,
         }
 
+    def is_ancestor(self, repository: str, ancestor: str, descendant: str) -> bool:
+        return ancestor in (descendant, _BASE)
+
     def changed_paths(self, repository: str, number: int) -> Sequence[str]:
         return self._changed_paths
 

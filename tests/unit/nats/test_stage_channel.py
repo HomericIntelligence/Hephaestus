@@ -538,6 +538,15 @@ def test_write_propagates_a_broker_failure() -> None:
         _run(fixture.channel.write(reference=_REF, body=_BODY, sha256=_SHA, request_id=_REQUEST))
 
 
+def test_write_is_bounded_by_its_deadline() -> None:
+    """A stalled publish fails with the bounded write timeout."""
+    fixture = _fixture(write_timeout_seconds=0.01)
+    fixture.admin.history_delay_seconds = 0.2
+    with pytest.raises(StageChannelTimeoutError):
+        _run(fixture.channel.write(reference=_REF, body=_BODY, sha256=_SHA, request_id=_REQUEST))
+    assert fixture.admin.published == []
+
+
 # ---------------------------------------------------------------------------
 # read() validation
 # ---------------------------------------------------------------------------

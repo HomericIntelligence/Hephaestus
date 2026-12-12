@@ -284,8 +284,37 @@ def test_worker_path_reviews_fresh_head_instead_of_stored_head(make_ctx, make_wo
     outcome, controller = asyncio.run(exercise())
 
     assert outcome.disposition.name == "ADVANCE"
-    assert controller.submitted[0]["commandId"] == f"pr-review-{_PR}-{_OTHER_HEAD[:16]}"
+    assert controller.submitted[0]["commandId"] == f"pr-review-{_PR}-{_OTHER_HEAD[:16]}-0"
     assert controller.submitted[0]["baseRevision"] == _OTHER_HEAD
+
+
+def test_worker_command_id_tracks_the_review_episode(make_ctx, make_work_item) -> None:
+    """A re-review of the same head gets a new command ID."""
+
+    async def run_episode(iteration: int) -> str:
+        github = _github(contexts=[_context(_OTHER_HEAD) for _ in range(6)])
+        ctx = make_ctx(github=github)
+        item = _item(make_work_item)
+        item.attempts["pr_review_iter"] = iteration
+        channel = _FakeChannel()
+        channel.bodies[_RESULT_REF] = _FINDINGS.encode()
+        controller = _FakeController(
+            lambda command: _result_document(command, _RESULT_REF, _OTHER_HEAD)
+        )
+        executor = _executor(controller, channel)
+        item.payload["_stage_executor"] = executor
+        item.payload["_stage_placement"] = _placement()
+        outcome = await _drive(PrReviewStage(), item, ctx)
+        assert outcome.disposition.name == "ADVANCE"
+        return controller.submitted[0]["commandId"]
+
+    first = asyncio.run(run_episode(0))
+    replay = asyncio.run(run_episode(0))
+    rereview = asyncio.run(run_episode(1))
+
+    assert first == replay
+    assert rereview != first
+    assert rereview.endswith("-1")
 
 
 def test_worker_path_rechecks_head_before_publication_and_go(make_ctx, make_work_item) -> None:

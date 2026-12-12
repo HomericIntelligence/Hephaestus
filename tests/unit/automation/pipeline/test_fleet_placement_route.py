@@ -261,6 +261,9 @@ class _Reader:
             "headRefOid": self.head,
         }
 
+    def is_ancestor(self, repository: str, ancestor: str, descendant: str) -> bool:
+        return ancestor in (descendant, _BASE)
+
     def changed_paths(self, repository: str, number: int) -> Sequence[str]:
         return self._paths
 
@@ -515,7 +518,10 @@ def test_fresh_planning_implementation_review_share_one_admitted_session(tmp_pat
         job = implementation.job
         assert isinstance(job, AgentJob)
         revised_plan = _PLAN_BODY.decode()
-        assert job.prompt_kwargs["issue_body"] == revised_plan
+        # The plan travels in its own field; implementation receives the
+        # admitted issue requirements.
+        assert item.payload["plan_text"] == revised_plan
+        assert job.prompt_kwargs["issue_body"] == issue_body
         assert job.fleet_attempt is executor.attempt
         assert job.fleet_attempt.plan_sha256 == hashlib.sha256(_PLAN_BODY).hexdigest()
 

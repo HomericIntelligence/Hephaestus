@@ -1010,11 +1010,12 @@ def _worker_plan_step(
         return StageOutcome(Disposition.FINISH_FAIL, "no issue number")
     sealed_body = _sealed_plan_body(item, ctx)
     issue_body = item.payload.get("issue_body")
+    recorded_plan = item.payload.get("plan_text")
     if (
         sealed_body is not None
-        and isinstance(issue_body, str)
-        and issue_body
-        and sealed_body != issue_body
+        and isinstance(recorded_plan, str)
+        and recorded_plan
+        and sealed_body != recorded_plan
     ):
         return StageOutcome(Disposition.FINISH_FAIL, "fleet_finalized_plan_changed")
     plan_sha256 = (
@@ -1038,11 +1039,16 @@ def _worker_plan_step(
         return StageOutcome(Disposition.FINISH_FAIL, str(exc))
     prompt_body = prompt.encode("utf-8")
     nonce = plan_sha256[:16] if plan_sha256 is not None else "fresh"
+    # A new planning attempt is a new immutable intent; a replay of the same
+    # attempt keeps its recorded command identifier.
+    revision = item.attempts.get("plan", 0)
+    revision = revision if type(revision) is int and revision >= 0 else 0
+    command_id = f"planning-{issue}-{nonce}-{revision}"
     try:
         reference = executor.publish_prompt(prompt_body)
         command = executor.build_command(
-            command_id=f"planning-{issue}-{nonce}",
-            idempotency_key=f"planning-{issue}-{nonce}",
+            command_id=command_id,
+            idempotency_key=command_id,
             stage="planning",
             repository=repository,
             issue=issue,
@@ -1073,7 +1079,6 @@ def _worker_plan_step(
         outcome.result.get("resultRef") if isinstance(outcome.result, Mapping) else None
     )
     item.payload["plan_text"] = recorded
-    item.payload["issue_body"] = recorded
     item.payload["_fleet_plan_sha256"] = recorded_digest
     if isinstance(result_reference, str) and result_reference:
         item.payload["_fleet_plan_result_ref"] = result_reference
@@ -1093,12 +1098,8 @@ def _worker_plan_step(
         marker,
         f"{marker}\n{json.dumps(receipt, sort_keys=True)}",
     )
-    # Admit the plan as the GO state the implementation gate requires.
-    ctx.github.edit_labels(
-        issue,
-        add=[STATE_PLAN_GO],
-        remove=[STATE_NEEDS_PLAN, STATE_PLAN_NO_GO],
-    )
+    # The plan-review stage owns the plan labels; this route records the plan
+    # and advances. See the design record for the deliberate gate decision.
     logger.info("planning:%d: sealed worker plan through its private channel", issue)
     return StageOutcome(Disposition.ADVANCE, "plan generated and verified")
 

@@ -385,6 +385,9 @@ class GitHubPublicationReader(Protocol):
     def pull_request(self, repository: str, number: int) -> Mapping[str, Any] | None:
         """Return the pull request document, or None when absent."""
 
+    def is_ancestor(self, repository: str, ancestor: str, descendant: str) -> bool:
+        """Return whether one admitted revision is an ancestor of another."""
+
     def changed_paths(self, repository: str, number: int) -> Sequence[str]:
         """Return every path changed by the pull request."""
 
@@ -1025,19 +1028,28 @@ class StageExecutor:
         self,
         pull_request: Any,
         *,
+        reader: GitHubPublicationReader,
+        repository: str,
         branch: str,
         expected_base: str,
         expected_head: str,
         issue: int,
     ) -> None:
-        """Require one open PR on the recorded base with the exact head."""
+        """Require one open PR whose base contains the admitted revision."""
         if not isinstance(pull_request, Mapping):
             raise StageProtocolError("stage_publication_missing_pull_request")
         state = pull_request.get("state")
         if not isinstance(state, str) or state.upper() != "OPEN":
             raise StageProtocolError("stage_publication_pull_request_not_open")
-        if pull_request.get("base") != expected_base:
+        published_base = pull_request.get("base")
+        if not isinstance(published_base, str) or not published_base:
             raise StageProtocolError("stage_publication_base_mismatch")
+        if published_base != expected_base:
+            # The PR base branch can advance after admission. Accept the
+            # admitted base only when it is still an ancestor of the PR base.
+            is_ancestor = getattr(reader, "is_ancestor", None)
+            if is_ancestor is None or not is_ancestor(repository, expected_base, published_base):
+                raise StageProtocolError("stage_publication_base_mismatch")
         if pull_request.get("headRefName") != branch:
             raise StageProtocolError("stage_publication_head_branch_mismatch")
         if pull_request.get("headRefOid") != expected_head:
@@ -1102,6 +1114,8 @@ class StageExecutor:
             raise StageProtocolError("stage_publication_readback_failed") from exc
         self._check_pull_request_record(
             pull_request,
+            reader=reader,
+            repository=repository,
             branch=branch,
             expected_base=expected_base,
             expected_head=expected_head,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,6 @@ from typing import Any
 import pytest
 
 import hephaestus.fleet.pipeline_stage_runner as stage_module
-from hephaestus.fleet.pipeline_stage_runner import StageRefusalError, StageRunner
 from hephaestus.fleet.worker import FleetWorker
 from tests.unit.fleet.test_stage_runner_pipeline import (
     _BASE,
@@ -34,6 +34,8 @@ from tests.unit.fleet.test_stage_runner_pipeline import (
 )
 
 pytestmark = pytest.mark.precommit
+
+_REAL_STAGE_RUNNER = stage_module.StageRunner
 
 
 @pytest.fixture
@@ -131,12 +133,12 @@ def test_worker_rejects_changed_envelope_for_same_command_id(
     git = TransitionGit(porcelain="?? src/change.py")
     pr = FakePR()
 
-    def runner_factory(worker_arg: FleetWorker, **kwargs: Any) -> StageRunner:
+    def runner_factory(worker_arg: FleetWorker, **kwargs: Any) -> stage_module.StageRunner:
         kwargs.setdefault("git", git)
         kwargs.setdefault("pr", pr)
         kwargs.setdefault("tests_runner", make_tests_runner())
         kwargs.setdefault("signing_env_factory", fake_signing_env_factory)
-        return StageRunner(worker_arg, **kwargs)
+        return _REAL_STAGE_RUNNER(worker_arg, **kwargs)
 
     monkeypatch.setattr(stage_module, "StageRunner", runner_factory)
     message = {
@@ -152,7 +154,7 @@ def test_worker_rejects_changed_envelope_for_same_command_id(
     provider = CountingProvider(worker.provider)
     worker.provider = provider  # type: ignore[assignment]
 
-    with pytest.raises(StageRefusalError, match="stage_command_conflict"):
+    with pytest.raises(stage_module.StageRefusalError, match="stage_command_conflict"):
         stage_module.run_stage(worker, {**message, field: changed})
     assert provider.turn_starts == []
 
@@ -164,12 +166,12 @@ def test_worker_rejects_unreserved_path_before_any_publication_write(
     git = TransitionGit(porcelain="?? forbidden.py")
     pr = FakePR()
 
-    def runner_factory(worker_arg: FleetWorker, **kwargs: Any) -> StageRunner:
+    def runner_factory(worker_arg: FleetWorker, **kwargs: Any) -> stage_module.StageRunner:
         kwargs.setdefault("git", git)
         kwargs.setdefault("pr", pr)
         kwargs.setdefault("tests_runner", make_tests_runner())
         kwargs.setdefault("signing_env_factory", fake_signing_env_factory)
-        return StageRunner(worker_arg, **kwargs)
+        return _REAL_STAGE_RUNNER(worker_arg, **kwargs)
 
     monkeypatch.setattr(stage_module, "StageRunner", runner_factory)
     result = stage_module.run_stage(
@@ -191,12 +193,101 @@ def test_worker_rejects_unreserved_path_before_any_publication_write(
     assert pr.calls == []
 
 
+def test_publication_uses_the_scoped_credential_environment(
+    worker: FleetWorker, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Push, verify, and PR creation receive the scoped credential, never logs."""
+    token = "scoped-" + "publication-token"
+    git = TransitionGit(porcelain="?? src/change.py")
+    pr = FakePR()
+
+    def scoped(env: dict[str, str], repository: str) -> dict[str, str]:
+        scoped_env = dict(env)
+        scoped_env["SCOPED_REPOSITORY"] = repository
+        scoped_env["GIT_CONFIG_COUNT"] = "77"
+        return scoped_env
+
+    def signing_env() -> dict[str, str]:
+        value = fake_signing_env_factory()
+        value["GH_TOKEN"] = token
+        return value
+
+    monkeypatch.setattr(stage_module, "_scoped_publication_environment", scoped)
+
+    def runner_factory(worker_arg: FleetWorker, **kwargs: Any) -> stage_module.StageRunner:
+        kwargs.setdefault("git", git)
+        kwargs.setdefault("pr", pr)
+        kwargs.setdefault("tests_runner", make_tests_runner())
+        kwargs.setdefault("signing_env_factory", signing_env)
+        return _REAL_STAGE_RUNNER(worker_arg, **kwargs)
+
+    monkeypatch.setattr(stage_module, "StageRunner", runner_factory)
+    result = stage_module.run_stage(
+        worker,
+        {
+            "command": command(),
+            "prompt": _PROMPT,
+            "testsCommand": "pytest tests/unit/fleet",
+            "reservationPaths": ["src/change.py"],
+        },
+    )
+
+    assert result["outcome"] == "completed"
+    remote_calls = [
+        (call, env)
+        for call, env in zip(git.calls, git.envs, strict=True)
+        if " verify-commit " in call or " push " in call
+    ]
+    assert {call.split()[3] for call, _env in remote_calls} == {"verify-commit", "push"}
+    for _call, env in remote_calls:
+        assert env["SCOPED_REPOSITORY"] == "owner/name"
+        assert env["GIT_CONFIG_COUNT"] == "77"
+        assert env["GH_CONFIG_DIR"]
+    assert pr.envs
+    assert all(env["SCOPED_REPOSITORY"] == "owner/name" for env in pr.envs)
+    assert token not in caplog.text
+
+
+def test_worker_rejects_empty_reservation_before_any_publication_write(
+    worker: FleetWorker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An admitted empty reservation fails closed before add, commit, or push."""
+    git = TransitionGit(porcelain="?? src/change.py")
+    pr = FakePR()
+
+    def runner_factory(worker_arg: FleetWorker, **kwargs: Any) -> stage_module.StageRunner:
+        kwargs.setdefault("git", git)
+        kwargs.setdefault("pr", pr)
+        kwargs.setdefault("tests_runner", make_tests_runner())
+        kwargs.setdefault("signing_env_factory", fake_signing_env_factory)
+        return _REAL_STAGE_RUNNER(worker_arg, **kwargs)
+
+    monkeypatch.setattr(stage_module, "StageRunner", runner_factory)
+    result = stage_module.run_stage(
+        worker,
+        {
+            "command": command(),
+            "prompt": _PROMPT,
+            "testsCommand": "pytest tests/unit/fleet",
+            "reservationPaths": [],
+        },
+    )
+
+    assert result["outcome"] == "failed"
+    assert result["reasonCode"] == "stage_reservation_empty"
+    publication_writes = [
+        call for call in git.calls if " add " in call or " commit " in call or " push " in call
+    ]
+    assert publication_writes == []
+    assert pr.calls == []
+
+
 def test_partial_containment_configuration_fails_closed(worker: FleetWorker) -> None:
     """One containment component is not an explicit plain-mode admission."""
     worker.environment_registry = object()  # type: ignore[assignment]
     runner = make_runner(worker, TransitionGit(), FakePR())
 
-    with pytest.raises(StageRefusalError, match="pipeline_containment_required"):
+    with pytest.raises(stage_module.StageRefusalError, match="pipeline_containment_required"):
         runner.run(command(), _PROMPT)
 
 
@@ -217,7 +308,7 @@ def test_admitted_session_requires_idle_matching_reservation(
     admitted = _admitted_session(worker, **overrides)
     runner = make_runner(worker, TransitionGit(), FakePR())
 
-    with pytest.raises(StageRefusalError, match=reason):
+    with pytest.raises(stage_module.StageRefusalError, match=reason):
         runner.run(command(), _PROMPT, target_id=admitted["sessionId"])
 
 
@@ -394,7 +485,7 @@ def test_receipt_read_error_is_not_missing_receipt(worker: FleetWorker) -> None:
     path.write_text("not-json", encoding="utf-8")
     runner = make_runner(worker, TransitionGit(), FakePR())
 
-    with pytest.raises(StageRefusalError, match="workspace_receipt_invalid"):
+    with pytest.raises(stage_module.StageRefusalError, match="workspace_receipt_invalid"):
         runner._read_receipt(command())
 
 
@@ -410,7 +501,7 @@ def test_receipt_write_failure_retains_previous_evidence(
         raise OSError("injected replace failure")
 
     monkeypatch.setattr(Path, "replace", fail_replace)
-    with pytest.raises(StageRefusalError, match="workspace_receipt_write_failed"):
+    with pytest.raises(stage_module.StageRefusalError, match="workspace_receipt_write_failed"):
         runner._write_receipt(command(), head="e" * 40, publication="published")
     assert path.read_bytes() == previous
 
@@ -503,6 +594,8 @@ def test_scoped_git_credential_helper_uses_gh_for_exact_repository(tmp_path: Pat
     """A real git credential fill reaches controlled gh, never a global helper."""
     configure = getattr(stage_module, "_scoped_publication_environment", None)
     assert callable(configure), "repository-scoped publication credentials are missing"
+    git = shutil.which("git")
+    assert git is not None, "the test host must provide git"
     gh_dir = tmp_path / "bin"
     gh_dir.mkdir()
     gh = gh_dir / "gh"
@@ -531,7 +624,7 @@ def test_scoped_git_credential_helper_uses_gh_for_exact_repository(tmp_path: Pat
 
     configured = configure(env, "owner/name")
     completed = subprocess.run(
-        ["git", "credential", "fill"],
+        [git, "credential", "fill"],
         cwd=tmp_path,
         env=configured,
         input="protocol=https\nhost=github.com\npath=owner/name.git\n\n",

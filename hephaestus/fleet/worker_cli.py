@@ -126,6 +126,13 @@ class StageObjectTransport:
                 thread.join()
 
 
+async def _await_with_deadline(operation: Any, timeout: float | None) -> Any:
+    """Await one channel operation, applying the caller's deadline."""
+    if timeout is None:
+        return await operation
+    return await asyncio.wait_for(operation, timeout)
+
+
 class AsyncStageChannelAdapter:
     """Sync adapter over the async stage-object channel.
 
@@ -139,25 +146,43 @@ class AsyncStageChannelAdapter:
         self._channel = channel
         self._loop = loop
 
-    def _run(self, operation: Any) -> Any:
-        """Run on the persistent production loop, never on a closed NATS loop."""
+    def _run(self, operation: Any, timeout: float | None = None) -> Any:
+        """Run on the persistent production loop under the caller's deadline."""
         if self._loop is None:
             # Direct channel fakes do not own a NATS connection. Production
             # transport always supplies its long-lived loop.
-            return asyncio.run(operation)
-        return asyncio.run_coroutine_threadsafe(operation, self._loop).result()
+            return asyncio.run(_await_with_deadline(operation, timeout))
+        future = asyncio.run_coroutine_threadsafe(operation, self._loop)
+        try:
+            return future.result(timeout=timeout)
+        except TimeoutError:
+            future.cancel()
+            raise
 
     def read(self, *, reference: str, sha256: str | None, consumer: str) -> bytes:
         """Read one body through the async channel."""
         body = self._run(self._channel.read(reference=reference, sha256=sha256, consumer=consumer))
         return body if isinstance(body, bytes) else bytes(body)
 
-    def write(self, *, reference: str, body: bytes, sha256: str, request_id: str) -> Any:
-        """Publish one body through the async channel."""
+    def write(
+        self,
+        *,
+        reference: str,
+        body: bytes,
+        sha256: str,
+        request_id: str,
+        timeout: float | None = None,
+    ) -> Any:
+        """Publish one body through the async channel under a deadline."""
         return self._run(
             self._channel.write(
-                reference=reference, body=body, sha256=sha256, request_id=request_id
-            )
+                reference=reference,
+                body=body,
+                sha256=sha256,
+                request_id=request_id,
+                timeout=timeout,
+            ),
+            timeout=timeout,
         )
 
 

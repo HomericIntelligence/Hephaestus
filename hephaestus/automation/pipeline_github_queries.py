@@ -676,6 +676,26 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
             raise ValueError("GitHub branch head is not a full lowercase SHA")
         return head
 
+    def is_ancestor(self, repository: str, ancestor: str, descendant: str) -> bool:
+        """Return whether the admitted revision is an ancestor of the PR base."""
+        self._require_stage_repository(repository)
+        response = self._gh(
+            [
+                "api",
+                f"repos/{repository}/compare/{ancestor}...{descendant}",
+                "--jq",
+                ".status",
+            ],
+            check=False,
+            with_repo=False,
+        )
+        if response.returncode != 0:
+            raise RuntimeError(response.stderr.strip() or "GitHub compare read failed")
+        status = response.stdout.strip()
+        if status not in {"ahead", "behind", "diverged", "identical"}:
+            raise ValueError("GitHub compare status is invalid")
+        return status in {"ahead", "identical"}
+
     def _stage_pr_metadata(self, repository: str, number: int, *, review: bool) -> dict[str, Any]:
         """Read one complete PR identity through the bounded repository transport."""
         self._require_stage_repository(repository)

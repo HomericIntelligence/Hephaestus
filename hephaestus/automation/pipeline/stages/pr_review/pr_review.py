@@ -141,11 +141,15 @@ def _worker_review_route(
     )
     prompt_body = prompt.encode("utf-8")
     repository = f"{ctx.org}/{item.repo}"
+    # A new review episode of the same head is a new immutable intent.
+    revision = item.attempts.get("pr_review_iter", 0)
+    revision = revision if type(revision) is int and revision >= 0 else 0
+    command_id = f"pr-review-{item.pr}-{expected_head[:16]}-{revision}"
     try:
         reference = executor.publish_prompt(prompt_body)
         command = executor.build_command(
-            command_id=f"pr-review-{item.pr}-{expected_head[:16]}",
-            idempotency_key=f"pr-review-{item.pr}-{expected_head[:16]}",
+            command_id=command_id,
+            idempotency_key=command_id,
             stage="pr_review",
             repository=repository,
             issue=issue,

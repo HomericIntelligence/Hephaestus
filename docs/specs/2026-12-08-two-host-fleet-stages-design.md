@@ -99,6 +99,22 @@ reviewed pull-request head. The control node verifies that binding, publishes
 the review, and applies the appropriate implementation label. No worker result
 or free-form verdict applies a label or admits a merge by itself.
 
+### Plan-review gate decision
+
+A worker-sealed plan is admitted by reference. The planning route records the
+plan and advances; it never applies a plan label. The plan-review stage owns
+`state:plan-go` and applies it after it verifies the sealed result reference,
+digest, and admitted binding.
+
+This deliberately bypasses the reviewer turn for a worker-sealed plan. The
+private stage transport carries only a reference and digest, so plan-review
+cannot read the raw plan body without breaking the reference-only boundary.
+The planning command already ran under the admitted planner scope, and the
+controller verifies the sealed body digest before recording the intent. The
+bypass is an explicit decision for this scope, not a general removal of the
+plan-review gate. It applies only when the admitted worker binding and sealed
+result evidence are present.
+
 ## Worker path
 
 `hephaestus/fleet/pipeline_stage_runner.py` accepts a validated command and its resolved

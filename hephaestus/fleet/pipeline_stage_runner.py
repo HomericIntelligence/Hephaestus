@@ -88,8 +88,16 @@ class StageObjectChannel(Protocol):
     inject this seam directly. Bodies never cross GitHub or Keystone.
     """
 
-    def write(self, *, reference: str, body: bytes, sha256: str, request_id: str) -> Any:
-        """Publish one body for one content reference."""
+    def write(
+        self,
+        *,
+        reference: str,
+        body: bytes,
+        sha256: str,
+        request_id: str,
+        timeout: float | None = None,
+    ) -> Any:
+        """Publish one body for one content reference under a deadline."""
         raise NotImplementedError("StageObjectChannel.write is a protocol boundary")
 
     def read(self, *, reference: str, sha256: str, consumer: str) -> bytes:
@@ -920,6 +928,24 @@ class StageRunner:
 
     # ----- publication ---------------------------------------------------------
 
+    def _publication_environment(
+        self, command: dict[str, Any], signing_env: dict[str, str]
+    ) -> dict[str, str]:
+        """Build the repository-scoped credential environment for publication.
+
+        The signing environment supplies the isolated HOME and signing bridges.
+        The remote environment supplies only the two GitHub token bridges.
+        Ambient gh configuration is never consulted: the config directory is
+        the worker journal's private directory.
+        """
+        env = {**_remote_git_env(), **signing_env}
+        if not any(env.get(name) for name in ("GH_TOKEN", "GITHUB_TOKEN")):
+            raise StageRefusalError("scoped_credential_unavailable")
+        gh_config = Path(self.worker.journal.directory) / "gh"
+        gh_config.mkdir(mode=0o700, parents=True, exist_ok=True)
+        env["GH_CONFIG_DIR"] = str(gh_config)
+        return _scoped_publication_environment(env, command["repository"])
+
     def _publish_implementation(
         self,
         command: dict[str, Any],
@@ -951,10 +977,20 @@ class StageRunner:
                 tests=tests_record,
             )
         try:
+            publication_env = self._publication_environment(command, signing_env)
+        except StageRefusalError as error:
+            return _result(
+                command,
+                outcome="failed",
+                reason=str(error),
+                message="scoped publication credential unavailable",
+                tests=tests_record,
+            )
+        try:
             origin = self.git(
                 ["git", "-C", str(workspace), "remote", "get-url", "origin"],
                 cwd=workspace,
-                env=signing_env,
+                env=publication_env,
                 timeout=60.0,
             )
             if _origin_slug(origin.stdout.strip()) != command["repository"]:
@@ -976,7 +1012,7 @@ class StageRunner:
                 tests=tests_record,
             )
         head, commit_failure = self._commit_and_verify(
-            command, workspace, signing_env, recovery, tests_record
+            command, workspace, publication_env, recovery, tests_record
         )
         if commit_failure is not None:
             return commit_failure
@@ -989,15 +1025,17 @@ class StageRunner:
                 tests=tests_record,
             )
         verify_result = self._verify_and_push(
-            command, workspace, head, branch, signing_env, already_pushed, tests_record
+            command, workspace, head, branch, publication_env, already_pushed, tests_record
         )
         if verify_result is not None:
             return verify_result
-        pr_result = self._publish_pr(command, workspace, head, branch, signing_env, tests_record)
+        pr_result = self._publish_pr(
+            command, workspace, head, branch, publication_env, tests_record
+        )
         if pr_result["outcome"] == "failed":
             return pr_result
         pr_number, pr_url = pr_result["pull_request"]["number"], pr_result["pull_request"]["url"]
-        changed = self._changed_paths(workspace, command["baseRevision"], head, signing_env)
+        changed = self._changed_paths(workspace, command["baseRevision"], head, publication_env)
         return _result(
             command,
             outcome="completed",
@@ -1018,6 +1056,14 @@ class StageRunner:
     ) -> tuple[str | None, dict[str, Any] | None]:
         """Stage and commit the work; return (head, failure_result)."""
         stage = command["stage"]
+        if not self.reservation_paths:
+            return None, _result(
+                command,
+                outcome="failed",
+                reason="stage_reservation_empty",
+                message="the admitted reservation is empty",
+                tests=tests_record,
+            )
         if not recovery:
             state = self._workspace_state(workspace, command)
             paths = self._paths_to_commit(state["paths"])
@@ -1242,12 +1288,20 @@ class StageRunner:
             raise StageRefusalError("evidence_channel_unavailable")
         full_digest = _sha256_hexdigest(body)
         reference = _reference(body)
-        channel.write(
-            reference=reference,
-            body=body,
-            sha256=full_digest,
-            request_id=command["commandId"],
-        )
+        budget = command["budgets"].get("deadlineSeconds")
+        timeout = float(budget) if isinstance(budget, int) and budget > 0 else 300.0
+        from hephaestus.nats.stage_channel import StageChannelTimeoutError
+
+        try:
+            channel.write(
+                reference=reference,
+                body=body,
+                sha256=full_digest,
+                request_id=command["commandId"],
+                timeout=timeout,
+            )
+        except (TimeoutError, StageChannelTimeoutError) as error:
+            raise StageRefusalError("stage_write_timeout") from error
         return reference
 
     def _body_from_session(self, session: dict[str, Any], final_answer: str | None) -> bytes | None:

@@ -780,6 +780,113 @@ def test_verify_publication_checks_github_record() -> None:
     asyncio.run(exercise())
 
 
+def test_verify_publication_accepts_an_advanced_base_ancestor() -> None:
+    """A main advance after admission does not fail publication readback."""
+    advanced_base = "f" * 40
+
+    class _Reader:
+        def branch_head(self, repo, branch):
+            return _BASE
+
+        def pull_request(self, repo, number):
+            return {
+                "state": "open",
+                "base": advanced_base,
+                "headRefName": "265-auto-impl",
+                "headRefOid": _BASE,
+                "body": f"Summary\n\nCloses #{_ISSUE}\n",
+            }
+
+        def is_ancestor(self, repo, ancestor, descendant):
+            return (ancestor, descendant) == (_BASE, advanced_base)
+
+        def changed_paths(self, repo, number):
+            return ("tracked.txt",)
+
+    async def exercise():
+        executor = _executor()
+        command = executor.build_command(
+            command_id="command-base-advance",
+            idempotency_key="key-base-advance",
+            stage="implementation",
+            repository=_REPOSITORY,
+            issue=_ISSUE,
+            placement=_placement(),
+            prompt_reference="e" * 32,
+            prompt_sha256=digest_for_body(_PROMPT_BODY),
+            plan_sha256=None,
+            branch="265-auto-impl",
+            budgets=_BUDGETS,
+        )
+        result_doc = _result(command, head_revision=_BASE, branch="265-auto-impl")
+        executor.verify_publication(
+            command,
+            result_doc,
+            reader=_Reader(),
+            reservation_paths=["tracked.txt"],
+            expected_base=_BASE,
+            expected_head=_BASE,
+            number=101,
+            issue=_ISSUE,
+        )
+
+    asyncio.run(exercise())
+
+
+def test_verify_publication_rejects_a_disjoint_base() -> None:
+    """A PR base that does not descend from the admitted base is rejected."""
+    advanced_base = "f" * 40
+
+    class _Reader:
+        def branch_head(self, repo, branch):
+            return _BASE
+
+        def pull_request(self, repo, number):
+            return {
+                "state": "open",
+                "base": advanced_base,
+                "headRefName": "265-auto-impl",
+                "headRefOid": _BASE,
+                "body": f"Summary\n\nCloses #{_ISSUE}\n",
+            }
+
+        def is_ancestor(self, repo, ancestor, descendant):
+            return False
+
+        def changed_paths(self, repo, number):
+            return ("tracked.txt",)
+
+    async def exercise():
+        executor = _executor()
+        command = executor.build_command(
+            command_id="command-base-disjoint",
+            idempotency_key="key-base-disjoint",
+            stage="implementation",
+            repository=_REPOSITORY,
+            issue=_ISSUE,
+            placement=_placement(),
+            prompt_reference="e" * 32,
+            prompt_sha256=digest_for_body(_PROMPT_BODY),
+            plan_sha256=None,
+            branch="265-auto-impl",
+            budgets=_BUDGETS,
+        )
+        result_doc = _result(command, head_revision=_BASE, branch="265-auto-impl")
+        with pytest.raises(StageProtocolError, match="base_mismatch"):
+            executor.verify_publication(
+                command,
+                result_doc,
+                reader=_Reader(),
+                reservation_paths=["tracked.txt"],
+                expected_base=_BASE,
+                expected_head=_BASE,
+                number=101,
+                issue=_ISSUE,
+            )
+
+    asyncio.run(exercise())
+
+
 def test_verify_publication_rejects_missing_closes_line() -> None:
     """A PR without a Closes line is rejected."""
 

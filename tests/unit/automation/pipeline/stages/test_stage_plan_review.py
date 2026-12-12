@@ -278,7 +278,8 @@ class TestPlanReviewStageOnEnter:
             payload={
                 "_fleet_attempt_digest": "attempt",
                 "_fleet_plan_sha256": hashlib.sha256(body.encode()).hexdigest(),
-                "issue_body": body,
+                "issue_body": "The issue requirements stay intact.",
+                "plan_text": body,
             },
         )
 
@@ -317,7 +318,8 @@ class TestPlanReviewStageOnEnter:
                 "_fleet_plan_result_ref": "f" * 32,
                 "_fleet_plan_result_digest": "e" * 64,
                 "_stage_plan_recorded": True,
-                "issue_body": revised,
+                "issue_body": "The issue requirements stay intact.",
+                "plan_text": revised,
             },
         )
         github = FakeStageGitHub()
@@ -329,7 +331,11 @@ class TestPlanReviewStageOnEnter:
             Disposition.ADVANCE,
             "Admitted worker plan result remains sealed",
         )
-        assert github.mutation_log == []
+        # The plan-review stage owns the label; the worker never applies it.
+        assert [entry[0] for entry in github.mutation_log] == ["edit_labels"]
+        _issue_number, added, removed = github.mutation_log[0][1]
+        assert added == ("state:plan-go",)
+        assert set(removed) == {"state:needs-plan", "state:plan-no-go"}
         assert github.comments == {}
 
     def test_on_enter_advances_codex_go_with_file_sections(

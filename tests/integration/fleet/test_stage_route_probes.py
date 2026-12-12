@@ -265,6 +265,9 @@ class _Reader:
             "url": _PR_URL,
         }
 
+    def is_ancestor(self, repository: str, ancestor: str, descendant: str) -> bool:
+        return ancestor in (descendant, _BASE)
+
     def changed_paths(self, repository: str, number: int) -> Sequence[str]:
         return ("tracked.txt",)
 

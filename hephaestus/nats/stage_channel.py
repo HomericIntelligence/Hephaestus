@@ -319,12 +319,15 @@ class StageChannel:
         max_deliver: int = 6,
         fetch_timeout_seconds: float = 0.5,
         read_timeout_seconds: float = 5.0,
+        write_timeout_seconds: float = 5.0,
     ) -> None:
         """Bind the channel to injected seams and bounded defaults."""
         if not 0 < fetch_timeout_seconds <= 60:
             raise ValueError("fetch_timeout_seconds must be within (0, 60]")
         if not 0 < read_timeout_seconds <= 300:
             raise ValueError("read_timeout_seconds must be within (0, 300]")
+        if not 0 < write_timeout_seconds <= 300:
+            raise ValueError("write_timeout_seconds must be within (0, 300]")
         if not 0 < ack_wait_seconds <= 3600:
             raise ValueError("ack_wait_seconds must be within (0, 3600]")
         if not 1 <= max_deliver <= 1000:
@@ -338,6 +341,7 @@ class StageChannel:
         self._max_deliver = max_deliver
         self._fetch_timeout_seconds = fetch_timeout_seconds
         self._read_timeout_seconds = read_timeout_seconds
+        self._write_timeout_seconds = write_timeout_seconds
 
     @classmethod
     def from_js(cls, js: Any, **kwargs: Any) -> StageChannel:
@@ -373,8 +377,13 @@ class StageChannel:
         body: bytes,
         sha256: str,
         request_id: str,
+        timeout: float | None = None,
     ) -> PubAckView:
         """Publish one bounded object for one reference; return the ack.
+
+        The whole publish, including its read-before-write and conflict
+        recovery, runs under one deadline. Callers may supply the command
+        deadline; the channel's own bound applies when they do not.
 
         Raises:
             StageChannelError: The reference, digest, request, or body is invalid.
@@ -383,6 +392,7 @@ class StageChannel:
             StageChannelDigestError: The caller's digest does not match the body,
                 or the existing record carries a different digest.
             StageChannelConflictError: The publication raced a conflicting writer.
+            StageChannelTimeoutError: The publish deadline expired.
 
         """
         reference = _validate_reference(reference)
@@ -391,7 +401,20 @@ class StageChannel:
         body = _validate_body(body)
         if sha256_hex(body) != sha256:
             raise StageChannelDigestError("the caller-supplied digest does not match the body")
+        budget = self._write_timeout_seconds if timeout is None else timeout
+        if isinstance(budget, bool) or not isinstance(budget, (int, float)) or budget <= 0:
+            raise ValueError("write timeout must be a positive number")
         subject = _subject_for(reference)
+        try:
+            async with asyncio.timeout(budget):
+                return await self._write_within_deadline(subject, body, sha256, request_id)
+        except TimeoutError as exc:
+            raise StageChannelTimeoutError("stage write deadline expired") from exc
+
+    async def _write_within_deadline(
+        self, subject: str, body: bytes, sha256: str, request_id: str
+    ) -> PubAckView:
+        """Read, publish, and recover one write inside the caller's deadline."""
         existing = await self._admin.get_last_message(self._stream, subject)
         if existing is not None:
             if sha256_hex(existing.payload) == sha256:

@@ -14,6 +14,10 @@ from hephaestus.automation.pipeline.stage_executor import (
     StageReceiptMissingError,
 )
 from hephaestus.automation.pipeline.stages import JobRequest, StageOutcome
+from hephaestus.automation.pipeline.stages.implementation.implementation import (
+    _commit_issue_metadata,
+    build_implementation_prompt,
+)
 from hephaestus.automation.pipeline.stages.planning import PlanningStage
 from hephaestus.automation.requirements_recovery import ATHENA_FINALIZED_PLAN_PREFIX
 from hephaestus.fleet import stage_contract
@@ -227,7 +231,9 @@ def test_worker_path_records_fresh_plan(make_ctx, make_work_item) -> None:
     assert result.disposition.name == "ADVANCE"
     assert item.payload["_stage_plan_recorded"] is True
     assert item.payload["plan_text"] == worker_body.decode()
-    assert item.payload["issue_body"] == worker_body.decode()
+    # The issue requirements stay intact for the implementation prompt and
+    # commit metadata; the plan travels in its own field.
+    assert item.payload["issue_body"] == _PLAIN_ISSUE_BODY
     assert item.payload["_fleet_plan_sha256"] == hashlib.sha256(worker_body).hexdigest()
     assert item.payload["_fleet_plan_result_ref"] == _body_reference(worker_body)
     assert len(controller.submitted) == 1
@@ -236,6 +242,37 @@ def test_worker_path_records_fresh_plan(make_ctx, make_work_item) -> None:
     assert _body_reference(worker_body) in receipt
     assert '"digest"' in receipt
     assert '"bindingDigest"' in receipt
+    prompt = build_implementation_prompt(
+        _ISSUE,
+        issue_title=item.payload["issue_title"],
+        issue_body=item.payload["issue_body"],
+    )
+    assert _PLAIN_ISSUE_BODY in prompt
+    assert _commit_issue_metadata(item) == (
+        "Implement the admitted issue",
+        _PLAIN_ISSUE_BODY,
+    )
+
+
+def test_worker_command_id_tracks_the_planning_intent(make_ctx, make_work_item) -> None:
+    """A new planning attempt gets a new command ID; replay keeps the same one."""
+
+    async def run_attempt(attempt: int) -> str:
+        ctx, item, controller, _channel, _ = _make_worker_fixture(
+            make_ctx, make_work_item, _PLAIN_ISSUE_BODY, b"## Plan\n\nA plan.\n\n"
+        )
+        item.attempts["plan"] = attempt
+        result = await _run_step(PlanningStage(), ctx, item)
+        assert isinstance(result, StageOutcome)
+        return controller.submitted[0]["commandId"]
+
+    first = asyncio.run(run_attempt(0))
+    replay = asyncio.run(run_attempt(0))
+    new_intent = asyncio.run(run_attempt(1))
+
+    assert first == replay
+    assert new_intent != first
+    assert new_intent.endswith("-1")
 
 
 def test_worker_path_refuses_plan_hash_mismatch(make_ctx, make_work_item) -> None:

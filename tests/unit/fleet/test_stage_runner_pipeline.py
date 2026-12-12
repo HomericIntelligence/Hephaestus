@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -93,6 +94,7 @@ class FakeGitOps:
         add_ok: bool = True,
     ) -> None:
         self.calls: list[str] = []
+        self.envs: list[dict[str, str]] = []
         self.porcelain = porcelain
         self.head = head
         self.branch = branch
@@ -116,6 +118,7 @@ class FakeGitOps:
         """Record the call and return a scripted response."""
         joined = " ".join(str(value) for value in args)
         self.calls.append(joined)
+        self.envs.append(dict(env))
         return self._respond(args)
 
     def _respond(self, args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -205,7 +208,15 @@ class FakeStageChannel:
     def __init__(self) -> None:
         self.writes: list[dict[str, Any]] = []
 
-    def write(self, *, reference: str, body: bytes, sha256: str, request_id: str) -> Any:
+    def write(
+        self,
+        *,
+        reference: str,
+        body: bytes,
+        sha256: str,
+        request_id: str,
+        timeout: float | None = None,
+    ) -> Any:
         self.writes.append(
             {"reference": reference, "body": body, "sha256": sha256, "request_id": request_id}
         )
@@ -229,6 +240,7 @@ class FakePR:
         self.url = url
         self.fail = fail
         self.calls: list[list[str]] = []
+        self.envs: list[dict[str, str]] = []
 
     def __call__(
         self,
@@ -240,6 +252,7 @@ class FakePR:
     ) -> subprocess.CompletedProcess[str]:
         """Record and answer the pull-request creation call."""
         self.calls.append(list(args))
+        self.envs.append(dict(env))
         if self.fail:
             return _completed_process(1, "", "gh pr create failed")
         return _completed_process(0, f"{self.url}\n")
@@ -251,6 +264,8 @@ def fake_signing_env_factory() -> dict[str, str]:
         "SSH_AUTH_SOCK": "/tmp/fake-ssh-auth.sock",
         "GIT_CONFIG_COUNT": "1",
         "HOME": "/tmp/fake-home",
+        "PATH": os.environ.get("PATH", os.defpath),
+        "GH_TOKEN": "scoped-test-token",
     }
 
 
@@ -262,6 +277,7 @@ def make_runner(worker: FleetWorker, git: FakeGitOps, pr: FakePR, **kwargs: Any)
     kwargs.setdefault("tests_runner", make_tests_runner())
     kwargs.setdefault("signing_env_factory", fake_signing_env_factory)
     kwargs.setdefault("pr_base", "main")
+    kwargs.setdefault("reservation_paths", ("src/change.py",))
     kwargs.setdefault("object_channel", FakeStageChannel())
     return StageRunner(worker, **kwargs)
 
@@ -415,7 +431,12 @@ class TestFreshWorkspace:
         monkeypatch.setattr("hephaestus.fleet.pipeline_stage_runner.StageRunner", runner_factory)
         result = module_run_stage(
             worker,
-            {"command": command(), "prompt": _PROMPT, "testsCommand": "pytest tests/unit/fleet"},
+            {
+                "command": command(),
+                "prompt": _PROMPT,
+                "testsCommand": "pytest tests/unit/fleet",
+                "reservationPaths": ["src/change.py"],
+            },
             object_channel=channel,
         )
         assert result["outcome"] == "completed"
@@ -444,7 +465,7 @@ class TestReattach:
         write_receipt(worker, _WORKSPACE_KEY)
         git = FakeGitOps(porcelain="?? src/new.py", branch=_BRANCH, ahead=0)
         pr = FakePR()
-        runner = make_runner(worker, git, pr)
+        runner = make_runner(worker, git, pr, reservation_paths=("src/new.py",))
         result = runner.run(command(), _PROMPT)
         joined = "\n".join(git.calls)
         assert "git clone" not in joined
@@ -474,7 +495,7 @@ class TestDirtyTree:
             diff_paths=["existing.py", "new.py"],
         )
         pr = FakePR()
-        runner = make_runner(worker, git, pr)
+        runner = make_runner(worker, git, pr, reservation_paths=("existing.py", "new.py"))
         result = runner.run(command(), _PROMPT)
         joined = "\n".join(git.calls)
         assert "reset" not in joined
@@ -671,6 +692,7 @@ class TestUncertainIntentRecovery:
                     command_value,
                     tests_command="pytest tests/unit/fleet/test_stage_runner.py",
                     target_id=None,
+                    reservation_paths=("src/change.py",),
                 ),
             )
             is None
@@ -717,6 +739,7 @@ class TestUncertainIntentRecovery:
                     command_value,
                     tests_command="pytest tests/unit/fleet/test_stage_runner.py",
                     target_id=None,
+                    reservation_paths=("src/change.py",),
                 ),
             )
             is None
@@ -1189,6 +1212,7 @@ class TestPushedRecovery:
                     command_value,
                     tests_command="pytest tests/unit/fleet/test_stage_runner.py",
                     target_id=None,
+                    reservation_paths=("src/change.py",),
                 ),
             )
             is None
@@ -1294,6 +1318,7 @@ class TestPushedRecovery:
                     command_value,
                     tests_command="pytest tests/unit/fleet/test_stage_runner.py",
                     target_id=None,
+                    reservation_paths=("src/change.py",),
                 ),
             )
             is None

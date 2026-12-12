@@ -369,6 +369,16 @@ def _fleet_sealed_plan_outcome(item: WorkItem, ctx: StageContext) -> StageOutcom
         or not result_digest
     ):
         return StageOutcome(Disposition.BLOCKED, "fleet_finalized_plan_changed")
+    # The plan-review stage owns the plan labels. A worker-sealed plan is
+    # admitted by reference and deliberately bypasses the reviewer turn; the
+    # design record documents that decision. The label write stays here.
+    ctx.github.edit_labels(
+        item.issue,
+        add=[STATE_PLAN_GO],
+        remove=[STATE_NEEDS_PLAN, STATE_PLAN_NO_GO],
+    )
+    if not is_exclusive_plan_state(_require_issue_labels(item, ctx), STATE_PLAN_GO):
+        return StageOutcome(Disposition.RETRY, "plan-go label was not confirmed")
     logger.info("plan_review:%d: accepted the sealed worker plan result; advancing", item.issue)
     return StageOutcome(Disposition.ADVANCE, "Admitted worker plan result remains sealed")
 
@@ -379,11 +389,12 @@ def _fleet_finalized_plan_outcome(item: WorkItem, ctx: StageContext) -> StageOut
         return StageOutcome(Disposition.BLOCKED, "fleet_finalized_plan_changed")
     current = read_current_plan(item.issue, ctx.artifact_journal)
     body = current.plan.plan_text
+    expected_body = item.payload.get("plan_text") or item.payload.get("issue_body")
     if (
         not current.finalized_body
         or current.plan.status is not PlanDiscoveryStatus.FOUND
         or not isinstance(body, str)
-        or body != item.payload.get("issue_body")
+        or body != expected_body
         or hashlib.sha256(body.encode()).hexdigest() != item.payload.get("_fleet_plan_sha256")
     ):
         return StageOutcome(Disposition.BLOCKED, "fleet_finalized_plan_changed")

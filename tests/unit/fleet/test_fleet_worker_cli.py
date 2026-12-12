@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import socket
@@ -42,7 +43,15 @@ class FakeChannel:
         self.reads.append({"reference": reference, "sha256": sha256, "consumer": consumer})
         return b""
 
-    async def write(self, *, reference: str, body: bytes, sha256: str, request_id: str) -> Any:
+    async def write(
+        self,
+        *,
+        reference: str,
+        body: bytes,
+        sha256: str,
+        request_id: str,
+        timeout: float | None = None,
+    ) -> Any:
         self.writes.append(
             {"reference": reference, "body": body, "sha256": sha256, "request_id": request_id}
         )
@@ -189,7 +198,7 @@ def test_run_stage_resolves_prompt_via_the_channel_before_effects():
             self.reads.append({"reference": reference, "sha256": sha256, "consumer": consumer})
             return b"resolved-body"
 
-        async def write(self, *, reference, body, sha256, request_id):
+        async def write(self, *, reference, body, sha256, request_id, timeout=None):
             raise AssertionError("results are published inside the runner, not here")
 
     class StageWorker(Worker):
@@ -290,6 +299,20 @@ def test_run_stage_without_prompt_reference_is_refused():
                 "operation": "run-stage",
                 "command": {"schema": "hi/fleet/stage/v1", "commandId": "command-0001"},
             },
+        )
+
+
+def test_async_channel_adapter_bounds_one_operation():
+    """The sync adapter applies the command deadline to a stalled write."""
+
+    class SlowChannel:
+        async def write(self, *, reference, body, sha256, request_id, timeout=None):
+            await asyncio.sleep(5)
+
+    adapter = worker_cli.AsyncStageChannelAdapter(SlowChannel())
+    with pytest.raises(TimeoutError):
+        adapter.write(
+            reference="a" * 32, body=b"body", sha256="b" * 64, request_id="r", timeout=0.01
         )
 
 
@@ -485,7 +508,7 @@ class TestProductionWiringProbes:
                 self.reads.append({"reference": reference, "sha256": sha256, "consumer": consumer})
                 return self.payload
 
-            async def write(self, *, reference, body, sha256, request_id):
+            async def write(self, *, reference, body, sha256, request_id, timeout=None):
                 self.writes.append(
                     {
                         "reference": reference,
@@ -534,6 +557,7 @@ class TestProductionWiringProbes:
                 "operation": "run-stage",
                 "command": command(repository="HomericIntelligence/Hephaestus"),
                 "testsCommand": "pytest tests/unit/fleet",
+                "reservationPaths": ["src/change.py"],
             }
             result = _dispatch(worker, message)
 
@@ -646,7 +670,7 @@ def _async_channel(body: bytes) -> Any:
         async def read(self, *, reference, sha256, consumer):
             return self.payload
 
-        async def write(self, *, reference, body, sha256, request_id):
+        async def write(self, *, reference, body, sha256, request_id, timeout=None):
             self.writes.append({"reference": reference, "body": body})
             return object()
 
@@ -761,6 +785,7 @@ class TestContainedLegacyAdmissionProbe:
                         "command": stage_command,
                         "targetId": "session-1",
                         "testsCommand": "pytest tests/unit/fleet",
+                        "reservationPaths": ["src/change.py"],
                     }
                     result = _dispatch(worker_instance, message)
 
