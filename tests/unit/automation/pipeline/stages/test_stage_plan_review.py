@@ -3960,6 +3960,43 @@ class TestPlanReviewPanelFollowups:
 
         assert recovered == Continue(next_state="EVAL")
 
+    def test_panel_recovery_nogo_sets_prior_review(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 723, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        ctx = _panel_ctx(make_ctx, github, store)
+        item = make_work_item(
+            issue=723, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        self._drive_to_aggregate(stage, item, ctx)
+        aggregate_text = "recovered aggregate findings\n\nstate:plan-no-go"
+        stream_key = f"plan-review:{item.payload['plan_review_cycle_id']}:round:1:aggregate"
+        store.bind_stream_session(stream_key, "agg")
+        store.append_stream_artifact(
+            stream_key,
+            kind="review",
+            content=aggregate_text,
+            round_index=0,
+            plan_revision=1,
+            plan_fingerprint=plan_fingerprint("Plan v1"),
+        )
+        store.complete_stream(stream_key)
+
+        recovered = stage.step(item, ctx)
+
+        assert recovered == Continue(next_state="EVAL")
+        assert item.payload["prior_review"] == aggregate_text
+        item.state = "EVAL"
+        assert stage.step(item, ctx) == Continue(next_state="AMEND_WAIT")
+        item.state = "AMEND_WAIT"
+        amend = stage.step(item, ctx)
+        assert isinstance(amend, JobRequest)
+        assert amend.job.prompt_kwargs["prior_review"] == aggregate_text
+
     def test_roster_provider_change_starts_fresh_participant_session(
         self, make_ctx: Any, make_work_item: Any, tmp_path: Path
     ) -> None:
@@ -3977,7 +4014,7 @@ class TestPlanReviewPanelFollowups:
         assert isinstance(first, JobRequest)
         stage.on_job_done(item, JobResult(ok=True, value="p0", session_id="p0"), ctx)
         assert isinstance(stage.step(item, ctx), JobRequest)
-        changed_spec = AgentSpec(agent="codex")
+        changed_spec = AgentSpec(agent="codex", model="gpt-5.1-codex")
         changed_policy = ReviewPanelPolicy(
             reviewers=(
                 ReviewerSlot(slot_key="slot-0", selection=changed_spec),
@@ -3991,6 +4028,7 @@ class TestPlanReviewPanelFollowups:
 
         assert isinstance(fresh, JobRequest)
         assert fresh.job.agent == "codex"
+        assert fresh.job.model == "gpt-5.1-codex"
         assert fresh.job.resume_session_id is None
 
     def test_over_limit_aggregate_does_not_poison_the_item(
