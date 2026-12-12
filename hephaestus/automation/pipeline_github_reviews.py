@@ -422,8 +422,14 @@ class PipelineGitHubReviews(_PipelineGitHubHost):
             )
 
     def _graphql_call(self, query: str, **variables: str) -> None:
-        """Run one GraphQL mutation through ``gh``."""
+        """Run one GraphQL mutation through ``gh``.
+
+        The command runner in the worker is the guarded ``gh_call`` façade,
+        which rejects a raw ``api graphql`` command unless the caller marks it
+        internal. These mutations are built at runtime, so they carry the
+        marker instead of a typed spec.
+        """
         argv = ["api", "graphql", "-f", f"query={query}"]
         for key, value in variables.items():
             argv += ["-f", f"{key}={value}"]
-        self._deadline_gh_call(argv, timeout=self._gh_timeout)
+        self._deadline_gh_call(argv, timeout=self._gh_timeout, _graphql_internal=True)
