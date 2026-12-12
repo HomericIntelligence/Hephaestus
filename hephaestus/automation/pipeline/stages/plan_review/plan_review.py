@@ -2142,7 +2142,13 @@ class PlanReviewStage(Stage):
         provider = selection.agent or agent_provider(ctx, "plan-reviewer")
         model = selection.model_reference() or _selected_reviewer_model(item, ctx)
         stored_model, _ = _durable_reviewer_selection(provider, model)
-        return bool(stream.provider == provider and stream.model == stored_model)
+        if stream.provider != provider or stream.model != stored_model:
+            return False
+        plan_revision = int(item.payload.get("plan_revision") or 1)
+        current_fingerprint = plan_fingerprint(str(item.payload.get("plan_text") or ""))
+        return bool(
+            stream.plan_revision == plan_revision and stream.plan_fingerprint == current_fingerprint
+        )
 
     def _panel_recover_completed_streams(
         self,

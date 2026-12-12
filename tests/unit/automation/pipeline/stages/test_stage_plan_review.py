@@ -4116,6 +4116,7 @@ class TestPlanReviewPanelFollowups:
         """Recovery compares the stream's effective provider and model."""
         from hephaestus.automation.pipeline.stage_base import agent_provider
         from hephaestus.automation.pipeline.stages.plan_review import plan_review as pr_module
+        from hephaestus.automation.review_journal import plan_fingerprint
 
         github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
         _seed_canonical_plan(github, 724, "Plan v1")
@@ -4139,10 +4140,29 @@ class TestPlanReviewPanelFollowups:
         provider = selection.agent or agent_provider(ctx, "plan-reviewer")
         model = selection.model_reference() or pr_module._selected_reviewer_model(item, ctx)
         stored_model, _ = pr_module._durable_reviewer_selection(provider, model)
-        current = SimpleNamespace(reviewer_config=config, provider=provider, model=stored_model)
+        revision = int(item.payload.get("plan_revision") or 1)
+        fingerprint = plan_fingerprint(str(item.payload.get("plan_text") or ""))
+        current = SimpleNamespace(
+            reviewer_config=config,
+            provider=provider,
+            model=stored_model,
+            plan_revision=revision,
+            plan_fingerprint=fingerprint,
+        )
         assert (
             stage._panel_stream_matches_policy(current, policy, "aggregate", item=item, ctx=ctx)
             is True
+        )
+        stale_plan = SimpleNamespace(
+            reviewer_config=config,
+            provider=provider,
+            model=stored_model,
+            plan_revision=revision,
+            plan_fingerprint="stale-plan",
+        )
+        assert (
+            stage._panel_stream_matches_policy(stale_plan, policy, "aggregate", item=item, ctx=ctx)
+            is False
         )
 
     def test_over_limit_aggregate_input_does_not_poison_the_item(
