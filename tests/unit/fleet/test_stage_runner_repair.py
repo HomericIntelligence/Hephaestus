@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -601,7 +602,7 @@ def test_scoped_git_credential_helper_uses_gh_for_exact_repository(tmp_path: Pat
     gh = gh_dir / "gh"
     log = tmp_path / "gh-call.json"
     gh.write_text(
-        "#!/usr/bin/env python3\n"
+        f"#!{sys.executable}\n"
         "import json, os, sys\n"
         "payload = sys.stdin.read()\n"
         "with open(os.environ['FAKE_GH_LOG'], 'w', encoding='utf-8') as stream:\n"
