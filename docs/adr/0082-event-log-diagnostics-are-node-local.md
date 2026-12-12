@@ -2,7 +2,7 @@
 
 - Status: Proposed
 - Date: 2026-12-12
-- Tracks: #3824, #3849, #0071
+- Tracks: #3824, #3849, ADR-0071
 
 ## Context
 

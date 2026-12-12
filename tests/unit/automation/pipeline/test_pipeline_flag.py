@@ -13,9 +13,10 @@ import logging
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -376,7 +377,7 @@ def test_shared_classifier_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An unknown filesystem or a failed mount probe is treated as shared."""
-    monkeypatch.setattr(loop_runner.sys, "platform", "linux")
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(loop_runner, "_linux_filesystem_type", lambda path: "tmpfs")
     assert loop_runner._is_shared_diagnostics_root(tmp_path) is False
     monkeypatch.setattr(loop_runner, "_linux_filesystem_type", lambda path: "wekafs")
@@ -387,8 +388,84 @@ def test_shared_classifier_fails_closed(
 
     monkeypatch.setattr(loop_runner, "_linux_filesystem_type", unavailable)
     assert loop_runner._is_shared_diagnostics_root(tmp_path) is True
-    monkeypatch.setattr(loop_runner.sys, "platform", "darwin")
+    monkeypatch.setattr(sys, "platform", "darwin")
     assert loop_runner._is_shared_diagnostics_root(tmp_path) is True
+
+
+def test_mountinfo_path_escapes_are_decoded() -> None:
+    """Octal escapes in mountinfo mount points are decoded."""
+    assert loop_runner._decode_mountinfo_path(r"/mnt/weka\040home") == "/mnt/weka home"
+    assert loop_runner._decode_mountinfo_path(r"/a\011b\134c") == "/a\tb\\c"
+
+
+def test_linux_filesystem_type_uses_the_longest_mount_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deepest matching mount record decides the filesystem."""
+    mountinfo = "\n".join(
+        [
+            "1 0 8:1 / / rw - ext4 /dev/sda1 rw",
+            r"36 35 0:32 / /mnt/weka\040home rw - wekafs wekafs rw",
+            r"37 36 0:33 / /mnt/weka\040home/local rw - tmpfs tmpfs rw",
+        ]
+    )
+    original = Path.read_text
+
+    def fake_read_text(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if str(self) == "/proc/self/mountinfo":
+            return mountinfo
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+    path = Path("/mnt/weka home/local/project")
+
+    assert loop_runner._linux_filesystem_type(path) == "tmpfs"
+    assert loop_runner._is_shared_diagnostics_root(path) is False
+    monkeypatch.setattr(loop_runner, "_linux_filesystem_type", lambda _path: "wekafs")
+    assert loop_runner._is_shared_diagnostics_root(path) is True
+
+
+def test_default_pipeline_event_log_path_rejects_hostile_runtime_namespace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A public precreated runtime namespace cannot receive diagnostics."""
+    projects_dir = tmp_path / "projects"
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    namespace = runtime / f"hephaestus-{os.geteuid()}"
+    namespace.mkdir(mode=0o755)
+    monkeypatch.setattr(loop_runner, "_node_local_runtime_candidates", lambda: [runtime])
+    monkeypatch.setattr(loop_runner, "_is_shared_diagnostics_root", lambda _root: False)
+
+    with caplog.at_level(logging.WARNING, logger=loop_runner.LOG.name):
+        path = loop_runner._pipeline_event_log_path(projects_dir, ["repo-a"])
+
+    assert path is None
+    assert stat.S_IMODE(namespace.lstat().st_mode) == 0o755
+    assert not (namespace / ".hephaestus-diagnostics").exists()
+    assert any("event logging is disabled" in record.message for record in caplog.records)
+
+
+def test_default_pipeline_event_log_path_rejects_symlinked_runtime_namespace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A planted runtime-namespace symlink cannot redirect diagnostics."""
+    projects_dir = tmp_path / "projects"
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    foreign = tmp_path / "foreign"
+    foreign.mkdir(mode=0o700)
+    (runtime / f"hephaestus-{os.geteuid()}").symlink_to(foreign, target_is_directory=True)
+    monkeypatch.setattr(loop_runner, "_node_local_runtime_candidates", lambda: [runtime])
+    monkeypatch.setattr(loop_runner, "_is_shared_diagnostics_root", lambda _root: False)
+
+    path = loop_runner._pipeline_event_log_path(projects_dir, ["repo-a"])
+
+    assert path is None
+    assert not (foreign / ".hephaestus-diagnostics").exists()
 
 
 def test_diagnostics_dir_override_replaces_default_roots(
