@@ -107,17 +107,28 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
         """
         try:
             owner, name = self._owner_name()
-            result = self._gh(
+            # ``gh api`` rejects the repository selector that ``_gh`` appends
+            # for repo-scoped accessors. The full repository path already
+            # binds the request, so call the transport directly.
+            result = self._deadline_gh_call(
                 [
                     "api",
                     f"repos/{owner}/{name}/branches/{branch_name}",
                     "--jq",
                     ".commit.sha",
                 ],
+                timeout=self._gh_timeout,
                 check=False,
             )
         except (subprocess.SubprocessError, RuntimeError, OSError) as exc:
             logger.warning("branch %r: head read failed: %s", branch_name, exc)
+            return None
+        if result.returncode != 0:
+            logger.warning(
+                "branch %r: head read exited with status %s",
+                branch_name,
+                result.returncode,
+            )
             return None
         head = (result.stdout or "").strip()
         return head if _BRANCH_HEAD_RE.fullmatch(head) else None

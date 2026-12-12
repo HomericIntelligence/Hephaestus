@@ -2953,6 +2953,53 @@ class TestPrChangedPaths:
         assert adapter.pr_changed_paths(7) is None
 
 
+class TestGhBranchHead:
+    """The branch-head read must not mix ``gh api`` with a repo selector."""
+
+    def test_repo_scoped_api_call_omits_repo_selector(
+        self, tmp_path: Path, command_runner: MagicMock
+    ) -> None:
+        calls: list[list[str]] = []
+        head = "a" * 40
+
+        def fake_gh_call(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout=head, stderr="")
+
+        command_runner.side_effect = fake_gh_call
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+
+        assert adapter.gh_branch_head("265-auto") == head
+        assert calls == [["api", "repos/org/repo-a/branches/265-auto", "--jq", ".commit.sha"]]
+        assert "--repo" not in calls[0]
+
+    def test_nonzero_exit_returns_none(self, tmp_path: Path, command_runner: MagicMock) -> None:
+        """A failed api read must not look like an absent branch."""
+
+        def fake_gh_call(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="unknown flag: --repo")
+
+        command_runner.side_effect = fake_gh_call
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+
+        assert adapter.gh_branch_head("265-auto") is None
+
+    def test_invalid_head_returns_none(self, tmp_path: Path, command_runner: MagicMock) -> None:
+        def fake_gh_call(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 0, stdout="not-a-sha", stderr="")
+
+        command_runner.side_effect = fake_gh_call
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+
+        assert adapter.gh_branch_head("265-auto") is None
+
+
 def _check_run(
     name: str,
     conclusion: str | None,
