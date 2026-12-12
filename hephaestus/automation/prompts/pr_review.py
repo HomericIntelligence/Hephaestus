@@ -647,6 +647,228 @@ def build_bounded_review_validation_prompt(
     return prompt
 
 
+def _panel_participant_blocks(participants: object) -> list[dict[str, str]]:
+    """Fence each participant result with its own fresh nonce."""
+    rows: list[dict[str, str]] = []
+    source = participants if isinstance(participants, (list, tuple)) else ()
+    for index, participant in enumerate(source):
+        if not isinstance(participant, dict):
+            continue
+        slot_key = str(participant.get("slot_key") or f"reviewer-{index + 1}")
+        text = str(participant.get("text") or "")
+        block = fence_content().fence(f"PARTICIPANT_{index + 1}", text)
+        rows.append({"slot_key": slot_key, "block": block})
+    return rows
+
+
+def _render_panel_prompt(
+    template: str,
+    *,
+    pr_number: int,
+    issue_number: int,
+    review_context_kind: str,
+    source_context: str,
+    participants: object,
+) -> str:
+    """Render one panel prompt with a fresh fence nonce for every value."""
+    fenced = fence_content()
+    return PromptCatalog.current().render(
+        template,
+        pr_number=pr_number,
+        issue_number=issue_number,
+        review_context_kind=review_context_kind,
+        source_context_block=fenced.fence("REVIEW_SOURCE", source_context),
+        participant_blocks=_panel_participant_blocks(participants),
+        untrusted_notice=fenced.untrusted_notice,
+        terse_output_directive=get_terse_output_directive(),
+    )
+
+
+def _bounded_panel_prompt(
+    template: str,
+    *,
+    pr_number: int,
+    issue_number: int,
+    review_context_kind: str,
+    source_context: str,
+    participants: object,
+) -> str:
+    """Render a panel prompt within the provider-safe limit or raise."""
+    prompt = _render_panel_prompt(
+        template,
+        pr_number=pr_number,
+        issue_number=issue_number,
+        review_context_kind=review_context_kind,
+        source_context=source_context,
+        participants=participants,
+    )
+    if len(prompt) <= MAX_PR_REVIEW_RENDERED_CHARS:
+        return prompt
+    fixed = _render_panel_prompt(
+        template,
+        pr_number=pr_number,
+        issue_number=issue_number,
+        review_context_kind=review_context_kind,
+        source_context="",
+        participants=participants,
+    )
+    remaining = MAX_PR_REVIEW_RENDERED_CHARS - len(fixed)
+    if remaining < 1:
+        raise PrReviewPromptSizeError(_PROMPT_LIMIT_ERROR)
+    bounded = _truncate_review_text(source_context, max_chars=remaining, label="review source")
+    prompt = _render_panel_prompt(
+        template,
+        pr_number=pr_number,
+        issue_number=issue_number,
+        review_context_kind=review_context_kind,
+        source_context=bounded,
+        participants=participants,
+    )
+    if len(prompt) > MAX_PR_REVIEW_RENDERED_CHARS:
+        raise PrReviewPromptSizeError(_PROMPT_LIMIT_ERROR)
+    return prompt
+
+
+def get_pr_review_participant_prompt(
+    pr_number: int,
+    issue_number: int,
+    source_context: str = "",
+    review_context_kind: str = "issue",
+) -> str:
+    """Return the read-only participant review prompt."""
+    return _render_panel_prompt(
+        "pr_review/participant.j2",
+        pr_number=pr_number,
+        issue_number=issue_number,
+        review_context_kind=review_context_kind,
+        source_context=source_context,
+        participants=(),
+    )
+
+
+def build_bounded_pr_review_participant_prompt(
+    pr_number: int,
+    issue_number: int,
+    source_context: str = "",
+    review_context_kind: str = "issue",
+) -> str:
+    """Return the participant prompt within the provider-safe limit."""
+    return _bounded_panel_prompt(
+        "pr_review/participant.j2",
+        pr_number=pr_number,
+        issue_number=issue_number,
+        review_context_kind=review_context_kind,
+        source_context=source_context,
+        participants=(),
+    )
+
+
+def get_pr_review_aggregation_prompt(
+    pr_number: int,
+    issue_number: int,
+    source_context: str = "",
+    participants: object = (),
+    review_context_kind: str = "issue",
+) -> str:
+    """Return the mono-review aggregation prompt."""
+    return _render_panel_prompt(
+        "pr_review/aggregation.j2",
+        pr_number=pr_number,
+        issue_number=issue_number,
+        review_context_kind=review_context_kind,
+        source_context=source_context,
+        participants=participants,
+    )
+
+
+def build_bounded_pr_review_aggregation_prompt(
+    pr_number: int,
+    issue_number: int,
+    source_context: str = "",
+    participants: object = (),
+    review_context_kind: str = "issue",
+) -> str:
+    """Return the aggregation prompt within the provider-safe limit."""
+    return _bounded_panel_prompt(
+        "pr_review/aggregation.j2",
+        pr_number=pr_number,
+        issue_number=issue_number,
+        review_context_kind=review_context_kind,
+        source_context=source_context,
+        participants=participants,
+    )
+
+
+def get_pr_review_validation_participant_prompt(
+    pr_number: int,
+    issue_number: int,
+    source_context: str = "",
+    review_context_kind: str = "issue",
+) -> str:
+    """Return the read-only remediation participant prompt."""
+    return _render_panel_prompt(
+        "pr_review/validation_participant.j2",
+        pr_number=pr_number,
+        issue_number=issue_number,
+        review_context_kind=review_context_kind,
+        source_context=source_context,
+        participants=(),
+    )
+
+
+def build_bounded_pr_review_validation_participant_prompt(
+    pr_number: int,
+    issue_number: int,
+    source_context: str = "",
+    review_context_kind: str = "issue",
+) -> str:
+    """Return the remediation participant prompt within the safe limit."""
+    return _bounded_panel_prompt(
+        "pr_review/validation_participant.j2",
+        pr_number=pr_number,
+        issue_number=issue_number,
+        review_context_kind=review_context_kind,
+        source_context=source_context,
+        participants=(),
+    )
+
+
+def get_pr_review_validation_aggregation_prompt(
+    pr_number: int,
+    issue_number: int,
+    source_context: str = "",
+    participants: object = (),
+    review_context_kind: str = "issue",
+) -> str:
+    """Return the remediation aggregation prompt."""
+    return _render_panel_prompt(
+        "pr_review/validation_aggregation.j2",
+        pr_number=pr_number,
+        issue_number=issue_number,
+        review_context_kind=review_context_kind,
+        source_context=source_context,
+        participants=participants,
+    )
+
+
+def build_bounded_pr_review_validation_aggregation_prompt(
+    pr_number: int,
+    issue_number: int,
+    source_context: str = "",
+    participants: object = (),
+    review_context_kind: str = "issue",
+) -> str:
+    """Return the remediation aggregation prompt within the safe limit."""
+    return _bounded_panel_prompt(
+        "pr_review/validation_aggregation.j2",
+        pr_number=pr_number,
+        issue_number=issue_number,
+        review_context_kind=review_context_kind,
+        source_context=source_context,
+        participants=participants,
+    )
+
+
 def get_pr_description(
     issue_number: int,
     summary: str,

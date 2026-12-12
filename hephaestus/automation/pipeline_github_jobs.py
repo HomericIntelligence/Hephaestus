@@ -54,6 +54,7 @@ from hephaestus.automation.pipeline.repository_validation import RepositoryValid
 from hephaestus.automation.pipeline.scope_retraction import is_safe_scope_retraction_path
 from hephaestus.automation.pipeline.stage_github import StageGitHub
 from hephaestus.automation.pipeline_github import PipelineGitHub
+from hephaestus.automation.pipeline_github_reviews import render_review_body
 from hephaestus.automation.pipeline_github_transport import rate_limit_remaining
 from hephaestus.automation.review_anchors import place_findings
 from hephaestus.automation.review_journal import CommentJournalReadError, PlanDiscoveryStatus
@@ -308,7 +309,9 @@ class PipelineGitHubJobRunner:
             review_store.apply_decisions(request.pr_number, decisions)
             # Keep native publication payloads unchanged, including duplicates.
             if inline or body_only or request.summary:
-                github.post_review(request.pr_number, inline, body_only, request.summary)
+                inline, body_only = PipelineGitHubJobRunner._post_review_with_fallback(
+                    github, request.pr_number, inline, body_only, request.summary
+                )
             stored = review_store.read_open(request.pr_number)
         else:
             stored = review_store.apply_decisions(request.pr_number, decisions)
@@ -323,6 +326,37 @@ class PipelineGitHubJobRunner:
             unresolved_threads=FrozenJson.snapshot(unresolved),
             body_only_findings=FrozenJson.snapshot(body_only),
         )
+
+    @staticmethod
+    def _post_review_with_fallback(
+        github: Any,
+        pr_number: int,
+        inline: list[dict[str, Any]],
+        body_only: list[dict[str, Any]],
+        summary: str,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Post one review; on a moved inline anchor, demote every finding to the body.
+
+        Returns:
+            The final ``(inline, body_only)`` split. A demoted finding remains
+            in ``body_only`` so the gate still sees it.
+
+        Raises:
+            ReviewBodyOverflowError: When the demoted body cannot hold every
+                finding. The caller publishes nothing.
+
+        """
+        try:
+            github.post_review(pr_number, inline, body_only, summary)
+            return inline, body_only
+        except subprocess.CalledProcessError as error:
+            output = f"{error.stderr or ''}\n{error.stdout or ''}"
+            if "422" not in output and "Unprocessable" not in output:
+                raise
+        demoted = [*inline, *body_only]
+        render_review_body(summary, demoted)
+        github.post_review(pr_number, [], demoted, summary)
+        return [], demoted
 
     @staticmethod
     def _apply_pr_review_decisions(

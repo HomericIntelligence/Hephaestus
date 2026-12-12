@@ -859,3 +859,85 @@ class TestListUnresolvedThreadsParameterisation:
         assert by_id["T_bot"]["side"] == "RIGHT"
         assert by_id["T_human"]["author"] == "alice"
         assert by_id["T_noauthor"]["author"] == ""
+
+
+def _thread_with_reply(reply: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": "T1",
+        "path": "a.py",
+        "line": 1,
+        "body": "finding",
+        "comments": [
+            {"id": "C1", "author": "reviewer", "body": "finding"},
+            reply,
+        ],
+    }
+
+
+def test_host_reply_with_a_different_review_id_counts_as_answered() -> None:
+    """Reply association is per thread, not per review id."""
+    from hephaestus.automation.pipeline.stages.pr_review.pr_review_threads import (
+        _thread_snapshots,
+    )
+
+    reply = {
+        "id": "C2",
+        "author": "hephaestus[bot]",
+        "body": "[Response] fixed",
+        "review_id": "OTHER_REVIEW",
+        "viewer_did_author": True,
+    }
+
+    (snapshot,) = _thread_snapshots([_thread_with_reply(reply)])
+
+    assert snapshot["implementation_reply_submitted"] is True
+
+
+def test_foreign_response_prefixed_reply_does_not_count_as_answered() -> None:
+    """A response-prefixed reply by another actor is not our answer."""
+    from hephaestus.automation.pipeline.stages.pr_review.pr_review_threads import (
+        _thread_snapshots,
+    )
+
+    reply = {
+        "id": "C2",
+        "author": "someone-else",
+        "body": "[Response] I disagree",
+        "viewer_did_author": False,
+    }
+
+    (snapshot,) = _thread_snapshots([_thread_with_reply(reply)])
+
+    assert snapshot["implementation_reply_submitted"] is False
+
+
+def test_viewer_can_update_is_not_authorship_evidence() -> None:
+    """ViewerCanUpdate does not make a foreign reply count."""
+    from hephaestus.automation.pipeline.stages.pr_review.pr_review_threads import (
+        _thread_snapshots,
+    )
+
+    reply = {
+        "id": "C2",
+        "author": "someone-else",
+        "body": "[Response] no",
+        "viewerCanUpdate": True,
+        "viewerDidAuthor": False,
+    }
+
+    (snapshot,) = _thread_snapshots([_thread_with_reply(reply)])
+
+    assert snapshot["implementation_reply_submitted"] is False
+
+
+def test_neutral_backend_reply_without_authorship_field_counts() -> None:
+    """A neutral backend shape with no authorship field still counts."""
+    from hephaestus.automation.pipeline.stages.pr_review.pr_review_threads import (
+        _thread_snapshots,
+    )
+
+    reply = {"id": "C2", "author": "automation", "body": "[Response] done"}
+
+    (snapshot,) = _thread_snapshots([_thread_with_reply(reply)])
+
+    assert snapshot["implementation_reply_submitted"] is True

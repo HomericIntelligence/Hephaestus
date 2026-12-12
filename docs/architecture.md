@@ -101,6 +101,27 @@ Repository and direct intake use the same row boundary. Intake does not write
  ([`pr_review.py`](../hephaestus/automation/pipeline/stages/pr_review/pr_review.py),
  [`worker_pool.py`](../hephaestus/automation/pipeline/worker_pool.py),
  [`merge_wait.py`](../hephaestus/automation/pipeline/stages/merge_wait/merge_wait.py)).
+- **Panel review with one host publication.** `pr_review` captures one
+ bounded source snapshot for a logical review round. The snapshot contains the
+ base and head object IDs, the diff, the changed paths, the open-thread
+ snapshot, and the PR metadata. Two or more read-only participant sessions
+ assess the same snapshot, sequentially in v1.0.0. One aggregator starts only
+ after every participant succeeds. Participant tools are `Read,Glob,Grep`; the
+ prompts exclude publication, thread, label, merge, `Skill`, `Agent`, and shell
+ actions. Only the aggregate becomes the canonical review.
+ `review_panel_journal.py` stores the controller state and a pending
+ publication below `<repo_state_root>/review-panels/`. A restart restores
+ completed slots; a changed source, a changed policy, or an expired wall-clock
+ deadline starts a fresh panel. A publication retry reuses the saved request
+ and never reruns the reviewers. The host publishes exactly one review through
+ `ReconcilePrReviewRequest` and `post_review`, with the bounded aggregate body
+ and every finding. A finding whose inline anchor moved is demoted to the same
+ review body; it is not dropped. `_eval` decides GO from the fresh unresolved
+ thread snapshot and the body-only findings. It does not compare a reviewed
+ head with the current head.
+ ([`pr_review_panel.py`](../hephaestus/automation/pipeline/stages/pr_review/pr_review_panel.py),
+ [`review_panel_journal.py`](../hephaestus/automation/review_panel_journal.py),
+ [`review_panel.py`](../hephaestus/automation/review_panel.py)).
 - **Globally bounded budgets.** Stages count retries on `_on_job_done` so
  `agent_error` retries consume the same per-item budget as ordinary
  attempts; cross-stage regression cycles terminate in finite steps
@@ -3132,7 +3153,7 @@ Each collaborator owns an explicit responsibility:
 |---|---|---|
 | [`pipeline/coordinator.py`](../hephaestus/automation/pipeline/coordinator.py) | `coordinator_contract.py`, `coordinator_types.py`, `coordinator_runtime.py`, `coordinator_sources.py`, `coordinator_dispatch.py` | static host contract; configuration/types; event-loop runtime; source cursors; implementation admission |
 | [`pipeline_github.py`](../hephaestus/automation/pipeline_github.py) | `pipeline_github_contract.py`, `pipeline_github_transport.py`, `pipeline_github_queries.py`, `pipeline_github_reviews.py`, `pipeline_github_mutations.py` | static host contract; adapter construction; transport; reads; review evidence; non-review mutations |
-| [`pipeline/stages/pr_review/pr_review.py`](../hephaestus/automation/pipeline/stages/pr_review/pr_review.py) | `pr_review_threads.py`, `pr_review_round_state.py`, `pr_review_jobs.py`, `pr_review_post.py`, `pr_review_gate.py` | public stage surface; thread parsing; round state; jobs/worktrees; review publication; GO/NO-GO gate |
+| [`pipeline/stages/pr_review/pr_review.py`](../hephaestus/automation/pipeline/stages/pr_review/pr_review.py) | `pr_review_threads.py`, `pr_review_round_state.py`, `pr_review_jobs.py`, `pr_review_post.py`, `pr_review_gate.py`, `pr_review_panel.py` | public stage surface; thread parsing; round state; jobs/worktrees; panel capture and execution; review publication; GO/NO-GO gate |
 | [`pipeline/stages/durable_request.py`](../hephaestus/automation/pipeline/stages/durable_request.py) | `work_item.py` | shared pending GitHub request payload key and its two read predicates; each stage keeps its own pop timing, receipt keys, and terminal reasons |
 | [`pipeline/coordinator.py`](../hephaestus/automation/pipeline/coordinator.py) | `coordinator_observability.py` | event log, timing, gauge emission, and alert transitions; the coordinator owns every field and injects host state as call-time lambdas |
 | [`pipeline/stages/implementation/implementation.py`](../hephaestus/automation/pipeline/stages/implementation/implementation.py) | `implementation_diagnostics.py` | bounded Git and publication diagnostic helpers; the stage module keeps same-name re-exports for its private import paths |

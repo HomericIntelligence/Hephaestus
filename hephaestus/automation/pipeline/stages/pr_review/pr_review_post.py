@@ -1,30 +1,43 @@
 import json
 from pathlib import Path
 
-from hephaestus.agents.execution_policy import AgentOperation, AgentRole, ExecutionRequest
-from hephaestus.agents.workspace import SourceLane
-from hephaestus.automation.prompts.pr_review import build_bounded_review_validation_prompt
+from hephaestus.automation.pipeline_github_reviews import (
+    ReviewBodyOverflowError,
+    render_review_body,
+)
+from hephaestus.automation.review_audit import parse_review_audit
+from hephaestus.automation.review_panel import ReviewPanelError
+from hephaestus.automation.review_panel_journal import (
+    ReviewPanelJournalError,
+    decode_pending_publication,
+    encode_pending_publication,
+)
 from hephaestus.git.verification import (
     EMPTY_HOST_VERIFICATIONS_JSON as EMPTY_HOST_VERIFICATIONS_JSON,
 )
 
-from ...coordinator_sessions import agent_session_lifecycle
 from ...github_jobs import FrozenJson, GitHubJob, PrReviewReconciled, ReconcilePrReviewRequest
 from ...stage_base import (
     records_retry_exceeded_cap,
-    source_workspace_binding,
     stage_network_deadline,
 )
 from ..durable_request import PENDING_GITHUB_REQUEST, pending_request
+from .pr_review_panel import (
+    PANEL_SCOPE_KEY,
+    PANEL_SCOPE_VALIDATION,
+    clear_panel,
+    load_session,
+    save_pending_publication,
+    start_or_resume_panel,
+)
 from .pr_review_threads import (
     _COMMENT_VALIDATION_ONLY,
-    AGENT_PR_REVIEWER,
     EVAL,
+    PANEL_WAIT,
     POST,
     POST_APPLY,
     REVIEW_ERROR_RETRY_CAP,
     REVIEW_WAIT,
-    AgentJob,
     Continue,
     Disposition,
     JobRequest,
@@ -38,15 +51,10 @@ from .pr_review_threads import (
     _normalize_remediation_threads,
     _PrReviewHost,
     _remediation_review_threads,
-    _review_context_kind,
     _thread_snapshots,
     _validation_decisions,
-    agent_provider,
+    _validation_findings,
     logger,
-    pr_reviewer_claude_timeout,
-    reviewer_model,
-    stage_model,
-    stage_timeout,
 )
 
 _PR_REVIEW_RECEIPT = "_pr_review_reconciliation_receipt"
@@ -67,7 +75,7 @@ class PrReviewPost(_PrReviewHost):
     """Validate answered threads, post the review, and read GitHub back."""
 
     def _validate_wait(self, item: WorkItem, ctx: StageContext) -> StepResult:
-        """Ask the reviewer whether the implementation agent's answers settle the open threads."""
+        """Run the remediation panel against the same fresh thread snapshot."""
         issue = _issue_number(item)
         if item.pr is None:
             return StageOutcome(Disposition.FINISH_FAIL, "no_pr")
@@ -91,51 +99,40 @@ class PrReviewPost(_PrReviewHost):
         item.payload["prior_comments_json"] = json.dumps(
             _thread_snapshots(live_threads), ensure_ascii=False, sort_keys=True
         )
-        workspace = source_workspace_binding(
-            item,
-            ctx,
-            SourceLane.REVIEW,
-            revision=str(item.payload.get("reviewed_pr_head_sha") or ""),
-        )
-        logger.info("pr_review:%d: requesting validation job", issue)
-        job = AgentJob(
-            repo=item.repo,
-            issue=issue,
-            agent=agent_provider(ctx, "implementation-reviewer"),
-            model=stage_model(ctx, "implementation-reviewer", reviewer_model),
-            prompt_builder=build_bounded_review_validation_prompt,
-            cwd=workspace.cwd,
-            timeout_s=stage_timeout(ctx, "reviewer", pr_reviewer_claude_timeout),
-            workspace=workspace,
-            session_agent=AGENT_PR_REVIEWER,
-            resume_session_id=item.session_ids.get(AGENT_PR_REVIEWER),
-            execution_request=ExecutionRequest(
-                AgentRole.PR_REVIEWER,
-                AgentOperation.REVIEW_VALIDATE,
-                agent_session_lifecycle(item, AGENT_PR_REVIEWER),
-            ),
-            resume_binding=item.session_bindings.get(AGENT_PR_REVIEWER),
-            sandbox="read-only",
-            allowed_tools="Read,Glob,Grep",
-            prompt_kwargs={
-                "pr_number": item.pr,
-                "issue_number": item.issue,
-                "prior_comments_json": item.payload["prior_comments_json"],
-                "diff_text": item.payload.get("pr_diff", ""),
-                "pr_title": pr_context.get("pr_title", ""),
-                "pr_description": pr_context.get("pr_description", ""),
-                "repository_validation_json": "",
-                "host_verifications_json": EMPTY_HOST_VERIFICATIONS_JSON,
-                "review_context_kind": _review_context_kind(item),
-            },
-            descr="validate",
-        )
-        return JobRequest(job, on_done_state=POST)
+        logger.info("pr_review:%d: starting validation panel", issue)
+        try:
+            start_or_resume_panel(item, ctx, scope=PANEL_SCOPE_VALIDATION)
+        except (ReviewPanelError, RuntimeError) as error:
+            logger.warning("pr_review:%d: validation panel start failed: %s", issue, error)
+            item.payload["review_audit_failure"] = True
+            return Continue(next_state=EVAL)
+        return Continue(next_state=PANEL_WAIT)
 
     def _post(self, item: WorkItem, ctx: StageContext) -> StepResult:
         """Post the review's comments and apply the reviewer's decisions on the open threads."""
         if item.pr is None:
             return StageOutcome(Disposition.FINISH_FAIL, "no_pr")
+        panel_scope = str(item.payload.get(PANEL_SCOPE_KEY) or "")
+        panel_session = load_session(item, ctx, scope=panel_scope) if panel_scope else None
+        if panel_session is not None and panel_session.record.pending_publication is not None:
+            try:
+                reused, _ = decode_pending_publication(
+                    panel_session.record.pending_publication,
+                    base_deadline_s=stage_network_deadline(ctx),
+                )
+            except (ReviewPanelJournalError, TypeError, ValueError):
+                reused = None
+            if reused is not None:
+                item.payload[PENDING_GITHUB_REQUEST] = reused
+                return JobRequest(
+                    GitHubJob(
+                        repo=item.repo,
+                        repo_root=Path(str(ctx.paths.repo_root)).resolve(),
+                        request=reused,
+                        descr="reconcile_pr_review",
+                    ),
+                    on_done_state=POST_APPLY,
+                )
         validation_only = bool(item.payload.get(_COMMENT_VALIDATION_ONLY))
         audit = item.payload.get("review_audit")
         if not validation_only and (
@@ -145,33 +142,67 @@ class PrReviewPost(_PrReviewHost):
         ):
             item.payload["review_audit_failure"] = True
             return Continue(next_state=EVAL)
-        findings = (
-            []
-            if validation_only or not isinstance(audit, ReviewAudit)
-            else [dict(finding) for finding in audit.findings]
-        )
-        summary = (
-            _review_summary_line(audit)
-            if not validation_only and isinstance(audit, ReviewAudit)
-            else ""
-        )
-        resolved_ids, feedback = _validation_decisions(item.payload.get("validation_result"))
+        validation_result = item.payload.get("validation_result")
+        if validation_only:
+            findings = _validation_findings(validation_result)
+            validation_audit = parse_review_audit(validation_result) if validation_result else None
+            body = validation_audit.body if validation_audit is not None else ""
+            summary = body
+        else:
+            findings = (
+                []
+                if not isinstance(audit, ReviewAudit)
+                else [dict(finding) for finding in audit.findings]
+            )
+            summary = _review_summary_line(audit) if isinstance(audit, ReviewAudit) else ""
+            if isinstance(audit, ReviewAudit) and audit.body.strip():
+                summary = f"{summary}\n\n{audit.body.strip()}"
+        if not validation_only or summary:
+            try:
+                render_review_body(summary, findings)
+            except ReviewBodyOverflowError:
+                logger.warning(
+                    "pr_review:%d: the aggregate exceeds the bounded review body; "
+                    "publishing nothing",
+                    _issue_number(item),
+                )
+                item.payload["review_audit_failure"] = True
+                return Continue(next_state=EVAL)
+        resolved_ids, feedback = _validation_decisions(validation_result)
         pending = pending_request(item)
         deadline_s = (
             pending.deadline_s
             if isinstance(pending, ReconcilePrReviewRequest)
             else stage_network_deadline(ctx)
         )
+        live_diff = ctx.github.pr_diff(item.pr)
+        review_diff = live_diff if isinstance(live_diff, str) and live_diff.strip() else ""
+        if not review_diff:
+            review_diff = str(item.payload.get("pr_diff") or "")
         request = ReconcilePrReviewRequest(
             issue_number=item.issue,
             pr_number=item.pr,
             findings=FrozenJson.snapshot(findings),
-            review_diff=str(item.payload.get("pr_diff") or ""),
+            review_diff=review_diff,
             deadline_s=deadline_s,
             resolved_thread_ids=resolved_ids,
             feedback=FrozenJson.snapshot(feedback),
             summary=summary,
         )
+        audit_for_pending = (
+            parse_review_audit(validation_result)
+            if validation_only and validation_result
+            else audit
+            if isinstance(audit, ReviewAudit)
+            else None
+        )
+        if panel_session is not None and audit_for_pending is not None:
+            save_pending_publication(
+                item,
+                ctx,
+                panel_session,
+                encode_pending_publication(request, audit_for_pending),
+            )
         item.payload[PENDING_GITHUB_REQUEST] = request
         return JobRequest(
             GitHubJob(
@@ -205,6 +236,7 @@ class PrReviewPost(_PrReviewHost):
         if error == "retry":
             item.state = POST
             return StageOutcome(Disposition.RETRY, "pr_review_reconciliation_retry")
+        clear_panel(item, ctx)
         receipt = item.payload.pop(_PR_REVIEW_RECEIPT, None)
         if error or not isinstance(receipt, PrReviewReconciled):
             item.payload["review_audit_failure"] = True
