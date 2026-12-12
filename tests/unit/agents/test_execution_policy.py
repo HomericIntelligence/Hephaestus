@@ -1003,3 +1003,52 @@ def test_pi_resume_rejects_a_changed_operator_default(
             execution_request=request,
             resume_binding=binding,
         )
+
+
+def test_review_aggregate_operation_has_one_read_only_row_per_reviewer_role() -> None:
+    """The aggregator reconciles reviews but may not publish, delegate, or widen scope."""
+    _assert_aggregate_row(AgentRole.PLAN_REVIEWER)
+    _assert_aggregate_row(AgentRole.PR_REVIEWER)
+
+
+def _assert_aggregate_row(role: AgentRole) -> None:
+    policy = resolve_policy(
+        ExecutionRequest(
+            role=role,
+            operation=AgentOperation.REVIEW_AGGREGATE,
+            lifecycle=SessionLifecycle.START_NEW,
+        )
+    )
+    assert policy.filesystem is FilesystemMode.CHECKOUT_RO
+    assert policy.builtins == frozenset({"read", "grep", "find", "ls"})
+    assert policy.skills == frozenset()
+    assert policy.subagent is False
+    assert policy.network is NetworkMode.PROVIDER_RELAY
+    assert policy.permitted_lifecycles == frozenset(
+        {SessionLifecycle.START_NEW, SessionLifecycle.RESUME_REQUIRED}
+    )
+
+
+def test_review_aggregate_policy_does_not_weaken_the_reviewer_scope() -> None:
+    """The aggregator cannot publish or merge; it adds no write or shell capability."""
+    for role, validate_op in (
+        (AgentRole.PLAN_REVIEWER, AgentOperation.PLAN_REVIEW),
+        (AgentRole.PR_REVIEWER, AgentOperation.REVIEW_VALIDATE),
+    ):
+        aggregate = resolve_policy(
+            ExecutionRequest(
+                role=role,
+                operation=AgentOperation.REVIEW_AGGREGATE,
+                lifecycle=SessionLifecycle.START_NEW,
+            )
+        )
+        validate = resolve_policy(
+            ExecutionRequest(
+                role=role,
+                operation=validate_op,
+                lifecycle=SessionLifecycle.START_NEW,
+            )
+        )
+        assert aggregate.builtins == validate.builtins
+        assert aggregate.filesystem == validate.filesystem
+        assert aggregate.network == validate.network

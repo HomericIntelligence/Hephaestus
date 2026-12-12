@@ -87,6 +87,7 @@ import hephaestus.automation.pipeline.admission as _admission
 from hephaestus.agents.selection import AgentSpec
 from hephaestus.automation.event_log_io import EventLogCandidate, EventLogHandle
 from hephaestus.automation.issue_waves import WaveLease as WaveLease
+from hephaestus.automation.panels import ReviewPanelPolicy
 from hephaestus.automation.pipeline.host_verification_pyxis import (
     DEFAULT_HOST_VERIFICATION_PYXIS_IMAGE as DEFAULT_HOST_VERIFICATION_PYXIS_IMAGE,
 )
@@ -414,6 +415,10 @@ class PipelineConfig:
     event_log_keep_rotated: int = 3
     event_log_delete_on_exit: bool = False
     provider_max_concurrency: int | None = None
+    # Review panels are inert data until the review stages consume them.
+    # They are appended so positional construction keeps every existing field.
+    plan_review_panel: ReviewPanelPolicy | None = None
+    pr_review_panel: ReviewPanelPolicy | None = None
 
     @property
     def enable_advise(self) -> bool:
