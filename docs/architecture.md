@@ -3456,6 +3456,56 @@ new admission. Generic events omit the private final answer; retained output
 continues through the authenticated reader. See the
 [single-attempt runbook](fleet-worker.md#run-one-admitted-implementation-through-the-pipeline).
 
+### Worker-owned pipeline stages
+
+[`fleet.stage_contract`](../hephaestus/fleet/stage_contract.py) and
+[ADR-0078](adr/0078-worker-owned-stage-execution.md) define
+`hi/fleet/stage/v1` commands and `hi/fleet/stage-result/v1` results. One command
+ID identifies one immutable intent, generation, workspace, base revision,
+prompt reference, and digest. Planning and review results carry private result
+references. Completed implementation results also carry the signed head,
+branch, and pull request. The legacy job schemas and `validate_fleet_config`
+keep their existing behavior. `FleetAttempt` uses controller reads for the
+two-host stage route; one explicit compatibility flag retains its single-host
+local-source form.
+
+[ADR-0083](adr/0083-durable-two-host-stage-transport.md) adds the durable
+`HEPHAESTUS_NATS_STAGE` object channel in
+[`nats.stage_channel`](../hephaestus/nats/stage_channel.py). NATS stores bounded
+private bodies under content-derived references. Publish uses first-write CAS
+and a request ID for replay. Reads use explicit-ack pull consumers and verify the
+complete digest before returning a body. Commands, results, GitHub, and Keystone
+carry references and digests instead of prompt, plan, or findings bodies.
+
+[`StageExecutor`](../hephaestus/automation/pipeline/stage_executor.py) runs on
+the control host. It admits one command, dispatches `run-stage` through fleet
+management, reconciles a terminal result by command ID, and verifies GitHub
+head, base, closing reference, changed paths, and digests. Control alone records
+planning intent, publishes reviews, applies implementation labels, and admits
+merges. Its fleet-management path does not call the host-local associate-job
+socket.
+
+[`StageRunner`](../hephaestus/fleet/pipeline_stage_runner.py) runs on the worker. It
+checks the claimed session, allocation, generation, and lease before workspace
+effects. It preserves and classifies a dirty worktree, verifies the prompt
+digest, runs one contained provider turn, and runs the configured tests.
+Implementation publication preflights isolated-HOME signing, commits with
+`git commit -s -S`, verifies the signed head before a scoped-credential push,
+and creates the PR. A committed-but-unpushed recovery resumes publication
+without another provider turn. It never arms auto-merge. Planning and review
+return private result references; the review checkout is detached and read-only
+on the worker.
+
+An omitted planner timeout resolves after role-provider selection: 7200 seconds
+for OpenCode and OpenCode2, and 1800 seconds for other providers. An explicit
+value wins. The existing adaptive ladder remains for non-OpenCode providers.
+
+The [opt-in cross-node canary](fleet-worker.md#cross-node-route-canary-opt-in)
+checks recorded Host A/Host B transport, identity, GitHub, review, restart,
+generation, and lease facts. It writes
+`build/cross-node-canary/results.json`. A skipped or synthetic-record run is not
+live two-host acceptance evidence.
+
 [`fleet_session_output`](../hephaestus/fleet/session_output.py)
 retains completed Codex command items under the private worker state directory.
 The worker checks the session owner and current thread and turn before capture.

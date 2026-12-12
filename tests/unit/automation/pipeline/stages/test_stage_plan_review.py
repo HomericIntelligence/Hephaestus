@@ -278,7 +278,8 @@ class TestPlanReviewStageOnEnter:
             payload={
                 "_fleet_attempt_digest": "attempt",
                 "_fleet_plan_sha256": hashlib.sha256(body.encode()).hexdigest(),
-                "issue_body": body,
+                "issue_body": "The issue requirements stay intact.",
+                "plan_text": body,
             },
         )
 
@@ -291,6 +292,51 @@ class TestPlanReviewStageOnEnter:
             Disposition.ADVANCE,
             "Admitted finalized plan remains approved",
         )
+
+    def test_fleet_revised_result_reference_seals_new_plan(
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A worker revision replaces the admitted digest without publishing its body."""
+        revised = "## Files to Modify\n\n- `tracked.txt`\n\nRevised worker plan."
+        current = SimpleNamespace(
+            finalized_body=False,
+            plan=SimpleNamespace(
+                status=PlanDiscoveryStatus.FOUND,
+                plan_text=revised,
+            ),
+        )
+        monkeypatch.setattr(plan_review, "read_current_plan", lambda *_args: current)
+        item = make_work_item(
+            issue=1,
+            state="ENTER",
+            payload={
+                "_fleet_attempt_digest": "revised-attempt",
+                "_fleet_plan_sha256": hashlib.sha256(revised.encode()).hexdigest(),
+                "_fleet_plan_result_ref": "f" * 32,
+                "_fleet_plan_result_digest": "e" * 64,
+                "_stage_plan_recorded": True,
+                "issue_body": "The issue requirements stay intact.",
+                "plan_text": revised,
+            },
+        )
+        github = FakeStageGitHub()
+        ctx = make_ctx(github=github, config_overrides={"agent": "codex"})
+
+        outcome = PlanReviewStage().on_enter(item, ctx)
+
+        assert outcome == StageOutcome(
+            Disposition.ADVANCE,
+            "Admitted worker plan result remains sealed",
+        )
+        # The plan-review stage owns the label; the worker never applies it.
+        assert [entry[0] for entry in github.mutation_log] == ["edit_labels"]
+        _issue_number, added, removed = github.mutation_log[0][1]
+        assert added == ("state:plan-go",)
+        assert set(removed) == {"state:needs-plan", "state:plan-no-go"}
+        assert github.comments == {}
 
     def test_on_enter_advances_codex_go_with_file_sections(
         self, make_ctx: Any, make_work_item: Any
@@ -1175,6 +1221,40 @@ class TestPlanReviewStageStep:
             "prior_review": "Medium: name the new invariant.",
             "plan_history": "",
         }
+
+    @pytest.mark.parametrize(
+        ("planner_timeout", "explicit", "expected"),
+        [(None, False, 1800), (2700, False, 1800), (123, True, 123)],
+    )
+    def test_planner_work_in_review_uses_review_provider_timeout(
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+        planner_timeout: int | None,
+        explicit: bool,
+        expected: int,
+    ) -> None:
+        """Plan-review planner work never inherits the OpenCode planner default."""
+        stage = PlanReviewStage()
+        ctx = make_ctx(
+            config_overrides={
+                "planner_timeout": planner_timeout,
+                "planner_timeout_explicit": explicit,
+                "global_spec": AgentSpec(agent="opencode2"),
+                "planner_spec": AgentSpec(agent="opencode2"),
+                "plan_reviewer_spec": AgentSpec(agent="claude"),
+            }
+        )
+        item = make_work_item(issue=10, state="FEEDBACK_WAIT")
+        item.payload["issue_title"] = "Retry failure"
+        item.payload["issue_body"] = "The loop retries forever."
+        item.payload["plan_review_findings"] = "Medium: name the new invariant."
+
+        result = stage.step(item, ctx)
+
+        assert isinstance(result, JobRequest)
+        assert isinstance(result.job, AgentJob)
+        assert result.job.timeout_s == expected
 
     def test_feedback_integrate_captures_output_then_advances(
         self, make_ctx: Any, make_work_item: Any

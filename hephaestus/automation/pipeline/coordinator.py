@@ -47,10 +47,27 @@ from .coordinator_issue_classification import IssueClassificationCoordinator
 from .coordinator_learning import LearningRecoveryCoordinator
 from .coordinator_runtime import CoordinatorRuntime
 from .coordinator_sources import SourceCoordinator
-from .fleet_execution import FleetExecutor, validate_fleet_config
+from .fleet_execution import MODE_PLACEMENT, FleetExecutor, validate_fleet_config
+from .stage_executor import StagePlacement, StageProtocolError, StageSetup
 from .worker_protocol import AuxiliaryWorker, MainWorker, WorkerFactory
 
 logger = logging.getLogger(__name__)
+
+
+def _placement_stage_setup(item: WorkItem, *, executor: FleetExecutor) -> StageSetup:
+    """Build the worker-route setup for one direct placement item.
+
+    The placement travels in the item exactly once; every stage re-resolves a
+    fresh executor from the caller-owned client and channel, so one executor
+    never outlives its command.
+    """
+    placement = item.payload.get("_stage_placement") if item is not None else None
+    if not isinstance(placement, StagePlacement):
+        raise StageProtocolError("stage_placement_invalid")
+    return StageSetup(
+        executor=executor.fresh_stage_executor(),
+        placement=placement,
+    )
 
 
 def _require_percentage_threshold(threshold: int) -> None:
@@ -121,6 +138,17 @@ class Coordinator(
 
         """
         validate_fleet_config(config, fleet_executor)
+        if fleet_executor is not None and fleet_executor.attempt.mode == MODE_PLACEMENT:
+            # Production placement route: resolve the worker-owned setup on
+            # demand (fresh executor per command) instead of storing an
+            # unpicklable executor on every item. Legacy local-source runs
+            # leave ``stage_setup_factory`` unset and keep the legacy route.
+            config = replace(
+                config,
+                stage_setup_factory=lambda item, ctx: _placement_stage_setup(
+                    item, executor=fleet_executor
+                ),
+            )
         self.config = config
         self._fleet_executor = fleet_executor
         self.github = github
@@ -497,6 +525,7 @@ class Coordinator(
             attempt = executor.attempt
             if placement is not None:
                 item.payload["_fleet_placement"] = placement.to_dict()
+                item.payload["_stage_placement"] = placement
             elif attempt.workspace is not None and attempt.source_receipt is not None:
                 _store_impl_source_metadata(
                     item,

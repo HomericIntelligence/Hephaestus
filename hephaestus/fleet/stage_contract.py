@@ -15,6 +15,7 @@ MAX_PATH_BYTES = 4096
 STAGE_SCHEMA = "hi/fleet/stage/v1"
 RESULT_SCHEMA = "hi/fleet/stage-result/v1"
 STAGES = frozenset({"planning", "implementation", "pr_review"})
+PIPELINE_SESSION_STAGE = "pipeline"
 OUTCOMES = frozenset({"completed", "blocked", "failed"})
 _ASSIGNMENT = "workerId poolId host allocationId generation"
 _BUDGETS = "deadlineSeconds testTimeoutSeconds maxTurns"
@@ -49,6 +50,46 @@ def encoded(value: Any) -> bytes:
 def digest(value: Any) -> str:
     """Hash actual canonical stage bytes."""
     return hashlib.sha256(encoded(value)).hexdigest()
+
+
+def envelope_digest(
+    command: Json,
+    *,
+    tests_command: str | None,
+    target_id: str | None,
+    reservation_paths: Any = (),
+    pull_request: Any = None,
+) -> str:
+    """Bind the closed stage command and its admitted transport envelope.
+
+    The legacy command schema stays unchanged. The sibling fields cover every
+    execution input that the command itself does not carry.
+    """
+    validate_command(command)
+    if tests_command is not None and (
+        not isinstance(tests_command, str) or not tests_command.strip()
+    ):
+        raise ValueError("invalid stage tests command")
+    if target_id is not None:
+        identifier(target_id)
+    if not isinstance(reservation_paths, (list, tuple)):
+        raise ValueError("invalid stage reservation paths")
+    reservations = sorted({_repository_path(path) for path in reservation_paths})
+    pull_request_intent: Json | None = None
+    if pull_request is not None:
+        pull_request_intent = dict(fields(pull_request, "number headRefName headRefOid"))
+        integer(pull_request_intent["number"], minimum=1, maximum=10**9)
+        _branch(pull_request_intent["headRefName"])
+        revision(pull_request_intent["headRefOid"])
+    return digest(
+        {
+            "command": command,
+            "testsCommand": tests_command,
+            "targetId": target_id,
+            "reservationPaths": reservations,
+            "pullRequest": pull_request_intent,
+        }
+    )
 
 
 def fields(value: Any, names: str) -> Json:
@@ -246,10 +287,24 @@ def validate_result(value: Any) -> Json:
     _nullable(identifier, result["reasonCode"])
     _nullable(lambda item: text(item, maximum=MAX_MESSAGE_BYTES, multiline=True), result["message"])
     _nullable(reference, result["resultRef"])
-    if outcome == "completed" and (
-        result["headRevision"] is None or result["branch"] is None or result["pullRequest"] is None
+    if (
+        outcome == "completed"
+        and result["stage"] == "implementation"
+        and (
+            result["headRevision"] is None
+            or result["branch"] is None
+            or result["pullRequest"] is None
+        )
     ):
         raise ValueError("stage completed result requires a revision, branch, and pull request")
+    if (
+        outcome == "completed"
+        and result["stage"] in {"planning", "pr_review"}
+        and result["resultRef"] is None
+    ):
+        raise ValueError(
+            "stage completed planning or pr_review result requires a private result reference"
+        )
     if outcome == "failed" and result["reasonCode"] is None:
         raise ValueError("stage failed result requires a reason code")
     return cast(Json, json.loads(encoded(result)))
@@ -312,4 +367,10 @@ def bind_result(command: Json, value: Any) -> Json:
         raise ValueError("stage result workspace differs from the command")
     if result["baseRevision"] != command["baseRevision"]:
         raise ValueError("stage result base revision differs from the command")
+    if (
+        result["outcome"] == "completed"
+        and result["stage"] == "implementation"
+        and result["branch"] != command["branch"]
+    ):
+        raise ValueError("stage result branch differs from the command")
     return result

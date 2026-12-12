@@ -266,6 +266,12 @@ class ExecutionCoordinator(_CoordinatorHost):
             self._hold_fleet_item(item, "new_admission_required", reason="fleet_model_not_admitted")
             return None
         item.payload["_fleet_model_dispatched"] = True
+        sealed = item.payload.get("_fleet_plan_sha256")
+        if isinstance(sealed, str) and sealed and sealed != executor.attempt.plan_sha256:
+            # Rebind the admitted attempt to the sealed plan recorded by the
+            # planning step; the job carries the admitted evidence.
+            executor.attempt = replace(executor.attempt, plan_sha256=sealed)
+            item.payload["_fleet_attempt_digest"] = executor.attempt.binding_digest
         return replace(job, fleet_attempt=executor.attempt)
 
     def _complete_rate_budget(self, item: ct.WorkItem, result: JobResult) -> None:

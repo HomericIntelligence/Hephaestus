@@ -1267,6 +1267,127 @@ class TestPlanningStageStep:
         assert result.job.parse is not None
         assert result.on_done_state == "REQUIREMENTS_RECOVERY_REVIEW_WAIT"
 
+    def test_requirements_recovery_explicit_planner_timeout_wins(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """An explicit planner timeout wins over the adaptive fallback."""
+        stage = PlanningStage()
+        item = make_work_item(issue=1, state="REQUIREMENTS_RECOVERY_WAIT")
+        item.payload["issue_title"] = "Retry bug"
+        item.payload["issue_body"] = f"{PLAN_CANONICAL_MARKER}\nDerived"
+
+        result = stage.step(item, make_ctx(config_overrides={"planner_timeout": 123}))
+
+        assert isinstance(result, JobRequest)
+        assert result.job.timeout_s == 123
+
+    def test_requirements_recovery_uses_resolved_opencode_timeout(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Recovery uses the OpenCode budget resolved by the CLI."""
+        stage = PlanningStage()
+        item = make_work_item(issue=1, state="REQUIREMENTS_RECOVERY_WAIT")
+        item.payload["issue_title"] = "Retry bug"
+        item.payload["issue_body"] = f"{PLAN_CANONICAL_MARKER}\nDerived"
+
+        result = stage.step(item, make_ctx(config_overrides={"planner_timeout": 7200}))
+
+        assert isinstance(result, JobRequest)
+        assert result.job.timeout_s == 7200
+
+    def test_requirements_recovery_omitted_timeout_uses_fallback(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """An omitted budget uses the adaptive fallback ladder."""
+        stage = PlanningStage()
+        item = make_work_item(issue=1, state="REQUIREMENTS_RECOVERY_WAIT")
+        item.payload["issue_title"] = "Retry bug"
+        item.payload["issue_body"] = f"{PLAN_CANONICAL_MARKER}\nDerived"
+        item.attempts["plan"] = 1
+
+        result = stage.step(item, make_ctx(config_overrides={"planner_timeout": None}))
+
+        assert isinstance(result, JobRequest)
+        assert result.job.timeout_s == 2700
+
+    @pytest.mark.parametrize(
+        ("attempts", "expected"),
+        [(0, 1800), (1, 2700), (2, 3600), (10, 3600)],
+    )
+    def test_requirements_recovery_omitted_budget_uses_adaptive_ladder(
+        self, make_ctx: Any, make_work_item: Any, attempts: int, expected: int
+    ) -> None:
+        """An omitted budget resolves through the adaptive ladder, not the stored default."""
+        stage = PlanningStage()
+        item = make_work_item(issue=1, state="REQUIREMENTS_RECOVERY_WAIT")
+        item.payload["issue_title"] = "Retry bug"
+        item.payload["issue_body"] = f"{PLAN_CANONICAL_MARKER}\nDerived"
+        item.attempts["plan"] = attempts
+
+        result = stage.step(
+            item,
+            make_ctx(
+                config_overrides={
+                    "planner_timeout": None,
+                    "planner_timeout_explicit": False,
+                }
+            ),
+        )
+
+        assert isinstance(result, JobRequest)
+        assert result.job.timeout_s == expected
+
+    @pytest.mark.parametrize("attempts", [0, 1, 2])
+    def test_requirements_recovery_omitted_opencode_budget_stays_fixed(
+        self, make_ctx: Any, make_work_item: Any, attempts: int
+    ) -> None:
+        """An omitted OpenCode budget is the fixed 7200 s provider default."""
+        stage = PlanningStage()
+        item = make_work_item(issue=1, state="REQUIREMENTS_RECOVERY_WAIT")
+        item.payload["issue_title"] = "Retry bug"
+        item.payload["issue_body"] = f"{PLAN_CANONICAL_MARKER}\nDerived"
+        item.attempts["plan"] = attempts
+
+        result = stage.step(
+            item,
+            make_ctx(
+                config_overrides={
+                    "planner_timeout": None,
+                    "planner_timeout_explicit": False,
+                    "global_spec": AgentSpec(agent="opencode2"),
+                    "planner_spec": AgentSpec(agent="opencode2"),
+                }
+            ),
+        )
+
+        assert isinstance(result, JobRequest)
+        assert result.job.timeout_s == 7200
+
+    @pytest.mark.parametrize("explicit", [1800, 123])
+    @pytest.mark.parametrize("attempts", [0, 2])
+    def test_requirements_recovery_explicit_budget_wins(
+        self, make_ctx: Any, make_work_item: Any, explicit: int, attempts: int
+    ) -> None:
+        """An explicit budget wins over the adaptive ladder and the provider default."""
+        stage = PlanningStage()
+        item = make_work_item(issue=1, state="REQUIREMENTS_RECOVERY_WAIT")
+        item.payload["issue_title"] = "Retry bug"
+        item.payload["issue_body"] = f"{PLAN_CANONICAL_MARKER}\nDerived"
+        item.attempts["plan"] = attempts
+
+        result = stage.step(
+            item,
+            make_ctx(
+                config_overrides={
+                    "planner_timeout": explicit,
+                    "planner_timeout_explicit": True,
+                }
+            ),
+        )
+
+        assert isinstance(result, JobRequest)
+        assert result.job.timeout_s == explicit
+
     def test_requirements_recovery_review_is_independent_reviewer_job(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:

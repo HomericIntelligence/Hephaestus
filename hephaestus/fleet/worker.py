@@ -119,6 +119,7 @@ class FleetWorker:
             "allocationId": allocation_id,
             "generation": generation,
         }
+        self.stage_channel: Any = None
         self.provider = CodexAppServer(provider_command or ["codex"], self.codex_home)
         self.provider_container = False
         self.environment_registry = environment_registry
@@ -331,12 +332,23 @@ class FleetWorker:
         return result
 
     def run_stage(
-        self, message: dict[str, Any], *, prompt_body: str | None = None
+        self,
+        message: dict[str, Any],
+        *,
+        prompt_body: str | bytes | None = None,
+        object_channel: Any = None,
     ) -> dict[str, Any]:
-        """Run one admitted stage with its resolved prompt kept out of argv."""
-        from hephaestus.fleet.stage_runner import run_stage
+        """Run the local flattened or cross-host nested stage protocol."""
+        if isinstance(message.get("command"), dict):
+            from hephaestus.fleet.pipeline_stage_runner import run_stage as run_pipeline_stage
 
-        return run_stage(self, message, prompt_body=prompt_body)
+            return run_pipeline_stage(
+                self, message, prompt_body=prompt_body, object_channel=object_channel
+            )
+        from hephaestus.fleet.stage_runner import run_stage as run_local_stage
+
+        resolved = prompt_body.decode() if isinstance(prompt_body, bytes) else prompt_body
+        return run_local_stage(self, message, prompt_body=resolved)
 
     def _execute(self, command: dict[str, Any]) -> dict[str, Any]:
         operation = command["operation"]

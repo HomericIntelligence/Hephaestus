@@ -16,6 +16,8 @@ import pytest
 
 import hephaestus.utils.helpers as helpers
 from hephaestus.utils.helpers import (
+    CompletedProcess,
+    TimeoutExpired,
     _format_cmd_for_log,
     flatten_dict,
     get_repo_root,
@@ -261,6 +263,17 @@ class TestRunSubprocess:
         result = run_subprocess(["echo", "hello"], env={"PATH": os.defpath})
         assert result.returncode == 0
         assert "hello" in result.stdout
+
+    def test_reexported_aliases_are_the_run_subprocess_contract(self):
+        """The safe aliases are the exact types run_subprocess returns and raises."""
+        result = run_subprocess(["true"], env={"PATH": os.defpath}, check=False)
+        assert isinstance(result, CompletedProcess)
+        with patch(
+            "hephaestus.utils.helpers.subprocess.run",
+            side_effect=TimeoutExpired("cmd", 1.0),
+        ):
+            with pytest.raises(TimeoutExpired):
+                run_subprocess(["true"], env={"PATH": os.defpath}, check=False, timeout=0.5)
 
     def test_with_cwd(self, tmp_path):
         """Runs command in specified working directory."""

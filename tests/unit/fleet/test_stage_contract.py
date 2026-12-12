@@ -450,8 +450,11 @@ def test_result_rejects_bad_document(overrides: dict[str, object], match: str) -
 def test_bind_rejects_mismatched_result(field: str, value: object, match: str) -> None:
     """A result that does not agree with the command raises its named error."""
     admitted = validate_command(command())
+    overrides = {field: value}
+    if field == "stage":
+        overrides["resultRef"] = "1" * 32
     with pytest.raises(ValueError, match=match):
-        bind_result(admitted, result(command(), **{field: value}))
+        bind_result(admitted, result(command(), **overrides))
 
 
 def test_bind_accepts_matching_result() -> None:
@@ -492,6 +495,40 @@ def test_result_message_permits_newlines() -> None:
     value = result(command(), message="line one\nline two\twith tab\r\n")
     admitted = validate_result(value)
     assert admitted["message"] == "line one\nline two\twith tab\r\n"
+
+
+@pytest.mark.parametrize("stage", ["planning", "pr_review"])
+def test_non_publication_stage_completes_with_private_result_reference(stage: str) -> None:
+    """Planning and review complete through a referenced body, not a pull request."""
+    stage_command = command(stage=stage, branch=None)
+    value = result(
+        stage_command,
+        headRevision=None,
+        branch=None,
+        pullRequest=None,
+        changedPaths=[],
+        tests=None,
+        resultRef="1" * 32,
+    )
+
+    assert bind_result(validate_command(stage_command), value)["resultRef"] == "1" * 32
+
+
+@pytest.mark.parametrize("stage", ["planning", "pr_review"])
+def test_completed_non_publication_stage_requires_result_reference(stage: str) -> None:
+    """A completed planning or review result cannot discard its only output."""
+    value = result(
+        command(stage=stage, branch=None),
+        headRevision=None,
+        branch=None,
+        pullRequest=None,
+        changedPaths=[],
+        tests=None,
+        resultRef=None,
+    )
+
+    with pytest.raises(ValueError, match="completed planning or pr_review result requires"):
+        validate_result(value)
 
 
 def test_command_workspace_key_at_bound_is_accepted() -> None:

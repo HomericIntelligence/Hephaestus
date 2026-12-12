@@ -1,0 +1,141 @@
+{
+  "limits": {
+    "answerBytes": 65536,
+    "recordBytes": 786432
+  },
+  "records": {
+    "association": {
+      "encoded": "{\"bindingDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"generation\":1,\"inputCommandId\":\"cmd-2\",\"inputIdempotencyKey\":\"key-2\",\"inputSha256\":\"7c9bbe5ec9b3fb774e8fa0f54247e93c34ddf8e5d16fe3073420de0ae81a262d\",\"jobId\":\"job-1\",\"operation\":\"associate-job\",\"schema\":\"hi/fleet/job/v1\",\"targetId\":\"session-1\"}",
+      "fields": [
+        "bindingDigest",
+        "generation",
+        "inputCommandId",
+        "inputIdempotencyKey",
+        "inputSha256",
+        "jobId",
+        "operation",
+        "schema",
+        "targetId"
+      ],
+      "sha256": "6a9386427a0e57fbda34acb2b1a3ee7dbef1eadaeee69c925e209d3a20699427",
+      "value": {
+        "bindingDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "generation": 1,
+        "inputCommandId": "cmd-2",
+        "inputIdempotencyKey": "key-2",
+        "inputSha256": "7c9bbe5ec9b3fb774e8fa0f54247e93c34ddf8e5d16fe3073420de0ae81a262d",
+        "jobId": "job-1",
+        "operation": "associate-job",
+        "schema": "hi/fleet/job/v1",
+        "targetId": "session-1"
+      }
+    },
+    "owner": {
+      "encoded": "{\"agentId\":\"agent-1\",\"allocationId\":\"allocation-1\",\"executionId\":\"execution-1\",\"generation\":1,\"hostId\":\"host-1\",\"poolId\":\"pool-1\",\"providerThreadId\":\"thread-1\",\"sessionId\":\"session-1\",\"stage\":\"implementation\",\"taskId\":\"task-1\",\"workerId\":\"worker-1\",\"workspace\":\"workspace-1\"}",
+      "fields": [
+        "agentId",
+        "allocationId",
+        "executionId",
+        "generation",
+        "hostId",
+        "poolId",
+        "providerThreadId",
+        "sessionId",
+        "stage",
+        "taskId",
+        "workerId",
+        "workspace"
+      ],
+      "sha256": "53754230d1dbf5a0c9a7edf65d415b88aa8974b1e6ed7bd7fc145be640d5126a",
+      "value": {
+        "agentId": "agent-1",
+        "allocationId": "allocation-1",
+        "executionId": "execution-1",
+        "generation": 1,
+        "hostId": "host-1",
+        "poolId": "pool-1",
+        "providerThreadId": "thread-1",
+        "sessionId": "session-1",
+        "stage": "implementation",
+        "taskId": "task-1",
+        "workerId": "worker-1",
+        "workspace": "workspace-1"
+      }
+    },
+    "selector": {
+      "encoded": "{\"bindingDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"generation\":1,\"jobId\":\"job-1\",\"operation\":\"job-result\",\"schema\":\"hi/fleet/job/v1\",\"targetId\":\"session-1\"}",
+      "fields": [
+        "bindingDigest",
+        "generation",
+        "jobId",
+        "operation",
+        "schema",
+        "targetId"
+      ],
+      "sha256": "992c50470d702f12759bef3d14b5613f1d944b22d460186b9da7965ea177dbe5",
+      "value": {
+        "bindingDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "generation": 1,
+        "jobId": "job-1",
+        "operation": "job-result",
+        "schema": "hi/fleet/job/v1",
+        "targetId": "session-1"
+      }
+    },
+    "terminal": {
+      "encoded": "{\"answer\":{\"itemId\":\"final-1\",\"sha256\":\"e5a635c5e548cab7ca0d526e8f6aa66128bedb9369bcd62c7f496823696d0533\",\"text\":\"Private final answer.\"},\"bindingDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"disposal\":{\"digest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"leaseId\":\"lease-1\"},\"error\":null,\"input\":{\"commandId\":\"cmd-2\",\"idempotencyKey\":\"key-2\",\"sha256\":\"7c9bbe5ec9b3fb774e8fa0f54247e93c34ddf8e5d16fe3073420de0ae81a262d\"},\"jobId\":\"job-1\",\"outcome\":\"completed\",\"owner\":{\"agentId\":\"agent-1\",\"allocationId\":\"allocation-1\",\"executionId\":\"execution-1\",\"generation\":1,\"hostId\":\"host-1\",\"poolId\":\"pool-1\",\"providerThreadId\":\"thread-1\",\"sessionId\":\"session-1\",\"stage\":\"implementation\",\"taskId\":\"task-1\",\"workerId\":\"worker-1\",\"workspace\":\"workspace-1\"},\"providerTurnId\":\"turn-1\",\"schema\":\"hi/fleet/job-result/v1\",\"sha256\":\"6233b6abe86315e1738849e914947dfa75a26a1e5527bce190314c87f9feb296\"}",
+      "fields": [
+        "answer",
+        "bindingDigest",
+        "disposal",
+        "error",
+        "input",
+        "jobId",
+        "outcome",
+        "owner",
+        "providerTurnId",
+        "schema",
+        "sha256"
+      ],
+      "sha256": "a9a60358c60243f1c63fcbba1f07c20fa73b80c630f60e2e8ec0b3bb9f868168",
+      "value": {
+        "answer": {
+          "itemId": "final-1",
+          "sha256": "e5a635c5e548cab7ca0d526e8f6aa66128bedb9369bcd62c7f496823696d0533",
+          "text": "Private final answer."
+        },
+        "bindingDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "disposal": {
+          "digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "leaseId": "lease-1"
+        },
+        "error": null,
+        "input": {
+          "commandId": "cmd-2",
+          "idempotencyKey": "key-2",
+          "sha256": "7c9bbe5ec9b3fb774e8fa0f54247e93c34ddf8e5d16fe3073420de0ae81a262d"
+        },
+        "jobId": "job-1",
+        "outcome": "completed",
+        "owner": {
+          "agentId": "agent-1",
+          "allocationId": "allocation-1",
+          "executionId": "execution-1",
+          "generation": 1,
+          "hostId": "host-1",
+          "poolId": "pool-1",
+          "providerThreadId": "thread-1",
+          "sessionId": "session-1",
+          "stage": "implementation",
+          "taskId": "task-1",
+          "workerId": "worker-1",
+          "workspace": "workspace-1"
+        },
+        "providerTurnId": "turn-1",
+        "schema": "hi/fleet/job-result/v1",
+        "sha256": "6233b6abe86315e1738849e914947dfa75a26a1e5527bce190314c87f9feb296"
+      }
+    }
+  },
+  "schema": "hephaestus-test/fleet-job-results-golden/v1"
+}

@@ -351,17 +351,50 @@ _DECOMPOSITION_REVIEW_GO_PREFIX = "decomposition-review: GO"
 _REVIEWED_PLAN_COMMENT_BODY = "reviewed_plan_comment_body"
 
 
+def _fleet_sealed_plan_outcome(item: WorkItem, ctx: StageContext) -> StageOutcome:
+    """Accept a recorded worker-sealed plan without a raw body re-read."""
+    if item.issue is None:
+        return StageOutcome(Disposition.BLOCKED, "fleet_finalized_plan_changed")
+    if not item.payload.get("_stage_plan_recorded"):
+        return _fleet_finalized_plan_outcome(item, ctx)
+    digest = item.payload.get("_fleet_plan_sha256")
+    result_ref = item.payload.get("_fleet_plan_result_ref")
+    result_digest = item.payload.get("_fleet_plan_result_digest")
+    if (
+        not isinstance(digest, str)
+        or not digest
+        or not isinstance(result_ref, str)
+        or not result_ref
+        or not isinstance(result_digest, str)
+        or not result_digest
+    ):
+        return StageOutcome(Disposition.BLOCKED, "fleet_finalized_plan_changed")
+    # The plan-review stage owns the plan labels. A worker-sealed plan is
+    # admitted by reference and deliberately bypasses the reviewer turn; the
+    # design record documents that decision. The label write stays here.
+    ctx.github.edit_labels(
+        item.issue,
+        add=[STATE_PLAN_GO],
+        remove=[STATE_NEEDS_PLAN, STATE_PLAN_NO_GO],
+    )
+    if not is_exclusive_plan_state(_require_issue_labels(item, ctx), STATE_PLAN_GO):
+        return StageOutcome(Disposition.RETRY, "plan-go label was not confirmed")
+    logger.info("plan_review:%d: accepted the sealed worker plan result; advancing", item.issue)
+    return StageOutcome(Disposition.ADVANCE, "Admitted worker plan result remains sealed")
+
+
 def _fleet_finalized_plan_outcome(item: WorkItem, ctx: StageContext) -> StageOutcome:
     """Check the admitted sealed plan through its existing authenticated reader."""
     if item.issue is None:
         return StageOutcome(Disposition.BLOCKED, "fleet_finalized_plan_changed")
     current = read_current_plan(item.issue, ctx.artifact_journal)
     body = current.plan.plan_text
+    expected_body = item.payload.get("plan_text") or item.payload.get("issue_body")
     if (
         not current.finalized_body
         or current.plan.status is not PlanDiscoveryStatus.FOUND
         or not isinstance(body, str)
-        or body != item.payload.get("issue_body")
+        or body != expected_body
         or hashlib.sha256(body.encode()).hexdigest() != item.payload.get("_fleet_plan_sha256")
     ):
         return StageOutcome(Disposition.BLOCKED, "fleet_finalized_plan_changed")
@@ -1360,7 +1393,7 @@ class PlanReviewStage(Stage):
 
         """
         if item.payload.get("_fleet_attempt_digest"):
-            return _fleet_finalized_plan_outcome(item, ctx)
+            return _fleet_sealed_plan_outcome(item, ctx)
         if item.issue is not None:
             labels = _require_issue_labels(item, ctx)
             try:
@@ -1832,7 +1865,12 @@ class PlanReviewStage(Stage):
             model=stage_model(ctx, "planner", planner_model),
             prompt_builder=build_amend_prompt,
             cwd=_review_job_cwd(item, ctx, workspace),
-            timeout_s=stage_timeout(ctx, "planner", planner_claude_timeout),
+            timeout_s=stage_timeout(
+                ctx,
+                "planner",
+                planner_claude_timeout,
+                provider=agent_provider(ctx, "plan-reviewer"),
+            ),
             workspace=workspace,
             sandbox="read-only",
             allowed_tools="Read,Glob,Grep",
@@ -1878,7 +1916,12 @@ class PlanReviewStage(Stage):
             model=stage_model(ctx, "planner", planner_model),
             prompt_builder=build_feedback_integrate_prompt,
             cwd=_review_job_cwd(item, ctx, workspace),
-            timeout_s=stage_timeout(ctx, "planner", planner_claude_timeout),
+            timeout_s=stage_timeout(
+                ctx,
+                "planner",
+                planner_claude_timeout,
+                provider=agent_provider(ctx, "plan-reviewer"),
+            ),
             workspace=workspace,
             sandbox="read-only",
             allowed_tools="Read,Glob,Grep",
@@ -2122,7 +2165,12 @@ class PlanReviewStage(Stage):
             model=stage_model(ctx, "planner", planner_model),
             prompt_builder=get_plan_decomposition_prompt,
             cwd=_review_job_cwd(item, ctx, workspace),
-            timeout_s=stage_timeout(ctx, "planner", planner_claude_timeout),
+            timeout_s=stage_timeout(
+                ctx,
+                "planner",
+                planner_claude_timeout,
+                provider=agent_provider(ctx, "plan-reviewer"),
+            ),
             workspace=workspace,
             sandbox="read-only",
             allowed_tools="Read,Glob,Grep",

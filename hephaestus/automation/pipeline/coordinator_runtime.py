@@ -35,6 +35,7 @@ from .diagnostics import (
     bounded_source_workspace_recovery,
     redact_diagnostic_text,
 )
+from .fleet_execution import MODE_PLACEMENT
 from .job_failures import (
     durable_error_class,
     is_durable_failure_kind,
@@ -1194,12 +1195,20 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         if item.stage is ct.StageName.REPO and item.payload.get(_DIRECT_SCOPE_BOOTSTRAP_KEY, False):
             self._route_direct_scope_bootstrap(item, outcome)
             return
+        fleet_placement = (
+            self._fleet_executor is not None and self._fleet_executor.attempt.mode == MODE_PLACEMENT
+        )
         if (
             self._fleet_executor is not None
             and item.issue == self._fleet_executor.attempt.issue
             and (
                 outcome.disposition is not Disposition.ADVANCE
-                or item.stage not in {ct.StageName.PLANNING, ct.StageName.PLAN_REVIEW}
+                or item.stage
+                not in {
+                    ct.StageName.PLANNING,
+                    ct.StageName.PLAN_REVIEW,
+                    *({ct.StageName.IMPLEMENTATION} if fleet_placement else set()),
+                }
             )
         ):
             hold = (

@@ -74,6 +74,7 @@ from hephaestus.agents.workspace import SourceLane, WorkspaceBinding
 from hephaestus.automation.athena_jobs import AthenaSkillJob, AthenaSkillRequest, AthenaSkillResult
 from hephaestus.automation.operation_deadlines import operation_deadline_after
 from hephaestus.automation.state_labels import STATE_SKIP
+from hephaestus.constants import AGENT_PLAN_TIMEOUT, planner_timeout_for_provider
 from hephaestus.git.source_worktree import _PreparationDeadline
 
 from .events import StageEvent
@@ -297,13 +298,43 @@ def stage_model(
     return normalize_model_reference(configured_model)
 
 
+def monotonic() -> float:
+    """Return the pipeline's monotonic clock value."""
+    return time.monotonic()
+
+
 def stage_timeout(
     ctx: StageContext,
     phase: str,
     fallback: Callable[[], int] | int,
+    *,
+    provider: str | None = None,
 ) -> int:
-    """Return a positive typed phase timeout or the legacy fixed default."""
+    """Return a positive typed phase timeout or the legacy fixed default.
+
+    The planner phase disambiguates an explicit budget from an omitted one
+    (``planner_timeout_explicit``). An omitted budget resolves to the
+    provider's fixed default when the provider has one (7200 s for OpenCode),
+    otherwise to the supplied fallback — the adaptive 1800/2700/3600 s
+    ladder when planning supplies it, and the fixed plan-review fallback
+    elsewhere. An explicit value always wins and never falls back. ``provider``
+    selects the provider whose measured default applies when planner work runs
+    inside the plan-review stage.
+    """
     value = getattr(ctx.config, f"{phase}_timeout", None)
+    if phase == "planner":
+        explicit = getattr(ctx.config, "planner_timeout_explicit", True)
+        if value is None or not explicit:
+            selected_provider = provider or agent_provider(ctx, phase)
+            provider_default = planner_timeout_for_provider(selected_provider)
+            if provider_default == AGENT_PLAN_TIMEOUT:
+                raw = fallback() if callable(fallback) else fallback
+                timeout = int(raw)
+            else:
+                timeout = provider_default
+            if timeout <= 0:
+                raise ValueError(f"{phase}_timeout must be positive")
+            return timeout
     if value is None:
         value = fallback() if callable(fallback) else fallback
     timeout = int(value)
@@ -386,7 +417,7 @@ def source_workspace_binding(
     )
     if timeout <= 0:
         raise ValueError("preparation_timeout_s must be positive")
-    clock = ctx.now_fn or time.monotonic
+    clock = ctx.now_fn or monotonic
     deadline = _PreparationDeadline(
         expires_at=clock() + timeout,
         monotonic=clock,
