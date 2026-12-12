@@ -407,3 +407,135 @@ def test_decomposition_session_keys_reject_malformed_identities() -> None:
         decomposition_review_session_key("a" * 64, "nope")
     with pytest.raises(ValueError):
         decomposition_review_session_key("a" * 64, "B" * 64)
+
+
+def test_panel_streams_recover_independently(tmp_path: Path) -> None:
+    """Each participant and the aggregate keep a separate durable transcript."""
+    store = _store(tmp_path)
+    config = {"model_selection_format": 1, "reasoning_effort": ""}
+    first = store.start_stream(
+        stream_key="plan-review:cycle-1:participant:slot-0",
+        role="participant",
+        provider="claude",
+        model="",
+        reviewer_config=config,
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+        round_index=0,
+    )
+    second = store.start_stream(
+        stream_key="plan-review:cycle-1:participant:slot-1",
+        role="participant",
+        provider="claude",
+        model="",
+        reviewer_config=config,
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+        round_index=0,
+    )
+    aggregate = store.start_stream(
+        stream_key="plan-review:cycle-1:round:1:aggregate",
+        role="aggregate",
+        provider="claude",
+        model="",
+        reviewer_config=config,
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+        round_index=0,
+    )
+    store.bind_stream_session(first.stream_key, "session-0")
+    store.bind_stream_session(second.stream_key, "session-1")
+    store.bind_stream_session(aggregate.stream_key, "session-aggregate")
+    for stream, text in (
+        (first, "participant zero finding"),
+        (second, "participant one finding"),
+        (aggregate, "aggregate finding"),
+    ):
+        store.append_stream_artifact(
+            stream.stream_key,
+            kind="review",
+            content=text,
+            round_index=0,
+            plan_revision=1,
+            plan_fingerprint="plan-v1",
+        )
+
+    restarted = _store(tmp_path)
+    recovered_first = restarted.recover_stream(first.stream_key)
+    recovered_second = restarted.recover_stream(second.stream_key)
+    recovered_aggregate = restarted.recover_stream(aggregate.stream_key)
+
+    assert recovered_first is not None and recovered_first.session_id == "session-0"
+    assert recovered_second is not None and recovered_second.session_id == "session-1"
+    assert recovered_aggregate is not None
+    assert recovered_aggregate.session_id == "session-aggregate"
+    assert restarted.stream_transcript(first.stream_key) == "participant zero finding"
+    assert restarted.stream_transcript(second.stream_key) == "participant one finding"
+    assert restarted.stream_transcript(aggregate.stream_key) == "aggregate finding"
+
+
+def test_stream_provider_change_starts_a_fresh_session(tmp_path: Path) -> None:
+    """A changed provider starts a fresh stream session instead of resuming."""
+    store = _store(tmp_path)
+    config = {"model_selection_format": 1, "reasoning_effort": ""}
+    original = store.start_stream(
+        stream_key="plan-review:cycle-2:participant:slot-0",
+        role="participant",
+        provider="claude",
+        model="",
+        reviewer_config=config,
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+        round_index=0,
+    )
+    store.bind_stream_session(original.stream_key, "old-session")
+    store.append_stream_artifact(
+        original.stream_key,
+        kind="review",
+        content="old finding",
+        round_index=0,
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+    )
+
+    changed = store.start_stream(
+        stream_key=original.stream_key,
+        role="participant",
+        provider="codex",
+        model="",
+        reviewer_config=config,
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+        round_index=0,
+    )
+
+    assert changed.session_id is None
+    assert changed.artifacts == ()
+    assert changed.provider == "codex"
+
+
+def test_artifact_kind_accepts_feedback_integration(tmp_path: Path) -> None:
+    """The stage's feedback-integration artifact kind is a registered kind."""
+    store = _store(tmp_path)
+    record = store.start_cycle(
+        repo="org/repo",
+        issue=77,
+        provider="claude",
+        model="",
+        reviewer_config={"model_selection_format": 1, "reasoning_effort": ""},
+        cwd=tmp_path / "worktree",
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+    )
+
+    updated = store.append_artifact(
+        record.cycle_id,
+        kind="feedback-integration",
+        content="integrated plan",
+        round_index=0,
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+    )
+
+    assert updated.artifacts[-1].kind == "feedback-integration"
+    assert "integrated plan" in store.transcript(record.cycle_id)

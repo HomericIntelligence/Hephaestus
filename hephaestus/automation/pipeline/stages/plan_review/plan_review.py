@@ -62,7 +62,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import SubprocessError
-from typing import Final
+from typing import Any, Final
 
 from hephaestus.agents.execution_policy import (
     AgentOperation,
@@ -109,9 +109,17 @@ from hephaestus.automation.prompts.planning import (
     get_plan_decomposition_prompt,
     get_plan_decomposition_review_prompt,
     get_plan_loop_review_prompt,
+    get_plan_review_aggregate_prompt,
 )
 from hephaestus.automation.protocol import (
     PLAN_REVIEW_CANONICAL_MARKER,
+)
+from hephaestus.automation.review_contracts import (
+    AggregationRequest,
+    CanonicalReview,
+    ParticipantReviewRequest,
+    ParticipantReviewResult,
+    ReviewSourceSnapshot,
 )
 from hephaestus.automation.review_journal import (
     MAX_CURRENT_REVISION_CONTEXT_CHARS,
@@ -126,6 +134,11 @@ from hephaestus.automation.review_journal import (
     parse_plan_review_state,
     plan_fingerprint,
     render_current_review,
+)
+from hephaestus.automation.review_panel import (
+    ReviewPanel,
+    ReviewPanelDeadlineError,
+    ReviewPanelError,
 )
 from hephaestus.automation.review_types import ReviewVerdict
 from hephaestus.automation.state_labels import (
@@ -349,6 +362,16 @@ _DECOMP_EPOCH_KEY = "decomposition_requirements_epoch"
 _DECOMPOSITION_REVIEW_GO_PREFIX = "decomposition-review: GO"
 
 _REVIEWED_PLAN_COMMENT_BODY = "reviewed_plan_comment_body"
+
+#: Panel-mode payload keys. A configured ``plan_review_panel`` runs one
+#: sequential independent-review round through the shared panel controller.
+_PANEL_STATE_KEY = "plan_review_panel_state"
+_PANEL_ROUND_ID_KEY = "plan_review_panel_round_id"
+_PANEL_CURRENT_KEY = "plan_review_panel_current"
+_PANEL_RAW_KEY = "plan_review_panel_raw"
+_PANEL_FAILURE_KEY = "plan_review_panel_failure"
+_PANEL_CLARIFICATION_KEY = "plan_review_panel_clarification"
+_PANEL_CONTEXT_LIMIT: Final[int] = 180_000
 
 
 def _fleet_finalized_plan_outcome(item: WorkItem, ctx: StageContext) -> StageOutcome:
@@ -970,6 +993,77 @@ def _restore_review_conversation(
     return None
 
 
+def _panel_review_context(item: WorkItem) -> str:
+    """Return the bounded review context shared by every panel session."""
+    iteration = int(item.payload.get("review_round") or 0)
+    parts = [
+        f"iteration={iteration}",
+        "learnings:\n" + str(item.payload.get("learnings") or ""),
+        "advise_findings:\n" + str(item.payload.get("advise_findings") or ""),
+        "prior_review:\n" + str(item.payload.get("prior_review") or ""),
+    ]
+    return "\n\n".join(parts)[:_PANEL_CONTEXT_LIMIT]
+
+
+def _panel_source(item: WorkItem) -> ReviewSourceSnapshot:
+    """Return the exact canonical plan identity for one panel round."""
+    plan_text = str(item.payload.get("plan_text") or "")
+    revision = int(item.payload.get("plan_revision") or 1)
+    digest = plan_fingerprint(plan_text)
+    return ReviewSourceSnapshot(
+        source_kind="plan",
+        snapshot_id=f"plan-{revision}-{digest[:16]}",
+        content_digest=digest,
+        plan_revision=revision,
+    )
+
+
+def _panel_current_source(item: WorkItem, ctx: StageContext) -> ReviewSourceSnapshot:
+    """Return the current canonical plan identity, preferring the journal."""
+    if item.issue is not None:
+        snapshot = journal_snapshot(ctx.artifact_journal.issue_comments(item.issue))
+        if snapshot.current_plan:
+            body = snapshot.current_plan
+            digest = plan_fingerprint(body)
+            return ReviewSourceSnapshot(
+                source_kind="plan",
+                snapshot_id=f"plan-{snapshot.revision}-{digest[:16]}",
+                content_digest=digest,
+                plan_revision=snapshot.revision,
+            )
+    return _panel_source(item)
+
+
+def _panel_round_id(item: WorkItem, ctx: StageContext, source: ReviewSourceSnapshot) -> str:
+    """Return a stable panel round identity for one canonical plan."""
+    cycle_id = str(item.payload.get("plan_review_cycle_id") or "")
+    prefix = cycle_id or source.content_digest[:16]
+    return f"{prefix}-r{source.plan_revision}"
+
+
+def _clear_panel_round(item: WorkItem) -> None:
+    """Discard panel state so the next plan starts a complete new panel."""
+    for key in (
+        _PANEL_STATE_KEY,
+        _PANEL_ROUND_ID_KEY,
+        _PANEL_CURRENT_KEY,
+        _PANEL_RAW_KEY,
+        _PANEL_FAILURE_KEY,
+        _PANEL_CLARIFICATION_KEY,
+    ):
+        item.payload.pop(key, None)
+
+
+def _panel_failure_class(error: str | None) -> str:
+    """Return a bounded failure identifier for the panel controller."""
+    text = (error or "").casefold()
+    if "timeout" in text or "timed out" in text:
+        return "timeout"
+    if "provider" in text or "unavailable" in text:
+        return "provider_unavailable"
+    return "agent_job_failed"
+
+
 def _retry_after_provider_unavailable(item: WorkItem) -> None:
     """Clear a recorded provider failure so the cycle is retried in place.
 
@@ -1100,6 +1194,25 @@ def _review_session_checkpoint(
     return checkpoint
 
 
+def _panel_stream_checkpoint(
+    ctx: StageContext,
+    stream_key: str,
+) -> Callable[[str, AgentSessionBinding | None], None]:
+    """Build the worker-side durable identity checkpoint for one panel stream."""
+
+    def checkpoint(session_id: str, binding: AgentSessionBinding | None) -> None:
+        store = ctx.plan_review_sessions
+        if store is None:
+            return
+        try:
+            store.bind_stream_session(stream_key, session_id, binding)
+        except PlanReviewSessionLostError as exc:
+            store.mark_stream_recovery_required(stream_key)
+            raise AgentSessionLostError("panel stream identity checkpoint failed") from exc
+
+    return checkpoint
+
+
 def _record_review_value(item: WorkItem, value: object, ctx: StageContext) -> None:
     """Record a parsed review and its immutable transcript artifact."""
     item.payload["review_verdict"] = value
@@ -1143,6 +1256,8 @@ def _record_amendment_value(item: WorkItem, plan_text: str, ctx: StageContext) -
     )
     item.payload["plan_text"] = publication.plan
     item.payload["plan_revision"] = publication.revision
+    # A new canonical plan starts a complete new review panel.
+    _clear_panel_round(item)
     if publication.canonical_body:
         item.payload[_REVIEWED_PLAN_COMMENT_BODY] = publication.canonical_body
     cycle_id = str(item.payload.get("plan_review_cycle_id") or "")
@@ -1425,6 +1540,7 @@ class PlanReviewStage(Stage):
         if item.payload.get("review_cycle") != cycle:
             item.payload["review_cycle"] = cycle
             item.payload["review_round"] = 0
+            _clear_panel_round(item)
             # Fresh plan cycle: the consecutive reviewer-failure streak
             # restarts too (#1869) — a leftover count from a prior
             # transient reviewer failure must not let the first ERROR of
@@ -1468,6 +1584,9 @@ class PlanReviewStage(Stage):
             return Continue(next_state="REVIEW_WAIT")
 
         if item.state == "REVIEW_WAIT":
+            panel_step = self._panel_review_step(item, ctx)
+            if panel_step is not None:
+                return panel_step
             return self._review_wait_step(item, ctx)
 
         if item.state == "EVAL":
@@ -1481,6 +1600,530 @@ class PlanReviewStage(Stage):
 
         logger.warning("plan_review:%d: unknown state %r", item.issue, item.state)
         return StageOutcome(Disposition.FINISH_FAIL, f"unknown state: {item.state}")
+
+    def _panel_review_step(  # noqa: C901 - panel phases are checked in one fail-closed order
+        self, item: WorkItem, ctx: StageContext
+    ) -> StepResult | None:
+        """Run one panel round when the stage has a configured review panel."""
+        policy = ctx.config.plan_review_panel
+        if policy is None:
+            return None
+        if ctx.cancellation.is_set():
+            return StageOutcome(Disposition.BLOCKED, "plan review cancelled")
+        plan_text = str(item.payload.get("plan_text") or "")
+        if not plan_text:
+            return None
+        source = _panel_current_source(item, ctx)
+        raw_state = item.payload.get(_PANEL_STATE_KEY)
+        if isinstance(raw_state, dict):
+            stored_source = raw_state.get("source")
+            stored_digest = (
+                stored_source.get("content_digest") if isinstance(stored_source, dict) else None
+            )
+            if stored_digest != source.content_digest:
+                logger.warning(
+                    "plan_review:%s: canonical plan changed during the review panel; "
+                    "rejecting the round",
+                    item.issue,
+                )
+                _clear_panel_round(item)
+                return StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+        try:
+            if isinstance(raw_state, dict):
+                panel = ReviewPanel.resume(raw_state, policy=policy, source=source)
+            else:
+                panel = self._start_panel(item, ctx, policy, source)
+        except ReviewPanelError as exc:
+            logger.warning(
+                "plan_review:%s: panel policy or source changed; starting a fresh panel: %s",
+                item.issue,
+                exc,
+            )
+            panel = self._start_panel(item, ctx, policy, source)
+        item.payload[_PANEL_STATE_KEY] = panel.to_dict()
+        panel = self._panel_apply_result(item, ctx, panel, policy)
+        item.payload[_PANEL_STATE_KEY] = panel.to_dict()
+
+        if panel.progress.phase == "complete":
+            return self._panel_accept_completed_round(item, panel)
+        if panel.progress.phase == "cancelled":
+            _clear_panel_round(item)
+            return StageOutcome(Disposition.BLOCKED, "plan review panel cancelled")
+        if panel.progress.phase == "failed":
+            failure = panel.progress.failure_class or "failed"
+            _clear_panel_round(item)
+            return _reviewer_failure(item, f"review panel failed: {failure}")
+
+        panel = self._panel_recover_completed_streams(item, ctx, policy, panel)
+        item.payload[_PANEL_STATE_KEY] = panel.to_dict()
+        if panel.progress.phase == "complete":
+            return self._panel_accept_completed_round(item, panel)
+        if panel.progress.phase == "failed":
+            failure = panel.progress.failure_class or "failed"
+            _clear_panel_round(item)
+            return _reviewer_failure(item, f"review panel failed: {failure}")
+
+        try:
+            job = panel.next_job(now_epoch_seconds=int(ctx.now()))
+        except ReviewPanelDeadlineError:
+            if panel.progress.phase == "reviewing":
+                panel = panel.record_reviewer_failure(
+                    slot_key=panel.progress.next_slot_key or "",
+                    failure_class="deadline_exceeded",
+                    retryable=False,
+                    now_epoch_seconds=int(ctx.now()),
+                )
+            else:
+                panel = panel.record_aggregator_failure(
+                    failure_class="deadline_exceeded",
+                    retryable=False,
+                    now_epoch_seconds=int(ctx.now()),
+                )
+            item.payload[_PANEL_STATE_KEY] = panel.to_dict()
+            _clear_panel_round(item)
+            return _reviewer_failure(item, "review panel deadline exceeded")
+        if job is None:
+            return StageOutcome(Disposition.BLOCKED, "plan review panel has no pending job")
+
+        request = job.request
+        if isinstance(request, ParticipantReviewRequest):
+            return self._panel_participant_job(item, ctx, policy, request)
+        if not isinstance(request, AggregationRequest):
+            raise RuntimeError("review panel returned an unsupported job request")
+        current_source = _panel_current_source(item, ctx)
+        if current_source.content_digest != source.content_digest:
+            _clear_panel_round(item)
+            return StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+        return self._panel_aggregate_job(item, ctx, policy, request)
+
+    def _panel_apply_result(
+        self,
+        item: WorkItem,
+        ctx: StageContext,
+        panel: ReviewPanel,
+        policy: Any,
+    ) -> ReviewPanel:
+        """Apply one recorded panel job result to the controller state."""
+        current = item.payload.pop(_PANEL_CURRENT_KEY, None)
+        raw = item.payload.pop(_PANEL_RAW_KEY, None)
+        failure = item.payload.pop(_PANEL_FAILURE_KEY, None)
+        if not isinstance(current, dict):
+            return panel
+        kind = str(current.get("kind") or "")
+        stream_key = str(current.get("stream_key") or "")
+        store = ctx.plan_review_sessions
+        if failure is not None:
+            failure_class = (
+                str(failure.get("class") or "agent_job_failed")
+                if isinstance(failure, dict)
+                else "agent_job_failed"
+            )
+            if kind == "participant":
+                slot_key = str(current.get("slot_key") or "")
+                return panel.record_reviewer_failure(
+                    slot_key=slot_key,
+                    failure_class=failure_class,
+                    retryable=True,
+                    now_epoch_seconds=int(ctx.now()),
+                )
+            return panel.record_aggregator_failure(
+                failure_class=failure_class,
+                retryable=True,
+                now_epoch_seconds=int(ctx.now()),
+            )
+        if raw is None:
+            return panel
+        text = str(raw)
+        plan_revision = int(item.payload.get("plan_revision") or 1)
+        fingerprint = plan_fingerprint(str(item.payload.get("plan_text") or ""))
+        round_index = int(item.payload.get("review_round") or 0)
+        if store is not None and stream_key:
+            try:
+                store.append_stream_artifact(
+                    stream_key,
+                    kind="review",
+                    content=text,
+                    round_index=round_index,
+                    plan_revision=plan_revision,
+                    plan_fingerprint=fingerprint,
+                )
+            except PlanReviewSessionLostError as exc:
+                logger.warning("plan_review:%s: panel stream write failed: %s", item.issue, exc)
+        if kind == "participant":
+            slot_key = str(current.get("slot_key") or "")
+            result = ParticipantReviewResult(
+                round_id=panel.round_id,
+                slot_key=slot_key,
+                session_id=panel.reviewer_session_key(slot_key),
+                source_digest=panel.source.content_digest,
+                raw_text=text[: policy.participant_output_max_chars],
+                completion_state="completed",
+            )
+            panel = panel.accept_participant(result)
+            if store is not None and stream_key:
+                store.complete_stream(stream_key)
+            return panel
+
+        parsed = parse_plan_review_verdict(text)
+        if parsed.is_error:
+            attempt = int(item.payload.get(_PANEL_CLARIFICATION_KEY, 0) or 0)
+            stripped = text.strip()
+            if stripped and attempt < REVIEW_VERDICT_CLARIFICATION_ATTEMPTS:
+                item.payload[_PANEL_CLARIFICATION_KEY] = attempt + 1
+                item.payload["unclassified_review_text"] = stripped
+                item.payload.setdefault(_ORIGINAL_REVIEW_TEXT_KEY, stripped)
+                logger.warning(
+                    "plan_review:%s: invalid aggregate plan review verdict; "
+                    "clarification attempt %d/%d requested",
+                    item.issue,
+                    attempt + 1,
+                    REVIEW_VERDICT_CLARIFICATION_ATTEMPTS,
+                )
+                return panel
+            return panel.record_aggregator_failure(
+                failure_class="invalid_verdict",
+                retryable=False,
+                now_epoch_seconds=int(ctx.now()),
+            )
+        panel = self._panel_accept_aggregate_text(item, panel, text)
+        if panel.progress.phase == "complete" and store is not None and stream_key:
+            store.complete_stream(stream_key)
+        return panel
+
+    def _start_panel(
+        self,
+        item: WorkItem,
+        ctx: StageContext,
+        policy: Any,
+        source: ReviewSourceSnapshot,
+    ) -> ReviewPanel:
+        """Start one fresh panel round at the captured canonical plan."""
+        assert item.issue is not None  # noqa: S101 - stage validates the issue
+        round_id = _panel_round_id(item, ctx, source)
+        panel = ReviewPanel.start(
+            round_id=round_id,
+            policy=policy,
+            source=source,
+            context=_panel_review_context(item),
+            now_epoch_seconds=int(ctx.now()),
+        )
+        item.payload[_PANEL_ROUND_ID_KEY] = round_id
+        item.payload[_PANEL_STATE_KEY] = panel.to_dict()
+        item.payload.pop(_PANEL_CURRENT_KEY, None)
+        item.payload.pop(_PANEL_RAW_KEY, None)
+        item.payload.pop(_PANEL_FAILURE_KEY, None)
+        logger.info(
+            "plan_review:%s: starting review panel round=%s reviewers=%d",
+            item.issue,
+            round_id,
+            len(policy.reviewers),
+        )
+        return panel
+
+    def _panel_stream_key(self, item: WorkItem, *, role: str, slot_key: str = "") -> str:
+        """Return the durable stream key for one panel participant or aggregate."""
+        cycle_id = str(item.payload.get("plan_review_cycle_id") or "cycle")
+        if role == "participant":
+            return f"plan-review:{cycle_id}:participant:{slot_key}"
+        round_index = int(item.payload.get("review_round") or 0) + 1
+        return f"plan-review:{cycle_id}:round:{round_index}:aggregate"
+
+    def _panel_stream(
+        self,
+        item: WorkItem,
+        ctx: StageContext,
+        *,
+        stream_key: str,
+        role: str,
+        provider: str,
+        model: str,
+    ) -> Any:
+        """Return the started or recovered durable stream for one panel job."""
+        store = ctx.plan_review_sessions
+        if store is None:
+            return None
+        stored_model, selection_config = _durable_reviewer_selection(provider, model)
+        try:
+            return store.start_stream(
+                stream_key=stream_key,
+                role=role,
+                provider=provider,
+                model=stored_model,
+                reviewer_config=selection_config,
+                plan_revision=int(item.payload.get("plan_revision") or 1),
+                plan_fingerprint=plan_fingerprint(str(item.payload.get("plan_text") or "")),
+                round_index=int(item.payload.get("review_round") or 0),
+            )
+        except PlanReviewSessionLostError as exc:
+            logger.warning(
+                "plan_review:%s: replacing unusable panel stream %s: %s",
+                item.issue,
+                stream_key,
+                exc,
+            )
+            return store.start_stream(
+                stream_key=stream_key,
+                role=role,
+                provider=provider,
+                model=stored_model,
+                reviewer_config=selection_config,
+                plan_revision=int(item.payload.get("plan_revision") or 1),
+                plan_fingerprint=plan_fingerprint(str(item.payload.get("plan_text") or "")),
+                round_index=int(item.payload.get("review_round") or 0),
+                reset=True,
+            )
+
+    def _panel_participant_job(
+        self,
+        item: WorkItem,
+        ctx: StageContext,
+        policy: Any,
+        request: ParticipantReviewRequest,
+    ) -> StepResult:
+        """Build one independent participant review job."""
+        assert item.issue is not None  # noqa: S101 - stage validates the issue
+        selection = request.slot.selection
+        provider = selection.agent or agent_provider(ctx, "plan-reviewer")
+        model = selection.model_reference() or _selected_reviewer_model(item, ctx)
+        stream_key = self._panel_stream_key(
+            item, role="participant", slot_key=request.slot.slot_key
+        )
+        stream = self._panel_stream(
+            item,
+            ctx,
+            stream_key=stream_key,
+            role="participant",
+            provider=provider,
+            model=model,
+        )
+        workspace = planning_source_workspace_binding(item, ctx)
+        session_id = getattr(stream, "session_id", None)
+        binding_json = getattr(stream, "session_binding", None)
+        resume_binding = AgentSessionBinding.from_json(binding_json) if binding_json else None
+        transcript = ""
+        if stream is not None:
+            try:
+                transcript = ctx.plan_review_sessions.stream_transcript(stream_key)
+            except PlanReviewSessionLostError:
+                transcript = ""
+        item.payload[_PANEL_CURRENT_KEY] = {
+            "kind": "participant",
+            "slot_key": request.slot.slot_key,
+            "stream_key": stream_key,
+        }
+        logger.info(
+            "plan_review:%d: requesting panel participant %s session=%s",
+            item.issue,
+            request.slot.slot_key,
+            session_id or "pending",
+        )
+        job = AgentJob(
+            repo=item.repo,
+            issue=item.issue,
+            agent=provider,
+            model=model,
+            prompt_builder=get_plan_loop_review_prompt,
+            cwd=_review_job_cwd(item, ctx, workspace),
+            timeout_s=stage_timeout(ctx, "reviewer", plan_reviewer_claude_timeout),
+            workspace=workspace,
+            sandbox="read-only",
+            allowed_tools="Read,Glob,Grep",
+            session_agent=AGENT_PLAN_REVIEWER,
+            session_key=stream_key,
+            require_new_session=stream is not None,
+            resume_session_id=session_id,
+            resume_binding=resume_binding,
+            resume_selection=((provider, str(model)) if stream is not None else None),
+            session_checkpoint=_panel_stream_checkpoint(ctx, stream_key),
+            execution_request=ExecutionRequest(
+                AgentRole.PLAN_REVIEWER,
+                AgentOperation.PLAN_REVIEW,
+                (SessionLifecycle.RESUME_REQUIRED if session_id else SessionLifecycle.START_NEW),
+            ),
+            prompt_kwargs={
+                "issue_number": item.issue,
+                "issue_title": item.payload.get("issue_title", ""),
+                "issue_body": item.payload.get("issue_body", ""),
+                "plan_text": item.payload.get("plan_text", ""),
+                "learnings": item.payload.get("learnings", ""),
+                "iteration": int(item.payload.get("review_round") or 0),
+                "prior_review": item.payload.get("prior_review") or None,
+                "advise_findings": item.payload.get("advise_findings", ""),
+                "plan_history": "",
+                "planning_cycle_id": str(item.payload.get("plan_review_cycle_id") or ""),
+                "reviewer_session_id": session_id or "pending",
+                "plan_revision": int(item.payload.get("plan_revision") or 1),
+                "plan_fingerprint": plan_fingerprint(str(item.payload.get("plan_text") or "")),
+                "review_transcript": transcript,
+            },
+            descr=f"panel-participant-{request.slot.slot_key}",
+        )
+        return JobRequest(job, on_done_state="REVIEW_WAIT")
+
+    def _panel_aggregate_job(
+        self,
+        item: WorkItem,
+        ctx: StageContext,
+        policy: Any,
+        request: AggregationRequest,
+    ) -> StepResult:
+        """Build the one aggregation job after every participant succeeds."""
+        assert item.issue is not None  # noqa: S101 - stage validates the issue
+        selection = policy.aggregator
+        provider = selection.agent or agent_provider(ctx, "plan-reviewer")
+        model = selection.model_reference() or _selected_reviewer_model(item, ctx)
+        stream_key = self._panel_stream_key(item, role="aggregate")
+        stream = self._panel_stream(
+            item,
+            ctx,
+            stream_key=stream_key,
+            role="aggregate",
+            provider=provider,
+            model=model,
+        )
+        workspace = planning_source_workspace_binding(item, ctx)
+        session_id = getattr(stream, "session_id", None)
+        binding_json = getattr(stream, "session_binding", None)
+        resume_binding = AgentSessionBinding.from_json(binding_json) if binding_json else None
+        clarification = int(item.payload.get(_PANEL_CLARIFICATION_KEY, 0) or 0)
+        item.payload[_PANEL_CURRENT_KEY] = {
+            "kind": "aggregate",
+            "stream_key": stream_key,
+        }
+        logger.info(
+            "plan_review:%d: requesting panel aggregate session=%s participants=%d",
+            item.issue,
+            session_id or "pending",
+            len(request.participants),
+        )
+        job = AgentJob(
+            repo=item.repo,
+            issue=item.issue,
+            agent=provider,
+            model=model,
+            prompt_builder=get_plan_review_aggregate_prompt,
+            cwd=_review_job_cwd(item, ctx, workspace),
+            timeout_s=stage_timeout(ctx, "reviewer", plan_reviewer_claude_timeout),
+            workspace=workspace,
+            sandbox="read-only",
+            allowed_tools="Read,Glob,Grep",
+            session_agent=AGENT_PLAN_REVIEWER,
+            session_key=stream_key,
+            require_new_session=stream is not None,
+            resume_session_id=session_id,
+            resume_binding=resume_binding,
+            resume_selection=((provider, str(model)) if stream is not None else None),
+            session_checkpoint=_panel_stream_checkpoint(ctx, stream_key),
+            execution_request=ExecutionRequest(
+                AgentRole.PLAN_REVIEWER,
+                AgentOperation.PLAN_REVIEW,
+                (SessionLifecycle.RESUME_REQUIRED if session_id else SessionLifecycle.START_NEW),
+            ),
+            prompt_kwargs={
+                "issue_number": item.issue,
+                "issue_title": item.payload.get("issue_title", ""),
+                "issue_body": item.payload.get("issue_body", ""),
+                "plan_text": item.payload.get("plan_text", ""),
+                "learnings": item.payload.get("learnings", ""),
+                "iteration": int(item.payload.get("review_round") or 0),
+                "prior_review": item.payload.get("prior_review") or None,
+                "participant_reviews": [result.raw_text for result in request.participants],
+                "advise_findings": item.payload.get("advise_findings", ""),
+                "plan_history": "",
+                "context": request.context,
+                "plan_revision": int(item.payload.get("plan_revision") or 1),
+                "plan_fingerprint": plan_fingerprint(str(item.payload.get("plan_text") or "")),
+                "verdict_followup": clarification > 0,
+                "verdict_followup_attempt": clarification,
+                "verdict_followup_attempts": REVIEW_VERDICT_CLARIFICATION_ATTEMPTS,
+                "invalid_review": str(item.payload.get("unclassified_review_text") or ""),
+            },
+            descr="panel-aggregate",
+        )
+        return JobRequest(job, on_done_state="REVIEW_WAIT")
+
+    def _panel_recover_completed_streams(
+        self,
+        item: WorkItem,
+        ctx: StageContext,
+        policy: Any,
+        panel: ReviewPanel,
+    ) -> ReviewPanel:
+        """Accept a stream that completed before its panel state was recorded."""
+        store = ctx.plan_review_sessions
+        if store is None:
+            return panel
+        while True:
+            if panel.progress.phase == "reviewing":
+                slot_key = panel.progress.next_slot_key or ""
+                stream_key = self._panel_stream_key(item, role="participant", slot_key=slot_key)
+            elif panel.progress.phase == "aggregating":
+                stream_key = self._panel_stream_key(item, role="aggregate")
+            else:
+                return panel
+            try:
+                stream = store.recover_stream(stream_key)
+            except PlanReviewSessionLostError:
+                return panel
+            if stream is None or stream.state != "completed" or not stream.session_id:
+                return panel
+            try:
+                text = store.stream_transcript(stream_key).strip()
+            except PlanReviewSessionLostError:
+                return panel
+            if not text:
+                return panel
+            if panel.progress.phase == "reviewing":
+                result = ParticipantReviewResult(
+                    round_id=panel.round_id,
+                    slot_key=slot_key,
+                    session_id=panel.reviewer_session_key(slot_key),
+                    source_digest=panel.source.content_digest,
+                    raw_text=text[: policy.participant_output_max_chars],
+                    completion_state="completed",
+                )
+                panel = panel.accept_participant(result)
+            else:
+                panel = self._panel_accept_aggregate_text(item, panel, text)
+                if panel.progress.phase == "aggregating":
+                    return panel
+            item.payload[_PANEL_STATE_KEY] = panel.to_dict()
+
+    def _panel_accept_aggregate_text(
+        self,
+        item: WorkItem,
+        panel: ReviewPanel,
+        text: str,
+    ) -> ReviewPanel:
+        """Parse one aggregate body and accept it when it carries a verdict."""
+        parsed = parse_plan_review_verdict(text)
+        if parsed.is_error:
+            return panel
+        canonical = CanonicalReview(
+            stage="plan_review",
+            round_id=panel.round_id,
+            source_digest=panel.source.content_digest,
+            aggregator_session_id=panel.aggregator_session_key(),
+            body=text,
+            plan_verdict=parsed.verdict,
+        )
+        return panel.accept_aggregate(canonical)
+
+    def _panel_accept_completed_round(self, item: WorkItem, panel: ReviewPanel) -> StepResult:
+        """Bind a completed aggregate to the existing EVAL publication path."""
+        canonical = panel.completed_round
+        if canonical is None:
+            return StageOutcome(Disposition.BLOCKED, "plan review panel has no aggregate")
+        parsed = parse_plan_review_verdict(canonical.body)
+        if parsed.is_error:
+            return _reviewer_failure(item, "invalid aggregate plan review verdict")
+        item.payload["review_verdict"] = parsed
+        logger.info(
+            "plan_review:%s: accepted panel aggregate verdict=%s",
+            item.issue,
+            parsed.verdict,
+        )
+        return Continue(next_state="EVAL")
 
     def _review_wait_step(self, item: WorkItem, ctx: StageContext) -> StepResult:
         """Own the REVIEW_WAIT submission path and its restart reconciliation."""
@@ -1751,10 +2394,12 @@ class PlanReviewStage(Stage):
         item.payload.pop("review_publication_retries", None)
         return review
 
-    def _eval(self, item: WorkItem, ctx: StageContext) -> StepResult:
+    def _eval(self, item: WorkItem, ctx: StageContext) -> StepResult:  # noqa: C901
         """Publish one accepted review without charging its retries again."""
         if item.issue is None:  # guarded by step(); kept for type narrowing
             return StageOutcome(Disposition.FINISH_FAIL, "no issue number")
+        if ctx.cancellation.is_set():
+            return StageOutcome(Disposition.BLOCKED, "plan review cancelled")
         if pre_agent_failure := _review_pre_agent_failure_outcome(item):
             return pre_agent_failure
         issue_number = item.issue
@@ -2641,7 +3286,9 @@ class PlanReviewStage(Stage):
             remove=labels_to_remove,
         )
 
-    def on_job_done(self, item: WorkItem, result: JobResult, ctx: StageContext) -> None:
+    def on_job_done(  # noqa: C901 - panel and legacy result paths share one entry
+        self, item: WorkItem, result: JobResult, ctx: StageContext
+    ) -> None:
         """Store job results on the item payload (state is still the WAIT state).
 
         Args:
@@ -2660,6 +3307,36 @@ class PlanReviewStage(Stage):
                 "review" if item.state == REVIEW_WAIT else "decomposition",
                 result,
             )
+            return
+        panel_current = item.payload.get(_PANEL_CURRENT_KEY)
+        if item.state == REVIEW_WAIT and isinstance(panel_current, dict):
+            stream_key = str(panel_current.get("stream_key") or "")
+            store = ctx.plan_review_sessions
+            if result.session_lost:
+                if store is not None and stream_key:
+                    store.mark_stream_recovery_required(stream_key)
+                item.payload[_PANEL_FAILURE_KEY] = {
+                    "class": "session_lost",
+                    "error": "panel session lost",
+                }
+                return
+            if result.session_id and store is not None and stream_key:
+                try:
+                    store.bind_stream_session(stream_key, result.session_id, result.session_binding)
+                except PlanReviewSessionLostError:
+                    store.mark_stream_recovery_required(stream_key)
+                    item.payload[_PANEL_FAILURE_KEY] = {
+                        "class": "session_lost",
+                        "error": "panel session identity changed",
+                    }
+                    return
+            if not result.ok:
+                item.payload[_PANEL_FAILURE_KEY] = {
+                    "class": _panel_failure_class(result.error),
+                    "error": result.error or "agent job failed",
+                }
+                return
+            item.payload[_PANEL_RAW_KEY] = result.value if isinstance(result.value, str) else ""
             return
         if _checkpoint_review_identity(item, result, ctx):
             return
