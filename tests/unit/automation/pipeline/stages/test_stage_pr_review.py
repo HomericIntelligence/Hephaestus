@@ -1156,7 +1156,11 @@ def test_empty_participant_retry_is_durable_and_bounded(make_ctx: Any, make_work
         item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
     )
     slot = session.panel.policy.reviewers[0]
-    pending = {"kind": "participant", "scope": "review", "slot_key": slot.slot_key}
+    pending: dict[str, object] = {
+        "kind": "participant",
+        "scope": "review",
+        "slot_key": slot.slot_key,
+    }
 
     pr_review_panel.record_job_result(
         item, ctx, session, pending=pending, ok=True, value=" ", error=None, now_epoch=1_500
