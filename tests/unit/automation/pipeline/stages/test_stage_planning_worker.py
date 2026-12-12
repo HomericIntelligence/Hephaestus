@@ -150,6 +150,24 @@ class _FakeController:
         return dict(receipt)
 
 
+class _FakeFailedController(_FakeController):
+    """Controller that records one terminal failed stage receipt."""
+
+    async def read_stage(self, command_id: str) -> dict:
+        if command_id not in self.receipts:
+            raise StageReceiptMissingError(command_id)
+        receipt = self.receipts[command_id]
+        if receipt["status"] == "pending":
+            receipt = {
+                "schema": "hi/fleet/v1",
+                "commandId": command_id,
+                "status": "failed",
+                "intentDigest": receipt.get("intentDigest"),
+            }
+            self.receipts[command_id] = receipt
+        return dict(receipt)
+
+
 def _executor(controller: _FakeController, channel: _FakeChannel) -> StageExecutor:
     return StageExecutor(
         controller=controller,
@@ -273,6 +291,46 @@ def test_worker_command_id_tracks_the_planning_intent(make_ctx, make_work_item) 
     assert first == replay
     assert new_intent != first
     assert new_intent.endswith("-1")
+
+
+def test_worker_failure_advances_the_planning_episode(make_ctx, make_work_item) -> None:
+    """A terminal worker failure starts a new episode; replay keeps its ID."""
+
+    async def fail_once():
+        ctx, item, _controller, _channel, _ = _make_worker_fixture(
+            make_ctx, make_work_item, _PLAIN_ISSUE_BODY, b"## Plan\n\nA plan.\n\n"
+        )
+        channel = _FakeChannel()
+        controller = _FakeFailedController(lambda command: _result_document(command, _RESULT_REF))
+        item.payload["_stage_executor"] = _executor(controller, channel)
+        result = await _run_step(PlanningStage(), ctx, item)
+        return result, item, controller, ctx
+
+    first_result, first_item, first_controller, ctx = asyncio.run(fail_once())
+    _replay_result, replay_item, replay_controller, _ = asyncio.run(fail_once())
+
+    assert isinstance(first_result, StageOutcome)
+    assert first_result.disposition.name == "FINISH_FAIL"
+    assert "stage_failed" in str(first_result.note)
+    assert first_item.attempts["plan"] == 1
+    assert replay_item.attempts["plan"] == 1
+    first_id = first_controller.submitted[0]["commandId"]
+    replay_id = replay_controller.submitted[0]["commandId"]
+    assert first_id == replay_id
+    assert first_id.endswith("-0")
+
+    async def next_intent():
+        channel = _FakeChannel()
+        controller = _FakeFailedController(lambda command: _result_document(command, _RESULT_REF))
+        first_item.payload["_stage_executor"] = _executor(controller, channel)
+        result = await _run_step(PlanningStage(), ctx, first_item)
+        return result, controller
+
+    next_result, next_controller = asyncio.run(next_intent())
+    assert next_result.disposition.name == "FINISH_FAIL"
+    next_id = next_controller.submitted[0]["commandId"]
+    assert next_id != first_id
+    assert next_id.endswith("-1")
 
 
 def test_worker_path_refuses_plan_hash_mismatch(make_ctx, make_work_item) -> None:

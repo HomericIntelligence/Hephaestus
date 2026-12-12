@@ -248,10 +248,18 @@ class _Client:
 class _Reader:
     """Narrow GitHub reader for publication verification."""
 
-    def __init__(self, *, head: str = _BASE, base: str = _BASE, body: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        head: str = _BASE,
+        base: str = _BASE,
+        body: str | None = None,
+        head_ref_name: str = "265-auto-impl",
+    ) -> None:
         self.head = head
         self.base = base
         self.body = body if body is not None else f"Summary\n\nCloses #{_ISSUE}\n"
+        self.head_ref_name = head_ref_name
 
     def branch_head(self, repository: str, branch: str) -> str | None:
         return self.head
@@ -263,6 +271,8 @@ class _Reader:
             "body": self.body,
             "number": number,
             "url": _PR_URL,
+            "headRefName": self.head_ref_name,
+            "headRefOid": self.head,
         }
 
     def is_ancestor(self, repository: str, ancestor: str, descendant: str) -> bool:
@@ -440,17 +450,21 @@ def test_implementation_probe_carries_tests_command_and_verifies_publication() -
     assert body["command"]["stage"] == "implementation"
     assert body["command"]["baseRevision"] == _BASE
     assert body["command"]["branch"] == "265-auto-impl"
-    intent = body["intent"]
-    assert intent["repository"] == _REPOSITORY
-    assert intent["issue"] == _ISSUE
-    assert intent["branch"] == "265-auto-impl"
-    assert intent["pullRequestNumber"] is None
-    assert intent["promptRef"] == body["command"]["promptRef"]
-    assert intent["promptSha256"] == body["command"]["promptSha256"]
-    assert intent["planSha256"] == _digest(_PLAN_BODY)
-    assert intent["targetId"] == body["targetId"]
-    assert intent["testsCommand"] == "pytest tests/unit/automation/pipeline"
-    assert intent["reservationPaths"] == ["tracked.txt"]
+    assert body["command"]["repository"] == _REPOSITORY
+    assert body["command"]["issue"] == _ISSUE
+    assert body["command"]["branch"] == "265-auto-impl"
+    assert body["pullRequest"] is None
+    assert body["command"]["planSha256"] == _digest(_PLAN_BODY)
+    assert body["targetId"] == "stage-command-1"
+    assert body["testsCommand"] == "pytest tests/unit/automation/pipeline"
+    assert body["reservationPaths"] == ["tracked.txt"]
+    assert body["intentDigest"] == stage_contract.envelope_digest(
+        body["command"],
+        tests_command=body["testsCommand"],
+        target_id=body["targetId"],
+        reservation_paths=body["reservationPaths"],
+        pull_request=None,
+    )
 
 
 def test_pr_review_probe_names_reviewed_head_as_base_revision() -> None:

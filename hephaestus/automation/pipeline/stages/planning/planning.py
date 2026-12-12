@@ -159,6 +159,10 @@ logger = logging.getLogger(__name__)
 
 PLAN_AGENT_ERROR_RETRY_CAP = 2
 PRE_AGENT_FAILURE_RETRY_CAP = 2
+# Terminal worker outcomes that end one immutable planning intent.
+_TERMINAL_STAGE_FAILURES = frozenset(
+    {"stage_failed", "stage_blocked", "stage_new_admission_required"}
+)
 
 
 def _closed_issue_snapshot_outcome(
@@ -1070,6 +1074,11 @@ def _worker_plan_step(
             shutdown=ctx.cancellation,
         )
     except StageProtocolError as exc:
+        # A failed or blocked worker receipt ends this immutable intent. Advance
+        # the episode so a re-seeded item gets a new command ID, while a replay
+        # of the recorded intent still reads the ID it was built with.
+        if str(exc) in _TERMINAL_STAGE_FAILURES:
+            item.attempts["plan"] = revision + 1
         return StageOutcome(Disposition.FINISH_FAIL, str(exc))
     if outcome.body is None or not outcome.body:
         return StageOutcome(Disposition.FINISH_FAIL, "stage_plan_body_missing")

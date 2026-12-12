@@ -752,6 +752,7 @@ class FleetExecutor:
                     monotonic=monotonic,
                     poll_interval_s=poll_interval_s,
                     consumer=consumer,
+                    reservation_paths=self._reservation_paths,
                     plan_seal_result=self.seal_worker_plan,
                 )
         else:
@@ -788,6 +789,10 @@ class FleetExecutor:
             reserved_paths=frozenset(accepted),
             reservation_paths=accepted,
         )
+        # The admitted reservation must reach the dispatch before the worker
+        # commits or publishes anything; the stage executor is still unused.
+        if self._stage_executor is not None:
+            self._stage_executor.reservation_paths = accepted
 
     def seal_worker_plan(
         self,
