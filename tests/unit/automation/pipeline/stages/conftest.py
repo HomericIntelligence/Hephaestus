@@ -100,6 +100,7 @@ class FakeStageGitHub(FakeGitHub):
         plan_read_error: str | None = None,
         journal_read_error: str | None = None,
         dependency_fact_batches: list[tuple[DependencyFact, ...] | Exception] | None = None,
+        branch_heads: dict[str, str] | None = None,
     ) -> None:
         """Initialize the fake with canned read answers.
 
@@ -137,6 +138,8 @@ class FakeStageGitHub(FakeGitHub):
                 discovery.
             dependency_fact_batches: Optional live dependency results. The
                 final result repeats after the scripted transitions finish.
+            branch_heads: Canned branch-head answers. An entry proves the
+                branch exists even when no open pull request does.
 
         """
         super().__init__()
@@ -189,6 +192,7 @@ class FakeStageGitHub(FakeGitHub):
         self.review_summaries: dict[int, str] = {}
         self.operation_deadlines: list[tuple[float, threading.Event | None]] = []
         self._dependency_fact_batches = deque(dependency_fact_batches or [])
+        self._branch_heads = dict(branch_heads or {})
         self.dependency_fact_requests: list[tuple[int, ...]] = []
 
     @contextmanager
@@ -487,6 +491,23 @@ class FakeStageGitHub(FakeGitHub):
         if self._open_pr is not None and self._pr_head_branch == branch_name:
             rows[self._open_pr] = "main"
         return sorted(rows.items())
+
+    def gh_branch_head(self, branch_name: str) -> str | None:
+        """Return the canned head for a known branch, or ``None`` when absent."""
+        if branch_name in self._branch_heads:
+            return self._branch_heads[branch_name]
+        if not self.open_prs_for_branch(branch_name):
+            return None
+        head = self._pr_state.get("headRefOid") if isinstance(self._pr_state, dict) else None
+        return head if isinstance(head, str) else None
+
+    def pr_changed_paths(self, pr_number: int) -> tuple[str, ...] | None:
+        """Return the recorded changed paths, or ``None`` for an unset read."""
+        pr = self.prs.get(pr_number)
+        if not isinstance(pr, dict) or pr.get("changed_paths") is None:
+            return None
+        paths = pr["changed_paths"]
+        return tuple(paths) if isinstance(paths, list | tuple) else None
 
     def create_pr(
         self,

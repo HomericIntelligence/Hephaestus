@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import time
 from collections.abc import Sequence
@@ -32,6 +33,7 @@ from .review_journal import (
 )
 
 _THREAD_PAGE_MAX = 100
+_BRANCH_HEAD_RE = re.compile(r"[0-9a-f]{40}")
 THREAD_SNAPSHOT_MAX_BYTES = 192 * 1024
 _PASSING_CHECK_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 _PENDING_CHECK_STATES = frozenset({"PENDING", "IN_PROGRESS"})
@@ -95,6 +97,91 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
         if self._repo_slug is None:
             raise RuntimeError("complete branch PR reads require a repo-scoped accessor")
         return self._open_prs_for_branch(branch_name)
+
+    def gh_branch_head(self, branch_name: str) -> str | None:
+        """Read a branch head revision from GitHub, or ``None`` when it is absent.
+
+        The fleet terminal check compares this external value with the
+        stage-result ``headRevision``. A failed or absent read returns ``None``
+        so the caller fails closed instead of trusting a local value.
+        """
+        try:
+            owner, name = self._owner_name()
+            # ``gh api`` rejects the repository selector that ``_gh`` appends
+            # for repo-scoped accessors. The full repository path already
+            # binds the request, so call the transport directly.
+            result = self._deadline_gh_call(
+                [
+                    "api",
+                    f"repos/{owner}/{name}/branches/{branch_name}",
+                    "--jq",
+                    ".commit.sha",
+                ],
+                timeout=self._gh_timeout,
+                check=False,
+            )
+        except (subprocess.SubprocessError, RuntimeError, OSError) as exc:
+            logger.warning("branch %r: head read failed: %s", branch_name, exc)
+            return None
+        if result.returncode != 0:
+            logger.warning(
+                "branch %r: head read exited with status %s",
+                branch_name,
+                result.returncode,
+            )
+            return None
+        head = (result.stdout or "").strip()
+        return head if _BRANCH_HEAD_RE.fullmatch(head) else None
+
+    def pr_changed_paths(self, pr_number: int) -> tuple[str, ...] | None:
+        """Read the repository-relative paths the pull request changes.
+
+        Returns ``None`` when the read fails or the listing is incomplete so
+        the fleet terminal check can reject an unverified reservation instead
+        of accepting it.
+        """
+        try:
+            result = self._gh(
+                ["pr", "view", str(pr_number), "--json", "files,changedFiles"],
+                check=False,
+            )
+        except (subprocess.SubprocessError, RuntimeError, OSError) as exc:
+            logger.warning("PR #%s: changed-path read failed: %s", pr_number, exc)
+            return None
+        if result.returncode != 0:
+            logger.warning(
+                "PR #%s: changed-path read exited with status %s",
+                pr_number,
+                result.returncode,
+            )
+            return None
+        try:
+            payload = json.loads(result.stdout or "")
+            files = payload["files"]
+            changed_count = payload["changedFiles"]
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            return None
+        if (
+            not isinstance(files, list)
+            or type(changed_count) is not int
+            or changed_count < 0
+            or any(
+                not isinstance(entry, dict) or not isinstance(entry.get("path"), str)
+                for entry in files
+            )
+        ):
+            return None
+        # gh pr view requests at most 100 files. A shorter list than the
+        # reported change count cannot prove the complete reservation.
+        if len(files) != changed_count:
+            logger.warning(
+                "PR #%s: changed-path listing is incomplete (%s of %s)",
+                pr_number,
+                len(files),
+                changed_count,
+            )
+            return None
+        return tuple(entry["path"] for entry in files)
 
     def _find_open_pr_for_branch(self, branch_name: str) -> int | None:
         """Select the unique ``main`` target among open head PRs."""

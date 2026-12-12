@@ -19,6 +19,7 @@ from hephaestus.automation.pipeline.queues import CompletionQueue
 from hephaestus.automation.pipeline.routing import StageName
 
 from .conftest import FakeGitHub, FakeWorkerPool
+from .stages.conftest import FakeStageGitHub
 
 
 def _jobs() -> tuple[AgentJob, BuildTestJob, GitJob, CompactJob]:
@@ -183,3 +184,21 @@ class TestFakeGitHub:
             "gh_issue_upsert_comment",
             "gh_issue_delete_comment",
         ]
+
+
+class TestFakeStageGitHub:
+    """The stage fake distinguishes unset reads from successful empty reads."""
+
+    def test_unset_changed_paths_read_is_a_failure(self) -> None:
+        fake = FakeStageGitHub()
+        fake.prs[7] = {}
+        assert fake.pr_changed_paths(7) is None
+
+        fake.prs[7]["changed_paths"] = []
+        assert fake.pr_changed_paths(7) == ()
+
+    def test_branch_head_can_exist_without_a_pull_request(self) -> None:
+        fake = FakeStageGitHub(branch_heads={"265-auto": "a" * 40})
+
+        assert fake.gh_branch_head("265-auto") == "a" * 40
+        assert fake.open_prs_for_branch("265-auto") == []

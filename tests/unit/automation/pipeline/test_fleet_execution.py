@@ -421,6 +421,7 @@ def _attempt(manager, binding, plan="Synthetic authenticated finalized plan."):
         command_id="input-1",
         idempotency_key="input-key-1",
         input_reference="e" * 32 + ".json",
+        local_source=True,
     )
 
 
@@ -533,6 +534,460 @@ async def _protocol_case(
             )
         finally:
             pool.shutdown()
+
+
+_PLACEMENT_PLAN = "Synthetic authenticated finalized plan."
+_PLACEMENT_BASE = "a" * 40
+_PLACEMENT_HEAD = "b" * 40
+
+
+def _placement_attempt(
+    *,
+    generation: int = 1,
+    branch: str = "265-admitted",
+    reserved_paths: tuple[str, ...] = ("tracked.txt",),
+):
+    """Build one admitted placement-form attempt for the controller record."""
+    attempt_type = fleet_execution.FleetAttempt
+    placement = fleet_execution.StagePlacement(
+        worker_id="worker-1",
+        pool_id="pool-1",
+        host="laptop",
+        allocation_id="allocation-1",
+        generation=generation,
+        workspace_key="workspace-key-1",
+        base_revision=_PLACEMENT_BASE,
+    )
+    assignment = {
+        "workerId": "worker-1",
+        "poolId": "pool-1",
+        "host": "laptop",
+        "allocationId": "allocation-1",
+        "generation": generation,
+        "sessionId": "session-1",
+        "taskId": "task-1",
+        "executionId": "execution-1",
+        "agentId": "agent-1",
+        "stage": "implementation",
+        "domain": "software",
+        "hmasRole": "implementer",
+        "issueUrl": "https://github.com/HomericIntelligence/Athena/issues/265",
+    }
+    return attempt_type(
+        repository="HomericIntelligence/Athena",
+        issue=265,
+        plan_sha256=hashlib.sha256(_PLACEMENT_PLAN.encode()).hexdigest(),
+        assignment=assignment,
+        provider_thread_id="thread-1",
+        lease_id="lease-1",
+        lease_binding_digest="c" * 64,
+        job_id="job-1",
+        command_id="stage-1",
+        idempotency_key="stage-key-1",
+        input_reference="e" * 32 + ".json",
+        placement=placement,
+        branch=branch,
+        reserved_paths=frozenset(reserved_paths),
+    )
+
+
+def _command_record(attempt, *, status, stage_result=None):
+    """Build the recorded run-stage command read for this attempt."""
+    placement = attempt.placement
+    record = {
+        "schema": "hi/fleet/v1",
+        "commandId": attempt.command_id,
+        "idempotencyKey": attempt.idempotency_key,
+        "generation": placement.generation,
+        "workspaceKey": placement.workspace_key,
+        "baseRevision": placement.base_revision,
+        "payload": {"inputRef": attempt.input_reference},
+        "operation": "run-stage",
+        "targetKind": "sessions",
+        "targetId": attempt.assignment["sessionId"],
+        "workerId": placement.worker_id,
+        "status": status,
+    }
+    if stage_result is not None:
+        record["stageResult"] = stage_result
+    return record
+
+
+def _stage_result(attempt, *, outcome="completed", head=_PLACEMENT_HEAD, answer=None, error=None):
+    """Build one digest-bound stage-result record with a healthy answer."""
+    placement = attempt.placement
+    if outcome == "completed" and answer is None:
+        text = "Implemented the admitted issue."
+        answer = {
+            "itemId": "item-1",
+            "text": text,
+            "sha256": hashlib.sha256(text.encode()).hexdigest(),
+        }
+    record = {
+        "schema": "hi/fleet/stage-result/v1",
+        "commandId": attempt.command_id,
+        "workspaceKey": placement.workspace_key,
+        "branch": attempt.branch,
+        "headRevision": head,
+        "outcome": outcome,
+        "answer": answer,
+        "error": error,
+    }
+    record["sha256"] = digest(record)
+    return record
+
+
+class _PlacementController:
+    """Answer the controller reads that the placement form needs."""
+
+    def __init__(self, attempt, *, recorded=None, receipt_generation=None) -> None:
+        self.attempt = attempt
+        self.placement = attempt.placement
+        self.recorded = recorded
+        self.receipt_generation = (
+            self.placement.generation if receipt_generation is None else receipt_generation
+        )
+        self.command_reads = 0
+        self.sent: list[tuple[Any, ...]] = []
+        self.loop = asyncio.get_running_loop()
+
+    async def fleet_get(self, kind, identity):
+        assert asyncio.get_running_loop() is self.loop
+        placement = self.placement
+        if kind == "sessions":
+            assert identity == self.attempt.assignment["sessionId"]
+            return {
+                "schema": "hi/fleet/v1",
+                "kind": "sessions",
+                "id": identity,
+                **placement.to_dict(),
+                "status": "idle",
+            }
+        if kind == "workers":
+            assert identity == placement.worker_id
+            return {
+                "schema": "hi/fleet/v1",
+                "kind": "workers",
+                "id": identity,
+                "poolId": placement.pool_id,
+                "host": placement.host,
+                "allocationId": placement.allocation_id,
+                "generation": placement.generation,
+                "status": "idle",
+            }
+        assert kind == "commands" and identity == self.attempt.command_id
+        self.command_reads += 1
+        return dict(self.recorded)
+
+    async def fleet_command(self, kind, identity, operation, body):
+        assert asyncio.get_running_loop() is self.loop
+        self.sent.append((kind, identity, operation, body))
+        placement = self.placement
+        return {
+            "schema": "hi/fleet/v1",
+            **body,
+            "operation": "run-stage",
+            "targetKind": "sessions",
+            "targetId": identity,
+            "workerId": placement.worker_id,
+            "poolId": placement.pool_id,
+            "host": placement.host,
+            "allocationId": placement.allocation_id,
+            "generation": self.receipt_generation,
+            "sessionId": self.attempt.assignment["sessionId"],
+            "taskId": self.attempt.assignment["taskId"],
+            "executionId": self.attempt.assignment["executionId"],
+            "agentId": self.attempt.assignment["agentId"],
+            "stage": self.attempt.assignment["stage"],
+            "status": "pending",
+        }
+
+
+class _StageGitHub:
+    """Return the external record that the terminal verification reads."""
+
+    def __init__(
+        self,
+        *,
+        head=_PLACEMENT_HEAD,
+        pull_requests=((17,),),
+        base=_PLACEMENT_BASE,
+        body="Closes #265",
+        changed=("tracked.txt",),
+    ) -> None:
+        self.head = head
+        self.pull_requests = list(pull_requests)
+        self.base = base
+        self.body = body
+        self.changed = changed
+        self.pr_reads: list[int] = []
+
+    def gh_branch_head(self, branch_name):
+        return self.head
+
+    def open_prs_for_branch(self, branch_name):
+        return list(self.pull_requests)
+
+    def gh_pr_state(self, pr_number):
+        self.pr_reads.append(pr_number)
+        return {"baseRefOid": self.base}
+
+    def get_pr_body(self, pr_number):
+        return self.body
+
+    def pr_changed_paths(self, pr_number):
+        return self.changed
+
+
+async def _placement_case(
+    tmp_path,
+    *,
+    recorded=None,
+    github=None,
+    receipt_generation=None,
+    generation=1,
+    controller_factory=None,
+):
+    """Run one placement-form turn through the normal worker boundary."""
+    attempt = _placement_attempt(generation=generation)
+    factory = controller_factory or _PlacementController
+    controller = factory(attempt, recorded=recorded, receipt_generation=receipt_generation)
+    github = github if github is not None else _StageGitHub()
+    control_root = _placement_workspace(tmp_path)
+    job = replace(
+        _job(control_root),
+        workspace=None,
+        cwd=control_root,
+        fleet_attempt=attempt,
+        prompt_builder=lambda **_kwargs: _PLACEMENT_PLAN,
+        prompt_kwargs={"issue_body": _PLACEMENT_PLAN},
+    )
+    with tempfile.TemporaryDirectory(
+        prefix="fleet-placement-", dir=Path.home() / ".cache"
+    ) as temporary:
+        spool = Path(temporary)
+        executor = fleet_execution.FleetExecutor(
+            attempt,
+            client=controller,
+            loop=asyncio.get_running_loop(),
+            private_spool=spool,
+            plan_reader=lambda: CurrentPlanRead(PlanDiscoveryResult.found(_PLACEMENT_PLAN), True),
+            github=github,
+            poll_interval_s=0,
+        )
+        pool = WorkerPool(
+            size=1,
+            shutdown=threading.Event(),
+            completion_q=queue.Queue(),
+            fleet_executor=executor,
+        )
+        try:
+            result = await asyncio.to_thread(pool._run_agent, job, deadline_s=None)
+        finally:
+            pool.shutdown()
+    return SimpleNamespace(
+        result=result,
+        attempt=attempt,
+        controller=controller,
+        github=github,
+        spool=spool,
+    )
+
+
+def _placement_workspace(tmp_path):
+    """Return an absolute host directory that is not a source worktree."""
+    path = tmp_path / "control-node"
+    path.mkdir(exist_ok=True)
+    return path
+
+
+def test_control_node_restart_reattaches_the_recorded_command(tmp_path):
+    """A recorded in-flight stage is read back, never sent again."""
+    attempt = _placement_attempt()
+    pending = _command_record(attempt, status="pending")
+
+    class _RecordingController(_PlacementController):
+        def __init__(self, attempt, *, recorded, receipt_generation=None) -> None:
+            super().__init__(attempt, recorded=recorded)
+            self.serves = [
+                dict(pending),
+                dict(pending),
+                _command_record(
+                    attempt,
+                    status="completed",
+                    stage_result=_stage_result(attempt),
+                ),
+            ]
+
+        async def fleet_get(self, kind, identity):
+            if kind != "commands":
+                return await super().fleet_get(kind, identity)
+            self.command_reads += 1
+            return self.serves.pop(0)
+
+    case = asyncio.run(
+        _placement_case(tmp_path, recorded=pending, controller_factory=_RecordingController)
+    )
+
+    assert case.result.ok is True
+    assert case.controller.sent == []
+    assert case.controller.command_reads == 3
+
+
+def test_worker_restart_stale_generation(tmp_path):
+    """A receipt for another generation stops without a second command."""
+    case = asyncio.run(_placement_case(tmp_path, receipt_generation=2))
+
+    assert case.result.ok is False
+    assert case.result.fleet_hold == "reconciliation_required"
+    assert len(case.controller.sent) == 1
+    assert case.github.pr_reads == []
+
+
+def test_stale_generation_rejected(tmp_path):
+    """A recorded command from a stale generation is not trusted."""
+    attempt = _placement_attempt()
+    stale = {
+        **_command_record(attempt, status="completed"),
+        "generation": 2,
+    }
+    case = asyncio.run(_placement_case(tmp_path, recorded=stale))
+
+    assert case.result.ok is False
+    assert case.result.fleet_hold == "reconciliation_required"
+    assert case.controller.sent == []
+
+
+def test_head_revision_mismatch(tmp_path):
+    """The recorded worker head must equal the GitHub branch head."""
+    attempt = _placement_attempt()
+    recorded = _command_record(attempt, status="completed", stage_result=_stage_result(attempt))
+    case = asyncio.run(
+        _placement_case(
+            tmp_path,
+            recorded=recorded,
+            github=_StageGitHub(head="d" * 40),
+        )
+    )
+
+    assert case.result.ok is False
+    assert case.result.fleet_hold == "reconciliation_required"
+    assert case.controller.sent == []
+
+
+def test_missing_pull_request(tmp_path):
+    """A completed stage must have exactly one open pull request."""
+    attempt = _placement_attempt()
+    recorded = _command_record(attempt, status="completed", stage_result=_stage_result(attempt))
+    case = asyncio.run(
+        _placement_case(tmp_path, recorded=recorded, github=_StageGitHub(pull_requests=()))
+    )
+
+    assert case.result.ok is False
+    assert case.result.fleet_hold == "reconciliation_required"
+
+
+def test_missing_closes_line(tmp_path):
+    """The pull-request body must close the recorded issue."""
+    attempt = _placement_attempt()
+    recorded = _command_record(attempt, status="completed", stage_result=_stage_result(attempt))
+    case = asyncio.run(
+        _placement_case(tmp_path, recorded=recorded, github=_StageGitHub(body="Summary only."))
+    )
+
+    assert case.result.ok is False
+    assert case.result.fleet_hold == "reconciliation_required"
+
+
+def test_changed_path_outside_reservation(tmp_path):
+    """Every changed path must stay inside the accepted reservation."""
+    attempt = _placement_attempt()
+    recorded = _command_record(attempt, status="completed", stage_result=_stage_result(attempt))
+    case = asyncio.run(
+        _placement_case(
+            tmp_path, recorded=recorded, github=_StageGitHub(changed=("untracked.txt",))
+        )
+    )
+
+    assert case.result.ok is False
+    assert case.result.fleet_hold == "reconciliation_required"
+
+
+def test_changed_path_read_failure_rejects_the_stage(tmp_path):
+    """An unreadable changed-path listing cannot prove the reservation."""
+    attempt = _placement_attempt()
+    recorded = _command_record(attempt, status="completed", stage_result=_stage_result(attempt))
+    case = asyncio.run(
+        _placement_case(tmp_path, recorded=recorded, github=_StageGitHub(changed=None))
+    )
+
+    assert case.result.ok is False
+    assert case.result.fleet_hold == "reconciliation_required"
+
+
+def test_reconcile_verifies_the_fresh_stage_result(tmp_path):
+    """The terminal check ignores the earlier stale record copy."""
+    attempt = _placement_attempt()
+    stale = _command_record(
+        attempt,
+        status="completed",
+        stage_result=_stage_result(attempt, head="d" * 40),
+    )
+    fresh = _command_record(attempt, status="completed", stage_result=_stage_result(attempt))
+
+    class _FreshResultController(_PlacementController):
+        def __init__(self, attempt, *, recorded, receipt_generation=None) -> None:
+            super().__init__(attempt, recorded=recorded)
+            self.serves = [dict(stale), dict(fresh)]
+
+        async def fleet_get(self, kind, identity):
+            if kind != "commands":
+                return await super().fleet_get(kind, identity)
+            self.command_reads += 1
+            return self.serves.pop(0)
+
+    case = asyncio.run(
+        _placement_case(tmp_path, recorded=stale, controller_factory=_FreshResultController)
+    )
+
+    assert case.result.ok is True
+    assert case.controller.command_reads == 2
+
+
+def test_fresh_dispatch_reaches_a_verified_success(tmp_path):
+    """No recorded command permits one fresh dispatch and a verified result."""
+    attempt = _placement_attempt()
+    pending = _command_record(attempt, status="pending")
+    completed = _command_record(attempt, status="completed", stage_result=_stage_result(attempt))
+
+    class _FreshDispatchController(_PlacementController):
+        def __init__(self, attempt, *, recorded, receipt_generation=None) -> None:
+            super().__init__(attempt, recorded=recorded)
+            self.serves = [{}, dict(pending), dict(completed)]
+
+        async def fleet_get(self, kind, identity):
+            if kind != "commands":
+                return await super().fleet_get(kind, identity)
+            self.command_reads += 1
+            return self.serves.pop(0)
+
+    case = asyncio.run(
+        _placement_case(tmp_path, recorded={}, controller_factory=_FreshDispatchController)
+    )
+
+    assert case.result.ok is True
+    assert len(case.controller.sent) == 1
+    assert case.controller.command_reads == 3
+
+
+def test_local_source_retained(tmp_path):
+    """The single-host source form keeps its workspace binding."""
+    manager, binding = _source(tmp_path)
+    attempt = _attempt(manager, binding)
+    assert attempt.local_source is True
+    assert attempt.workspace == binding
+    with pytest.raises(fleet_execution.FleetProtocolError):
+        replace(attempt, placement=_placement_attempt().placement)
 
 
 def test_private_result_follows_one_durable_input_and_pending_read(tmp_path):
@@ -897,37 +1352,33 @@ def test_public_async_route_uses_normal_coordinator_and_caller_owned_interfaces(
     exchange.assert_not_called()
 
 
-@pytest.mark.parametrize("use_alternate_journal", [False, True])
-def test_public_async_route_reads_the_available_artifact_journal(
-    tmp_path, monkeypatch, use_alternate_journal
-):
-    """Fleet plan reads select an injected journal and preserve structural fallback."""
+def test_public_route_reads_the_plan_from_the_shared_github_record(tmp_path, monkeypatch):
+    """The runner gives one GitHub accessor to the executor and the coordinator."""
     github = SimpleNamespace(
-        gh_issue_json=lambda issue: {"number": issue, "state": "OPEN", "body": "Native"},
-        discover_plan=lambda _issue: PlanDiscoveryResult.found("Native plan"),
+        gh_issue_json=lambda _issue: {"body": "Issue body without a finalized plan."},
+        discover_plan=lambda _issue: PlanDiscoveryResult.found("Record plan"),
     )
-    journal = SimpleNamespace(
-        gh_issue_json=lambda issue: {"number": issue, "state": "OPEN", "body": "Journal"},
-        discover_plan=lambda _issue: PlanDiscoveryResult.found("Journal plan"),
-    )
-    ctx = SimpleNamespace(github=github)
-    if use_alternate_journal:
-        ctx.artifact_journal = journal
-    attempt = SimpleNamespace(issue=265, repository="org/repo")
-    built = {}
+    built: dict[str, Any] = {}
 
     def run():
         return built["executor"].plan_reader().plan.plan_text
 
-    coordinator = SimpleNamespace(_ctx_for_repo=lambda repo: ctx, run=run)
+    coordinator = SimpleNamespace(run=run)
 
-    def build(_config, *, fleet_executor, install_signals):
+    def build(_config, *, fleet_executor, install_signals, github):
         assert not install_signals
         built["executor"] = fleet_executor
+        built["github"] = github
         return coordinator
 
     monkeypatch.setattr(fleet_pipeline_runner, "validate_fleet_config", lambda *_args: None)
+    monkeypatch.setattr(
+        fleet_pipeline_runner,
+        "_github_accessor",
+        lambda _config: (github, lambda _repo, _root: github),
+    )
     monkeypatch.setattr(fleet_pipeline_runner, "_build_pipeline_coordinator", build)
+    attempt = SimpleNamespace(issue=265, repository="org/repo", local_source=True)
 
     result = asyncio.run(
         fleet_pipeline_runner.run_fleet_pipeline(
@@ -939,7 +1390,8 @@ def test_public_async_route_reads_the_available_artifact_journal(
         )
     )
 
-    assert result == ("Journal plan" if use_alternate_journal else "Native plan")
+    assert result == "Record plan"
+    assert built["github"] is github
 
 
 def test_async_route_cancellation_waits_for_the_owned_coordinator_thread(tmp_path, monkeypatch):

@@ -1496,6 +1496,21 @@ class WorkerPool:
                 if self._fleet_executor is not None and job.fleet_attempt is not None
                 else None
             )
+            if (
+                self._fleet_executor is not None
+                and job.fleet_attempt is not None
+                and not job.fleet_attempt.local_source
+            ):
+                # A placement-form attempt runs the stage on the recorded
+                # worker. The local source lease does not apply.
+                remaining_timeout()
+                return self._invoke_agent(
+                    job,
+                    job.cwd,
+                    deadline_s=deadline_s,
+                    remaining_timeout=remaining_timeout,
+                    process_tracker=process_tracker,
+                )
             with _agent_workspace_lease(
                 job,
                 deadline_s=deadline_s,
@@ -3090,12 +3105,16 @@ class WorkerPool:
             if executor is None:
                 raise ValueError("The Fleet executor is missing.")
             attempt = executor.attempt
+            workspace = attempt.workspace
+            receipt = attempt.source_receipt
+            if workspace is None or receipt is None:
+                raise ValueError("A Fleet discovery job requires the local source form.")
             request_id = identity["publication_discovery_request_id"]
             if (
-                job.workspace != attempt.workspace
+                job.workspace != workspace
                 or job.transport_repository != attempt.repository
                 or job.kwargs.get("issue_number") != attempt.issue
-                or job.kwargs.get("branch") != attempt.source_receipt.branch
+                or job.kwargs.get("branch") != receipt.branch
                 or job.deadline_s is None
                 or type(request_id) is not str
                 or re.fullmatch(r"[0-9a-f]{32}", request_id) is None
@@ -3104,7 +3123,7 @@ class WorkerPool:
             manager, binding = self._source_git_manager(
                 replace(
                     job,
-                    kwargs={"cwd": str(attempt.workspace.cwd), **job.kwargs},
+                    kwargs={"cwd": str(workspace.cwd), **job.kwargs},
                 )
             )
             deadline = _PreparationDeadline(job.deadline_s, time.monotonic, self._shutdown)
