@@ -42,7 +42,7 @@ BUILD_ROOT_NAME = "build"
 DEFAULT_CATALOG = (
     REPOSITORY_ROOT / "hephaestus" / "automation" / "codex_adapter_release_catalog.json"
 )
-DEFAULT_ADAPTER_PACKAGE = REPOSITORY_ROOT / "packages" / "hephaestus_codex_podman_adapter"
+DEFAULT_ADAPTER_PACKAGE = REPOSITORY_ROOT / "packages" / "hephaestus_agent_isolation_adapter"
 DEFAULT_CONTAINERFILE = DEFAULT_ADAPTER_PACKAGE / "Containerfile"
 SBOM_ASSET = "adapter-sbom.json"
 PROVENANCE_ASSET = "adapter-provenance.json"
@@ -407,7 +407,7 @@ def build_release(
     wheel_name = wheel_names[0]
     wheel_bytes = _read_input(boundary, root / wheel_name, "adapter wheel")
 
-    image_tag = f"hephaestus-codex-adapter:{source_revision[:12]}"
+    image_tag = f"hephaestus-isolation-adapter:{source_revision[:12]}"
     image_build_argv = (
         "podman",
         "build",

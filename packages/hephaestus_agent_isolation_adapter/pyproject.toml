@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling>=1.27.0,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hephaestus-agent-isolation-adapter"
+version = "1.0.0"
+description = "Self-contained Podman isolation adapter for Hephaestus agent guests (Linux and AppleHV backends)."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.entry-points."hephaestus.agent_isolation_adapters"]
+podman-linux = "agent_isolation_adapter.lifecycle:factory"
+podman-applehv = "agent_isolation_adapter.applehv:factory"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_isolation_adapter"]

@@ -95,3 +95,4 @@ confirm all three.
 | [0079](0079-review-panel-contracts-and-reference-composition.md) | Review panels use versioned contracts across compositions | Accepted |
 | [0080](0080-selectable-artifact-storage-backends.md) | Selectable plan and review artifact storage | Accepted |
 | [0081](0081-bounded-planning-reserve-and-fair-lookahead.md) | Bounded planning reserve and fair source lookahead | Accepted |
+| [0082](0082-neutral-isolation-adapter-package.md) | Neutral isolation contract module and adapter package identity | Accepted |

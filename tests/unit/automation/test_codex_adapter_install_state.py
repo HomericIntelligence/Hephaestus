@@ -24,8 +24,8 @@ _RELEASE_A = "release-A"
 _RELEASE_B = "release-B"
 _DIGEST_A = "a" * 64
 _DIGEST_B = "b" * 64
-_MACHINE_A = "hephaestus-codex-" + "a" * 64
-_MACHINE_B = "hephaestus-codex-" + "b" * 64
+_MACHINE_A = "hephaestus-isolation-" + "a" * 64
+_MACHINE_B = "hephaestus-isolation-" + "b" * 64
 
 
 def _root(tmp_path: Path) -> Path:
@@ -42,7 +42,7 @@ def _record(release_id: str, digest: str, machine: str) -> InstallStateRecord:
         release_manifest_sha256=digest,
         machine_name=machine,
         podman_ownership="release-owned",
-        release_directory=f"/opt/hephaestus-codex/{release_id}",
+        release_directory=f"/opt/hephaestus-isolation/{release_id}",
     )
 
 

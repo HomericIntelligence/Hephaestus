@@ -62,7 +62,7 @@ def _deployment(
                 b"[project]\n"
                 b"name = 'example-adapter'\n"
                 b"version = '1.0'\n\n"
-                b"[project.entry-points.'hephaestus.codex_isolation_adapters']\n"
+                b"[project.entry-points.'hephaestus.agent_isolation_adapters']\n"
                 b"production = 'example_adapter:factory'\n"
             ),
         )
@@ -118,7 +118,7 @@ def _deployment(
         )
         _regular(
             installed / "example_adapter-1.0.dist-info" / "entry_points.txt",
-            b"[hephaestus.codex_isolation_adapters]\nproduction = example_adapter:factory\n",
+            b"[hephaestus.agent_isolation_adapters]\nproduction = example_adapter:factory\n",
         )
         _regular(
             installed / "example_adapter-1.0.dist-info" / "RECORD",
@@ -168,7 +168,7 @@ def _deployment(
         "installed_tree_root": str(installed),
         "installed_tree_manifest": manifest,
         "installed_tree_sha256": hashlib.sha256(_canonical(manifest)).hexdigest(),
-        "entry_point_group": "hephaestus.codex_isolation_adapters",
+        "entry_point_group": "hephaestus.agent_isolation_adapters",
         "entry_point_name": "production",
         "entry_point_module": "example_adapter",
         "entry_point_factory": "factory",
@@ -2691,7 +2691,7 @@ def _v2_deployment(
     )
     _regular(
         installed / "example_adapter-1.0.dist-info" / "entry_points.txt",
-        b"[hephaestus.codex_isolation_adapters]\nproduction = example_adapter:factory\n",
+        b"[hephaestus.agent_isolation_adapters]\nproduction = example_adapter:factory\n",
     )
     _regular(
         installed / "example_adapter-1.0.dist-info" / "RECORD",
@@ -2733,7 +2733,7 @@ def _v2_deployment(
         "installed_tree_root": str(installed),
         "installed_tree_manifest": manifest,
         "installed_tree_sha256": hashlib.sha256(_canonical(manifest)).hexdigest(),
-        "entry_point_group": "hephaestus.codex_isolation_adapters",
+        "entry_point_group": "hephaestus.agent_isolation_adapters",
         "entry_point_name": "production",
         "entry_point_module": "example_adapter",
         "entry_point_factory": "factory",

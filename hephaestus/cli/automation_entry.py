@@ -25,7 +25,7 @@ __all__ = [
     "automation_loop_main",
     "ensure_state_labels_main",
     "implement_issues_main",
-    "install_codex_podman_adapter_main",
+    "install_agent_isolation_adapter_main",
     "learn_main",
     "plan_issues_main",
     "review_prs_main",
@@ -87,8 +87,8 @@ def review_prs_main(argv: list[str] | None = None) -> int:
     return _run("hephaestus.automation.pr_reviewer", argv)
 
 
-def install_codex_podman_adapter_main(argv: list[str] | None = None) -> int:
-    """Entry point for the Codex adapter installation console script."""
+def install_agent_isolation_adapter_main(argv: list[str] | None = None) -> int:
+    """Entry point for the isolation adapter installation console script."""
     return _run("hephaestus.automation.codex_adapter_install_cli", argv)
 
 

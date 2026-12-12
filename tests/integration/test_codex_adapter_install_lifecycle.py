@@ -18,7 +18,7 @@ import pytest
 
 pytestmark = pytest.mark.codex_podman_host
 
-_INSTALLER = "hephaestus-install-codex-podman-adapter"
+_INSTALLER = "hephaestus-install-agent-isolation-adapter"
 
 
 @pytest.fixture(autouse=True)

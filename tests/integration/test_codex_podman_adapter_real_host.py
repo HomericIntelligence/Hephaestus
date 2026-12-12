@@ -18,7 +18,7 @@ import pytest
 
 pytestmark = pytest.mark.codex_podman_host
 
-_INSTALLER = "hephaestus-install-codex-podman-adapter"
+_INSTALLER = "hephaestus-install-agent-isolation-adapter"
 _CONTAINER = "codex-adapter-3062-realhost"
 _NONCE = "3062realhostacceptance"
 
@@ -107,7 +107,7 @@ def runtime_container(
 def test_start_and_resume_require_exact_bound_identity(runtime_container: tuple[str, str]) -> None:
     """A bound session starts once and resumes only with its exact identity."""
     machine, container = runtime_container
-    assert machine.startswith("hephaestus-codex-")
+    assert machine.startswith("hephaestus-isolation-")
     labels = _documents(
         subprocess.run(
             [

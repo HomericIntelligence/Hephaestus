@@ -2,7 +2,7 @@ name: Codex Adapter Real-Host Evidence
 
 # Post-release evidence lane. Dispatch by hand after each signed adapter
 # release. The runner is a reimaged bare-metal Apple Silicon host that the
-# repository CI operator owns and enrolls under hephaestus-codex-realhost.
+# repository CI operator owns and enrolls under hephaestus-isolation-realhost.
 # This lane never runs on public ubuntu runners and does not clean a host.
 
 on:
@@ -40,7 +40,7 @@ permissions:
 jobs:
   clean-preflight:
     name: Fail-closed host identity preflight
-    runs-on: [self-hosted, macOS, ARM64, hephaestus-codex-realhost]
+    runs-on: [self-hosted, macOS, ARM64, hephaestus-isolation-realhost]
     timeout-minutes: 20
     steps:
       - name: Assert Apple Silicon hardware and locked macOS build
@@ -134,7 +134,7 @@ jobs:
   real-host-evidence:
     name: Acceptance criteria 1-7 on the released backend
     needs: clean-preflight
-    runs-on: [self-hosted, macOS, ARM64, hephaestus-codex-realhost]
+    runs-on: [self-hosted, macOS, ARM64, hephaestus-isolation-realhost]
     timeout-minutes: 240
     env:
       RELEASE_TAG: ${{ inputs.release_tag }}
@@ -182,7 +182,7 @@ jobs:
       - name: Remove release-owned state before the next criterion
         if: always()
         run: >
-          uv run hephaestus-install-codex-podman-adapter remove
+          uv run hephaestus-install-agent-isolation-adapter remove
           --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
           --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
 
@@ -197,7 +197,7 @@ jobs:
       - name: Remove release-owned state before the next criterion
         if: always()
         run: >
-          uv run hephaestus-install-codex-podman-adapter remove
+          uv run hephaestus-install-agent-isolation-adapter remove
           --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
           --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
 
@@ -213,7 +213,7 @@ jobs:
       - name: Remove release-owned state before the next criterion
         if: always()
         run: >
-          uv run hephaestus-install-codex-podman-adapter remove
+          uv run hephaestus-install-agent-isolation-adapter remove
           --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
           --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
 
@@ -229,7 +229,7 @@ jobs:
       - name: Remove release-owned state before the next criterion
         if: always()
         run: >
-          uv run hephaestus-install-codex-podman-adapter remove
+          uv run hephaestus-install-agent-isolation-adapter remove
           --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
           --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
 
@@ -245,7 +245,7 @@ jobs:
       - name: Remove release-owned state before the next criterion
         if: always()
         run: >
-          uv run hephaestus-install-codex-podman-adapter remove
+          uv run hephaestus-install-agent-isolation-adapter remove
           --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
           --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
 
@@ -261,7 +261,7 @@ jobs:
       - name: Remove release-owned state before the full workflow
         if: always()
         run: >
-          uv run hephaestus-install-codex-podman-adapter remove
+          uv run hephaestus-install-agent-isolation-adapter remove
           --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
           --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
 

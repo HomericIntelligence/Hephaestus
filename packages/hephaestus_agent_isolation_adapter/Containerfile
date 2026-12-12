@@ -1,4 +1,4 @@
-# Build context: packages/hephaestus_codex_podman_adapter
+# Build context: packages/hephaestus_agent_isolation_adapter
 # Build with: podman build --platform linux/arm64 -f Containerfile .
 #
 # The base digest is the Python 3.13 slim digest pinned in ci/Containerfile.
@@ -9,16 +9,16 @@ FROM --platform=linux/arm64 python:3.13-slim@sha256:6771159cd4fa5d9bba1258caf0b8
 # No package download and no package manager run. The image contains only the
 # Python runtime from the pinned base and the adapter-owned relay file. The
 # host-side lifecycle module is not copied: it imports the host library.
-# The selected Codex executable, protected Git snapshot, plugin snapshot, and
+# The selected harness executable, protected Git snapshot, plugin snapshot, and
 # private profile are staged by the host into a nonce-bound guest directory.
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-RUN groupadd --gid 10001 codex \
-    && useradd --uid 10001 --gid codex --no-create-home --shell /usr/sbin/nologin codex
+RUN groupadd --gid 10001 isolation \
+    && useradd --uid 10001 --gid isolation --no-create-home --shell /usr/sbin/nologin isolation
 
-WORKDIR /opt/hephaestus-codex
-COPY --chown=10001:10001 src/codex_podman_adapter/relay.py ./codex_podman_adapter/relay.py
+WORKDIR /opt/hephaestus-isolation
+COPY --chown=10001:10001 src/agent_isolation_adapter/relay.py ./agent_isolation_adapter/relay.py
 
 # The runtime image has no credential, no host worktree, and no mutable
 # package source. The host supplies the entry command and the nonce-owned

@@ -32,6 +32,7 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, ClassVar, Self, cast
 
+from hephaestus.agents.agent_isolation import AGENT_ISOLATION_ADAPTER_ENTRY_POINT_GROUP
 from hephaestus.agents.codex_adapter_admission import (
     CodexAdapterDeploymentLockV2,
     LockedTreeFileV1,
@@ -55,9 +56,9 @@ LINUX_RELEASE_SCHEMA_VERSION = 1
 LINUX_X86_64_TARGET = "x86_64-unknown-linux-musl"
 LINUX_X86_64_GUEST_PLATFORM = "x86_64-linux"
 # path-reference-exempt: external adapter entry-point group, not a module
-ADAPTER_ENTRY_POINT_GROUP = "hephaestus.codex_isolation_adapters"
-ADAPTER_ENTRY_POINT_NAME = "codex-podman"
-ADAPTER_ENTRY_POINT_MODULE = "codex_podman_adapter.lifecycle"
+ADAPTER_ENTRY_POINT_GROUP = AGENT_ISOLATION_ADAPTER_ENTRY_POINT_GROUP
+ADAPTER_ENTRY_POINT_NAME = "podman-linux"
+ADAPTER_ENTRY_POINT_MODULE = "agent_isolation_adapter.lifecycle"
 ADAPTER_ENTRY_POINT_FACTORY = "factory"
 ADAPTER_RELEASE_ID = "linux-x86_64-host"
 PODMAN_OWNERSHIP = "operator-owned-compatible"
