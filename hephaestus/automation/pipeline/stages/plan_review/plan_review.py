@@ -238,13 +238,14 @@ def _durable_reviewer_selection(provider: str, model: str) -> tuple[str, dict[st
     return model, {}
 
 
-def _panel_roster_config(policy: Any) -> dict[str, object]:
-    """Return the configured panel roster as a durable stream fingerprint.
+def _panel_stream_config(policy: Any, role: str) -> dict[str, object]:
+    """Return the durable stream fingerprint for one panel role.
 
-    A roster-only change must start fresh sessions. Provider and model alone
-    cannot express it, so every participant stream records the full roster.
+    Provider and model alone cannot express a roster change, so every stream
+    records the full participant roster. The aggregate stream also records the
+    aggregator selection so an aggregator change starts a fresh aggregate.
     """
-    return {
+    config: dict[str, object] = {
         "panel_roster": [
             {
                 "slot_key": slot.slot_key,
@@ -255,6 +256,13 @@ def _panel_roster_config(policy: Any) -> dict[str, object]:
             for slot in policy.reviewers
         ]
     }
+    if role == "aggregate":
+        config["panel_aggregator"] = {
+            "agent": policy.aggregator.agent,
+            "model": policy.aggregator.model,
+            "thinking": policy.aggregator.thinking,
+        }
+    return config
 
 
 def _restore_reviewer_selection(
@@ -1960,7 +1968,7 @@ class PlanReviewStage(Stage):
             role="participant",
             provider=provider,
             model=model,
-            roster_config=_panel_roster_config(policy),
+            roster_config=_panel_stream_config(policy, "participant"),
         )
         workspace = planning_source_workspace_binding(item, ctx)
         session_id = getattr(stream, "session_id", None)
@@ -2047,7 +2055,7 @@ class PlanReviewStage(Stage):
             role="aggregate",
             provider=provider,
             model=model,
-            roster_config=_panel_roster_config(policy),
+            roster_config=_panel_stream_config(policy, "aggregate"),
         )
         workspace = planning_source_workspace_binding(item, ctx)
         session_id = getattr(stream, "session_id", None)
@@ -2111,10 +2119,12 @@ class PlanReviewStage(Stage):
         return JobRequest(job, on_done_state="REVIEW_WAIT")
 
     @staticmethod
-    def _panel_stream_matches_roster(stream: Any, policy: Any) -> bool:
-        """Return whether a stored stream belongs to the configured roster."""
-        stored = stream.reviewer_config.get("panel_roster")
-        return bool(stored == _panel_roster_config(policy)["panel_roster"])
+    def _panel_stream_matches_policy(stream: Any, policy: Any, role: str) -> bool:
+        """Return whether a stored stream matches the configured panel policy."""
+        expected = _panel_stream_config(policy, role)
+        return bool(
+            all(stream.reviewer_config.get(key) == value for key, value in expected.items())
+        )
 
     def _panel_recover_completed_streams(
         self,
@@ -2129,9 +2139,11 @@ class PlanReviewStage(Stage):
             return panel
         while True:
             if panel.progress.phase == "reviewing":
+                role = "participant"
                 slot_key = panel.progress.next_slot_key or ""
                 stream_key = self._panel_stream_key(item, role="participant", slot_key=slot_key)
             elif panel.progress.phase == "aggregating":
+                role = "aggregate"
                 stream_key = self._panel_stream_key(item, role="aggregate")
             else:
                 return panel
@@ -2143,7 +2155,7 @@ class PlanReviewStage(Stage):
             # The panel state restart does not itself reset the stored stream.
             if (
                 stream is None
-                or not self._panel_stream_matches_roster(stream, policy)
+                or not self._panel_stream_matches_policy(stream, policy, role)
                 or stream.state != "completed"
                 or not stream.session_id
             ):

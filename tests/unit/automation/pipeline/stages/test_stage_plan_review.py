@@ -4066,6 +4066,50 @@ class TestPlanReviewPanelFollowups:
         assert fresh.job.descr == "panel-participant-slot-0"
         assert fresh.job.resume_session_id is None
 
+    def test_aggregator_change_rejects_a_completed_aggregate_stream(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        """A completed aggregate from another aggregator is not recovered."""
+        from hephaestus.automation.pipeline.stages.plan_review import plan_review as pr_module
+        from hephaestus.automation.review_panel import ReviewPanel
+
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 721, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        ctx = _panel_ctx(make_ctx, github, store)
+        item = make_work_item(
+            issue=721, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        aggregate_job = self._drive_to_aggregate(stage, item, ctx)
+        assert aggregate_job.job.descr == "panel-aggregate"
+        panel = ReviewPanel.from_dict(item.payload[pr_module._PANEL_STATE_KEY])
+        assert panel.progress.phase == "aggregating"
+        old_policy = panel.policy
+        changed_spec = AgentSpec(agent="codex", model="gpt-5.1-codex")
+        changed_policy = ReviewPanelPolicy(
+            reviewers=old_policy.reviewers,
+            aggregator=changed_spec,
+        )
+        old_config = pr_module._panel_stream_config(old_policy, "aggregate")
+
+        class StaleStore:
+            def recover_stream(self, _key: str) -> Any:
+                return SimpleNamespace(
+                    state="completed", session_id="old-aggregate", reviewer_config=old_config
+                )
+
+            def stream_transcript(self, _key: str) -> str:
+                return "old aggregate\n\nstate:plan-go"
+
+        recovered = stage._panel_recover_completed_streams(
+            item, replace(ctx, plan_review_sessions=StaleStore()), changed_policy, panel
+        )
+
+        assert recovered.canonical_review is None
+        assert recovered.progress.phase == "aggregating"
+
     def test_over_limit_aggregate_input_does_not_poison_the_item(
         self, make_ctx: Any, make_work_item: Any, tmp_path: Path
     ) -> None:
