@@ -1,5 +1,8 @@
 from typing import Any
 
+from hephaestus.automation.review_contracts import ReviewCoverageSnapshot
+from hephaestus.automation.review_coverage import UNCHANGED
+
 from ...stage_base import _terminal_pr_outcome, records_retry_exceeded_cap
 from .pr_review_threads import (
     REVIEW_ERROR_RETRY_CAP,
@@ -38,11 +41,13 @@ class PrReviewGate(_PrReviewHost):
             return StageOutcome(Disposition.FINISH_FAIL, "no issue number")
         payload = item.payload
         audit = payload.get("review_audit")
-        if (
-            payload.pop("review_audit_failure", False)
-            or not isinstance(audit, ReviewAudit)
-            or not audit.valid
-        ):
+        if payload.pop("review_audit_failure", False):
+            return self._handle_error_verdict(item, None if audit is None else audit)
+        coverage_decision = self._coverage_decision(item, ctx)
+        if isinstance(coverage_decision, StageOutcome):
+            return coverage_decision
+        unchanged_coverage = coverage_decision == UNCHANGED
+        if not unchanged_coverage and (not isinstance(audit, ReviewAudit) or not audit.valid):
             return self._handle_error_verdict(item, None if audit is None else audit)
         try:
             stored_review = ctx.reviews.read_open(item.pr)
@@ -59,9 +64,13 @@ class PrReviewGate(_PrReviewHost):
             return self._cleanup_review_worktree_then(item, terminal)
         payload["unresolved_threads"] = [dict(thread) for thread in live_threads]
         payload["review_error_retries"] = 0
-        round_done = payload.get("pr_review_round", 0) + 1
-        payload["pr_review_round"] = round_done
-        item.attempts["pr_review_iter"] = item.attempts.get("pr_review_iter", 0) + 1
+        if not unchanged_coverage:
+            round_done = payload.get("pr_review_round", 0) + 1
+            payload["pr_review_round"] = round_done
+            item.attempts["pr_review_iter"] = item.attempts.get("pr_review_iter", 0) + 1
+        else:
+            round_done = payload.get("pr_review_round", 0)
+            payload["review_coverage_reused"] = True
         body_only = (
             [dict(finding) for finding in stored_review.body_only_findings]
             if ctx.review_backend is not None
@@ -72,6 +81,55 @@ class PrReviewGate(_PrReviewHost):
             outcome = self._write_go(item, ctx)
             return self._cleanup_review_worktree_then(item, outcome)
         return self._handle_non_go(item, ctx, live_threads, body_only, round_done)
+
+    def _coverage_decision(self, item: WorkItem, ctx: StageContext) -> str | StageOutcome:
+        """Return the current coverage decision, or a fail-closed outcome.
+
+        When the coordinator supplies no coverage service, the older audit-only
+        gate applies. With a service, the current content must be covered by a
+        readable canonical review before this gate can approve the pull request.
+        """
+        service = getattr(ctx, "review_coverage", None)
+        if service is None:
+            return "__legacy__"
+        if item.pr is None:
+            return StageOutcome(Disposition.FINISH_FAIL, "no_pr")
+        snapshot = item.payload.get("review_coverage_snapshot")
+        if not isinstance(snapshot, ReviewCoverageSnapshot):
+            return self._uncovered(item, ctx, "the current review content was not captured")
+        try:
+            record = service.read_record(item.pr)
+            decision = service.decide(snapshot, canonical_readable=record is not None)
+        except Exception as error:
+            logger.warning(
+                "pr_review:%s: coverage evaluation failed (%s)",
+                item.issue,
+                type(error).__name__,
+            )
+            return self._uncovered(item, ctx, "coverage evaluation failed")
+        item.payload["review_coverage_decision"] = decision.decision
+        if decision.decision != UNCHANGED:
+            return self._uncovered(item, ctx, decision.reason)
+        return UNCHANGED
+
+    def _uncovered(self, item: WorkItem, ctx: StageContext, reason: str) -> StageOutcome:
+        """Refuse approval for uncovered content and route back to review."""
+        logger.warning(
+            "pr_review:%s: uncovered content (%s); refusing GO",
+            item.issue,
+            reason,
+        )
+        item.payload["review_coverage_uncovered_reason"] = reason
+        if item.pr is not None:
+            try:
+                state = ctx.github.gh_pr_state(item.pr)
+            except Exception:
+                state = None
+            if isinstance(state, dict) and state.get("autoMergeRequest") is None:
+                written = self._write_no_go(item, ctx)
+                if isinstance(written, StageOutcome):
+                    return written
+        return StageOutcome(Disposition.FAIL_BACK, "review_coverage_uncovered")
 
     def _handle_non_go(
         self,

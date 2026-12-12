@@ -129,6 +129,8 @@ ROUTES: dict[StageName, Route] = {
             "empty_pr_diff": StageName.IMPLEMENTATION,
             "implementation_remediation": StageName.IMPLEMENTATION,
             "scope_retraction_before_scope_block": StageName.IMPLEMENTATION,
+            # Uncovered review content must return to review before approval.
+            "review_coverage_uncovered": StageName.PR_REVIEW,
             "exhaustion": StageName.FINISHED,
             "*": StageName.PR_REVIEW,
         },
@@ -143,6 +145,8 @@ ROUTES: dict[StageName, Route] = {
             # terminal abandonment. Other merge-wait failures are terminal;
             # the stage never reconciles a state owned by another run.
             "not_implementation_go": StageName.PR_REVIEW,
+            # Uncovered content must not arm auto-merge; it returns to review.
+            "review_coverage_uncovered": StageName.PR_REVIEW,
             "merge_conflicting": StageName.IMPLEMENTATION,
             "merge_behind": StageName.IMPLEMENTATION,
             # A merge GitHub reports blocked by an unresolved review thread

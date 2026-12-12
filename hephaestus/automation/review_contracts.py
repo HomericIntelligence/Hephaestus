@@ -1090,6 +1090,214 @@ class ReviewCoverageDecision(_ReviewContract):
         )
 
 
+def _bounded_path_tuple(
+    value: object, *, field_name: str, max_items: int = _MAX_CHANGE_FILES
+) -> tuple[str, ...]:
+    """Return one bounded tuple of unique repository paths."""
+    if type(value) is not tuple or len(value) > max_items:
+        raise ReviewContractError(f"The review contract field '{field_name}' is invalid.")
+    paths: list[str] = []
+    for item in value:
+        paths.append(_repo_path(item, field_name=field_name))
+    if len(paths) != len(set(paths)):
+        raise ReviewContractError(f"The review contract field '{field_name}' repeats a path.")
+    return tuple(paths)
+
+
+def _bounded_text_tuple(
+    value: object, *, field_name: str, max_items: int = _MAX_CHANGE_FILES, max_chars: int = 256
+) -> tuple[str, ...]:
+    """Return one bounded tuple of unique identifiers."""
+    if type(value) is not tuple or len(value) > max_items:
+        raise ReviewContractError(f"The review contract field '{field_name}' is invalid.")
+    items: list[str] = []
+    for item in value:
+        items.append(
+            _bounded_text(item, field_name=field_name, max_chars=max_chars, allow_empty=True)
+        )
+    if len(items) != len(set(items)):
+        raise ReviewContractError(f"The review contract field '{field_name}' repeats an item.")
+    return tuple(items)
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewCoverageSnapshot(_ReviewContract):
+    """Capture one complete pull-request content snapshot for coverage.
+
+    Object IDs identify source snapshots only. They are not review validity
+    evidence. ``base_changed_paths`` is the base-side change set relative to
+    the merge base. ``complete`` records whether every required capture read
+    succeeded.
+    """
+
+    repository: str
+    pr_number: int
+    source: ReviewSourceSnapshot
+    merge_base_object_id: str | None
+    head_tree_object_id: str
+    changes: ReviewChangeSet
+    base_object_id: str | None
+    base_changed_paths: tuple[str, ...]
+    base_interaction_digest: str
+    open_threads_digest: str
+    complete: bool = True
+
+    def __post_init__(self) -> None:
+        """Validate one coverage snapshot."""
+        _ReviewContract.__post_init__(self)
+        _bounded_text(self.repository, field_name="repository", max_chars=256)
+        _bounded_int(self.pr_number, field_name="pr_number", minimum=1, maximum=2_147_483_647)
+        if not isinstance(self.source, ReviewSourceSnapshot):
+            raise ReviewContractError("The coverage source snapshot is invalid.")
+        if self.source.source_kind != "pull_request":
+            raise ReviewContractError("The coverage snapshot is not for a pull request.")
+        _optional_git_object_id(self.merge_base_object_id, field_name="merge_base_object_id")
+        _git_object_id(self.head_tree_object_id, field_name="head_tree_object_id")
+        if not isinstance(self.changes, ReviewChangeSet):
+            raise ReviewContractError("The coverage change set is invalid.")
+        _optional_git_object_id(self.base_object_id, field_name="base_object_id")
+        _bounded_path_tuple(self.base_changed_paths, field_name="base_changed_paths")
+        _sha256(self.base_interaction_digest, field_name="base_interaction_digest")
+        _sha256(self.open_threads_digest, field_name="open_threads_digest")
+        _exact_bool(self.complete, field_name="complete")
+
+    @classmethod
+    def from_dict(cls, payload: object) -> Self:
+        """Decode one coverage snapshot from exact JSON-compatible data."""
+        data = _contract_fields(cls, payload)
+        return cls(
+            repository=cast(str, data["repository"]),
+            pr_number=cast(int, data["pr_number"]),
+            source=ReviewSourceSnapshot.from_dict(data["source"]),
+            merge_base_object_id=cast(str | None, data["merge_base_object_id"]),
+            head_tree_object_id=cast(str, data["head_tree_object_id"]),
+            changes=ReviewChangeSet.from_dict(data["changes"]),
+            base_object_id=cast(str | None, data["base_object_id"]),
+            base_changed_paths=_path_tuple_from_json(data["base_changed_paths"]),
+            base_interaction_digest=cast(str, data["base_interaction_digest"]),
+            open_threads_digest=cast(str, data["open_threads_digest"]),
+            complete=cast(bool, data["complete"]),
+        )
+
+
+def _path_tuple_from_json(value: object) -> tuple[str, ...]:
+    """Decode one JSON list of paths into a tuple."""
+    if not isinstance(value, list):
+        raise ReviewContractError("The review contract path list is invalid.")
+    return tuple(cast(str, item) for item in value)
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewCoverageRecord(_ReviewContract):
+    """Store the content that one canonical review covered.
+
+    The record holds coverage metadata and structured change records only. It
+    holds no review body, prompt, patch text, or secret.
+    """
+
+    repository: str
+    pr_number: int
+    content_digest: str
+    base_interaction_digest: str
+    base_object_id: str | None
+    head_tree_object_id: str
+    changes: ReviewChangeSet
+    covered_paths: tuple[str, ...]
+    decision: str
+    reason: str
+    backend: str
+    canonical_publication_id: str
+    canonical_round_id: str
+    canonical_source_digest: str
+    open_finding_ids: tuple[str, ...]
+    created_at: str
+    updated_at: str
+
+    def __post_init__(self) -> None:
+        """Validate one coverage record."""
+        _ReviewContract.__post_init__(self)
+        _bounded_text(self.repository, field_name="repository", max_chars=256)
+        _bounded_int(self.pr_number, field_name="pr_number", minimum=1, maximum=2_147_483_647)
+        _sha256(self.content_digest, field_name="content_digest")
+        _sha256(self.base_interaction_digest, field_name="base_interaction_digest")
+        _optional_git_object_id(self.base_object_id, field_name="base_object_id")
+        _git_object_id(self.head_tree_object_id, field_name="head_tree_object_id")
+        if not isinstance(self.changes, ReviewChangeSet):
+            raise ReviewContractError("The coverage record change set is invalid.")
+        _bounded_path_tuple(self.covered_paths, field_name="covered_paths")
+        _bounded_text(self.decision, field_name="decision", max_chars=32)
+        if self.decision not in _COVERAGE_DECISIONS:
+            raise ReviewContractError("The coverage record decision is unsupported.")
+        _bounded_text(self.reason, field_name="reason", max_chars=_AGGREGATE_REASON_MAX_CHARS)
+        _bounded_text(self.backend, field_name="backend", max_chars=64)
+        _bounded_text(
+            self.canonical_publication_id,
+            field_name="canonical_publication_id",
+            max_chars=256,
+        )
+        _identifier(self.canonical_round_id, field_name="canonical_round_id")
+        _sha256(self.canonical_source_digest, field_name="canonical_source_digest")
+        _bounded_text_tuple(self.open_finding_ids, field_name="open_finding_ids")
+        _bounded_text(self.created_at, field_name="created_at", max_chars=64)
+        _bounded_text(self.updated_at, field_name="updated_at", max_chars=64)
+
+    @classmethod
+    def from_dict(cls, payload: object) -> Self:
+        """Decode one coverage record from exact JSON-compatible data."""
+        data = _contract_fields(cls, payload)
+        return cls(
+            repository=cast(str, data["repository"]),
+            pr_number=cast(int, data["pr_number"]),
+            content_digest=cast(str, data["content_digest"]),
+            base_interaction_digest=cast(str, data["base_interaction_digest"]),
+            base_object_id=cast(str | None, data["base_object_id"]),
+            head_tree_object_id=cast(str, data["head_tree_object_id"]),
+            changes=ReviewChangeSet.from_dict(data["changes"]),
+            covered_paths=_path_tuple_from_json(data["covered_paths"]),
+            decision=cast(str, data["decision"]),
+            reason=cast(str, data["reason"]),
+            backend=cast(str, data["backend"]),
+            canonical_publication_id=cast(str, data["canonical_publication_id"]),
+            canonical_round_id=cast(str, data["canonical_round_id"]),
+            canonical_source_digest=cast(str, data["canonical_source_digest"]),
+            open_finding_ids=_path_tuple_from_json(data["open_finding_ids"]),
+            created_at=cast(str, data["created_at"]),
+            updated_at=cast(str, data["updated_at"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CanonicalReviewReceipt(_ReviewContract):
+    """Identify one readable canonical review publication."""
+
+    backend: str
+    publication_id: str
+    round_id: str
+    source_digest: str
+    readable: bool = True
+
+    def __post_init__(self) -> None:
+        """Validate one canonical review receipt."""
+        _ReviewContract.__post_init__(self)
+        _bounded_text(self.backend, field_name="backend", max_chars=64)
+        _bounded_text(self.publication_id, field_name="publication_id", max_chars=256)
+        _identifier(self.round_id, field_name="round_id")
+        _sha256(self.source_digest, field_name="source_digest")
+        _exact_bool(self.readable, field_name="readable")
+
+    @classmethod
+    def from_dict(cls, payload: object) -> Self:
+        """Decode one canonical review receipt from exact JSON data."""
+        data = _contract_fields(cls, payload)
+        return cls(
+            backend=cast(str, data["backend"]),
+            publication_id=cast(str, data["publication_id"]),
+            round_id=cast(str, data["round_id"]),
+            source_digest=cast(str, data["source_digest"]),
+            readable=cast(bool, data["readable"]),
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class StageRequest(_ReviewContract):
     """Carry one transport-neutral stage request.

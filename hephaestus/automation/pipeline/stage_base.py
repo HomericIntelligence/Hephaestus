@@ -223,6 +223,10 @@ class StageContext:
     ) = None
     artifact_store: ArtifactJournal | StageGitHub | None = None
     review_backend: ReviewStore | None = None
+    # Private content-coverage journal. When unset, the older audit-based
+    # review gate and the head-agnostic merge admission keep their behavior.
+    # The coordinator always supplies one, so production is fail-closed.
+    review_coverage: Any = None
 
     @property
     def artifact_journal(self) -> ArtifactJournal | StageGitHub:

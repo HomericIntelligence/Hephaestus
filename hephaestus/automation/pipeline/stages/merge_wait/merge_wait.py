@@ -195,6 +195,19 @@ class MergeWaitStage(Stage):
         if outcome == "not_implementation_go":
             item.payload.pop(_AUTO_MERGE_ARMED, None)
             return StageOutcome(Disposition.FAIL_BACK, outcome)
+        if outcome == "review_coverage_uncovered":
+            # The current content is not covered by a readable canonical
+            # review. The worker disarmed any armed auto-merge. Send the item
+            # back to review instead of waiting for a merge that cannot start.
+            logger.warning(
+                "merge_wait:%s: PR #%s content is not covered by a readable review; "
+                "routing back to review",
+                item.issue,
+                item.pr,
+            )
+            item.payload.pop(_AUTO_MERGE_ARMED, None)
+            item.payload["review_coverage_uncovered"] = True
+            return StageOutcome(Disposition.FAIL_BACK, outcome)
         if outcome == "merge_blocked_by_unresolved_threads":
             # GitHub will not merge while a review thread is unresolved. Name the
             # count and send the item back to review, so the implementation

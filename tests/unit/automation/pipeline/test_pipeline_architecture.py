@@ -498,7 +498,6 @@ def test_auto_merge_mutations_have_one_production_call_site_each() -> None:
     assert enabled == ["pipeline_github_jobs.py"], f"unexpected auto-merge enable sites: {enabled}"
     assert sorted(disabled) == [
         "pipeline_github_jobs.py",
-        "pipeline_github_jobs.py",
         "pipeline_github_mutations.py",
     ], f"unexpected auto-merge disarm sites: {disabled}"
 

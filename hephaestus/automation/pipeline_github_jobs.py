@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -57,7 +57,9 @@ from hephaestus.automation.pipeline_github import PipelineGitHub
 from hephaestus.automation.pipeline_github_reviews import render_review_body
 from hephaestus.automation.pipeline_github_transport import rate_limit_remaining
 from hephaestus.automation.review_anchors import place_findings
+from hephaestus.automation.review_coverage_journal import ReviewCoverageJournal
 from hephaestus.automation.review_journal import CommentJournalReadError, PlanDiscoveryStatus
+from hephaestus.automation.review_source_capture import ReviewCoverageService
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +74,10 @@ class PipelineGitHubJobRunner:
     repo_state_roots: Mapping[str, Path] = field(default_factory=dict)
     artifact_backend: str = "github-issue-comment"
     artifact_discussion_category: str = ""
+    # Optional test seam: return whether the PR's current content is covered.
+    # Production derives the decision from the private coverage journal and a
+    # fresh content capture in the repository checkout.
+    review_coverage_admission: Callable[[str, int], bool | None] | None = None
 
     def run(
         self,
@@ -235,7 +241,11 @@ class PipelineGitHubJobRunner:
                     job.request, github, review_store=review_store
                 )
             case RunMergeWaitCycleRequest():
-                return self._run_merge_wait_cycle(job.request, github)
+                return self._run_merge_wait_cycle(
+                    job.request,
+                    github,
+                    coverage=self._coverage_admission(job, github, review_store),
+                )
             case DecompositionChildrenRequest():
                 return _create_decomposition_children(
                     job.request, github, artifact_journal=artifact_journal
@@ -248,6 +258,78 @@ class PipelineGitHubJobRunner:
                 return _apply_decomposition_child_labels(job.request, github)
         # The match is closed: every closed request case returns above.
         raise AssertionError(f"unhandled request: {job.request!r}")
+
+    def _coverage_admission(
+        self,
+        job: GitHubJob,
+        github: Any,
+        review_store: ReviewStore | None,
+    ) -> bool | None:
+        """Return whether the PR's current content is covered by a review.
+
+        The check runs before any auto-merge mutation. An unavailable state
+        read, capture, or canonical review returns ``False`` so the merge
+        cannot arm. The record is the private journal; no label or new
+        authority is consulted.
+        """
+        request = job.request
+        if not isinstance(request, RunMergeWaitCycleRequest):
+            return None
+        if self.review_coverage_admission is not None:
+            return self.review_coverage_admission(job.repo, request.pr_number)
+        try:
+            state = github.gh_pr_state(request.pr_number)
+        except Exception:
+            return False
+        if not isinstance(state, dict):
+            return False
+        head = str(state.get("headRefOid") or "")
+        base = str(state.get("baseRefOid") or "")
+        base_branch = str(state.get("baseRefName") or "main")
+        if not _is_full_sha(head) or not _is_full_sha(base):
+            return False
+        state_root = (
+            self.repo_state_roots.get(job.repo, job.repo_root) / "build" / ".automation-state"
+        )
+        from hephaestus.automation.review_coverage import (
+            UNCHANGED,
+            thread_snapshot_digest,
+        )
+
+        service = ReviewCoverageService(
+            journal=ReviewCoverageJournal(state_root),
+            backend=self.artifact_backend,
+            org=self.org,
+            repo=job.repo,
+        )
+        record = service.read_record(request.pr_number)
+        if record is None:
+            return False
+        try:
+            threads = github.list_unresolved_review_threads(request.pr_number)
+        except Exception:
+            threads = []
+        try:
+            snapshot = service.capture(
+                pr_number=request.pr_number,
+                worktree=job.repo_root,
+                base_object_id=base,
+                head_object_id=head,
+                base_branch=base_branch,
+                open_threads_digest=thread_snapshot_digest(
+                    threads if isinstance(threads, list) else []
+                ),
+            )
+        except Exception:
+            return False
+        canonical_readable = True
+        if review_store is not None:
+            try:
+                review_store.read_open(request.pr_number)
+            except Exception:
+                canonical_readable = False
+        decision = service.decide(snapshot, canonical_readable=canonical_readable)
+        return decision.decision == UNCHANGED
 
     @staticmethod
     def _read_current_plan_scope(
@@ -325,6 +407,7 @@ class PipelineGitHubJobRunner:
             request=request,
             unresolved_threads=FrozenJson.snapshot(unresolved),
             body_only_findings=FrozenJson.snapshot(body_only),
+            publication_id=f"{type(review_store).__name__}:{request.pr_number}",
         )
 
     @staticmethod
@@ -397,6 +480,8 @@ class PipelineGitHubJobRunner:
     def _run_merge_wait_cycle(  # noqa: C901
         request: RunMergeWaitCycleRequest,
         github: Any,
+        *,
+        coverage: bool | None = None,
     ) -> MergeWaitCycleCompleted:
         """Admit an open, GO-labelled pull request and enable native auto-merge."""
         terminal_merge_sha: str | None = None
@@ -474,7 +559,7 @@ class PipelineGitHubJobRunner:
             except Exception:
                 return "implementation_state_unavailable"
             if has_no_go and state.get("autoMergeRequest") is not None:
-                github.disable_auto_merge(request.pr_number)
+                _disarm_auto_merge(github, request.pr_number)
             if not has_go or has_no_go:
                 return "not_implementation_go"
             return state
@@ -485,6 +570,14 @@ class PipelineGitHubJobRunner:
         state = admit()
         if isinstance(state, str):
             return complete(state, merge_sha=terminal_merge_sha)
+        if coverage is False:
+            # The current content is not covered by a readable canonical
+            # review. Do not arm auto-merge. Disarm a host-armed request when
+            # possible; a failed disarm stays retryable and fail-closed.
+            armed = state.get("autoMergeRequest") is not None
+            if armed and not _disarm_auto_merge(github, request.pr_number):
+                return complete("auto_merge_transport_error", attempted=True, can_retry=True)
+            return complete("review_coverage_uncovered", attempted=armed)
         try:
             readiness = github.gh_pr_merge_readiness(request.pr_number)
         except Exception:
@@ -500,13 +593,8 @@ class PipelineGitHubJobRunner:
                 or state.get("autoMergeRequest") is not None
                 or current_auto_merge is not None
             )
-            if armed:
-                try:
-                    disarmed = github.disable_auto_merge(request.pr_number)
-                except Exception:
-                    disarmed = False
-                if not disarmed:
-                    return complete("auto_merge_transport_error", attempted=True, can_retry=True)
+            if armed and not _disarm_auto_merge(github, request.pr_number):
+                return complete("auto_merge_transport_error", attempted=True, can_retry=True)
             return complete("merge_behind", attempted=armed)
         if request.auto_merge_armed:
             # The auto-merge is already armed. Observe the pull request
@@ -555,6 +643,22 @@ class PipelineGitHubJobRunner:
         if result.malformed:
             return complete("auto_merge_malformed", attempted=True)
         return complete("auto_merge_not_enabled", attempted=True, can_retry=True)
+
+
+def _disarm_auto_merge(github: Any, pr_number: int) -> bool:
+    """Disarm auto-merge, and report whether the host confirmed the state."""
+    try:
+        return bool(github.disable_auto_merge(pr_number))
+    except Exception:
+        return False
+
+
+def _is_full_sha(value: str) -> bool:
+    """Return whether one value is a full lowercase Git object ID."""
+    normalized = value.casefold()
+    return len(normalized) in (40, 64) and all(
+        character in "0123456789abcdef" for character in normalized
+    )
 
 
 def _blocked_unresolved_review_thread_count(github: Any, pr_number: int) -> int:

@@ -714,3 +714,26 @@ def test_an_unreadable_thread_list_keeps_polling() -> None:
 
     assert receipt.outcome == "auto_merge_enabled"
     assert receipt.unresolved_thread_count == 0
+
+
+def test_uncovered_content_receipt_returns_to_review(make_ctx: Any, make_work_item: Any) -> None:
+    """An uncovered-content receipt disarms the item and routes to review."""
+    item = make_work_item(kind="pr", pr=7, issue=1)
+    item.state = MERGE_APPLY
+    request = RunMergeWaitCycleRequest(
+        issue_number=1,
+        pr_number=7,
+        deadline_s=60.0,
+        cancellation=threading.Event(),
+    )
+    item.payload[PENDING_GITHUB_REQUEST] = request
+    item.payload["merge_auto_merge_armed"] = True
+    item.payload["_merge_wait_cycle_receipt"] = MergeWaitCycleCompleted(
+        request=request, outcome="review_coverage_uncovered", attempted=False
+    )
+
+    outcome = MergeWaitStage()._merge_apply(item, make_ctx())
+
+    assert outcome == StageOutcome(Disposition.FAIL_BACK, "review_coverage_uncovered")
+    assert "merge_auto_merge_armed" not in item.payload
+    assert item.payload["review_coverage_uncovered"] is True

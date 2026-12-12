@@ -1179,3 +1179,147 @@ def test_empty_participant_retry_is_durable_and_bounded(make_ctx: Any, make_work
 
     assert failed.panel.canonical_review is None
     assert item.payload.get("review_audit_failure") is True
+
+
+# -- content coverage admission -------------------------------------------
+
+
+class _CoverageService:
+    """Provide one scripted coverage decision to the gate."""
+
+    def __init__(self, decision: str) -> None:
+        self.decision = decision
+
+    def read_record(self, pr_number: int) -> object | None:
+        return object()
+
+    def decide(self, snapshot: Any, *, canonical_readable: bool) -> Any:
+        from hephaestus.automation.review_contracts import ReviewCoverageDecision
+
+        return ReviewCoverageDecision(
+            decision=self.decision,
+            reason="scripted",
+            covered_content_digest="f" * 64,
+        )
+
+
+def _coverage_snapshot() -> Any:
+    from hephaestus.automation.review_source_capture import RawDiffEntry, build_snapshot
+
+    return build_snapshot(
+        repository="test-org/test-repo",
+        pr_number=1001,
+        base_object_id="a" * 40,
+        head_object_id="b" * 40,
+        merge_base_object_id="c" * 40,
+        head_tree_object_id="d" * 40,
+        entries=[RawDiffEntry(status="M", path="a.py")],
+        patch_digest="0" * 64,
+        base_changed_paths=(),
+        open_threads_digest="e" * 64,
+    )
+
+
+def _coverage_context(make_ctx: Any, decision: str) -> Any:
+    github = FakeStageGitHub(
+        by_severity=[(0, 0, 0)],
+        pr_state={
+            "state": "OPEN",
+            "headRefOid": "a" * 40,
+            "autoMergeRequest": None,
+            "baseRefName": "main",
+        },
+    )
+    ctx = make_ctx(github=github)
+    return replace(ctx, review_coverage=_CoverageService(decision)), github
+
+
+def _coverage_item(make_work_item: Any, *, snapshot: bool = True) -> Any:
+    item = make_work_item(issue=1, pr=1001, stage=StageName.PR_REVIEW, state="EVAL")
+    if snapshot:
+        item.payload["review_coverage_snapshot"] = _coverage_snapshot()
+    return item
+
+
+def test_uncovered_content_prevents_go(make_ctx: Any, make_work_item: Any) -> None:
+    """Uncovered content does not apply GO and returns to review."""
+    ctx, github = _coverage_context(make_ctx, "delta")
+    item = _coverage_item(make_work_item)
+
+    outcome = PrReviewStage()._eval(item, ctx)
+
+    assert outcome == StageOutcome(Disposition.FAIL_BACK, "review_coverage_uncovered")
+    assert "mark_pr_implementation_go" not in _names(github)
+
+
+def test_unchanged_coverage_approves_without_a_new_audit(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """A readable unchanged record is the second gate entry mode."""
+    ctx, github = _coverage_context(make_ctx, "unchanged")
+    item = _coverage_item(make_work_item)
+
+    outcome = PrReviewStage()._eval(item, ctx)
+
+    assert outcome.disposition is Disposition.ADVANCE
+    assert "mark_pr_implementation_go" in _names(github)
+
+
+def test_a_missing_coverage_snapshot_prevents_go(make_ctx: Any, make_work_item: Any) -> None:
+    """Without captured content the gate cannot prove coverage."""
+    ctx, _github = _coverage_context(make_ctx, "unchanged")
+    item = _coverage_item(make_work_item, snapshot=False)
+
+    outcome = PrReviewStage()._eval(item, ctx)
+
+    assert outcome == StageOutcome(Disposition.FAIL_BACK, "review_coverage_uncovered")
+
+
+class _UnchangedCoverage:
+    """Capture one snapshot and report it as already covered."""
+
+    def capture(self, **kwargs: Any) -> Any:
+        from hephaestus.automation.review_source_capture import RawDiffEntry, build_snapshot
+
+        return build_snapshot(
+            repository="test-org/test-repo",
+            pr_number=1001,
+            base_object_id="b" * 40,
+            head_object_id="a" * 40,
+            merge_base_object_id="c" * 40,
+            head_tree_object_id="d" * 40,
+            entries=[RawDiffEntry(status="M", path="a.py")],
+            patch_digest="0" * 64,
+            base_changed_paths=(),
+            open_threads_digest="e" * 64,
+        )
+
+    def read_record(self, pr_number: int) -> object | None:
+        return object()
+
+    def decide(self, snapshot: Any, *, canonical_readable: bool) -> Any:
+        from hephaestus.automation.review_contracts import ReviewCoverageDecision
+
+        return ReviewCoverageDecision(
+            decision="unchanged",
+            reason="covered",
+            covered_content_digest="f" * 64,
+        )
+
+
+def test_unchanged_content_reuses_the_review_with_no_agent_job(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """A metadata-only commit runs no reviewer or aggregator model call."""
+    _github, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)])
+    ctx = replace(ctx, review_coverage=_UnchangedCoverage())
+    item.payload["review_worktree"] = "/tmp/detached-review"
+    seen: list[Any] = []
+
+    def responder(job: Any) -> Any:
+        raise AssertionError("an unchanged review must not submit an agent job")
+
+    outcome = _drive_panel(PrReviewStage(), item, ctx, responder, seen)
+
+    assert outcome.disposition is Disposition.ADVANCE
+    assert [job for job in seen if getattr(job, "descr", "").startswith("review_panel")] == []

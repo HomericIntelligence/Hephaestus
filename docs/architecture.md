@@ -1520,8 +1520,28 @@ and implementation remediation. A finding-free entry also creates a detached
 checkout of head `H`, verifies that checkout once, submits one batched
 source-anchored review for `H`, and removes the checkout before handoff. A
 later branch push does not invalidate that posted review; only the final
-`state:implementation-go` transition requires the reviewed head to still be
-the current open, unarmed PR head.
+`state:implementation-go` transition requires the current content to be
+covered.
+
+#### Content coverage
+
+Review coverage is private routing and recovery state. It is not an
+attestation, a review proof, or a merge proof. The coordinator keeps one
+coverage record for each pull request in its private state area. The record
+holds the covered content digest, the covered base-interaction digest, the
+ordered changed paths, the canonical review identity, and the open finding
+identities. It holds no review body, prompt, patch text, or secret.
+
+Before `state:implementation-go`, PR review captures the current base, head,
+merge base, head tree, ordered change records, and base-side change set. It
+classifies the content against the record as `unchanged`, `delta`,
+`base_interaction`, or `full`. Only `unchanged` can approve without a new
+review. A `delta` or `base_interaction` result needs a completed review of the
+changed content. Any missing, corrupt, or incompatible record, unreadable
+canonical review, changed binary or submodule, ambiguous rename, or incomplete
+capture selects `full`. Uncertain coverage causes more review, never approval.
+A later commit does not merge under an earlier approval: an uncovered content
+state returns to review and does not receive GO.
 
 #### Artifact stores, finding identity, and resolution
 
@@ -2012,12 +2032,20 @@ Architectural contract:
 
 ### 5.6 Merge wait
 
-Merge wait requires the current-process reviewed-head proof and the
-exclusive implementation-GO label on an open pull request, then enables GitHub
-native auto-merge once. GitHub owns the merge from there: branch protection,
-the required CI/CD checks, any merge queue, and a rebase when the merge reports
-a real conflict. Merge wait does not revalidate the head before that request,
-does not gate on required status evidence, and does not rebase first. A
+Merge wait requires the exclusive implementation-GO label and coverage of the
+current pull-request content on an open pull request, then enables GitHub
+native auto-merge once. Before it enables or observes auto-merge, the closed
+GitHub worker captures the current content and checks the private coverage
+record again. Uncovered content makes zero enablement calls, disarms a
+host-armed request when the host can still do so, and returns to review. A
+failed disarm stays retryable and fail-closed. GitHub owns the merge from
+there: branch protection, the required CI/CD checks, any merge queue, and a
+rebase when the merge reports a real conflict. Merge wait does not compare a
+reviewed head with the current head.
+
+A residual race remains after GitHub owns auto-merge. A commit that arrives
+after the final host coverage check is subject to GitHub checks and branch
+protection. Coverage is not an atomic merge proof. A
 read-only readiness wait may park for the `--poll-max-wait` period and observe
 the pull request without enabling auto-merge again; the default is 1,200
 seconds (20 minutes) for each reviewed head. The merge budget (default: five)
