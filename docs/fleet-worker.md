@@ -449,10 +449,20 @@ client, provision the worker, create admission, or discover another issue.
 
 1. Obtain the current controller assignment, session, execution generation,
    provider thread, containment lease, and exact finalized-plan digest from the
-   existing admission path. Read the existing implementation source receipt.
-   Construct `FleetAttempt` from those records. Preserve its physical workspace,
-   branch, receipt generation, and repository identity. The full `owner/repo`
-   transport name remains separate from an existing short source-manager name.
+   existing admission path. Construct `FleetAttempt` from those records. The full
+   `owner/repo` transport name remains separate from an existing short
+   source-manager name. Select one of two forms.
+
+   The local-source form reads the existing implementation source receipt and
+   sets `local_source=True`. It keeps the physical workspace, branch, receipt
+   generation, and repository identity. It uses the private `associate-job` and
+   `job-result` interface.
+
+   The placement form reads a `StagePlacement` from the controller record:
+   worker, pool, host, allocation, generation, workspace key, and base revision.
+   It sets the branch and the accepted file reservation. It has no local
+   workspace and no source receipt, and it uses the controller `run-stage`
+   command. A local path is not admission evidence. The placement is.
 2. Supply `PipelineConfig` for one repository, one direct issue, one worker,
    and one pass. Select Codex with empty model, fallback, and adapter overrides.
    Disable advice, learning, discovery sources, and the rate guard. Enable the
@@ -485,13 +495,18 @@ client, provision the worker, create admission, or discover another issue.
    trees. Input files use mode `0600`. Keep the client and attachment available
    until the call returns. Each attachment request has at most 40 seconds within
    the remaining job deadline; a longer model budget does not extend that call.
-4. Inspect the local result and retained evidence. Normal Planning authenticates
-   the sealed body. The Fleet PlanReview path rechecks the same body, editor,
-   digest, and file scope without requiring deleted intermediate comments.
-   Discovery checks the exact source receipt under its existing lane lock.
-   Dirty, changed, or retained publication/rebase work requires reconciliation.
-   The pipeline reuses the admitted writer; it creates no replacement workspace,
-   branch reservation, or initial-rebase record.
+   Omit `worker_exchange` for the placement form. The entry builds the GitHub
+   accessor and reads the plan body from the GitHub record.
+4. Inspect the result and retained evidence. Normal Planning authenticates the
+   sealed body. Its SHA-256 must equal `planSha256`. The Fleet PlanReview path
+   rechecks the same body, editor, digest, and file scope without requiring
+   deleted intermediate comments. In the local-source form, discovery checks the
+   exact source receipt under its existing lane lock. Dirty, changed, or retained
+   publication/rebase work requires reconciliation. The pipeline reuses the
+   admitted writer; it creates no replacement workspace, branch reservation, or
+   initial-rebase record. In the placement form, discovery uses the placement
+   and the worker-owned workspace. The placement records the branch; the local
+   item has no worktree path.
 5. After a confirmed implementation result, let the normal stage callbacks run
    the configured tests and controlled Git/PR publication. The commit message
    uses the existing deterministic fallback. No hidden model call is permitted.
@@ -499,14 +514,29 @@ client, provision the worker, create admission, or discover another issue.
    tests also require new admission before a repair turn. Compaction, advice,
    planning, review, and any additional model turn cannot run on this admission.
 
-The executor writes immutable input before dispatch. Under the source lane lock,
-it confirms a `fleet-attempt:<digest>` obligation before association and the one
-controller `input` command. The controller owns canonical claim validation.
-The private worker result must match the job, input, owner, provider turn, and
-confirmed disposal. An input acknowledgment cannot complete the stage. Only a
-validated terminal result permits removal of this exact source obligation.
-Uncertain input, provider, storage, publication, or cancellation outcomes keep
-work for reconciliation and cannot authorize a retry.
+The placement form verifies the external record before it accepts a result. The
+stage-result digest must match. The branch must exist on GitHub and its head must
+equal `headRevision`. Exactly one open pull request must exist for the branch and
+target the recorded base revision. Its body must have a `Closes #<issue>` line on
+its own line. Every changed path must stay inside the accepted reservation. A
+mismatch withholds the result and holds the item for reconciliation.
+
+The executor reads the recorded command at startup before it sends anything. A
+`pending` or `accepted` command is polled to its terminal state, and the executor
+sends no second `run-stage`. A valid `completed` record continues into the stage
+callbacks. A `failed` record stops with `new_admission_required`. An unknown
+record, an unreadable record shape, or a stale generation stops with
+`reconciliation_required`. A missing record permits one fresh dispatch. That
+dispatch reuses the same command ID and idempotency key.
+
+The executor writes immutable input before dispatch. In the local-source form,
+under the source lane lock, it confirms a `fleet-attempt:<digest>` obligation
+before association and the one controller `input` command. The controller owns
+canonical claim validation. The private worker result must match the job, input,
+owner, provider turn, and confirmed disposal. An input acknowledgment cannot
+complete the stage. Only a validated terminal result permits removal of this
+exact source obligation. Uncertain input, provider, storage, publication, or
+cancellation outcomes keep work for reconciliation and cannot authorize a retry.
 
 A local hold has a non-passing `ItemResult` and retains the workspace and external
 admission. It bypasses the normal retry and finished cleanup routes. The hold can

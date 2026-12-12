@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import hephaestus.automation.pipeline.coordinator_types as ct
 import hephaestus.automation.pipeline.seeding as _seeding
@@ -458,36 +459,58 @@ class Coordinator(
         return item
 
     def _prepare_fleet_item(self, item: WorkItem, base_sha: str) -> WorkItem:
-        """Bind one direct item to its existing admitted source and plan."""
+        """Bind one direct item to its admitted placement or local source and plan."""
         executor = self._fleet_executor
         if executor is None:
             raise ValueError("The Fleet executor is missing.")
         attempt = executor.attempt
-        item.branch = attempt.source_receipt.branch or ""
-        item.worktree = str(attempt.workspace.cwd)
+        placement = attempt.placement
+        if placement is not None:
+            item.branch = attempt.branch
+            item.worktree = ""
+        else:
+            if attempt.workspace is None or attempt.source_receipt is None:
+                self._hold_fleet_item(
+                    item, "reconciliation_required", reason="fleet_intake_mismatch"
+                )
+                return item
+            item.branch = attempt.source_receipt.branch or ""
+            item.worktree = str(attempt.workspace.cwd)
         try:
+            base_revision = (
+                placement.base_revision
+                if placement is not None
+                else (attempt.workspace.revision if attempt.workspace is not None else "")
+            )
             if (
                 item.repo != attempt.repository.rsplit("/", 1)[-1]
                 or item.issue != attempt.issue
                 or item.kind is not ItemKind.ISSUE
                 or item.pr is not None
                 or item.stage is not StageName.PLANNING
-                or base_sha != attempt.workspace.revision
+                or base_sha != base_revision
             ):
                 raise ValueError("fleet_intake_mismatch")
             executor.validate_plan(item.payload.get("issue_body"))
-            _store_impl_source_metadata(
-                item,
-                {
-                    "source_workspace": attempt.workspace.to_dict(),
-                    "source_receipt": attempt.source_receipt.to_dict(),
-                },
-            )
+            if placement is not None:
+                item.payload["_fleet_placement"] = placement.to_dict()
+            elif attempt.workspace is not None and attempt.source_receipt is not None:
+                _store_impl_source_metadata(
+                    item,
+                    {
+                        "source_workspace": attempt.workspace.to_dict(),
+                        "source_receipt": attempt.source_receipt.to_dict(),
+                    },
+                )
         except (OSError, RuntimeError, TypeError, ValueError):
             self._hold_fleet_item(item, "reconciliation_required", reason="fleet_intake_mismatch")
             return item
         item.payload["_fleet_attempt_digest"] = attempt.binding_digest
         item.payload["_fleet_plan_sha256"] = attempt.plan_sha256
+        repo = (self.config.org, item.repo)
+        item.payload[ct._IMPLEMENTATION_FILE_CLAIMS_PAYLOAD] = frozenset(
+            (repo, path) for path in attempt.reserved_paths
+        )
         self._pass_work_count += 1
         return item
 
@@ -520,15 +543,10 @@ def run_pipeline(config: ct.PipelineConfig) -> int:
     return _build_pipeline_coordinator(config).run()
 
 
-def _build_pipeline_coordinator(
+def _github_accessor(
     config: ct.PipelineConfig,
-    *,
-    fleet_executor: FleetExecutor | None = None,
-    install_signals: bool = True,
-) -> Coordinator:
-    """Share the canonical accessor and worker construction between entry points."""
-    ct._preflight_prompt_catalog()
-
+) -> tuple[Any, Callable[[str, Path], Any]]:
+    """Build the default repo-scoped accessor and its per-repo factory once."""
     # Imported here: pipeline_github maps the accessor onto the real gh
     # helpers and must stay out of the pure pipeline import surface.
     from hephaestus.automation.pipeline_github import PipelineGitHub
@@ -551,9 +569,28 @@ def _build_pipeline_coordinator(
         if repo
         else PipelineGitHub(config.org, dry_run=config.dry_run, gh_timeout=config.gh_timeout)
     )
+    return github, _github_for
+
+
+def _build_pipeline_coordinator(
+    config: ct.PipelineConfig,
+    *,
+    fleet_executor: FleetExecutor | None = None,
+    install_signals: bool = True,
+    github: Any | None = None,
+) -> Coordinator:
+    """Share the canonical accessor and worker construction between entry points."""
+    ct._preflight_prompt_catalog()
+
+    default_github, github_factory = _github_accessor(config)
     options: dict[str, ct.Any] = {}
     if fleet_executor is not None:
         options["fleet_executor"] = fleet_executor
     if not install_signals:
         options["install_signals"] = False
-    return Coordinator(config, github=github, github_factory=_github_for, **options)
+    return Coordinator(
+        config,
+        github=github if github is not None else default_github,
+        github_factory=github_factory,
+        **options,
+    )

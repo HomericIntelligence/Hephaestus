@@ -3391,6 +3391,34 @@ completion. It does not release Agamemnon's claim, change labels, or complete th
 issue. Synthetic unit tests do not establish live runtime acceptance. See the
 [private result contract](fleet-worker.md#private-terminal-job-results).
 
+An attempt has two forms. The local-source form keeps the existing workspace and
+source receipt. The placement form records a `StagePlacement` from the controller:
+worker, pool, host, allocation, generation, workspace key, and base revision. The
+placement form has no local workspace. Its assignment has no `workspace` path.
+The form selection and the placement come from the controller record. A local
+path is not admission evidence.
+
+The placement form sends one `run-stage` command for the session. It does not
+send `associate-job` over the private socket. The command record keeps the command
+ID, idempotency key, generation, workspace key, base revision, and input
+reference. The executor reads that record to obtain the terminal result. It does
+not read a local `job-result` interface.
+
+The `_terminal` step verifies the external record before it accepts a result. The
+stage-result digest must match. The branch must exist on GitHub and its head must
+equal `headRevision`. Exactly one open pull request must exist for the branch and
+target the recorded base revision. Its body must have a `Closes #<issue>` line.
+Every changed path must stay inside the accepted reservation. A mismatch withholds
+the result and holds the item. A `failed` record requires a new admission.
+
+Startup reconciliation reads the recorded command before it sends anything. A
+`pending` or `accepted` command is polled to its terminal state, and the executor
+sends no second `run-stage`. A valid `completed` record continues into the stage
+callbacks. A `failed` record stops with `new_admission_required`. An unknown
+record, an unreadable record shape, or a stale generation stops with
+`reconciliation_required`. A missing record permits one fresh dispatch. That
+dispatch reuses the same command ID and idempotency key.
+
 [`run_fleet_pipeline`](../hephaestus/automation/pipeline/fleet_pipeline_runner.py)
 connects one already-admitted implementation to the normal Coordinator,
 WorkerPool, `AgentJob`, and stage callbacks. Its caller owns the controller client
@@ -3398,15 +3426,18 @@ and private worker attachment. The entry validates one direct issue, one worker,
 one pass, Codex, configured pre-PR tests, and disabled discovery, advice, learning,
 and model overrides. Normal Planning authenticates the sealed plan. Fleet
 PlanReview reuses the authenticated plan reader and scope validation. The exact
-body and intake revision must match the admitted attempt.
+body and intake revision must match the admitted attempt. The plan body comes
+from the GitHub record, and its SHA-256 must equal `planSha256`.
 
-The existing source receipt and lane lock bind the physical writer. Read-only
-discovery rejects dirty, changed, or retained publication/rebase state. It does
-not prepare a new workspace, reserve a branch, or rebase. A durable source
-obligation fences the single input attempt before its controller command. Only
-the matching terminal result and confirmed disposal can clear that obligation;
-uncertainty retains it. The controller continues to validate the canonical task
-claim. The source obligation cannot replace that claim or authorize recovery.
+In the local-source form, the existing source receipt and lane lock bind the
+physical writer. Read-only discovery rejects dirty, changed, or retained
+publication/rebase state. It does not prepare a new workspace, reserve a branch,
+or rebase. A durable source obligation fences the single input attempt before its
+controller command. Only the matching terminal result and confirmed disposal can
+clear that obligation; uncertainty retains it. The controller continues to
+validate the canonical task claim. The source obligation cannot replace that
+claim or authorize recovery. The placement form keeps the same canonical claim
+rule and has no local source obligation to clear.
 
 Confirmed implementation output enters the normal configured test and controlled
 publication callbacks. The existing deterministic commit-message fallback avoids

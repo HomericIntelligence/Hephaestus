@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import time
 from collections.abc import Sequence
@@ -32,6 +33,7 @@ from .review_journal import (
 )
 
 _THREAD_PAGE_MAX = 100
+_BRANCH_HEAD_RE = re.compile(r"[0-9a-f]{40}")
 THREAD_SNAPSHOT_MAX_BYTES = 192 * 1024
 _PASSING_CHECK_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 _PENDING_CHECK_STATES = frozenset({"PENDING", "IN_PROGRESS"})
@@ -95,6 +97,47 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
         if self._repo_slug is None:
             raise RuntimeError("complete branch PR reads require a repo-scoped accessor")
         return self._open_prs_for_branch(branch_name)
+
+    def gh_branch_head(self, branch_name: str) -> str | None:
+        """Read a branch head revision from GitHub, or ``None`` when it is absent.
+
+        The fleet terminal check compares this external value with the
+        stage-result ``headRevision``. A failed or absent read returns ``None``
+        so the caller fails closed instead of trusting a local value.
+        """
+        try:
+            owner, name = self._owner_name()
+            result = self._gh(
+                [
+                    "api",
+                    f"repos/{owner}/{name}/branches/{branch_name}",
+                    "--jq",
+                    ".commit.sha",
+                ],
+                check=False,
+            )
+        except (subprocess.SubprocessError, RuntimeError, OSError) as exc:
+            logger.warning("branch %r: head read failed: %s", branch_name, exc)
+            return None
+        head = (result.stdout or "").strip()
+        return head if _BRANCH_HEAD_RE.fullmatch(head) else None
+
+    def pr_changed_paths(self, pr_number: int) -> tuple[str, ...] | None:
+        """Read the repository-relative paths the pull request changes.
+
+        Returns ``None`` when the read fails so the fleet terminal check can
+        reject an unverified reservation instead of accepting it.
+        """
+        try:
+            result = self._gh(
+                ["pr", "view", str(pr_number), "--json", "files", "--jq", ".files[].path"],
+                check=False,
+            )
+        except (subprocess.SubprocessError, RuntimeError, OSError) as exc:
+            logger.warning("PR #%s: changed-path read failed: %s", pr_number, exc)
+            return None
+        paths = tuple(line.strip() for line in (result.stdout or "").splitlines() if line.strip())
+        return paths or ()
 
     def _find_open_pr_for_branch(self, branch_name: str) -> int | None:
         """Select the unique ``main`` target among open head PRs."""

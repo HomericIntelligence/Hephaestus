@@ -1517,9 +1517,10 @@ class ImplementationStage(Stage):
         issue = _issue_number(item)
         if item.payload.get("_fleet_attempt_digest"):
             try:
-                _existing_impl_receipt(item)
-                if not item.payload.get(_PUBLICATION_DISCOVERY_CHECKED):
-                    raise ValueError("Fleet source discovery is not confirmed.")
+                if not item.payload.get("_fleet_placement"):
+                    _existing_impl_receipt(item)
+                    if not item.payload.get(_PUBLICATION_DISCOVERY_CHECKED):
+                        raise ValueError("Fleet source discovery is not confirmed.")
             except (KeyError, TypeError, ValueError):
                 return StageOutcome(Disposition.BLOCKED, "fleet_source_unconfirmed")
             return Continue(next_state=ADVISE_WAIT)
@@ -2194,6 +2195,10 @@ class ImplementationStage(Stage):
     @staticmethod
     def _first_publication_discovery(item: WorkItem, ctx: StageContext) -> StepResult | None:
         """Find retained publication before a new branch or source can replace it."""
+        if item.payload.get("_fleet_placement"):
+            # The placement form owns no local source. The Fleet executor
+            # verifies publication against the GitHub record instead.
+            return None
         if failure := item.payload.get(_PUBLICATION_DISCOVERY_FAILED):
             return StageOutcome(
                 Disposition.BLOCKED,
@@ -2217,6 +2222,7 @@ class ImplementationStage(Stage):
                 workspace=(
                     _existing_impl_workspace(item)
                     if item.payload.get("_fleet_attempt_digest")
+                    and not item.payload.get("_fleet_placement")
                     else None
                 ),
                 timeout_s=GIT_JOB_TIMEOUT_S,
@@ -2919,6 +2925,9 @@ class ImplementationStage(Stage):
         if not ctx.config.enable_advise:
             logger.info("implementation:%d: advise disabled; skipping", issue)
             return Continue(next_state=IMPLEMENT_WAIT)
+        if item.payload.get("_fleet_placement"):
+            logger.info("implementation:%d: fleet placement has no local advice scope", issue)
+            return Continue(next_state=IMPLEMENT_WAIT)
         logger.info("implementation:%d: requesting advise job", issue)
         try:
             workspace = _existing_impl_workspace(item)
@@ -3051,17 +3060,24 @@ class ImplementationStage(Stage):
             _consume_plan_scope(item)
             return JobRequest(job, on_done_state=REVIEW_DECISIONS_WAIT)
         logger.info("implementation:%d: requesting implement job", issue)
-        try:
-            workspace = _existing_impl_workspace(item)
-        except (KeyError, TypeError, ValueError):
-            return Continue(next_state=WORKTREE_WAIT)
+        placement = item.payload.get("_fleet_placement")
+        impl_workspace: WorkspaceBinding | None
+        if isinstance(placement, dict):
+            impl_workspace = None
+            work_dir = Path(ctx.paths.repo_root)
+        else:
+            try:
+                impl_workspace = _existing_impl_workspace(item)
+            except (KeyError, TypeError, ValueError):
+                return Continue(next_state=WORKTREE_WAIT)
+            work_dir = impl_workspace.cwd
         scope_correction_paths = item.payload.pop(_SCOPE_CORRECTION_PATHS, ())
         if not isinstance(scope_correction_paths, tuple):
             scope_correction_paths = ()
         interval_from_config(ctx.config)
         resume_context = resume_context_for(
             config=ctx.config,
-            worktree=workspace.cwd,
+            worktree=work_dir,
             issue=issue,
             branch=item.branch,
             timeout_s=stage_timeout(ctx, "metadata", GIT_JOB_TIMEOUT_S),
@@ -3072,9 +3088,9 @@ class ImplementationStage(Stage):
             agent=agent_provider(ctx, "implementer"),
             model=stage_model(ctx, "implementer", implementer_model),
             prompt_builder=build_implementation_prompt,
-            cwd=workspace.cwd,
+            cwd=work_dir,
             timeout_s=stage_timeout(ctx, "implementer", implementer_claude_timeout),
-            workspace=workspace,
+            workspace=impl_workspace,
             allowed_tools="Read,Write,Edit,Glob,Grep,Bash",
             session_agent=AGENT_IMPLEMENTER,
             resume_session_id=item.session_ids.get(AGENT_IMPLEMENTER),

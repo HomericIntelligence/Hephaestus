@@ -213,6 +213,14 @@ class StageGitHub(Protocol):
         """Return every open branch PR, or fail when the read is incomplete."""
         pass
 
+    def gh_branch_head(self, branch_name: str) -> str | None:
+        """Return the branch head revision, or ``None`` when it is absent or unreadable."""
+        pass
+
+    def pr_changed_paths(self, pr_number: int) -> tuple[str, ...] | None:
+        """Return the PR's changed repository-relative paths, or ``None`` on failure."""
+        pass
+
     def create_pr(
         self,
         issue_number: int,
