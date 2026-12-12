@@ -3000,6 +3000,34 @@ class TestGhBranchHead:
         assert adapter.gh_branch_head("265-auto") is None
 
 
+class TestGraphqlInternalMarker:
+    """GraphQL mutations must mark the guarded runner call internal."""
+
+    def test_graphql_mutation_carries_the_internal_marker(
+        self, tmp_path: Path, command_runner: MagicMock
+    ) -> None:
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+
+        def fake_gh_call(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, stdout="{}", stderr="")
+
+        command_runner.side_effect = fake_gh_call
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+
+        adapter._graphql_call(
+            "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}",
+            id="PRRT_test",
+        )
+
+        argv, kwargs = calls[0]
+        assert kwargs["_graphql_internal"] is True
+        assert argv[:3] == ["api", "graphql", "-f"]
+        assert "id=PRRT_test" in argv
+
+
 def _check_run(
     name: str,
     conclusion: str | None,
