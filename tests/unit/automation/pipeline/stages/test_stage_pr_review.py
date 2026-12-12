@@ -738,6 +738,7 @@ def test_go_gate_has_no_head_comparison(make_ctx: Any, make_work_item: Any) -> N
 
     outcome = PrReviewStage().step(item, ctx)
 
+    assert isinstance(outcome, StageOutcome)
     assert outcome.disposition is Disposition.ADVANCE
 
 

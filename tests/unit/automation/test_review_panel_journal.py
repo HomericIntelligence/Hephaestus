@@ -76,7 +76,7 @@ def test_panel_state_round_trip(tmp_path: Path) -> None:
     loaded = load_journal(tmp_path, record.round_id)
 
     assert loaded == record
-    assert restore_panel(loaded) is not None  # type: ignore[arg-type]
+    assert restore_panel(loaded) is not None
 
 
 def test_unknown_schema_version_is_rejected(tmp_path: Path) -> None:
