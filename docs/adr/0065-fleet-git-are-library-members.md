@@ -34,6 +34,16 @@ Git helpers into the product layer.
    `tests/unit/git/test_git_package.py` guard the lazy import. The pdoc target
    list in `justfile` names `./hephaestus/fleet`.
 
+## Alternatives considered
+
+Keep Fleet and Git inside `hephaestus/automation` and let the library
+importers reach into the product layer. Rejected: it reverses the only
+supported dependency arrow and makes the base library depend on the
+opt-in automation extra.
+
+Create a third shared package for the Git helpers. Rejected: it adds a
+package boundary without a distinct owner or a distinct reason to change.
+
 ## Consequences
 
 - The Fleet runtime and the build controller remain available in the base

@@ -1,5 +1,8 @@
 # ADR-0068: Plan decomposition into single-PR epics
 
+- Status: Accepted
+- Date: 2026-11-16
+
 ## Context
 
 The plan-review stage loses information when an implementation plan grows past
