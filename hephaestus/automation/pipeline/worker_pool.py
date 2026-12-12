@@ -428,6 +428,7 @@ from .worker_pool_host import (
     _HOST_VERIFICATION_SETUP_TIMEOUT_S as _HOST_VERIFICATION_SETUP_TIMEOUT_S,
     _LINUX_RESOURCE_LIMIT_BOOTSTRAP as _LINUX_RESOURCE_LIMIT_BOOTSTRAP,
     _TRUSTED_UV_CANDIDATES as _TRUSTED_UV_CANDIDATES,
+    _active_process_count as _active_process_count,
     _hdiutil_create_argv as _hdiutil_create_argv,
 )
 from .worker_pool_locks import (
