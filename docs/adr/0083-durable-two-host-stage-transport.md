@@ -1,4 +1,4 @@
-# ADR-0082: Durable Two-Host Stage Transport
+# ADR-0083: Durable Two-Host Stage Transport
 
 - Status: Proposed
 - Date: 2026-12-08

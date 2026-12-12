@@ -3,7 +3,7 @@
 - Status: Approved implementation design
 - Date: 2026-12-08
 - Issue: #3851
-- Architecture: ADR-0078 and ADR-0082
+- Architecture: ADR-0078 and ADR-0083
 
 ## Scope
 

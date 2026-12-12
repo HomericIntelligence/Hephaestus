@@ -3469,7 +3469,7 @@ keep their existing behavior. `FleetAttempt` uses controller reads for the
 two-host stage route; one explicit compatibility flag retains its single-host
 local-source form.
 
-[ADR-0082](adr/0082-durable-two-host-stage-transport.md) adds the durable
+[ADR-0083](adr/0083-durable-two-host-stage-transport.md) adds the durable
 `HEPHAESTUS_NATS_STAGE` object channel in
 [`nats.stage_channel`](../hephaestus/nats/stage_channel.py). NATS stores bounded
 private bodies under content-derived references. Publish uses first-write CAS
