@@ -4063,6 +4063,7 @@ class TestPlanReviewPanelFollowups:
         fresh = stage.step(item, changed_ctx)
 
         assert isinstance(fresh, JobRequest)
+        assert fresh.job.descr == "panel-participant-slot-0"
         assert fresh.job.resume_session_id is None
 
     def test_over_limit_aggregate_input_does_not_poison_the_item(

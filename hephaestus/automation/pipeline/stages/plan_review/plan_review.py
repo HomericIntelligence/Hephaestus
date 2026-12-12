@@ -2110,6 +2110,12 @@ class PlanReviewStage(Stage):
         )
         return JobRequest(job, on_done_state="REVIEW_WAIT")
 
+    @staticmethod
+    def _panel_stream_matches_roster(stream: Any, policy: Any) -> bool:
+        """Return whether a stored stream belongs to the configured roster."""
+        stored = stream.reviewer_config.get("panel_roster")
+        return bool(stored == _panel_roster_config(policy)["panel_roster"])
+
     def _panel_recover_completed_streams(
         self,
         item: WorkItem,
@@ -2133,7 +2139,14 @@ class PlanReviewStage(Stage):
                 stream = store.recover_stream(stream_key)
             except PlanReviewSessionLostError:
                 return panel
-            if stream is None or stream.state != "completed" or not stream.session_id:
+            # A completed stream from a different roster must not be accepted.
+            # The panel state restart does not itself reset the stored stream.
+            if (
+                stream is None
+                or not self._panel_stream_matches_roster(stream, policy)
+                or stream.state != "completed"
+                or not stream.session_id
+            ):
                 return panel
             try:
                 text = store.stream_transcript(stream_key).strip()
