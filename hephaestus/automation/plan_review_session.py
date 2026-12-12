@@ -550,7 +550,8 @@ class PlanReviewSessionStore:
                 current is not None
                 and not reset
                 and (
-                    current.role == role
+                    current.state != "recovery-required"
+                    and current.role == role
                     and current.provider == provider
                     and current.model == model
                     and current.reviewer_config == dict(reviewer_config)

@@ -539,3 +539,35 @@ def test_artifact_kind_accepts_feedback_integration(tmp_path: Path) -> None:
 
     assert updated.artifacts[-1].kind == "feedback-integration"
     assert "integrated plan" in store.transcript(record.cycle_id)
+
+
+def test_recovery_required_stream_starts_a_fresh_session(tmp_path: Path) -> None:
+    """A lost panel provider session never resumes the old identity."""
+    store = _store(tmp_path)
+    config = {"model_selection_format": 1, "reasoning_effort": ""}
+    original = store.start_stream(
+        stream_key="plan-review:cycle-3:participant:slot-0",
+        role="participant",
+        provider="claude",
+        model="",
+        reviewer_config=config,
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+        round_index=0,
+    )
+    store.bind_stream_session(original.stream_key, "old-session")
+    store.mark_stream_recovery_required(original.stream_key)
+
+    fresh = store.start_stream(
+        stream_key=original.stream_key,
+        role="participant",
+        provider="claude",
+        model="",
+        reviewer_config=config,
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+        round_index=0,
+    )
+
+    assert fresh.session_id is None
+    assert fresh.state == "starting"
