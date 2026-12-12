@@ -238,6 +238,25 @@ def _durable_reviewer_selection(provider: str, model: str) -> tuple[str, dict[st
     return model, {}
 
 
+def _panel_roster_config(policy: Any) -> dict[str, object]:
+    """Return the configured panel roster as a durable stream fingerprint.
+
+    A roster-only change must start fresh sessions. Provider and model alone
+    cannot express it, so every participant stream records the full roster.
+    """
+    return {
+        "panel_roster": [
+            {
+                "slot_key": slot.slot_key,
+                "agent": slot.selection.agent,
+                "model": slot.selection.model,
+                "thinking": slot.selection.thinking,
+            }
+            for slot in policy.reviewers
+        ]
+    }
+
+
 def _restore_reviewer_selection(
     provider: str,
     model: str,
@@ -1682,6 +1701,28 @@ class PlanReviewStage(Stage):
             item.payload[_PANEL_STATE_KEY] = panel.to_dict()
             _clear_panel_round(item)
             return _reviewer_failure(item, "review panel deadline exceeded")
+        except ReviewPanelError as exc:
+            logger.warning("plan_review:%s: review panel request rejected: %s", item.issue, exc)
+            if panel.progress.phase == "reviewing":
+                panel = panel.record_reviewer_failure(
+                    slot_key=panel.progress.next_slot_key or "",
+                    failure_class="invalid_request",
+                    retryable=True,
+                    now_epoch_seconds=int(ctx.now()),
+                )
+                failure_class = "invalid_request"
+            else:
+                panel = panel.record_aggregator_failure(
+                    failure_class="aggregate_input_exceeded",
+                    retryable=True,
+                    now_epoch_seconds=int(ctx.now()),
+                )
+                failure_class = "aggregate_input_exceeded"
+            item.payload[_PANEL_STATE_KEY] = panel.to_dict()
+            if panel.progress.phase == "failed":
+                _clear_panel_round(item)
+                return _reviewer_failure(item, f"review panel failed: {failure_class}")
+            return StageOutcome(Disposition.BLOCKED, "review panel retry required")
         if job is None:
             return StageOutcome(Disposition.BLOCKED, "plan review panel has no pending job")
 
@@ -1817,7 +1858,8 @@ class PlanReviewStage(Stage):
         source: ReviewSourceSnapshot,
     ) -> ReviewPanel:
         """Start one fresh panel round at the captured canonical plan."""
-        assert item.issue is not None  # noqa: S101 - stage validates the issue
+        if item.issue is None:
+            raise RuntimeError("plan review panel requires an issue")
         round_id = _panel_round_id(item, ctx, source)
         panel = ReviewPanel.start(
             round_id=round_id,
@@ -1856,12 +1898,15 @@ class PlanReviewStage(Stage):
         role: str,
         provider: str,
         model: str,
+        roster_config: dict[str, object] | None = None,
     ) -> Any:
         """Return the started or recovered durable stream for one panel job."""
         store = ctx.plan_review_sessions
         if store is None:
             return None
         stored_model, selection_config = _durable_reviewer_selection(provider, model)
+        if roster_config:
+            selection_config = {**selection_config, **roster_config}
         try:
             return store.start_stream(
                 stream_key=stream_key,
@@ -1900,7 +1945,8 @@ class PlanReviewStage(Stage):
         request: ParticipantReviewRequest,
     ) -> StepResult:
         """Build one independent participant review job."""
-        assert item.issue is not None  # noqa: S101 - stage validates the issue
+        if item.issue is None:
+            raise RuntimeError("plan review panel requires an issue")
         selection = request.slot.selection
         provider = selection.agent or agent_provider(ctx, "plan-reviewer")
         model = selection.model_reference() or _selected_reviewer_model(item, ctx)
@@ -1914,6 +1960,7 @@ class PlanReviewStage(Stage):
             role="participant",
             provider=provider,
             model=model,
+            roster_config=_panel_roster_config(policy),
         )
         workspace = planning_source_workspace_binding(item, ctx)
         session_id = getattr(stream, "session_id", None)
@@ -1987,7 +2034,8 @@ class PlanReviewStage(Stage):
         request: AggregationRequest,
     ) -> StepResult:
         """Build the one aggregation job after every participant succeeds."""
-        assert item.issue is not None  # noqa: S101 - stage validates the issue
+        if item.issue is None:
+            raise RuntimeError("plan review panel requires an issue")
         selection = policy.aggregator
         provider = selection.agent or agent_provider(ctx, "plan-reviewer")
         model = selection.model_reference() or _selected_reviewer_model(item, ctx)
@@ -1999,6 +2047,7 @@ class PlanReviewStage(Stage):
             role="aggregate",
             provider=provider,
             model=model,
+            roster_config=_panel_roster_config(policy),
         )
         workspace = planning_source_workspace_binding(item, ctx)
         session_id = getattr(stream, "session_id", None)

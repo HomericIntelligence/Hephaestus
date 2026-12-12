@@ -4031,6 +4031,81 @@ class TestPlanReviewPanelFollowups:
         assert fresh.job.model == "gpt-5.1-codex"
         assert fresh.job.resume_session_id is None
 
+    def test_roster_only_change_starts_a_fresh_participant_session(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        """A roster change resets streams even when provider and model match."""
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 719, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        ctx = _panel_ctx(make_ctx, github, store)
+        item = make_work_item(
+            issue=719, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        item.state = "REVIEW_WAIT"
+        first = stage.step(item, ctx)
+        assert isinstance(first, JobRequest)
+        stage.on_job_done(item, JobResult(ok=True, value="p0", session_id="p0"), ctx)
+        assert isinstance(stage.step(item, ctx), JobRequest)
+        spec = AgentSpec(agent="claude")
+        changed_policy = ReviewPanelPolicy(
+            reviewers=(
+                ReviewerSlot(slot_key="slot-0", selection=spec),
+                ReviewerSlot(slot_key="slot-1", selection=spec),
+                ReviewerSlot(slot_key="slot-2", selection=spec),
+            ),
+            aggregator=spec,
+        )
+        changed_ctx = replace(ctx, config=replace(ctx.config, plan_review_panel=changed_policy))
+
+        fresh = stage.step(item, changed_ctx)
+
+        assert isinstance(fresh, JobRequest)
+        assert fresh.job.resume_session_id is None
+
+    def test_over_limit_aggregate_input_does_not_poison_the_item(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        """An oversized aggregate input becomes a bounded retry, not a crash."""
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 720, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        spec = AgentSpec(agent="claude")
+        policy = ReviewPanelPolicy(
+            reviewers=(
+                ReviewerSlot(slot_key="slot-0", selection=spec),
+                ReviewerSlot(slot_key="slot-1", selection=spec),
+            ),
+            aggregator=spec,
+            aggregate_input_max_chars=5,
+        )
+        ctx = make_ctx(
+            github=github,
+            plan_review_sessions=store,
+            config_overrides={
+                "agent": "claude",
+                "plan_reviewer_spec": spec,
+                "plan_review_panel": policy,
+            },
+        )
+        item = make_work_item(
+            issue=720, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        item.state = "REVIEW_WAIT"
+        stage.step(item, ctx)
+        stage.on_job_done(item, JobResult(ok=True, value="x" * 40, session_id="p0"), ctx)
+        stage.step(item, ctx)
+        stage.on_job_done(item, JobResult(ok=True, value="y" * 40, session_id="p1"), ctx)
+
+        outcome = stage.step(item, ctx)
+
+        assert outcome == StageOutcome(Disposition.BLOCKED, "review panel retry required")
+        assert STATE_PLAN_GO not in github.labels.get(720, set())
+
     def test_over_limit_aggregate_does_not_poison_the_item(
         self, make_ctx: Any, make_work_item: Any, tmp_path: Path
     ) -> None:
