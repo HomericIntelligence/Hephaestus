@@ -20,7 +20,7 @@ import pytest
 from hephaestus.agents.workspace import SourceLane
 from hephaestus.automation.pipeline.coordinator import Coordinator
 from hephaestus.automation.pipeline.coordinator_types import PipelineConfig
-from hephaestus.automation.pipeline.jobs import GitJob, JobResult
+from hephaestus.automation.pipeline.jobs import AgentJob, GitJob, JobResult
 from hephaestus.automation.pipeline.routing import ROUTES, Disposition, StageName
 from hephaestus.automation.pipeline.stages import Continue, JobRequest, StageOutcome
 from hephaestus.automation.pipeline.stages.implementation import ImplementationStage
@@ -248,7 +248,14 @@ def _adopted_writer_result(item: Any) -> dict[str, object]:
     }
 
 
-def _drive(stage: Any, item: Any, ctx: Any, pool: FakeWorkerPool, max_steps: int = 60) -> Any:
+def _drive(
+    stage: Any,
+    item: Any,
+    ctx: Any,
+    pool: FakeWorkerPool,
+    max_steps: int = 60,
+    fail_review_panels: bool = False,
+) -> Any:
     """Drive one stage pass to its outcome, mirroring the coordinator loop."""
     entry = stage.on_enter(item, ctx)
     if entry is not None:
@@ -282,6 +289,12 @@ def _drive(stage: Any, item: Any, ctx: Any, pool: FakeWorkerPool, max_steps: int
                 )
                 item.state = result.on_done_state
                 continue
+            if (
+                fail_review_panels
+                and isinstance(result.job, AgentJob)
+                and result.job.descr.startswith("review_panel_")
+            ):
+                pool.script(JobResult(ok=False, error="reviewer crashed"))
             pool.submit(result.job, result.on_done_state)
             _handle, job_result = pool.completion_q.get_nowait()
             stage.on_job_done(item, job_result, ctx)
@@ -303,8 +316,7 @@ def _drive_pr_review_to_agent_error(
     for _ in range(max_passes):
         item.state = "ENTER"
         pool = FakeWorkerPool()
-        pool.script(JobResult(ok=False, error="reviewer crashed"))
-        outcome = _drive(pr_stage, item, ctx, pool)
+        outcome = _drive(pr_stage, item, ctx, pool, fail_review_panels=True)
         assert isinstance(outcome, StageOutcome)
         if outcome.disposition == Disposition.RETRY:
             continue
