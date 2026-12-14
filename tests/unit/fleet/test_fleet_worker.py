@@ -561,6 +561,28 @@ def test_journal_single_writer_replay_and_uncertain_command(tmp_path):
     reopened.close()
 
 
+def test_journal_replays_completed_command_after_reopen(tmp_path):
+    """A completed command replays its stored receipt from a freshly opened journal."""
+    module = modules()
+    state = tmp_path / "state"
+    journal = module.WorkerJournal(state, max_bytes=4096)
+    envelope = command("input", payload={"text": "completed-command"})
+    assert journal.begin(envelope) is None
+    result = {"schema": "hi/fleet/v1", "status": "completed", "commandId": envelope["commandId"]}
+    journal.complete(envelope, result)
+    journal.close()
+
+    reopened = module.WorkerJournal(state, max_bytes=4096)
+    try:
+        before = (state / "receipts.jsonl").read_bytes()
+        assert reopened.begin(envelope) == result
+        changed = {**envelope, "payload": {"text": "changed-command"}}
+        assert reopened.begin(changed)["receipt"]["error"] == "idempotency_conflict"
+        assert (state / "receipts.jsonl").read_bytes() == before
+    finally:
+        reopened.close()
+
+
 def test_auth_home_has_one_owner_across_distinct_state_directories(worker, tmp_path):
     """Do not let two provider processes share a refresh-token owner."""
     module = modules()

@@ -12,6 +12,7 @@ or publishing a duplicate pull request.
 from __future__ import annotations
 
 import json
+import os
 import signal
 import socket
 import subprocess
@@ -40,10 +41,15 @@ WORKSPACE_SCHEMA = "hi/fleet/stage/workspace/v1"
 
 
 def _git(cwd: Path, *arguments: str) -> str:
+    # Drop inherited GIT_* values. A pre-commit hook runs while Git exports
+    # GIT_DIR and GIT_WORK_TREE for the parent repository, and an inherited
+    # value would redirect these fixture commands at that repository.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     return subprocess.check_output(
         ["git", "-C", str(cwd), *arguments],
         text=True,
         timeout=30,
+        env=env,
     ).strip()
 
 
@@ -256,11 +262,30 @@ class Worker:
             if line.strip() and json.loads(line).get("name") == name
         ]
 
-    def provider_call_count(self) -> int:
+    def provider_process_count(self) -> int:
+        """Count provider process starts, not provider turns.
+
+        The fixture wrapper writes one marker for the ``--version`` probe and one
+        for the app-server process, so each worker start adds two records. A
+        replayed stage turn speaks over the existing app-server pipe and adds
+        none.
+        """
         marker = self.state_dir / "provider-calls.jsonl"
         if not marker.exists():
             return 0
         return sum(1 for line in marker.read_text().splitlines() if line.strip())
+
+    def journal_record_count(self, kind: str, key: str) -> int:
+        """Count retained journal records of one ``kind`` for one idempotency key."""
+        journal = self.state_dir / "receipts.jsonl"
+        if not journal.exists():
+            return 0
+        records = (json.loads(line) for line in journal.read_text().splitlines() if line.strip())
+        return sum(
+            1
+            for record in records
+            if record.get("kind") == kind and record.get("value", {}).get("key") == key
+        )
 
     def kill(self) -> None:
         if self._process is not None and self._process.poll() is None:
@@ -401,14 +426,6 @@ def test_stale_generation_is_rejected(workers: list[Worker]) -> None:
     assert worker.publish_records("push") == []
 
 
-@pytest.mark.xfail(
-    reason=(
-        "journal command key is not found in the reloaded journal after a process "
-        "restart, so the stage re-executes instead of replaying the recorded result; "
-        "needs a follow-up on WorkerJournal reload / harness restart (issue #3851)"
-    ),
-    strict=False,
-)
 def test_restart_replays_journal_without_reexecuting() -> None:
     """A killed worker restarts and replays the recorded result without re-running."""
     root = _short_root("single")
@@ -428,16 +445,28 @@ def test_restart_replays_journal_without_reexecuting() -> None:
         )
         first = worker.run_stage(command)
         assert first["status"] == "completed"
-        pushes_before = len(worker.publish_records("push"))
-        provider_before = worker.provider_call_count()
+        key = command["idempotencyKey"]
+        assert worker.journal_record_count("intent", key) == 1
+        assert worker.journal_record_count("receipt", key) == 1
 
         worker.kill()
         worker.restart()
-        # Replaying the same admitted command must not re-execute the provider.
+        # Bind the baseline after the restart. The relaunch appends its own
+        # session and runtime records and spawns one provider process pair, so a
+        # baseline taken before the restart would blame that start on the replay.
+        journal_before = (worker.state_dir / "receipts.jsonl").read_bytes()
+        provider_before = worker.provider_process_count()
+        pushes_before = len(worker.publish_records("push"))
+
+        # Replaying the same admitted command must return the retained receipt
+        # without re-executing the provider turn or appending journal records.
         replay = worker.run_stage(command)
-        assert replay["status"] == "completed"
+        assert replay == first
+        assert (worker.state_dir / "receipts.jsonl").read_bytes() == journal_before
+        assert worker.provider_process_count() == provider_before, "provider re-executed on replay"
         assert len(worker.publish_records("push")) == pushes_before, "duplicate push on replay"
-        assert worker.provider_call_count() == provider_before, "provider re-executed on replay"
+        assert worker.journal_record_count("intent", key) == 1
+        assert worker.journal_record_count("receipt", key) == 1
     finally:
         worker.kill()
         _remove(root)
