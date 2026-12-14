@@ -54,6 +54,18 @@ Install refuses an unsupported platform, a missing Podman executable, or a
 wheel that does not match the catalog. A failed install leaves no active
 record and removes the candidate tree and lock.
 
+### Guest base image
+
+The installer pulls the guest base image and verifies it before it writes the
+deployment lock. The reference and digest come from the release catalog
+(`base_image_ref` and `base_image_digest`). An unconfigured catalog fails the
+install before any host state changes.
+
+The pull uses the host's Podman authentication. For a private registry, run
+`podman login <registry>` before you install. The lock binds the catalog
+digest. If the image is removed from the host after install, re-run the
+installer to restore it.
+
 ## Diagnose
 
 ```python
