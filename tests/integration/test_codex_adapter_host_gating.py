@@ -161,7 +161,9 @@ def test_codex_artifact_missing_requirements_table(
     assert conftest.codex_artifact_missing_requirements(**facts) == expected
 
 
-def test_supported_build_fails_closed_when_sw_vers_is_absent(tmp_path: Path) -> None:
+def test_supported_build_fails_closed_when_sw_vers_is_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A non-macOS host without sw_vers fails the supported-build check."""
     conftest = _load_conftest()
     manifest = tmp_path / "release.json"
@@ -170,7 +172,10 @@ def test_supported_build_fails_closed_when_sw_vers_is_absent(tmp_path: Path) -> 
     def missing_command(*_args: object, **_kwargs: object) -> object:
         raise FileNotFoundError("/usr/bin/sw_vers")
 
-    conftest.subprocess.run = missing_command
+    # monkeypatch restores subprocess.run at teardown. A direct assignment
+    # leaks the stub into every later test in the session: unrelated fixtures
+    # that run git through subprocess.run then fail with this FileNotFoundError.
+    monkeypatch.setattr(conftest.subprocess, "run", missing_command)
     assert conftest._codex_supported_build(manifest) is False
 
 
