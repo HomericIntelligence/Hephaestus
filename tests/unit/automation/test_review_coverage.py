@@ -692,7 +692,7 @@ def test_a_moved_base_keeps_the_effective_diff_and_selects_base_interaction(
     would add reverse base changes and make the content digest drift.
     """
     repo = _init_repo(tmp_path)
-    base = _commit_file(repo, "src/app.py", "v0\n", "base")
+    _commit_file(repo, "src/app.py", "v0\n", "base")
     _commit_file(repo, "docs.md", "docs\n", "docs")
     base = _git(repo, "rev-parse", "HEAD")
     _git(repo, "checkout", "-q", "-b", "feature")
