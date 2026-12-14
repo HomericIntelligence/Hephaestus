@@ -12,7 +12,6 @@ or publishing a duplicate pull request.
 from __future__ import annotations
 
 import json
-import os
 import signal
 import socket
 import subprocess
@@ -25,6 +24,7 @@ from typing import Any
 import pytest
 
 from hephaestus.fleet import worker_cli
+from tests.fixtures.fleet_environment import git_environment
 
 pytestmark = pytest.mark.precommit
 
@@ -40,22 +40,12 @@ TEST_COMMAND = [
 WORKSPACE_SCHEMA = "hi/fleet/stage/workspace/v1"
 
 
-def _git_environment() -> dict[str, str]:
-    """Return the inherited environment without Git repository overrides.
-
-    A pre-commit hook runs while Git exports GIT_DIR and GIT_WORK_TREE for the
-    parent repository. An inherited value would redirect fixture and harness
-    ``git -C <worktree>`` reads at that repository and record a wrong revision.
-    """
-    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-
-
 def _git(cwd: Path, *arguments: str) -> str:
     return subprocess.check_output(
         ["git", "-C", str(cwd), *arguments],
         text=True,
         timeout=30,
-        env=_git_environment(),
+        env=git_environment(),
     ).strip()
 
 
@@ -213,7 +203,7 @@ class Worker:
             str(PROVIDER),
         ]
         self._clear_stale_socket()
-        self._process = subprocess.Popen(command, env=_git_environment())
+        self._process = subprocess.Popen(command, env=git_environment())
         self._wait_for_socket()
 
     def _clear_stale_socket(self) -> None:
@@ -325,7 +315,7 @@ class Worker:
             str(PROVIDER),
         ]
         self._clear_stale_socket()
-        self._process = subprocess.Popen(command, env=_git_environment())
+        self._process = subprocess.Popen(command, env=git_environment())
         self._wait_for_socket()
 
 

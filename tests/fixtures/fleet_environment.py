@@ -1,13 +1,24 @@
-"""Build synthetic unstarted metadata without claiming a live attachment."""
+"""Share fleet test fixtures: synthetic metadata and process environments."""
 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from hephaestus.fleet.attachment import binding_digest
 from hephaestus.fleet.containment import ContainerSpec
 from hephaestus.fleet.environments import EnvironmentLease
+
+
+def git_environment() -> dict[str, str]:
+    """Return the inherited environment without Git repository overrides.
+
+    A pre-commit hook exports ``GIT_DIR`` and ``GIT_WORK_TREE`` for the parent
+    repository. An inherited value would make a ``git -C <worktree>`` read use
+    that repository and record the wrong revision.
+    """
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
 
 
 def environment_lease(
