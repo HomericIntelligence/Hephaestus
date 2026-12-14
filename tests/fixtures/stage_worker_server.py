@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -47,12 +48,24 @@ def _fake_provider(state_dir: Path, inner: list[str]) -> list[str]:
     return [sys.executable, "-c", script]
 
 
+def _git_environment() -> dict[str, str]:
+    """Return the inherited environment without Git repository overrides.
+
+    A pre-commit hook exports ``GIT_DIR`` and ``GIT_WORK_TREE`` for the parent
+    repository. An inherited value would redirect a ``git -C <worktree>`` read
+    at that repository and record the wrong revision.
+    """
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+
 def _publish(monkeypatch_target: Any, state_dir: Path) -> None:
     """Patch the three publish seams to record and succeed without a remote."""
 
     def commit(issue: int, worktree: Path, **kwargs: Any) -> str:
         sha = subprocess.check_output(
-            ["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True
+            ["git", "-C", str(worktree), "rev-parse", "HEAD"],
+            text=True,
+            env=_git_environment(),
         ).strip()
         _record(state_dir, "commit", {"issue": issue, "worktree": str(worktree), "sha": sha})
         return sha

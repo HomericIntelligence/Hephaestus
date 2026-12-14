@@ -40,16 +40,22 @@ TEST_COMMAND = [
 WORKSPACE_SCHEMA = "hi/fleet/stage/workspace/v1"
 
 
+def _git_environment() -> dict[str, str]:
+    """Return the inherited environment without Git repository overrides.
+
+    A pre-commit hook runs while Git exports GIT_DIR and GIT_WORK_TREE for the
+    parent repository. An inherited value would redirect fixture and harness
+    ``git -C <worktree>`` reads at that repository and record a wrong revision.
+    """
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+
 def _git(cwd: Path, *arguments: str) -> str:
-    # Drop inherited GIT_* values. A pre-commit hook runs while Git exports
-    # GIT_DIR and GIT_WORK_TREE for the parent repository, and an inherited
-    # value would redirect these fixture commands at that repository.
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     return subprocess.check_output(
         ["git", "-C", str(cwd), *arguments],
         text=True,
         timeout=30,
-        env=env,
+        env=_git_environment(),
     ).strip()
 
 
@@ -207,7 +213,7 @@ class Worker:
             str(PROVIDER),
         ]
         self._clear_stale_socket()
-        self._process = subprocess.Popen(command)
+        self._process = subprocess.Popen(command, env=_git_environment())
         self._wait_for_socket()
 
     def _clear_stale_socket(self) -> None:
@@ -319,7 +325,7 @@ class Worker:
             str(PROVIDER),
         ]
         self._clear_stale_socket()
-        self._process = subprocess.Popen(command)
+        self._process = subprocess.Popen(command, env=_git_environment())
         self._wait_for_socket()
 
 
@@ -427,7 +433,13 @@ def test_stale_generation_is_rejected(workers: list[Worker]) -> None:
 
 
 def test_restart_replays_journal_without_reexecuting() -> None:
-    """A killed worker restarts and replays the recorded result without re-running."""
+    """A killed worker restarts and replays the recorded result without re-running.
+
+    ``provider_process_count`` counts wrapper process starts, not turns: a turn
+    over the running app-server pipe adds no marker. The unchanged
+    ``receipts.jsonl`` bytes and the one-intent/one-receipt counts prove that no
+    turn ran. The marker guards against a relaunched provider process only.
+    """
     root = _short_root("single")
     worker = Worker(root, 0)
     worker.launch()
@@ -448,6 +460,11 @@ def test_restart_replays_journal_without_reexecuting() -> None:
         key = command["idempotencyKey"]
         assert worker.journal_record_count("intent", key) == 1
         assert worker.journal_record_count("receipt", key) == 1
+        # The harness reads the stage worktree, not a parent repository that an
+        # inherited GIT_DIR would name.
+        commits = worker.publish_records("commit")
+        assert len(commits) == 1, commits
+        assert commits[0]["sha"] == worker.base, commits[0]
 
         worker.kill()
         worker.restart()
@@ -463,7 +480,7 @@ def test_restart_replays_journal_without_reexecuting() -> None:
         replay = worker.run_stage(command)
         assert replay == first
         assert (worker.state_dir / "receipts.jsonl").read_bytes() == journal_before
-        assert worker.provider_process_count() == provider_before, "provider re-executed on replay"
+        assert worker.provider_process_count() == provider_before, "provider restarted on replay"
         assert len(worker.publish_records("push")) == pushes_before, "duplicate push on replay"
         assert worker.journal_record_count("intent", key) == 1
         assert worker.journal_record_count("receipt", key) == 1
