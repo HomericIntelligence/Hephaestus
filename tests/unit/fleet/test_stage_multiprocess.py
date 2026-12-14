@@ -12,6 +12,7 @@ or publishing a duplicate pull request.
 from __future__ import annotations
 
 import json
+import os
 import signal
 import socket
 import subprocess
@@ -271,6 +272,13 @@ class Worker:
             return 0
         return sum(1 for line in marker.read_text().splitlines() if line.strip())
 
+    def turn_count(self) -> int:
+        """Count admitted provider turns recorded by the harness ``_input`` wrapper."""
+        marker = self.state_dir / "turn-calls.jsonl"
+        if not marker.exists():
+            return 0
+        return sum(1 for line in marker.read_text().splitlines() if line.strip())
+
     def journal_record_count(self, kind: str, key: str) -> int:
         """Count retained journal records of one ``kind`` for one idempotency key."""
         journal = self.state_dir / "receipts.jsonl"
@@ -283,13 +291,48 @@ class Worker:
             if record.get("kind") == kind and record.get("value", {}).get("key") == key
         )
 
+    def runtime_pid(self) -> int | None:
+        """Return the last provider pid retained in the journal, if any."""
+        journal = self.state_dir / "receipts.jsonl"
+        if not journal.exists():
+            return None
+        pid: int | None = None
+        for line in journal.read_text().splitlines():
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            if record.get("kind") == "runtime":
+                pid = record.get("value", {}).get("pid")
+        return pid
+
     def kill(self) -> None:
         if self._process is not None and self._process.poll() is None:
             self._process.send_signal(signal.SIGKILL)
             self._process.wait(timeout=10)
 
+    def _wait_for_provider_exit(self, timeout: float = 30.0) -> None:
+        """Wait for the prior provider process to exit after the harness is killed.
+
+        The provider runs in its own session and exits on stdin EOF, but
+        teardown is asynchronous. A relaunch that races the old provider fails
+        preflight while the old runtime pid is alive, or fails to acquire the
+        authentication lock.
+        """
+        pid = self.runtime_pid()
+        if pid is None:
+            return
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        raise RuntimeError(f"prior provider pid {pid} did not exit")
+
     def restart(self) -> None:
         """Relaunch a fresh harness process against the same state directory."""
+        self._wait_for_provider_exit()
         command = [
             sys.executable,
             str(HARNESS),
@@ -425,10 +468,12 @@ def test_stale_generation_is_rejected(workers: list[Worker]) -> None:
 def test_restart_replays_journal_without_reexecuting() -> None:
     """A killed worker restarts and replays the recorded result without re-running.
 
-    ``provider_process_count`` counts wrapper process starts, not turns: a turn
-    over the running app-server pipe adds no marker. The unchanged
-    ``receipts.jsonl`` bytes and the one-intent/one-receipt counts prove that no
-    turn ran. The marker guards against a relaunched provider process only.
+    ``turn_count`` counts admitted provider turns through the harness
+    ``_input`` wrapper, so a second turn is visible even when it speaks over an
+    existing app-server pipe. The unchanged ``receipts.jsonl`` bytes and the
+    one-intent/one-receipt counts also prove that no new journal record was
+    written. ``provider_process_count`` guards against a relaunched provider
+    process only.
     """
     root = _short_root("single")
     worker = Worker(root, 0)
@@ -450,6 +495,7 @@ def test_restart_replays_journal_without_reexecuting() -> None:
         key = command["idempotencyKey"]
         assert worker.journal_record_count("intent", key) == 1
         assert worker.journal_record_count("receipt", key) == 1
+        assert worker.turn_count() == 1
         # The harness reads the stage worktree, not a parent repository that an
         # inherited GIT_DIR would name.
         commits = worker.publish_records("commit")
@@ -463,6 +509,7 @@ def test_restart_replays_journal_without_reexecuting() -> None:
         # baseline taken before the restart would blame that start on the replay.
         journal_before = (worker.state_dir / "receipts.jsonl").read_bytes()
         provider_before = worker.provider_process_count()
+        turns_before = worker.turn_count()
         pushes_before = len(worker.publish_records("push"))
 
         # Replaying the same admitted command must return the retained receipt
@@ -470,6 +517,7 @@ def test_restart_replays_journal_without_reexecuting() -> None:
         replay = worker.run_stage(command)
         assert replay == first
         assert (worker.state_dir / "receipts.jsonl").read_bytes() == journal_before
+        assert worker.turn_count() == turns_before, "provider turn re-executed on replay"
         assert worker.provider_process_count() == provider_before, "provider restarted on replay"
         assert len(worker.publish_records("push")) == pushes_before, "duplicate push on replay"
         assert worker.journal_record_count("intent", key) == 1
