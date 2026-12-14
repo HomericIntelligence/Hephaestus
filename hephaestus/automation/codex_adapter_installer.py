@@ -451,8 +451,8 @@ def stage_guest_image(catalog: LinuxReleaseCatalog) -> None:
     The deployment lock binds the image digest. Writing the lock before the
     image exists on the host produces a deployment that fails at the first
     guest run. Pull by the exact ref@digest, then verify that the local image
-    reports the catalog digest. An unconfigured catalog fails here, before any
-    host state changes.
+    reports the catalog digest. An unconfigured catalog raises before the
+    pull; the install failure path then leaves no lock and no active record.
     """
     ref = catalog.base_image_ref
     digest = catalog.base_image_digest
@@ -464,6 +464,10 @@ def stage_guest_image(catalog: LinuxReleaseCatalog) -> None:
     image = f"{ref}@sha256:{digest}"
     try:
         _podman_run(("pull", image), timeout=_GUEST_IMAGE_PULL_TIMEOUT_SECONDS)
+    except FileNotFoundError as exc:
+        raise LinuxAdapterInstallError(
+            "podman is unavailable on this host; install podman or correct the host check"
+        ) from exc
     except subprocess.CalledProcessError as exc:
         raise LinuxAdapterInstallError(
             f"guest base image pull failed for {image}; check registry "

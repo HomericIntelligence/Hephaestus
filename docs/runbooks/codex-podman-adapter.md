@@ -59,7 +59,8 @@ record and removes the candidate tree and lock.
 The installer pulls the guest base image and verifies it before it writes the
 deployment lock. The reference and digest come from the release catalog
 (`base_image_ref` and `base_image_digest`). An unconfigured catalog fails the
-install before any host state changes.
+install before the lock is written; the failure path leaves no lock and no
+active record.
 
 The pull uses the host's Podman authentication. For a private registry, run
 `podman login <registry>` before you install. The lock binds the catalog

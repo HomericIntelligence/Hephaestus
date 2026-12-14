@@ -221,6 +221,74 @@ def test_stage_guest_image_reports_pull_failure_with_recovery(monkeypatch, tmp_p
         installer.stage_guest_image(catalog)
 
 
+def test_stage_guest_image_reports_a_missing_podman(monkeypatch, tmp_path: Path) -> None:
+    """A missing podman executable maps to a clear error, not a raw OSError."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    def _missing(args, *, timeout):
+        raise FileNotFoundError(2, "No such file or directory: 'podman'")
+
+    monkeypatch.setattr(installer, "_podman_run", _missing)
+    catalog, _, _ = installer.load_linux_release_catalog(_configured_catalog(tmp_path))
+    with pytest.raises(LinuxAdapterInstallError, match="podman"):
+        installer.stage_guest_image(catalog)
+
+
+def test_stage_guest_image_maps_bounded_wait_timeouts(monkeypatch, tmp_path: Path) -> None:
+    """The pull and the inspect timeouts both map to install errors."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    catalog, _, _ = installer.load_linux_release_catalog(_configured_catalog(tmp_path))
+    calls: list[tuple[str, ...]] = []
+
+    def _timeout_on_pull(args, *, timeout):
+        calls.append(tuple(args))
+        raise installer.subprocess.TimeoutExpired(cmd=("podman", *args), timeout=timeout)
+
+    monkeypatch.setattr(installer, "_podman_run", _timeout_on_pull)
+    with pytest.raises(LinuxAdapterInstallError, match="timed out"):
+        installer.stage_guest_image(catalog)
+    assert len(calls) == 1
+
+    def _timeout_on_inspect(args, *, timeout):
+        calls.append(tuple(args))
+        if args[0] == "image":
+            raise installer.subprocess.TimeoutExpired(cmd=("podman", *args), timeout=timeout)
+        return ""
+
+    monkeypatch.setattr(installer, "_podman_run", _timeout_on_inspect)
+    with pytest.raises(LinuxAdapterInstallError, match="verification failed"):
+        installer.stage_guest_image(catalog)
+
+
+def test_install_adapter_cleans_up_when_guest_image_staging_fails(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A staging failure leaves no lock and no active record."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    executable = _fake_executable(tmp_path)
+    _fake_host_codex(monkeypatch, executable)
+
+    def _failing_run(args, *, timeout):
+        raise installer.subprocess.CalledProcessError(1, ("podman", *args))
+
+    monkeypatch.setattr(installer, "_podman_run", _failing_run)
+    wheel = _wheel_bytes(tmp_path)
+    root = tmp_path / "install-root"
+    with pytest.raises(LinuxAdapterInstallError, match="pull failed"):
+        install_adapter(
+            wheel_path=wheel,
+            install_root=root,
+            catalog_path=_configured_catalog(tmp_path),
+            host_platform="linux",
+            host_machine="x86_64",
+            podman_available=True,
+        )
+    assert not (root / "extracted").exists()
+    assert not (root / "deployment-lock.json").exists()
+
+
 def test_install_adapter_stages_the_guest_image_before_writing_the_lock(
     monkeypatch, tmp_path: Path
 ) -> None:
