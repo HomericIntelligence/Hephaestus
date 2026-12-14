@@ -98,8 +98,11 @@ class PrReviewGate(_PrReviewHost):
         if not isinstance(snapshot, ReviewCoverageSnapshot):
             return self._uncovered(item, ctx, "the current review content was not captured")
         try:
-            record = service.read_record(item.pr)
-            decision = service.decide(snapshot, canonical_readable=record is not None)
+            # Readability parity with the merge worker: an unreadable review
+            # store fails closed through the exception path below. decide()
+            # re-reads the coverage record internally.
+            ctx.reviews.read_open(item.pr)
+            decision = service.decide(snapshot, canonical_readable=True)
         except Exception as error:
             logger.warning(
                 "pr_review:%s: coverage evaluation failed (%s)",

@@ -1423,3 +1423,152 @@ def test_delta_review_context_carries_scope_and_change_set(
     assert "Decision: delta" in context
     assert "DELTA CHANGE SET" in context
     assert "a.py" in context
+
+
+class _UnreadableReviewStore:
+    """A review store whose read_open always fails."""
+
+    def read_open(self, pr_number: int) -> Any:
+        raise OSError("review store unavailable")
+
+
+class _FixedReviewStore:
+    """Return one fixed StoredReview from read_open()."""
+
+    def __init__(self, stored: Any) -> None:
+        self._stored = stored
+
+    def read_open(self, pr_number: int) -> Any:
+        return self._stored
+
+
+class _CapturingCoverageService:
+    """Return one fixed snapshot from capture()."""
+
+    def capture(self, **kwargs: Any) -> Any:
+        return _coverage_snapshot()
+
+
+def test_unreadable_canonical_store_prevents_go(make_ctx: Any, make_work_item: Any) -> None:
+    """An unreadable review store fails the unchanged-coverage gate closed."""
+    ctx, github = _coverage_context(make_ctx, "unchanged")
+    ctx = replace(ctx, review_backend=_UnreadableReviewStore())
+    item = _coverage_item(make_work_item)
+
+    outcome = PrReviewStage()._eval(item, ctx)
+
+    assert outcome == StageOutcome(Disposition.FAIL_BACK, "review_coverage_uncovered")
+    assert "mark_pr_implementation_go" not in _names(github)
+
+
+def test_classify_marks_full_when_canonical_store_unreadable(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """Coverage classification fails closed when the review store is unreadable."""
+    from hephaestus.automation.pipeline.stages.pr_review.pr_review_jobs import PrReviewJobs
+
+    ctx, _github = _coverage_context(make_ctx, "unchanged")
+    ctx = replace(ctx, review_backend=_UnreadableReviewStore())
+    item = _coverage_item(make_work_item)
+
+    decision = PrReviewJobs._classify_review_coverage(item, ctx)
+
+    assert decision == "full"
+
+
+def _prior_review_fixture() -> Any:
+    from hephaestus.automation.artifact_store import (
+        FindingHandle,
+        FindingId,
+        Location,
+        ReviewFinding,
+        StoredFinding,
+        StoredReview,
+    )
+
+    finding = ReviewFinding(
+        body="earlier open finding\nsecond line",
+        location=Location(path="a.py", line=3),
+        severity="major",
+    )
+    stored = StoredReview(
+        findings=(
+            StoredFinding(
+                finding=finding,
+                handle=FindingHandle(
+                    finding_id=FindingId.from_finding("a.py", finding.body),
+                    thread_ref="PRRT_test",
+                    backend="github",
+                ),
+            ),
+        )
+    )
+    return stored, StoredReview
+
+
+def test_capture_records_prior_review_text(make_ctx: Any, make_work_item: Any) -> None:
+    """Capture renders earlier open findings for the delta scope."""
+    from hephaestus.automation.pipeline.stages.pr_review.pr_review_jobs import PrReviewJobs
+
+    stored, _stored_review = _prior_review_fixture()
+    ctx = replace(
+        make_ctx(),
+        review_backend=_FixedReviewStore(stored),
+        review_coverage=_CapturingCoverageService(),
+    )
+    item = make_work_item(issue=1, pr=1001, stage=StageName.PR_REVIEW, state="ENTER")
+    item.payload["review_worktree"] = "repo"
+    item.payload["pr_base_sha"] = "a" * 40
+    item.payload["reviewed_pr_head_sha"] = "b" * 40
+
+    PrReviewJobs._capture_review_coverage(item, ctx)
+
+    prior = str(item.payload["review_coverage_prior_review"])
+    assert "[major] a.py: earlier open finding" in prior
+    assert "second line" not in prior
+
+
+def test_capture_clears_prior_review_when_no_open_findings(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """A prior-round digest never survives a capture with no open findings."""
+    from hephaestus.automation.artifact_store import StoredReview
+    from hephaestus.automation.pipeline.stages.pr_review.pr_review_jobs import PrReviewJobs
+
+    ctx = replace(
+        make_ctx(),
+        review_backend=_FixedReviewStore(StoredReview()),
+        review_coverage=_CapturingCoverageService(),
+    )
+    item = make_work_item(issue=1, pr=1001, stage=StageName.PR_REVIEW, state="ENTER")
+    item.payload["review_worktree"] = "repo"
+    item.payload["pr_base_sha"] = "a" * 40
+    item.payload["reviewed_pr_head_sha"] = "b" * 40
+    item.payload["review_coverage_prior_review"] = "stale text"
+
+    PrReviewJobs._capture_review_coverage(item, ctx)
+
+    assert "review_coverage_prior_review" not in item.payload
+
+
+def test_delta_context_includes_earlier_canonical_review(
+    make_ctx: Any, make_work_item: Any
+) -> None:
+    """The delta scope carries the earlier open findings into the round context."""
+    from hephaestus.automation.pipeline.stages.pr_review.pr_review_panel import (
+        PANEL_SCOPE_REVIEW,
+        _snapshot_context,
+    )
+
+    ctx = make_ctx()
+    item = make_work_item(issue=1, pr=1001, stage=StageName.PR_REVIEW, state="ENTER")
+    item.payload["reviewed_pr_head_sha"] = "a" * 40
+    item.payload["pr_base_sha"] = "b" * 40
+    item.payload["review_coverage_decision"] = "delta"
+    item.payload["review_coverage_snapshot"] = _coverage_snapshot()
+    item.payload["review_coverage_prior_review"] = "- [major] a.py: earlier open finding"
+
+    _snapshot, context = _snapshot_context(item, ctx, scope=PANEL_SCOPE_REVIEW)
+
+    assert "EARLIER CANONICAL REVIEW" in context
+    assert "earlier open finding" in context

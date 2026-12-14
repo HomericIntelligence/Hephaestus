@@ -8,6 +8,7 @@ from hephaestus.agents.execution_policy import (
     SessionLifecycle,
 )
 from hephaestus.agents.workspace import SourceLane
+from hephaestus.automation.artifact_store import StoredReview
 from hephaestus.automation.review_contracts import (
     AggregationRequest,
     ParticipantReviewRequest,
@@ -84,6 +85,26 @@ from .pr_review_threads import (
     stage_model,
     stage_timeout,
 )
+
+# Bound the earlier-review digest so a delta scope section stays small even
+# when the prior round left many open findings. The panel bounds it again.
+_MAX_PRIOR_REVIEW_CHARS = 4_000
+
+
+def _render_prior_review(stored: StoredReview) -> str:
+    """Render earlier open findings as bounded plain text for the delta scope.
+
+    Delta and base_interaction rounds need the prior round's open findings in
+    the REVIEW SCOPE section. Body-only findings are not threads, so the
+    OPEN THREADS section alone does not carry them.
+    """
+    lines: list[str] = []
+    for finding in (*stored.findings, *stored.body_only):
+        body = finding.finding.body.strip()
+        first_line = body.splitlines()[0] if body else ""
+        severity = finding.finding.severity or "unspecified"
+        lines.append(f"- [{severity}] {finding.finding.location.path}: {first_line}")
+    return "\n".join(lines)[:_MAX_PRIOR_REVIEW_CHARS]
 
 
 def empty_diff_outcome(item: WorkItem) -> StageOutcome | None:
@@ -365,8 +386,11 @@ class PrReviewJobs(_PrReviewHost):
         if service is None or item.pr is None or not isinstance(snapshot, ReviewCoverageSnapshot):
             return "full"
         try:
-            record = service.read_record(item.pr)
-            decision = service.decide(snapshot, canonical_readable=record is not None)
+            # Readability parity with the merge worker: an unreadable review
+            # store classifies as full through the exception path below.
+            # decide() re-reads the coverage record internally.
+            ctx.reviews.read_open(item.pr)
+            decision = service.decide(snapshot, canonical_readable=True)
         except Exception as error:
             logger.warning(
                 "pr_review:%s: coverage classification failed (%s)",
@@ -414,6 +438,11 @@ class PrReviewJobs(_PrReviewHost):
             item.payload.pop("review_coverage_snapshot", None)
             return
         item.payload["review_coverage_snapshot"] = snapshot
+        prior = _render_prior_review(stored)
+        if prior:
+            item.payload["review_coverage_prior_review"] = prior
+        else:
+            item.payload.pop("review_coverage_prior_review", None)
 
     @staticmethod
     def _cancel_active_panel(item: WorkItem, ctx: StageContext, scope: str) -> None:
