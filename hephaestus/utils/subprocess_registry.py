@@ -22,6 +22,7 @@ import threading
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,38 @@ def process_alive(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def process_running(pid: int) -> bool:
+    """Return whether a positive process ID names a running process.
+
+    Unlike :func:`process_alive`, this function reports false for a zombie. A
+    zombie has exited and holds no resources, so an owner that finds an
+    unreaped zombie must not treat the process as live. A container PID 1
+    often does not reap orphans, and the zombie can then stay visible.
+
+    Args:
+        pid: Positive process ID to probe.
+
+    Returns:
+        True when the process exists and is not a zombie. A permission error
+        means that the process exists, and an unreadable procfs entry keeps
+        the signal probe result.
+
+    Raises:
+        ValueError: If ``pid`` is not positive.
+        OSError: If the operating system reports a signal probe failure other
+            than access denial.
+
+    """
+    if not process_alive(pid):
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return True
+    fields = stat.rsplit(")", 1)[-1].split()
+    return not (fields and fields[0] == "Z")
 
 
 def begin_shutdown() -> None:

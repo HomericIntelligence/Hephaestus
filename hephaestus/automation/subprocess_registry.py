@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     force_kill: Callable[..., tuple[int, ...]]
     live_count: Callable[[], int]
     process_alive: Callable[[int], bool]
+    process_running: Callable[[int], bool]
     shutdown_started: Callable[[], bool]
     supported: Callable[[], bool]
     terminate_all: Callable[..., int]

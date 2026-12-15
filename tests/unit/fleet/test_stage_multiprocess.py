@@ -12,7 +12,6 @@ or publishing a duplicate pull request.
 from __future__ import annotations
 
 import json
-import os
 import signal
 import socket
 import subprocess
@@ -25,6 +24,7 @@ from typing import Any
 import pytest
 
 from hephaestus.fleet import worker_cli
+from hephaestus.utils.subprocess_registry import process_running
 from tests.fixtures.fleet_environment import git_environment
 
 pytestmark = pytest.mark.precommit
@@ -281,15 +281,25 @@ class Worker:
 
     def journal_record_count(self, kind: str, key: str) -> int:
         """Count retained journal records of one ``kind`` for one idempotency key."""
+        return sum(1 for record in self.journal_command_records(key) if record.get("kind") == kind)
+
+    def journal_command_records(self, key: str) -> list[dict[str, Any]]:
+        """Return retained intent and receipt records for one idempotency key.
+
+        ``poll()`` can append session or event records after a command
+        response, so compare the command records, not the raw journal bytes.
+        """
         journal = self.state_dir / "receipts.jsonl"
         if not journal.exists():
-            return 0
-        records = (json.loads(line) for line in journal.read_text().splitlines() if line.strip())
-        return sum(
-            1
-            for record in records
-            if record.get("kind") == kind and record.get("value", {}).get("key") == key
-        )
+            return []
+        return [
+            record
+            for record in (
+                json.loads(line) for line in journal.read_text().splitlines() if line.strip()
+            )
+            if record.get("kind") in {"intent", "receipt"}
+            and record.get("value", {}).get("key") == key
+        ]
 
     def runtime_pid(self) -> int | None:
         """Return the last provider pid retained in the journal, if any."""
@@ -316,16 +326,15 @@ class Worker:
         The provider runs in its own session and exits on stdin EOF, but
         teardown is asynchronous. A relaunch that races the old provider fails
         preflight while the old runtime pid is alive, or fails to acquire the
-        authentication lock.
+        authentication lock. ``process_running`` treats an unreaped zombie as
+        dead, because a container PID 1 can keep the zombie visible.
         """
         pid = self.runtime_pid()
         if pid is None:
             return
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
+            if not process_running(pid):
                 return
             time.sleep(0.05)
         raise RuntimeError(f"prior provider pid {pid} did not exit")
@@ -470,10 +479,10 @@ def test_restart_replays_journal_without_reexecuting() -> None:
 
     ``turn_count`` counts admitted provider turns through the harness
     ``_input`` wrapper, so a second turn is visible even when it speaks over an
-    existing app-server pipe. The unchanged ``receipts.jsonl`` bytes and the
-    one-intent/one-receipt counts also prove that no new journal record was
-    written. ``provider_process_count`` guards against a relaunched provider
-    process only.
+    existing app-server pipe. The unchanged intent and receipt records for the
+    key and the one-intent/one-receipt counts also prove that no new command
+    record was written. ``provider_process_count`` guards against a relaunched
+    provider process only.
     """
     root = _short_root("single")
     worker = Worker(root, 0)
@@ -507,16 +516,16 @@ def test_restart_replays_journal_without_reexecuting() -> None:
         # Bind the baseline after the restart. The relaunch appends its own
         # session and runtime records and spawns one provider process pair, so a
         # baseline taken before the restart would blame that start on the replay.
-        journal_before = (worker.state_dir / "receipts.jsonl").read_bytes()
+        command_records_before = worker.journal_command_records(key)
         provider_before = worker.provider_process_count()
         turns_before = worker.turn_count()
         pushes_before = len(worker.publish_records("push"))
 
         # Replaying the same admitted command must return the retained receipt
-        # without re-executing the provider turn or appending journal records.
+        # without re-executing the provider turn or appending command records.
         replay = worker.run_stage(command)
         assert replay == first
-        assert (worker.state_dir / "receipts.jsonl").read_bytes() == journal_before
+        assert worker.journal_command_records(key) == command_records_before
         assert worker.turn_count() == turns_before, "provider turn re-executed on replay"
         assert worker.provider_process_count() == provider_before, "provider restarted on replay"
         assert len(worker.publish_records("push")) == pushes_before, "duplicate push on replay"

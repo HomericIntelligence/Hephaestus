@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -264,6 +265,27 @@ def test_process_alive_maps_only_missing_process_to_false(
     monkeypatch.setattr(os, "kill", failed)
     with pytest.raises(OSError, match="injected signal failure"):
         reg.process_alive(123)
+
+
+def test_process_running_reports_an_unreaped_child_as_stopped() -> None:
+    """A zombie has exited, so a retained pid must not read as running."""
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                fields = Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[-1].split()
+            except OSError:
+                pytest.skip("procfs is unavailable")
+            if fields and fields[0] == "Z":
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("child did not become a zombie")
+        assert reg.process_alive(child.pid) is True
+        assert reg.process_running(child.pid) is False
+    finally:
+        child.wait()
 
 
 def test_process_alive_sleeping_child() -> None:

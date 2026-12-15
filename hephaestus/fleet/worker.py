@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sys
 import time
 from collections.abc import Callable
@@ -40,6 +39,7 @@ from hephaestus.fleet.provider import (
     ProviderError,
 )
 from hephaestus.fleet.session_output import retain_command
+from hephaestus.utils.subprocess_registry import process_running
 
 _REQUESTS = {
     "item/commandExecution/requestApproval": "waiting_approval",
@@ -259,13 +259,8 @@ class FleetWorker:
             raise RuntimeError("generation_change_requires_reconciliation")
         if self.journal.runtime_uncertain:
             raise RuntimeError("prior_provider_cleanup_requires_reconciliation")
-        if self.journal.runtime_pid is not None:
-            try:
-                os.kill(self.journal.runtime_pid, 0)
-            except ProcessLookupError:
-                pass
-            else:
-                raise RuntimeError("prior_provider_may_be_running")
+        if self.journal.runtime_pid is not None and process_running(self.journal.runtime_pid):
+            raise RuntimeError("prior_provider_may_be_running")
 
     def start(self) -> None:
         """Fence prior processes before acquiring a new provider runtime."""
