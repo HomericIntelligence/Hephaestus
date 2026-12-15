@@ -128,6 +128,15 @@ class StageGitHub(Protocol):
         """Return title/body/head metadata; checkout later derives the review diff."""
         pass
 
+    def pr_diff(self, pr_number: int) -> str | None:
+        """Read the current live pull-request diff, or ``None`` on a failed read.
+
+        The review body preflight uses this read immediately before publication
+        so a moved source line demotes a finding instead of failing the review.
+        The stage does not compare a reviewed head with this read.
+        """
+        pass
+
     def discover_plan(self, issue_number: int) -> PlanDiscoveryResult:
         """Return the tri-state actor-owned plan-discovery outcome."""
         pass

@@ -27,6 +27,10 @@ class PrReviewGate(_PrReviewHost):
 
         Any unresolved thread, or a finding the diff could not place inline,
         means NO-GO. The review budget is counted per completed review.
+
+        GO is decided from the fresh GitHub state. This gate does not compare
+        the reviewed head with the current head: delta coverage is out of scope
+        for #3836.
         """
         if item.pr is None:
             return StageOutcome(Disposition.FINISH_FAIL, "no_pr")

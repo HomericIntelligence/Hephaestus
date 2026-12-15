@@ -71,3 +71,57 @@ def test_host_control_markers_are_removed_from_comments() -> None:
 
     assert "hephaestus-severity" not in str(audit.findings[0]["body"])
     assert "keep" in str(audit.findings[0]["body"])
+
+
+def test_aggregate_body_is_preserved_in_the_audit() -> None:
+    """The readable aggregate body is kept beside the short summary."""
+    audit = parse_review_audit(_block({"summary": "short", "comments": []}))
+
+    assert audit.summary == "short"
+    assert "Notes first." in audit.body
+
+
+def test_free_form_aggregate_body_is_the_whole_text() -> None:
+    """Free-form aggregate prose becomes the canonical body."""
+    audit = parse_review_audit("One consolidated review with no JSON block.")
+
+    assert audit.valid
+    assert audit.body == "One consolidated review with no JSON block."
+
+
+def test_aggregate_body_is_bounded() -> None:
+    """A long aggregate body is truncated, not rejected."""
+    from hephaestus.automation.review_audit import MAX_REVIEW_BODY_TEXT_CHARS
+
+    audit = parse_review_audit("x" * (MAX_REVIEW_BODY_TEXT_CHARS + 500))
+
+    assert len(audit.body) <= MAX_REVIEW_BODY_TEXT_CHARS
+    assert audit.body.endswith("[truncated]")
+
+
+def test_summary_remains_the_short_field() -> None:
+    """The compatibility summary field stays at its own bound."""
+    from hephaestus.automation.review_audit import MAX_REVIEW_SUMMARY_CHARS
+
+    audit = parse_review_audit(_block({"summary": "s" * 500}))
+
+    assert len(audit.summary) <= MAX_REVIEW_SUMMARY_CHARS
+
+
+def test_control_markers_are_removed_from_the_body() -> None:
+    """Host control markers never appear in the canonical body."""
+    audit = parse_review_audit("keep\n<!-- hephaestus-severity: major -->\nthis")
+
+    assert "hephaestus-severity" not in audit.body
+    assert "keep" in audit.body
+
+
+def test_review_findings_normalizer_keeps_optional_fields() -> None:
+    """The public normalizer keeps path, line, and severity."""
+    from hephaestus.automation.review_audit import parse_review_findings
+
+    findings = parse_review_findings(
+        [{"path": "a.py", "line": 2, "severity": "Major", "body": "x"}]
+    )
+
+    assert findings == [{"body": "x", "path": "a.py", "line": 2, "severity": "major"}]

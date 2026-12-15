@@ -24,7 +24,9 @@ from hephaestus.io.utils import write_secure
 from hephaestus.utils.file_lock import file_lock
 
 SCHEMA_VERSION = 1
-type ArtifactKind = Literal["review", "amendment"]
+STREAM_SCHEMA_VERSION = 1
+type ArtifactKind = Literal["review", "amendment", "feedback-integration"]
+type StreamRole = Literal["participant", "aggregate"]
 
 #: One-shot decomposition generation runs under their own session role, so a
 #: generation conversation can never resume or replay an iterative review
@@ -119,6 +121,34 @@ class PlanReviewSession:
     round_index: int
     plan_revision: int
     plan_fingerprint: str
+    state: str
+    artifacts: tuple[PlanReviewArtifact, ...]
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class PlanReviewStream:
+    """Durable identity and transcript of one panel participant or aggregate.
+
+    Each review-panel stream has its own record and artifact directory. A
+    participant transcript never mix with another participant or with the
+    aggregate stream.
+    """
+
+    schema_version: int
+    stream_key: str
+    role: StreamRole
+    provider: str
+    model: str
+    reviewer_config: dict[str, object]
+    reviewer_config_fingerprint: str
+    session_key: str
+    session_id: str | None
+    session_binding: str | None
+    plan_revision: int
+    plan_fingerprint: str
+    round_index: int
     state: str
     artifacts: tuple[PlanReviewArtifact, ...]
     created_at: str
@@ -361,7 +391,7 @@ class PlanReviewSessionStore:
                 raise PlanReviewSessionLostError("review session artifact metadata is invalid")
             bounded_values = (
                 artifact.sequence >= 0,
-                artifact.kind in {"review", "amendment"},
+                artifact.kind in {"review", "amendment", "feedback-integration"},
                 artifact.round_index >= 0,
                 artifact.plan_revision >= 1,
                 bool(artifact.plan_fingerprint),
@@ -473,6 +503,285 @@ class PlanReviewSessionStore:
         with suppress(FileNotFoundError):
             pointer.unlink()
         return record
+
+    # -- Review-panel streams -------------------------------------------------
+
+    @staticmethod
+    def _stream_digest(stream_key: str) -> str:
+        """Return the stable file identity for one panel stream key."""
+        if not isinstance(stream_key, str) or not stream_key:
+            raise ValueError("plan-review stream key must be non-empty")
+        return sha256(stream_key.encode("utf-8")).hexdigest()
+
+    def stream_record_path(self, stream_key: str) -> Path:
+        """Return the durable record path for one panel stream."""
+        return self.root / "streams" / f"stream-{self._stream_digest(stream_key)}.json"
+
+    def stream_artifact_path(self, stream_key: str, sequence: int) -> Path:
+        """Return one immutable stream transcript artifact path."""
+        digest = self._stream_digest(stream_key)
+        return self.root / "streams" / "artifacts" / digest / f"{sequence:04d}.txt"
+
+    def start_stream(
+        self,
+        *,
+        stream_key: str,
+        role: StreamRole,
+        provider: str,
+        model: str,
+        reviewer_config: Mapping[str, object],
+        plan_revision: int,
+        plan_fingerprint: str,
+        round_index: int,
+        reset: bool = False,
+    ) -> PlanReviewStream:
+        """Create or recover one panel stream.
+
+        A changed role, provider, model, configuration, plan revision, or plan
+        fingerprint starts a fresh session for the same stream key. A completed
+        stream is recovered as recorded until an explicit reset.
+        """
+        if role not in {"participant", "aggregate"}:
+            raise ValueError("plan-review stream role is invalid")
+        record_path = self.stream_record_path(stream_key)
+        with file_lock(record_path.with_suffix(".lock"), require_exclusive=True):
+            current = self.recover_stream(stream_key)
+            if (
+                current is not None
+                and not reset
+                and (
+                    current.state != "recovery-required"
+                    and current.role == role
+                    and current.provider == provider
+                    and current.model == model
+                    and current.reviewer_config == dict(reviewer_config)
+                    and current.plan_revision == plan_revision
+                    and current.plan_fingerprint == plan_fingerprint
+                )
+            ):
+                return current
+            cycletime = self._now()
+            config = dict(reviewer_config)
+            config_digest = sha256(
+                json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            record = PlanReviewStream(
+                schema_version=STREAM_SCHEMA_VERSION,
+                stream_key=stream_key,
+                role=role,
+                provider=provider,
+                model=model,
+                reviewer_config=config,
+                reviewer_config_fingerprint=config_digest,
+                session_key=stream_key,
+                session_id=None,
+                session_binding=None,
+                plan_revision=plan_revision,
+                plan_fingerprint=plan_fingerprint,
+                round_index=round_index,
+                state="starting",
+                artifacts=(),
+                created_at=cycletime,
+                updated_at=cycletime,
+            )
+            self._write_stream(record)
+            return record
+
+    def recover_stream(self, stream_key: str) -> PlanReviewStream | None:
+        """Recover one panel stream, or None when no record exists."""
+        path = self.stream_record_path(stream_key)
+        try:
+            path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        return self.load_stream(stream_key)
+
+    def load_stream(self, stream_key: str) -> PlanReviewStream:
+        """Load and validate one panel stream record."""
+        raw = json.loads(self.stream_record_path(stream_key).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("schema_version") != STREAM_SCHEMA_VERSION:
+            raise PlanReviewSessionLostError("review stream record schema is invalid")
+        if raw.get("stream_key") != stream_key:
+            raise PlanReviewSessionLostError("review stream identity does not match")
+        try:
+            artifacts = tuple(PlanReviewArtifact(**entry) for entry in raw.pop("artifacts"))
+            record = PlanReviewStream(artifacts=artifacts, **raw)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise PlanReviewSessionLostError("review stream record is invalid") from exc
+        self._validate_stream(record)
+        if tuple(a.sequence for a in artifacts) != tuple(range(len(artifacts))):
+            raise PlanReviewSessionLostError("review stream artifact sequence is invalid")
+        return record
+
+    def _validate_stream(self, record: PlanReviewStream) -> None:  # noqa: C901
+        """Reject malformed panel stream identity and artifact references."""
+        required_text = (
+            record.stream_key,
+            record.provider,
+            record.session_key,
+            record.reviewer_config_fingerprint,
+            record.plan_fingerprint,
+            record.created_at,
+            record.updated_at,
+        )
+        if not all(isinstance(value, str) and value for value in required_text):
+            raise PlanReviewSessionLostError("review stream text fields are invalid")
+        if record.role not in {"participant", "aggregate"}:
+            raise PlanReviewSessionLostError("review stream role is invalid")
+        if not isinstance(record.model, str):
+            raise PlanReviewSessionLostError("review stream model is invalid")
+        if record.state not in {"starting", "active", "completed", "recovery-required"}:
+            raise PlanReviewSessionLostError("review stream state is invalid")
+        if (
+            not isinstance(record.round_index, int)
+            or record.round_index < 0
+            or not isinstance(record.plan_revision, int)
+            or record.plan_revision < 1
+        ):
+            raise PlanReviewSessionLostError("review stream round or revision is invalid")
+        if not isinstance(record.reviewer_config, dict):
+            raise PlanReviewSessionLostError("review stream configuration is invalid")
+        if record.session_id is not None and (
+            not isinstance(record.session_id, str) or not record.session_id
+        ):
+            raise PlanReviewSessionLostError("review stream session id is invalid")
+        if record.session_binding is not None:
+            if not isinstance(record.session_binding, str):
+                raise PlanReviewSessionLostError("review stream session binding is invalid")
+            try:
+                binding = AgentSessionBinding.from_json(record.session_binding)
+            except PiSessionBindingError as exc:
+                raise PlanReviewSessionLostError(
+                    "review stream session binding is invalid"
+                ) from exc
+            if binding.session_id != record.session_id:
+                raise PlanReviewSessionLostError("review stream session binding identity mismatch")
+        for artifact in record.artifacts:
+            if artifact.kind not in {"review", "amendment", "feedback-integration"}:
+                raise PlanReviewSessionLostError("review stream artifact kind is invalid")
+            expected = str(
+                self.stream_artifact_path(record.stream_key, artifact.sequence).relative_to(
+                    self.root
+                )
+            )
+            if artifact.path != expected:
+                raise PlanReviewSessionLostError("review stream artifact path is invalid")
+
+    def bind_stream_session(
+        self,
+        stream_key: str,
+        session_id: str,
+        session_binding: AgentSessionBinding | None = None,
+    ) -> PlanReviewStream:
+        """Checkpoint one panel stream's provider identity."""
+        if not session_id:
+            raise ValueError("review stream session id must be non-empty")
+        with file_lock(
+            self.stream_record_path(stream_key).with_suffix(".lock"),
+            require_exclusive=True,
+        ):
+            record = self.load_stream(stream_key)
+            if record.session_id not in {None, session_id}:
+                raise PlanReviewSessionLostError("provider returned a different stream session")
+            binding_json = session_binding.to_json() if session_binding is not None else None
+            if record.session_binding not in {None, binding_json}:
+                raise PlanReviewSessionLostError("provider returned a different stream binding")
+            return self._update_stream(
+                record,
+                session_id=session_id,
+                session_binding=binding_json or record.session_binding,
+                state="active",
+            )
+
+    def append_stream_artifact(
+        self,
+        stream_key: str,
+        *,
+        kind: ArtifactKind,
+        content: str,
+        round_index: int,
+        plan_revision: int,
+        plan_fingerprint: str,
+    ) -> PlanReviewStream:
+        """Append one digest-checked artifact to one stream, idempotently."""
+        record_path = self.stream_record_path(stream_key)
+        with file_lock(record_path.with_suffix(".lock"), require_exclusive=True):
+            record = self.load_stream(stream_key)
+            digest = sha256(content.encode("utf-8")).hexdigest()
+            if record.artifacts:
+                latest = record.artifacts[-1]
+                if (
+                    latest.kind == kind
+                    and latest.round_index == round_index
+                    and latest.plan_revision == plan_revision
+                    and latest.plan_fingerprint == plan_fingerprint
+                    and latest.digest == digest
+                ):
+                    return record
+            sequence = len(record.artifacts)
+            path = self.stream_artifact_path(stream_key, sequence)
+            write_secure(path, content)
+            artifact = PlanReviewArtifact(
+                sequence=sequence,
+                kind=kind,
+                round_index=round_index,
+                plan_revision=plan_revision,
+                plan_fingerprint=plan_fingerprint,
+                path=str(path.relative_to(self.root)),
+                digest=digest,
+            )
+            return self._update_stream(
+                record,
+                artifacts=(*record.artifacts, artifact),
+                round_index=round_index,
+                plan_revision=plan_revision,
+                plan_fingerprint=plan_fingerprint,
+            )
+
+    def stream_transcript(self, stream_key: str) -> str:
+        """Return the complete verified transcript for one panel stream."""
+        record = self.load_stream(stream_key)
+        sections: list[str] = []
+        for artifact in record.artifacts:
+            path = self.root / artifact.path
+            try:
+                content = path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise PlanReviewSessionLostError("review stream artifact is missing") from exc
+            if sha256(content.encode("utf-8")).hexdigest() != artifact.digest:
+                raise PlanReviewSessionLostError("review stream artifact digest mismatch")
+            sections.append(content)
+        return "\n\n".join(sections)
+
+    def mark_stream_recovery_required(self, stream_key: str) -> PlanReviewStream:
+        """Make one panel stream's provider loss durable and non-resumable."""
+        return self._update_stream(self.load_stream(stream_key), state="recovery-required")
+
+    def complete_stream(self, stream_key: str) -> PlanReviewStream:
+        """Mark one panel stream complete."""
+        return self._update_stream(self.load_stream(stream_key), state="completed")
+
+    @staticmethod
+    def _now() -> str:
+        return datetime.now(UTC).isoformat()
+
+    def _update_stream(self, record: PlanReviewStream, **changes: Any) -> PlanReviewStream:
+        raw = asdict(record)
+        raw.update(changes)
+        raw["updated_at"] = self._now()
+        artifacts = tuple(
+            entry if isinstance(entry, PlanReviewArtifact) else PlanReviewArtifact(**entry)
+            for entry in raw.pop("artifacts")
+        )
+        updated = PlanReviewStream(artifacts=artifacts, **raw)
+        self._write_stream(updated)
+        return updated
+
+    def _write_stream(self, record: PlanReviewStream) -> None:
+        write_secure(
+            self.stream_record_path(record.stream_key),
+            json.dumps(asdict(record), indent=2, sort_keys=True) + "\n",
+        )
 
     def _update(self, record: PlanReviewSession, **changes: Any) -> PlanReviewSession:
         raw = asdict(record)

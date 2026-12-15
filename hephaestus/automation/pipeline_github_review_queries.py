@@ -11,9 +11,26 @@ from hephaestus.automation.github_api import pull_request_reviews_page_query, st
 from .pipeline_github_contract import _PipelineGitHubHost
 from .pipeline_github_transport import logger
 
+#: A larger live diff is not used for placement; the checkout diff stays.
+MAX_PR_DIFF_CHARS = 2_000_000
+
 
 class PipelineGitHubReviewQueries(_PipelineGitHubHost):
     """Provide complete and stable pull-request review snapshots."""
+
+    def pr_diff(self, pr_number: int) -> str | None:
+        """Read the live pull-request diff, or ``None`` when it cannot be used."""
+        try:
+            result = self._gh(["pr", "diff", str(pr_number)], check=False)
+        except (subprocess.SubprocessError, RuntimeError, OSError) as exc:
+            logger.warning("PR #%s: live diff read failed: %s", pr_number, exc)
+            return None
+        if result.returncode != 0:
+            return None
+        diff = result.stdout or ""
+        if not diff.strip() or len(diff) > MAX_PR_DIFF_CHARS:
+            return None
+        return diff
 
     def pr_review_context(self, pr_number: int) -> dict[str, str] | None:
         """Read PR metadata before the checkout proves its exact base and head.

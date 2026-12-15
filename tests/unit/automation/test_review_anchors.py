@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from hephaestus.automation.review_anchors import place_findings, valid_review_positions
+from hephaestus.automation.review_anchors import (
+    place_findings,
+    valid_review_positions,
+)
 
 _DIFF = "--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,3 @@\n x = 1\n+y = 2\n z = 3\n"
 
