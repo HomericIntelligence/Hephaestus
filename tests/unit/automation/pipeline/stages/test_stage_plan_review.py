@@ -3879,7 +3879,9 @@ class TestPlanReviewPanelFollowups:
         )
         stage = PlanReviewStage()
         assert stage.on_enter(item, ctx) is None
-        self._drive_to_aggregate(stage, item, ctx, participant_text="round one finding")
+        first_aggregate = self._drive_to_aggregate(
+            stage, item, ctx, participant_text="round one finding"
+        )
 
         cycle_id = str(item.payload["plan_review_cycle_id"])
         stream_key = f"plan-review:{cycle_id}:participant:slot-0"
@@ -3907,7 +3909,26 @@ class TestPlanReviewPanelFollowups:
         assert job.resume_session_id is None
         assert job.execution_request is not None
         assert job.execution_request.lifecycle is SessionLifecycle.START_NEW
+        assert job.require_new_session is True
         assert "round one finding" in job.prompt_kwargs["review_transcript"]
+
+        from hephaestus.agents.invocation_config import session_uuid
+
+        # The provider identity must differ, not only the key string.
+        assert session_uuid("Hephaestus", 713, job.session_key, "", cwd=tmp_path) != session_uuid(
+            "Hephaestus", 713, before.session_key, "", cwd=tmp_path
+        )
+
+        stage.on_job_done(
+            item, JobResult(ok=True, value="round two finding", session_id="p0b"), ctx
+        )
+        second_slot_one = stage.step(item, ctx)
+        assert isinstance(second_slot_one, JobRequest)
+        stage.on_job_done(item, JobResult(ok=True, value="round two second", session_id="p1b"), ctx)
+        second_aggregate = stage.step(item, ctx)
+        assert isinstance(second_aggregate, JobRequest)
+        assert isinstance(second_aggregate.job, AgentJob)
+        assert second_aggregate.job.session_key != first_aggregate.job.session_key
 
     def test_aggregator_failure_writes_no_label_and_charges_no_round(
         self, make_ctx: Any, make_work_item: Any, tmp_path: Path

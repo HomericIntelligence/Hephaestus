@@ -621,8 +621,8 @@ class PlanReviewSessionStore:
             raise PlanReviewSessionLostError("review stream identity does not match")
         try:
             artifacts = tuple(PlanReviewArtifact(**entry) for entry in raw.pop("artifacts"))
-            # Records written before #3948 carry no generation. Their single
-            # session identity is generation one.
+            # Records written before #3948 carry no generation and the bare
+            # stream key. They are the first generation of that stream.
             raw.setdefault("session_generation", 1)
             record = PlanReviewStream(artifacts=artifacts, **raw)
         except (KeyError, TypeError, ValueError) as exc:
@@ -660,6 +660,18 @@ class PlanReviewSessionStore:
             raise PlanReviewSessionLostError("review stream round or revision is invalid")
         if not isinstance(record.session_generation, int) or record.session_generation < 1:
             raise PlanReviewSessionLostError("review stream session generation is invalid")
+        # The session key must belong to the recorded generation. A record
+        # written before #3948 has generation one and the bare stream key.
+        expected_session_key = self._stream_session_key(
+            record.stream_key, record.session_generation
+        )
+        allowed_session_keys = {expected_session_key}
+        if record.session_generation == 1:
+            allowed_session_keys.add(record.stream_key)
+        if record.session_key not in allowed_session_keys:
+            raise PlanReviewSessionLostError(
+                "review stream session key does not match its generation"
+            )
         if not isinstance(record.reviewer_config, dict):
             raise PlanReviewSessionLostError("review stream configuration is invalid")
         if record.session_id is not None and (

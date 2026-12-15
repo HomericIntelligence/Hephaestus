@@ -617,3 +617,73 @@ def test_recovery_required_stream_starts_a_fresh_session(tmp_path: Path) -> None
     assert fresh.state == "starting"
     assert fresh.session_generation == original.session_generation + 1
     assert fresh.session_key != original.session_key
+
+
+def test_stream_session_key_must_match_its_generation(tmp_path: Path) -> None:
+    """An inconsistent stream identity fails closed instead of resuming."""
+    store = _store(tmp_path)
+    config = {"model_selection_format": 1, "reasoning_effort": ""}
+    record = store.start_stream(
+        stream_key="plan-review:cycle-5:participant:slot-0",
+        role="participant",
+        provider="claude",
+        model="",
+        reviewer_config=config,
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+        round_index=0,
+    )
+    path = store.stream_record_path(record.stream_key)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["session_generation"] = 2
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(PlanReviewSessionLostError, match="session key"):
+        store.recover_stream(record.stream_key)
+
+
+def test_legacy_stream_record_loads_as_generation_one(tmp_path: Path) -> None:
+    """A record written before #3948 keeps its bare key as generation one."""
+    store = _store(tmp_path)
+    config = {"model_selection_format": 1, "reasoning_effort": ""}
+    record = store.start_stream(
+        stream_key="plan-review:cycle-6:participant:slot-0",
+        role="participant",
+        provider="claude",
+        model="",
+        reviewer_config=config,
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+        round_index=0,
+    )
+    path = store.stream_record_path(record.stream_key)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload.pop("session_generation")
+    payload["session_key"] = record.stream_key
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    legacy = store.recover_stream(record.stream_key)
+
+    assert legacy is not None
+    assert legacy.session_generation == 1
+    assert legacy.session_key == record.stream_key
+
+
+def test_bind_stream_session_rejects_a_different_identity(tmp_path: Path) -> None:
+    """A stream never adopts a second provider session."""
+    store = _store(tmp_path)
+    config = {"model_selection_format": 1, "reasoning_effort": ""}
+    record = store.start_stream(
+        stream_key="plan-review:cycle-7:participant:slot-0",
+        role="participant",
+        provider="claude",
+        model="",
+        reviewer_config=config,
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+        round_index=0,
+    )
+    store.bind_stream_session(record.stream_key, "session-one")
+
+    with pytest.raises(PlanReviewSessionLostError, match="different stream session"):
+        store.bind_stream_session(record.stream_key, "session-two")

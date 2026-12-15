@@ -562,6 +562,10 @@ def test_panel_slots_use_distinct_session_keys_and_do_not_resume_the_legacy_revi
     ]
     assert len({job.session_key for job in panel}) == len(panel)
     assert all(job.resume_session_id is None for job in panel)
+    # The key embeds (pr, head, scope), so an existing transcript under it is
+    # this panel's own conversation. A re-run after a journal clear resumes it
+    # instead of failing the create request with a session collision.
+    assert all(job.require_new_session is False for job in panel)
 
 
 def test_free_form_aggregate_is_a_valid_review(make_ctx: Any, make_work_item: Any) -> None:
