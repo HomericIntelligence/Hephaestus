@@ -583,6 +583,22 @@ def test_journal_replays_completed_command_after_reopen(tmp_path):
         reopened.close()
 
 
+def test_journal_reloads_the_provider_start_time(tmp_path):
+    """A reopened journal retains the provider start time with the PID."""
+    module = modules()
+    state = tmp_path / "state"
+    journal = module.WorkerJournal(state, max_bytes=4096)
+    journal.append("runtime", {"pid": 4321, "startTime": 98765})
+    journal.close()
+
+    reopened = module.WorkerJournal(state, max_bytes=4096)
+    try:
+        assert reopened.runtime_pid == 4321
+        assert reopened.runtime_start_time == 98765
+    finally:
+        reopened.close()
+
+
 def test_auth_home_has_one_owner_across_distinct_state_directories(worker, tmp_path):
     """Do not let two provider processes share a refresh-token owner."""
     module = modules()

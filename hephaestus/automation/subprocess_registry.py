@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     process_alive: Callable[[int], bool]
     process_group_running: Callable[[int], bool]
     process_running: Callable[[int], bool]
+    process_start_time: Callable[[int], int | None]
     shutdown_started: Callable[[], bool]
     stop_process_group: Callable[..., bool]
     supported: Callable[[], bool]

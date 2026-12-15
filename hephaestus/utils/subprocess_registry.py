@@ -27,6 +27,9 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 _HAVE_KILLPG = hasattr(os, "killpg") and hasattr(os, "getpgid")
+#: True when this host shows process state in procfs. A macOS host has no
+#: procfs, so a process-state read cannot work there.
+_HAVE_PROCFS = Path("/proc/self/stat").is_file()
 _lock = threading.Lock()
 _live_pgids: set[int] = set()
 _shutdown_started = False
@@ -105,6 +108,10 @@ def process_running(pid: int) -> bool:
     finds an unreaped record must not treat the process as live. A container
     PID 1 often does not reap orphans, and the record can then stay visible.
 
+    A host without procfs cannot show a terminal state. There the function
+    returns the signal-probe result, because that result is the only available
+    evidence.
+
     Args:
         pid: Positive process ID to probe.
 
@@ -121,6 +128,10 @@ def process_running(pid: int) -> bool:
     """
     if not process_alive(pid):
         return False
+    if not _HAVE_PROCFS:
+        # A signal probe cannot tell a zombie from a live process. Keep its
+        # result, because this host has no process state to read.
+        return True
     try:
         fields = _stat_fields(pid)
     except OSError:
@@ -131,13 +142,49 @@ def process_running(pid: int) -> bool:
     return not (fields and fields[0] in _TERMINAL_STATES)
 
 
+def process_start_time(pid: int) -> int | None:
+    """Return one process start time in clock ticks since boot.
+
+    The start time tells two processes with the same ID apart. A retained ID
+    from a journal can name a different process after a restart.
+
+    Args:
+        pid: Positive process ID to read.
+
+    Returns:
+        The start time, or ``None`` when the host has no procfs, and when the
+        entry is missing, unreadable, or too short.
+
+    Raises:
+        ValueError: If ``pid`` is not positive.
+
+    """
+    if pid <= 0:
+        msg = "pid must be positive"
+        raise ValueError(msg)
+    if not _HAVE_PROCFS:
+        return None
+    try:
+        fields = _stat_fields(pid)
+    except OSError:
+        return None
+    if fields is None or len(fields) < 20:
+        return None
+    try:
+        # Stat field 22 counts clock ticks from boot to this process start.
+        return int(fields[19])
+    except ValueError:
+        return None
+
+
 def process_group_running(pgid: int) -> bool:
     """Return whether a process group has a member that can still execute.
 
     A zombie keeps its group membership until its owner reaps it, so a signal
     probe cannot tell a group of dead processes from a group with a live tool
-    descendant. On Linux this function reads each member state from procfs.
-    Elsewhere it falls back to the leader state.
+    descendant. On a host with procfs this function reads each member state
+    from procfs. On a host without procfs it reports the group as running while
+    the signal probe succeeds.
 
     Args:
         pgid: Positive process-group ID to probe.
@@ -159,7 +206,6 @@ def process_group_running(pgid: int) -> bool:
         raise ValueError(msg)
     if not _HAVE_KILLPG:
         return process_running(pgid)
-    probe_denied = False
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
@@ -167,7 +213,11 @@ def process_group_running(pgid: int) -> bool:
     except PermissionError:
         # Access denial proves that the group exists. The procfs scan below
         # gives the state of each member that this process can read.
-        probe_denied = True
+        logger.debug("process group %s denies the signal probe", pgid)
+    if not _HAVE_PROCFS:
+        # The signal probe above proved that the group exists, and this host
+        # cannot show a terminal member. Do not report a live group as stopped.
+        return True
     try:
         entries = os.listdir("/proc")
     except OSError:
@@ -188,9 +238,10 @@ def process_group_running(pgid: int) -> bool:
         seen_member = True
         if fields[0] not in _TERMINAL_STATES:
             return True
-    # A member that this process cannot read can still run after a denied
-    # probe, so keep the conservative result when no member was readable.
-    return probe_denied and not seen_member
+    # The probe proved that the group exists. A member that the kernel hides
+    # from this process can still run, so report the group as running when no
+    # member was readable.
+    return not seen_member
 
 
 def stop_process_group(pgid: int, *, wait_s: float = TERM_GRACE_S) -> bool:
@@ -200,17 +251,23 @@ def stop_process_group(pgid: int, *, wait_s: float = TERM_GRACE_S) -> bool:
     outlived their group leader. The function sends ``SIGTERM``, waits up to
     ``wait_s`` seconds, then sends ``SIGKILL``.
 
+    The caller supplies a group ID that it recorded earlier. A process ID can
+    be reused after its owner exits, so the caller must make sure that the
+    group still belongs to the recorded process before it calls this function.
+    This function addresses the group ID alone.
+
     Args:
         pgid: Positive process-group ID to stop.
         wait_s: Seconds to wait for each member to honour ``SIGTERM``.
 
     Returns:
-        True when no live group member remains.
+        True when no live group member remains. A signal that access denies
+        leaves the group unconfirmed, and the function returns False.
 
     Raises:
         ValueError: If ``pgid`` is not positive.
         OSError: If the operating system reports a signal failure other than
-            a missing group.
+            a missing group or access denial.
 
     """
     if pgid <= 0:
@@ -224,6 +281,9 @@ def stop_process_group(pgid: int, *, wait_s: float = TERM_GRACE_S) -> bool:
         os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
         return True
+    except PermissionError:
+        logger.warning("cannot signal process group %s: access denied", pgid)
+        return False
     grace_s = max(wait_s, 0.0)
     deadline = time.monotonic() + grace_s
     while time.monotonic() < deadline:
@@ -234,6 +294,9 @@ def stop_process_group(pgid: int, *, wait_s: float = TERM_GRACE_S) -> bool:
         os.killpg(pgid, signal.SIGKILL)
     except ProcessLookupError:
         return True
+    except PermissionError:
+        logger.warning("cannot kill process group %s: access denied", pgid)
+        return False
     deadline = time.monotonic() + grace_s
     while time.monotonic() < deadline:
         if not process_group_running(pgid):

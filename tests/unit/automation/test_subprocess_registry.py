@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -269,7 +270,7 @@ def test_process_alive_maps_only_missing_process_to_false(
 
 def test_process_running_reports_an_unreaped_child_as_stopped() -> None:
     """A zombie has exited, so a retained pid must not read as running."""
-    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
     try:
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -284,6 +285,7 @@ def test_process_running_reports_an_unreaped_child_as_stopped() -> None:
             pytest.fail("child did not become a zombie")
         assert reg.process_alive(child.pid) is True
         assert reg.process_running(child.pid) is False
+        # The child leads its own group, so this group holds one zombie only.
         assert reg.process_group_running(child.pid) is False
     finally:
         child.wait()
@@ -372,6 +374,69 @@ def test_process_running_accepts_a_non_utf8_process_name() -> None:
     finally:
         child.kill()
         child.wait()
+
+
+def test_process_running_uses_the_signal_probe_without_procfs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host without procfs must report a live process as running."""
+    monkeypatch.setattr(reg, "_HAVE_PROCFS", False)
+    monkeypatch.setattr(reg, "process_alive", lambda _pid: True)
+
+    assert reg.process_running(123) is True
+
+    monkeypatch.setattr(reg, "process_alive", lambda _pid: False)
+
+    assert reg.process_running(123) is False
+
+
+def test_process_start_time_identifies_a_running_process() -> None:
+    """The start time separates two processes that hold the same ID."""
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    try:
+        start_time = reg.process_start_time(child.pid)
+        if start_time is None:
+            pytest.skip("procfs is unavailable")
+        assert start_time > 0
+        assert reg.process_start_time(os.getpid()) is not None
+    finally:
+        child.kill()
+        child.wait()
+    assert reg.process_start_time(child.pid) is None
+
+
+def test_process_start_time_rejects_a_nonpositive_pid() -> None:
+    """A nonpositive ID cannot name a process."""
+    with pytest.raises(ValueError, match="pid must be positive"):
+        reg.process_start_time(0)
+
+
+@skip_no_pg
+def test_process_group_running_reports_a_live_group_without_procfs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A successful group probe must keep a live group reported as running."""
+    monkeypatch.setattr(reg, "_HAVE_PROCFS", False)
+    monkeypatch.setattr(os, "killpg", lambda _pgid, _sig: None)
+
+    assert reg.process_group_running(123) is True
+
+
+@skip_no_pg
+def test_process_group_running_reports_a_missing_group_without_procfs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A group probe that finds no group reports the group as stopped."""
+
+    def _missing(_pgid: int, _sig: int) -> None:
+        raise ProcessLookupError
+
+    monkeypatch.setattr(reg, "_HAVE_PROCFS", False)
+    monkeypatch.setattr(os, "killpg", _missing)
+
+    assert reg.process_group_running(123) is False
 
 
 class _LiveMemberPath:
@@ -486,3 +551,44 @@ def test_process_alive_sleeping_child() -> None:
     finally:
         _stop(proc)
     assert reg.process_alive(proc.pid) is False
+
+
+@skip_no_pg
+def test_stop_process_group_escalates_to_sigkill() -> None:
+    """A child that ignores SIGTERM must die on the SIGKILL escalation."""
+    proc = _spawn(_IGNORES_SIGTERM)
+    try:
+        assert reg.stop_process_group(proc.pid, wait_s=0.2) is True
+        assert reg.process_group_running(proc.pid) is False
+    finally:
+        _stop(proc)
+
+
+@skip_no_pg
+def test_stop_process_group_reports_an_unconfirmed_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A group that survives both signals is reported as not stopped."""
+    monkeypatch.setattr(reg, "process_group_running", lambda _pgid: True)
+    monkeypatch.setattr(os, "killpg", lambda _pgid, _sig: None)
+
+    assert reg.stop_process_group(123, wait_s=0.01) is False
+
+
+@skip_no_pg
+def test_stop_process_group_reports_a_denied_signal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Access denial leaves the group unconfirmed instead of raising."""
+    monkeypatch.setattr(reg, "process_group_running", lambda _pgid: True)
+    signs: list[int] = []
+
+    def _deny_kill(_pgid: int, sign: int) -> None:
+        signs.append(sign)
+        if sign == signal.SIGKILL:
+            raise PermissionError
+
+    monkeypatch.setattr(os, "killpg", _deny_kill)
+
+    assert reg.stop_process_group(123, wait_s=0.01) is False
+    assert signs == [signal.SIGTERM, signal.SIGKILL]

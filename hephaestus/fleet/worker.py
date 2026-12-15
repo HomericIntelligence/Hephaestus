@@ -39,7 +39,11 @@ from hephaestus.fleet.provider import (
     ProviderError,
 )
 from hephaestus.fleet.session_output import retain_command
-from hephaestus.utils.subprocess_registry import process_running, stop_process_group
+from hephaestus.utils.subprocess_registry import (
+    process_running,
+    process_start_time,
+    stop_process_group,
+)
 
 _REQUESTS = {
     "item/commandExecution/requestApproval": "waiting_approval",
@@ -267,6 +271,16 @@ class FleetWorker:
         pid = self.journal.runtime_pid
         if pid is None:
             return
+        recorded_start = self.journal.runtime_start_time
+        current_start = process_start_time(pid)
+        if (
+            recorded_start is not None
+            and current_start is not None
+            and current_start != recorded_start
+        ):
+            # The journal ID now names a different process. A signal to its
+            # group would hit a process that this worker does not own.
+            raise RuntimeError("prior_provider_pid_reused")
         if process_running(pid):
             raise RuntimeError("prior_provider_may_be_running")
         if not stop_process_group(pid):
@@ -290,7 +304,10 @@ class FleetWorker:
         # Persist the measured version before any turn so offline export does
         # not need to start the provider or read its installation.
         self.journal.append("provider", {"name": "codex", "version": version})
-        self.journal.append("runtime", {"pid": process.pid})
+        self.journal.append(
+            "runtime",
+            {"pid": process.pid, "startTime": process_start_time(process.pid)},
+        )
         for session in list(self.journal.sessions.values()):
             if not session.get("released", False):
                 self._activity(session, "disconnected", "restart_requires_resume")

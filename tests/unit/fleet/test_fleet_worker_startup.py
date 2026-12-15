@@ -15,7 +15,7 @@ import pytest
 from hephaestus.fleet.journal import WorkerJournal
 from hephaestus.fleet.provider import ProviderError
 from hephaestus.fleet.worker import FleetWorker
-from hephaestus.utils.subprocess_registry import process_alive
+from hephaestus.utils.subprocess_registry import process_alive, process_start_time
 
 pytestmark = pytest.mark.precommit
 FIXTURE = Path(__file__).parents[2] / "fixtures" / "fleet_provider.py"
@@ -118,6 +118,22 @@ def test_preflight_rejects_a_running_provider(unstarted_worker: FleetWorker) -> 
         child.wait()
 
 
+def test_preflight_rejects_a_reused_provider_pid(unstarted_worker: FleetWorker) -> None:
+    """A retained pid that names another process must not receive a signal."""
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        current = process_start_time(child.pid)
+        if current is None:
+            pytest.skip("procfs start time is unavailable")
+        unstarted_worker.journal.append("runtime", {"pid": child.pid, "startTime": current + 1})
+        with pytest.raises(RuntimeError, match="prior_provider_pid_reused"):
+            unstarted_worker.preflight()
+        assert child.poll() is None
+    finally:
+        child.kill()
+        child.wait()
+
+
 def test_preflight_ignores_an_unreaped_provider_zombie(unstarted_worker: FleetWorker) -> None:
     """A zombie provider holds no lock, so preflight must not block a restart."""
     child = subprocess.Popen([sys.executable, "-c", "pass"])
@@ -156,6 +172,7 @@ def test_start_records_uncertainty_before_provider_launch(
     ]
     assert providers == [{"name": "codex", "version": "0.153.4"}]
     assert worker.journal.runtime_pid == worker.provider.process.pid
+    assert worker.journal.runtime_start_time == process_start_time(worker.provider.process.pid)
     assert worker.journal.runtime_uncertain is False
 
 

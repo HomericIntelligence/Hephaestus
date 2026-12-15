@@ -44,6 +44,7 @@ class WorkerJournal:
         self.jobs: dict[str, dict[str, Any]] = {}
         self.events: list[dict[str, Any]] = []
         self.runtime_pid: int | None = None
+        self.runtime_start_time: int | None = None
         self.runtime_uncertain = False
         self.generation = 0
         self.draining = False
@@ -95,6 +96,7 @@ class WorkerJournal:
             self.events.append(value)
         elif kind == "runtime":
             self.runtime_pid = value.get("pid")
+            self.runtime_start_time = value.get("startTime")
             self.runtime_uncertain = value.get("uncertain", False)
         elif kind == "generation":
             self.generation = value["generation"]
