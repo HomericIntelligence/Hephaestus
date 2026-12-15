@@ -143,7 +143,10 @@ def process_group_running(pgid: int) -> bool:
         pgid: Positive process-group ID to probe.
 
     Returns:
-        True when a group member is not in a terminal state.
+        True when a group member is not in a terminal state. A signal probe
+        that access denies shows that the group exists. The function then reads
+        the state of each member that it can read. It keeps True when it can
+        read no member of the group.
 
     Raises:
         ValueError: If ``pgid`` is not positive.
@@ -156,18 +159,22 @@ def process_group_running(pgid: int) -> bool:
         raise ValueError(msg)
     if not _HAVE_KILLPG:
         return process_running(pgid)
+    probe_denied = False
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
-        pass
+        # Access denial proves that the group exists. The procfs scan below
+        # gives the state of each member that this process can read.
+        probe_denied = True
     try:
         entries = os.listdir("/proc")
     except OSError:
         # A signal probe cannot see a zombie, so keep the conservative result.
         return True
     target = str(pgid).encode()
+    seen_member = False
     for name in entries:
         if not name.isdigit():
             continue
@@ -178,9 +185,12 @@ def process_group_running(pgid: int) -> bool:
             continue
         if fields is None or len(fields) < 3 or fields[2] != target:
             continue
+        seen_member = True
         if fields[0] not in _TERMINAL_STATES:
             return True
-    return False
+    # A member that this process cannot read can still run after a denied
+    # probe, so keep the conservative result when no member was readable.
+    return probe_denied and not seen_member
 
 
 def stop_process_group(pgid: int, *, wait_s: float = TERM_GRACE_S) -> bool:

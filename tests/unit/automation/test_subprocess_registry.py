@@ -374,6 +374,82 @@ def test_process_running_accepts_a_non_utf8_process_name() -> None:
         child.wait()
 
 
+class _LiveMemberPath:
+    """Serve one fixed procfs stat record for each process ID."""
+
+    def __init__(self, _path: str) -> None:
+        pass
+
+    def read_bytes(self) -> bytes:
+        return b"123 (group member) S 1 123 123 0 -1 0"
+
+
+class _UnreadableMemberPath:
+    """Refuse each procfs read, as for a foreign group."""
+
+    def __init__(self, _path: str) -> None:
+        pass
+
+    def read_bytes(self) -> bytes:
+        raise PermissionError
+
+
+@skip_no_pg
+@pytest.mark.parametrize("state", [b"Z", b"X", b"x"])
+def test_process_group_running_reports_a_readable_dead_member_after_denial(
+    monkeypatch: pytest.MonkeyPatch, state: bytes
+) -> None:
+    """A readable terminal member proves that the denied group has exited."""
+
+    def _denied(_pgid: int, _sig: int) -> None:
+        raise PermissionError
+
+    class _TerminalPath:
+        def __init__(self, _path: str) -> None:
+            pass
+
+        def read_bytes(self) -> bytes:
+            return b"123 (group member) " + state + b" 1 123 123 0 -1 0"
+
+    monkeypatch.setattr(os, "killpg", _denied)
+    monkeypatch.setattr(os, "listdir", lambda _path: ["123"])
+    monkeypatch.setattr(reg, "Path", _TerminalPath)
+
+    assert reg.process_group_running(123) is False
+
+
+@skip_no_pg
+def test_process_group_running_keeps_true_when_a_denied_group_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unreadable member can run, so denial keeps the conservative result."""
+
+    def _denied(_pgid: int, _sig: int) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(os, "killpg", _denied)
+    monkeypatch.setattr(os, "listdir", lambda _path: ["123"])
+    monkeypatch.setattr(reg, "Path", _UnreadableMemberPath)
+
+    assert reg.process_group_running(123) is True
+
+
+@skip_no_pg
+def test_process_group_running_reports_a_live_member_after_denial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A readable live member keeps a denied group reported as running."""
+
+    def _denied(_pgid: int, _sig: int) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(os, "killpg", _denied)
+    monkeypatch.setattr(os, "listdir", lambda _path: ["123"])
+    monkeypatch.setattr(reg, "Path", _LiveMemberPath)
+
+    assert reg.process_group_running(123) is True
+
+
 @skip_no_pg
 def test_process_group_running_sees_a_descendant_after_leader_exit() -> None:
     """A tool descendant keeps the group alive after its leader exits."""
