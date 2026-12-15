@@ -1402,6 +1402,30 @@ def test_a_publication_failure_does_not_advance_coverage(
     assert service.advanced == []
 
 
+def test_base_interaction_decision_is_recorded_verbatim(make_ctx: Any, make_work_item: Any) -> None:
+    """The journal records the actual coverage decision, not a delta alias."""
+    service = _AdvanceCoverage()
+    ctx = replace(make_ctx(), review_coverage=service)
+    item = _post_apply_item(make_work_item)
+    item.payload["review_coverage_decision"] = "base_interaction"
+    request = ReconcilePrReviewRequest(
+        issue_number=1,
+        pr_number=1001,
+        findings=FrozenJson.snapshot([]),
+        review_diff=_DIFF,
+        deadline_s=60.0,
+        resolved_thread_ids=(),
+        feedback=FrozenJson.snapshot({}),
+        summary="ok",
+    )
+    item.payload[pr_review_post._PR_REVIEW_RECEIPT] = _reconciled(request)
+
+    PrReviewStage()._post_apply(item, ctx)
+
+    assert len(service.advanced) == 1
+    assert service.advanced[0]["decision"] == "base_interaction"
+
+
 def test_delta_review_context_carries_scope_and_change_set(
     make_ctx: Any, make_work_item: Any
 ) -> None:
