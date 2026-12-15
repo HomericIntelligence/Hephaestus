@@ -1261,6 +1261,7 @@ def test_unchanged_coverage_approves_without_a_new_audit(
 
     outcome = PrReviewStage()._eval(item, ctx)
 
+    assert isinstance(outcome, StageOutcome)
     assert outcome.disposition is Disposition.ADVANCE
     assert "mark_pr_implementation_go" in _names(github)
 

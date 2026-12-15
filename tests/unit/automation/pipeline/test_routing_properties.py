@@ -58,6 +58,10 @@ _REASON_BUDGET: dict[str, str | None] = {
     # like plan_not_go: it leaves the stage rather than retrying it, so it
     # consumes no retry budget.
     "stale_plan_recheck": None,
+    # review_coverage_uncovered re-enters review without consuming a counter:
+    # the uncovered path returns before the gate's round bookkeeping, and the
+    # stage's own pr_review_hard cap bounds repeated re-entry.
+    "review_coverage_uncovered": None,
     "already_implementation_go_pr": None,
     "review_retained_after_rebase": None,
     "head_changed": None,
