@@ -139,7 +139,7 @@ def reviewer_agent(base_agent: str, iteration: int) -> str:
 
 
 def _is_valid_agent(agent: str) -> bool:
-    """Return True for a known agent, reviewer token, cycle token, or recovery key."""
+    """Return True for a known agent, reviewer token, cycle token, recovery key, or panel key."""
     if agent in _ALL_AGENTS:
         return True
     # Accept the reviewer_agent() form: "<base>-r<N>".
@@ -154,6 +154,14 @@ def _is_valid_agent(agent: str) -> bool:
             r"requirements-recovery(?:-review)?:[0-9]+:[0-9a-f]+",
             r"plan-decomposition-generator:[0-9a-f]{64}",
             r"plan-decomposition-reviewer:[0-9a-f]{64}:[0-9a-f]{64}",
+            # Review panel session keys (#3928, #3932, #3939). The panel
+            # state machine compares recorded session ids against these keys,
+            # so each key is its own session lineage. Opaque tokens keep the
+            # segment shape without pinning journal-derived id formats.
+            r"review-panel:[^:]+:reviewer:[^:]+",
+            r"review-panel:[^:]+:aggregator",
+            r"plan-review:[^:]+:participant:[^:]+",
+            r"plan-review:[^:]+:round:[0-9]+:aggregate",
         )
     )
 
@@ -191,8 +199,10 @@ def _joined_session_name(
             f"unknown agent {agent!r}; must be one of {sorted(_ALL_AGENTS)} "
             f"or a scoped reviewer token (e.g. 'plan-reviewer-r0'), "
             f"a plan-reviewer-cycle-<uuid> token, a recovery key "
-            f"('requirements-recovery:<issue>:<hex>'), or a plan decomposition "
-            f"session key"
+            f"('requirements-recovery:<issue>:<hex>'), a plan decomposition "
+            f"session key, or a review panel session key "
+            f"('review-panel:<round>:reviewer:<slot>', "
+            f"'plan-review:<cycle>:participant:<slot>')"
         )
     repo_s = repo.strip()
     if not repo_s:

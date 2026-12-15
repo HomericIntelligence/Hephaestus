@@ -2839,6 +2839,33 @@ class TestWorkerPoolSubmitComplete:
         assert result.ok is True
         assert "Test output" in str(result.value)
 
+    def test_claude_panel_session_key_reaches_the_cli(
+        self,
+        pool: WorkerPool,
+        completion_q: CompletionQueue,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A panel session key passes the session-naming gate (#3939).
+
+        The worker passes the job's session key as the session agent. Before
+        the fix, ``session_name`` rejected panel keys with
+        ``ValueError: unknown agent`` and the job failed before the CLI ran.
+        """
+        panel_key = "review-panel:pr-1001-abc123def456-review:reviewer:slot-0"
+        job = _agent_job(session_agent="pr-reviewer", session_key=panel_key)
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        with (
+            patch(f"{_WP}.resolve_agent", return_value="claude"),
+            patch("hephaestus.agents.claude_invoke._run_tracked") as stub_run,
+        ):
+            stub_run.return_value = MagicMock(stdout="ok", stderr="", returncode=0)
+            pool.submit(job, StageName.IMPLEMENTATION)
+            _handle, result = completion_q.get(timeout=10)
+
+        assert result.ok is True, (result.error, result.stdout_tail, result.stderr_tail)
+
     @pytest.mark.parametrize(
         "prompt",
         [

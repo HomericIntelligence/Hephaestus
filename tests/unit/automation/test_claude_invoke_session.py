@@ -25,6 +25,7 @@ from hephaestus.automation.agent_config import (
     AGENT_PLAN_REVIEWER,
     AGENT_PLANNER,
     session_jsonl_path,
+    session_name,
     session_uuid,
 )
 
@@ -1065,3 +1066,71 @@ class TestRequirementsRecoverySessionKeys:
         # The recovery key reaches the CLI only via the identity; the
         # ``claude --name`` display name must stay name-safe (no ``:``).
         assert ":" not in argv[argv.index("--name") + 1]
+
+
+class TestReviewPanelSessionKeys:
+    """#3939: review panel session keys start a real Claude session.
+
+    The pr_review panel (#3932) and the plan_review panel (#3928) name every
+    participant session with a panel key. ``session_name`` raised
+    ``ValueError: unknown agent`` for these keys, so each Claude reviewer job
+    failed before the CLI ran and no panel could publish a review.
+    """
+
+    @pytest.mark.parametrize(
+        "agent",
+        [
+            "review-panel:pr-3938-d6882c305d26-review:reviewer:slot-0",
+            "review-panel:pr-3938-d6882c305d26-review:aggregator",
+            "plan-review:cycle-7:participant:slot-0",
+            "plan-review:cycle-7:round:1:aggregate",
+        ],
+    )
+    def test_panel_key_reaches_the_claude_cli(
+        self, stub_run: MagicMock, fake_home: Path, agent: str
+    ) -> None:
+        cwd = fake_home / "work"
+        cwd.mkdir()
+
+        out, sid = invoke_claude_with_session(
+            repo="repo",
+            issue=3938,
+            agent=agent,
+            prompt="review",
+            model="model",
+            cwd=cwd,
+        )
+
+        assert out == "ok"
+        assert sid
+        argv = _argv(stub_run.call_args)
+        assert "--session-id" in argv
+        # The panel key reaches the CLI only via the identity; the
+        # ``claude --name`` display name must stay name-safe (no ``:``).
+        assert ":" not in argv[argv.index("--name") + 1]
+
+    @pytest.mark.parametrize(
+        "agent",
+        [
+            "review-panel::reviewer:slot-0",
+            "review-panel:pr-3938-d6882c305d26-review:reviewer:",
+            "review-panel:pr-3938-d6882c305d26-review:reviewer:slot-0:extra",
+            "review-panel:pr-3938-d6882c305d26-review:aggregator:extra",
+            "plan-review:cycle-7:participant:",
+            "plan-review:cycle-7:round:x:aggregate",
+            "reviewpanel:pr-3938:reviewer:slot-0",
+        ],
+        ids=[
+            "empty-round",
+            "empty-slot",
+            "extra-reviewer-segment",
+            "extra-aggregator-segment",
+            "empty-plan-slot",
+            "nonnumeric-plan-round",
+            "misspelled-prefix",
+        ],
+    )
+    def test_malformed_panel_key_stays_rejected(self, agent: str) -> None:
+        """The validator admits the panel key families, not any string."""
+        with pytest.raises(ValueError, match="unknown agent"):
+            session_name("repo", 3938, agent)
