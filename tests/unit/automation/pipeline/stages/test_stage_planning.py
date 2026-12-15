@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1047,7 +1048,12 @@ class TestPlanningSourceWorkspacePreparation:
             "_direct_scope_base_sha": first_revision,
         }
         item = make_work_item(issue=2998, state="ADVISE_WAIT", payload=payload)
-        ctx = make_ctx(paths=paths, config=replace(make_ctx().config, force=True))
+        ctx = make_ctx(
+            paths=paths,
+            config=replace(make_ctx().config, force=True),
+            # Real Git deadlines use the host monotonic clock, not the fake stage ticker.
+            now_fn=time.monotonic,
+        )
         stage = PlanningStage()
         item.state = "ENTER"
         item.payload["_synced_default_branch_sha"] = first_revision
