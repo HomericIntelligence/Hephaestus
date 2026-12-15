@@ -765,16 +765,13 @@ class PrReviewReconciled:
     unresolved_threads: FrozenJson
     body_only_findings: FrozenJson = field(default_factory=_empty_frozen_list)
     publication_id: str = ""
-    round_id: str = ""
-    source_digest: str = ""
 
     def __post_init__(self) -> None:
         """Validate the snapshots."""
         _json_root(self.unresolved_threads, list, "unresolved_threads")
         _json_root(self.body_only_findings, list, "body_only_findings")
-        for value in (self.publication_id, self.round_id, self.source_digest):
-            if not isinstance(value, str):
-                raise ValueError("review receipt identity fields must be strings")
+        if not isinstance(self.publication_id, str):
+            raise ValueError("review receipt identity fields must be strings")
 
 
 @dataclass(frozen=True)

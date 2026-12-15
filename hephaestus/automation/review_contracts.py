@@ -1267,38 +1267,6 @@ class ReviewCoverageRecord(_ReviewContract):
 
 
 @dataclass(frozen=True, slots=True)
-class CanonicalReviewReceipt(_ReviewContract):
-    """Identify one readable canonical review publication."""
-
-    backend: str
-    publication_id: str
-    round_id: str
-    source_digest: str
-    readable: bool = True
-
-    def __post_init__(self) -> None:
-        """Validate one canonical review receipt."""
-        _ReviewContract.__post_init__(self)
-        _bounded_text(self.backend, field_name="backend", max_chars=64)
-        _bounded_text(self.publication_id, field_name="publication_id", max_chars=256)
-        _identifier(self.round_id, field_name="round_id")
-        _sha256(self.source_digest, field_name="source_digest")
-        _exact_bool(self.readable, field_name="readable")
-
-    @classmethod
-    def from_dict(cls, payload: object) -> Self:
-        """Decode one canonical review receipt from exact JSON data."""
-        data = _contract_fields(cls, payload)
-        return cls(
-            backend=cast(str, data["backend"]),
-            publication_id=cast(str, data["publication_id"]),
-            round_id=cast(str, data["round_id"]),
-            source_digest=cast(str, data["source_digest"]),
-            readable=cast(bool, data["readable"]),
-        )
-
-
-@dataclass(frozen=True, slots=True)
 class StageRequest(_ReviewContract):
     """Carry one transport-neutral stage request.
 

@@ -273,12 +273,11 @@ class PrReviewPost(_PrReviewHost):
             if isinstance((value := finding.get(key)), str) and value
         ]
         previous_decision = str(item.payload.get("review_coverage_decision") or "full")
+        # Record the actual coverage decision; the journal field is descriptive.
         decision = (
-            "delta"
-            if previous_decision in {"delta", "base_interaction"}
+            previous_decision
+            if previous_decision in {"unchanged", "delta", "base_interaction"}
             else "full"
-            if previous_decision != "unchanged"
-            else "unchanged"
         )
         round_id = str(item.payload.get("review_panel_round_id") or snapshot.source.snapshot_id)
         now_iso = datetime.fromtimestamp(ctx.now(), tz=UTC).isoformat()
