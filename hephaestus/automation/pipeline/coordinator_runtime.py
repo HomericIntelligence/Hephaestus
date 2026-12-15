@@ -105,6 +105,8 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         root = ct._effective_repo_root(self.config, repo)
         from hephaestus.automation.learning_journal import LearningJournalStore
         from hephaestus.automation.plan_review_session import PlanReviewSessionStore
+        from hephaestus.automation.review_coverage_journal import ReviewCoverageJournal
+        from hephaestus.automation.review_source_capture import ReviewCoverageService
         from hephaestus.git.source_worktree import SourceWorkspaceManager
 
         def source_workspaces() -> SourceWorkspaceManager:
@@ -149,6 +151,12 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
                 claim_registry=self._learning_claim_registry,
             ),
             plan_review_sessions=PlanReviewSessionStore(learning_state_dir),
+            review_coverage=ReviewCoverageService(
+                journal=ReviewCoverageJournal(learning_state_dir()),
+                backend=getattr(self.config, "artifact_backend", "github-issue-comment"),
+                org=self.config.org,
+                repo=repo,
+            ),
             cancellation=self.shutdown,
             plan_review_session_resets=set(self.config.reset_plan_review_sessions),
             branch_worktree_owner_status=self._branch_worktree_owner_status,

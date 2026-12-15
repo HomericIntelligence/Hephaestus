@@ -1,5 +1,6 @@
 import contextlib
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
@@ -8,6 +9,7 @@ from hephaestus.automation.pipeline_github_reviews import (
     render_review_body,
 )
 from hephaestus.automation.review_audit import parse_review_audit
+from hephaestus.automation.review_contracts import ReviewCoverageSnapshot
 from hephaestus.automation.review_panel import ReviewPanelError
 from hephaestus.automation.review_panel_journal import (
     ReviewPanelJournalError,
@@ -241,6 +243,64 @@ class PrReviewPost(_PrReviewHost):
         )
 
     @staticmethod
+    def _advance_review_coverage(
+        item: WorkItem,
+        ctx: StageContext,
+        receipt: PrReviewReconciled,
+        unresolved: list[dict[str, object]],
+        body_only: object,
+    ) -> None:
+        """Advance coverage only after a readable canonical review exists.
+
+        The canonical review was published and read back before this method
+        runs. A validation-only round does not review content and must not
+        advance coverage.
+        """
+        service = getattr(ctx, "review_coverage", None)
+        snapshot = item.payload.get("review_coverage_snapshot")
+        if service is None or item.pr is None:
+            return
+        if item.payload.get(_COMMENT_VALIDATION_ONLY):
+            return
+        if not isinstance(snapshot, ReviewCoverageSnapshot):
+            return
+        body_findings = body_only if isinstance(body_only, list) else []
+        open_ids = [
+            str(value)
+            for finding in (*unresolved, *body_findings)
+            if isinstance(finding, dict)
+            for key in ("finding_id", "thread_id", "id")
+            if isinstance((value := finding.get(key)), str) and value
+        ]
+        previous_decision = str(item.payload.get("review_coverage_decision") or "full")
+        # Record the actual coverage decision; the journal field is descriptive.
+        decision = (
+            previous_decision
+            if previous_decision in {"unchanged", "delta", "base_interaction"}
+            else "full"
+        )
+        round_id = str(item.payload.get("review_panel_round_id") or snapshot.source.snapshot_id)
+        now_iso = datetime.fromtimestamp(ctx.now(), tz=UTC).isoformat()
+        try:
+            service.advance(
+                snapshot,
+                decision=decision,
+                reason="the canonical review covers the current content",
+                canonical_publication_id=receipt.publication_id or f"pr-{item.pr}",
+                canonical_round_id=round_id,
+                canonical_source_digest=snapshot.source.content_digest,
+                open_finding_ids=open_ids,
+                now_iso=now_iso,
+            )
+        except Exception as error:
+            logger.warning(
+                "pr_review:%s: could not advance coverage (%s)",
+                item.issue,
+                type(error).__name__,
+            )
+            item.payload["review_coverage_advance_failed"] = True
+
+    @staticmethod
     def _on_reconciliation_done(item: WorkItem, result: JobResult) -> None:
         """Store the reconciliation receipt, or count the failure."""
         if not result.ok:
@@ -277,6 +337,7 @@ class PrReviewPost(_PrReviewHost):
         body_only = receipt.body_only_findings.thaw()
         item.payload["unresolved_threads"] = unresolved
         item.payload["review_body_only_findings"] = body_only if isinstance(body_only, list) else []
+        self._advance_review_coverage(item, ctx, receipt, unresolved, body_only)
         if item.payload.pop(_COMMENT_VALIDATION_ONLY, None):
             # Validating answers settles threads. It does not approve the pull request.
             item.payload.pop("review_audit", None)

@@ -1,4 +1,5 @@
 import contextlib
+from pathlib import Path
 
 from hephaestus.agents.execution_policy import (
     AgentOperation,
@@ -7,10 +8,13 @@ from hephaestus.agents.execution_policy import (
     SessionLifecycle,
 )
 from hephaestus.agents.workspace import SourceLane
+from hephaestus.automation.artifact_store import StoredReview
 from hephaestus.automation.review_contracts import (
     AggregationRequest,
     ParticipantReviewRequest,
+    ReviewCoverageSnapshot,
 )
+from hephaestus.automation.review_coverage import UNCHANGED, thread_snapshot_digest
 from hephaestus.automation.review_panel import ReviewPanelDeadlineError, ReviewPanelError
 from hephaestus.git.source_worktree import SourceWorkspaceError
 from hephaestus.git.verification import (
@@ -81,6 +85,26 @@ from .pr_review_threads import (
     stage_model,
     stage_timeout,
 )
+
+# Bound the earlier-review digest so a delta scope section stays small even
+# when the prior round left many open findings. The panel bounds it again.
+_MAX_PRIOR_REVIEW_CHARS = 4_000
+
+
+def _render_prior_review(stored: StoredReview) -> str:
+    """Render earlier open findings as bounded plain text for the delta scope.
+
+    Delta and base_interaction rounds need the prior round's open findings in
+    the REVIEW SCOPE section. Body-only findings are not threads, so the
+    OPEN THREADS section alone does not carry them.
+    """
+    lines: list[str] = []
+    for finding in (*stored.findings, *stored.body_only):
+        body = finding.finding.body.strip()
+        first_line = body.splitlines()[0] if body else ""
+        severity = finding.finding.severity or "unspecified"
+        lines.append(f"- [{severity}] {finding.finding.location.path}: {first_line}")
+    return "\n".join(lines)[:_MAX_PRIOR_REVIEW_CHARS]
 
 
 def empty_diff_outcome(item: WorkItem) -> StageOutcome | None:
@@ -321,11 +345,21 @@ class PrReviewJobs(_PrReviewHost):
         item.payload.pop("review_checkout_retries", None)
         item.payload["reviewed_pr_head_sha"] = expected_head
         item.payload["reviewed_pr_node_id"] = item.payload.get("pr_node_id")
+        self._capture_review_coverage(item, ctx)
         routed = self._route_existing_threads(item, ctx, after_checkout=True)
         if routed is not None:
             return routed
         if item.payload.get(_COMMENT_VALIDATION_ONLY):
             return Continue(next_state=VALIDATE_WAIT)
+        if self._classify_review_coverage(item, ctx) == UNCHANGED:
+            # The current content is already covered. Reuse the earlier
+            # canonical review, run no model calls, and let the gate re-read
+            # the live threads and body-only findings.
+            logger.info(
+                "pr_review:%d: content is covered; reusing the earlier review",
+                _issue_number(item),
+            )
+            return Continue(next_state=EVAL)
         empty_diff = empty_diff_outcome(item)
         if empty_diff:
             return self._cleanup_review_worktree_then(item, empty_diff)
@@ -343,6 +377,72 @@ class PrReviewJobs(_PrReviewHost):
                 item, StageOutcome(Disposition.FINISH_FAIL, "review_panel_start_failed")
             )
         return Continue(next_state=PANEL_WAIT)
+
+    @staticmethod
+    def _classify_review_coverage(item: WorkItem, ctx: StageContext) -> str:
+        """Classify the captured content and store the result on the item."""
+        service = getattr(ctx, "review_coverage", None)
+        snapshot = item.payload.get("review_coverage_snapshot")
+        if service is None or item.pr is None or not isinstance(snapshot, ReviewCoverageSnapshot):
+            return "full"
+        try:
+            # Readability parity with the merge worker: an unreadable review
+            # store classifies as full through the exception path below.
+            # decide() re-reads the coverage record internally.
+            ctx.reviews.read_open(item.pr)
+            decision = service.decide(snapshot, canonical_readable=True)
+        except Exception as error:
+            logger.warning(
+                "pr_review:%s: coverage classification failed (%s)",
+                item.issue,
+                type(error).__name__,
+            )
+            return "full"
+        item.payload["review_coverage_decision"] = decision.decision
+        return str(decision.decision)
+
+    @staticmethod
+    def _capture_review_coverage(item: WorkItem, ctx: StageContext) -> None:
+        """Capture the current review content for the pre-GO coverage gate."""
+        service = getattr(ctx, "review_coverage", None)
+        if service is None or item.pr is None:
+            return
+        worktree = item.payload.get("review_worktree") or item.worktree
+        base = str(item.payload.get("pr_base_sha") or "")
+        head = str(item.payload.get("reviewed_pr_head_sha") or "")
+        base_branch = str(item.payload.get("pr_base_branch") or "main")
+        if not worktree or not base or not head:
+            item.payload.pop("review_coverage_snapshot", None)
+            return
+        try:
+            stored = ctx.reviews.read_open(item.pr)
+            threads = [
+                *stored.unresolved_threads,
+                *stored.body_only_findings,
+            ]
+            digest = thread_snapshot_digest(threads)
+            snapshot = service.capture(
+                pr_number=item.pr,
+                worktree=Path(str(worktree)),
+                base_object_id=base,
+                head_object_id=head,
+                base_branch=base_branch,
+                open_threads_digest=digest,
+            )
+        except Exception as error:
+            logger.warning(
+                "pr_review:%s: could not capture coverage content (%s)",
+                item.issue,
+                type(error).__name__,
+            )
+            item.payload.pop("review_coverage_snapshot", None)
+            return
+        item.payload["review_coverage_snapshot"] = snapshot
+        prior = _render_prior_review(stored)
+        if prior:
+            item.payload["review_coverage_prior_review"] = prior
+        else:
+            item.payload.pop("review_coverage_prior_review", None)
 
     @staticmethod
     def _cancel_active_panel(item: WorkItem, ctx: StageContext, scope: str) -> None:
