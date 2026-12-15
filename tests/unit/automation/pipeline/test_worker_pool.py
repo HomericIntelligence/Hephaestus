@@ -546,43 +546,12 @@ def _configure_writer_creation_failure(
 
 
 def _prepared_publication_writer(
-    tmp_path: Path,
-    *,
-    issue_number: int,
-    branch: str,
-    repository: str = "test/repo",
-    signing_key: Path | None = None,
+    tmp_path: Path, *, issue_number: int, branch: str, repository: str = "test/repo"
 ) -> tuple[SourceWorkspaceManager, WorkspaceBinding]:
-    """Prepare a real source receipt for a publication test.
-
-    A supplied isolated key signs the fixture commit, not the host key.
-    """
+    """Prepare a real source receipt for a publication test."""
     prior_umask = os.umask(0o022)
     try:
         root, _predecessor, head = _worker_repository(tmp_path)
-        if signing_key is not None:
-            if not signing_key.exists():
-                subprocess.run(
-                    [
-                        _executable_path("ssh-keygen"),
-                        "-q",
-                        "-t",
-                        "ed25519",
-                        "-N",
-                        "",
-                        "-f",
-                        str(signing_key),
-                    ],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-            for key, value in (
-                ("user.signingkey", str(signing_key)),
-                ("gpg.format", "ssh"),
-                ("gpg.ssh.program", _executable_path("ssh-keygen")),
-            ):
-                _git(root, "config", key, value)
         manager = SourceWorkspaceManager(root, repository=repository)
         binding = manager.prepare(issue_number, SourceLane.IMPLEMENTATION, head, branch=branch)
         return manager, binding
@@ -593,7 +562,7 @@ def _prepared_publication_writer(
 def _commit_publication_change(writer: Path, *_args: object, **_kwargs: object) -> bool:
     """Create one real child commit through a controlled commit test seam."""
     (writer / "tracked.txt").write_text("publication change\n")
-    _git(writer, "commit", "-a", "--no-gpg-sign", "-s", "-m", "fix: publication change")
+    _git(writer, "commit", "-a", "-S", "-s", "-m", "fix: publication change")
     return True
 
 
@@ -16808,15 +16777,9 @@ class TestGitOps:
         pool: WorkerPool,
         completion_q: CompletionQueue,
         tmp_path: Path,
-        isolated_host_signing_config: dict[str, str],
     ) -> None:
         """Direct scopes publish only through the server-side reservation lease."""
-        manager, binding = _prepared_publication_writer(
-            tmp_path,
-            issue_number=5,
-            branch="5-auto",
-            signing_key=Path(isolated_host_signing_config["user.signingkey"]),
-        )
+        manager, binding = _prepared_publication_writer(tmp_path, issue_number=5, branch="5-auto")
         tmp_path = binding.cwd
         pin = binding.revision
         (tmp_path / "tracked.txt").write_text("publication change\n")
@@ -17040,15 +17003,9 @@ class TestGitOps:
         pool: WorkerPool,
         completion_q: CompletionQueue,
         tmp_path: Path,
-        isolated_host_signing_config: dict[str, str],
     ) -> None:
         """An agent that already published its branch is not pushed twice."""
-        manager, binding = _prepared_publication_writer(
-            tmp_path,
-            issue_number=5,
-            branch="5-auto",
-            signing_key=Path(isolated_host_signing_config["user.signingkey"]),
-        )
+        manager, binding = _prepared_publication_writer(tmp_path, issue_number=5, branch="5-auto")
         tmp_path = binding.cwd
         pin = binding.revision
         (tmp_path / "tracked.txt").write_text("agent publication\n")
@@ -17320,18 +17277,10 @@ class TestGitOps:
         ],
     )
     def test_owned_direct_publication_keeps_verified_local_receipt(  # noqa: C901
-        self,
-        pool: WorkerPool,
-        tmp_path: Path,
-        mutation: str | None,
-        isolated_host_signing_config: dict[str, str],
+        self, pool: WorkerPool, tmp_path: Path, mutation: str | None
     ) -> None:
         """An empty writer releases its remote reservation and retains local identity."""
         repo, predecessor, pin = _worker_repository(tmp_path)
-        if mutation in {"publish", "remote_changed", "remote_absent"}:
-            for key, value in isolated_host_signing_config.items():
-                _git(repo, "config", key, value)
-            _git(repo, "config", "gpg.ssh.program", _executable_path("ssh-keygen"))
         manager = SourceWorkspaceManager(repo, repository="Hephaestus")
         branch = "7-empty-writer"
         binding = manager.prepare(
