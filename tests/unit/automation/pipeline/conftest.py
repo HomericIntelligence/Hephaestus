@@ -60,6 +60,12 @@ def isolated_host_signing_config(
     Without this test-local key, those tests depend on a developer's private
     host key and fail closed on a fresh CI worker. Tests that inject their own
     configuration override this fixture with the last-writer-wins rule.
+
+    The fixture also points every git subprocess in the test at a generated
+    config file. Raw ``git commit -S`` calls in test setup then sign with the
+    fixture key. Without this, such calls read the ambient host config: on a
+    clean CI worker no signing key is present and the commit fails closed.
+    The system config layer stays readable; host-verification tests read it.
     """
     key_path = tmp_path / "fixture-host-signing-key"
     if not key_path.exists():
@@ -80,6 +86,17 @@ def isolated_host_signing_config(
         "hephaestus.automation.pipeline.worker_pool_auth_b._read_host_git_signing_config",
         lambda _cwd, *, timeout: config,
     )
+    config_path = tmp_path / "fixture-git-config"
+    config_path.write_text(
+        "[user]\n"
+        f"\tname = {config['user.name']}\n"
+        f"\temail = {config['user.email']}\n"
+        f"\tsigningkey = {key_path}\n"
+        "[gpg]\n"
+        f"\tformat = {config['gpg.format']}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config_path))
     yield config
 
 
