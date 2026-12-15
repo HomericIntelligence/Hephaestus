@@ -3956,7 +3956,7 @@ def test_local_commit_entry_accepts_descendant_agent_head(tmp_path: Path) -> Non
     """An agent-committed descendant head is accepted without a receipt rewrite."""
     manager, writer, _first, _second = _claim_local_writer(tmp_path)
     (writer / "tracked.txt").write_text("agent change\n", encoding="utf-8")
-    _git(writer, "commit", "-a", "-S", "-s", "-m", "agent change")
+    _git(writer, "commit", "-a", "--no-gpg-sign", "-s", "-m", "agent change")
     receipt = manager._require_receipt(9, SourceLane.IMPLEMENTATION)
     assert _git(writer, "rev-parse", "HEAD") != receipt.revision
     with manager.implementation_local_commit(9, branch="writer-branch", path=writer):
