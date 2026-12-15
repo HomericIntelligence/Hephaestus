@@ -25,6 +25,7 @@ from hephaestus.automation.agent_config import (
     AGENT_PLAN_REVIEWER,
     AGENT_PLANNER,
     session_jsonl_path,
+    session_name,
     session_uuid,
 )
 
@@ -1065,3 +1066,122 @@ class TestRequirementsRecoverySessionKeys:
         # The recovery key reaches the CLI only via the identity; the
         # ``claude --name`` display name must stay name-safe (no ``:``).
         assert ":" not in argv[argv.index("--name") + 1]
+
+
+class TestReviewPanelSessionKeys:
+    """#3939: review panel session keys start a real Claude session.
+
+    The pr_review panel (#3932) and the plan_review panel (#3928) name every
+    participant session with a panel key. ``session_name`` raised
+    ``ValueError: unknown agent`` for these keys, so each Claude reviewer job
+    failed before the CLI ran and no panel could publish a review.
+    """
+
+    @pytest.mark.parametrize(
+        "agent",
+        [
+            "review-panel:pr-3938-d6882c305d26-review:reviewer:slot-0",
+            "review-panel:pr-3938-d6882c305d26-review:aggregator",
+            "plan-review:cycle-7:participant:slot-0",
+            "plan-review:cycle-7:round:1:aggregate",
+        ],
+    )
+    def test_panel_key_reaches_the_claude_cli(
+        self, stub_run: MagicMock, fake_home: Path, agent: str
+    ) -> None:
+        cwd = fake_home / "work"
+        cwd.mkdir()
+
+        out, sid = invoke_claude_with_session(
+            repo="repo",
+            issue=3938,
+            agent=agent,
+            prompt="review",
+            model="model",
+            cwd=cwd,
+        )
+
+        assert out == "ok"
+        assert sid
+        argv = _argv(stub_run.call_args)
+        assert "--session-id" in argv
+        # The panel key reaches the CLI only via the identity; the
+        # ``claude --name`` display name must stay name-safe (no ``:``).
+        assert ":" not in argv[argv.index("--name") + 1]
+
+    @pytest.mark.parametrize(
+        "agent",
+        [
+            "review-panel::reviewer:slot-0",
+            "review-panel:pr-3938-d6882c305d26-review:reviewer:",
+            "review-panel:pr-3938-d6882c305d26-review:reviewer:slot-0:extra",
+            "review-panel:pr-3938-d6882c305d26-review:aggregator:extra",
+            "plan-review:cycle-7:participant:",
+            "plan-review:cycle-7:round:x:aggregate",
+            "reviewpanel:pr-3938:reviewer:slot-0",
+        ],
+        ids=[
+            "empty-round",
+            "empty-slot",
+            "extra-reviewer-segment",
+            "extra-aggregator-segment",
+            "empty-plan-slot",
+            "nonnumeric-plan-round",
+            "misspelled-prefix",
+        ],
+    )
+    def test_malformed_panel_key_stays_rejected(self, agent: str) -> None:
+        """The validator admits the panel key families, not any string."""
+        with pytest.raises(ValueError, match="unknown agent"):
+            session_name("repo", 3938, agent)
+
+    def test_generated_panel_keys_pass_session_naming(self) -> None:
+        """The controller's generated keys pass the session-naming gate.
+
+        The literals above pin the key shape; this cross-check pins the
+        contract: whatever ``ReviewPanel`` generates, session naming accepts
+        it and the display name stays name-safe.
+        """
+        from hephaestus.agents.selection import AgentSpec
+        from hephaestus.automation.review_contracts import (
+            ReviewerSlot,
+            ReviewPanelPolicy,
+            ReviewSourceSnapshot,
+        )
+        from hephaestus.automation.review_panel import ReviewPanel
+
+        policy = ReviewPanelPolicy(
+            reviewers=tuple(
+                ReviewerSlot(slot_key=f"slot-{index}", selection=AgentSpec(agent="claude"))
+                for index in range(2)
+            ),
+            aggregator=AgentSpec(agent="claude"),
+            participant_output_max_chars=200_000,
+            aggregate_output_max_chars=60_000,
+            reviewer_retry_max=1,
+            aggregator_retry_max=1,
+            round_deadline_seconds=3_600,
+        )
+        panel = ReviewPanel.start(
+            round_id="pr-7-d6882c305d26-review",
+            policy=policy,
+            source=ReviewSourceSnapshot(
+                source_kind="pull_request",
+                snapshot_id="pr-7",
+                content_digest="b" * 64,
+                base_object_id="c" * 40,
+                head_object_id="d" * 40,
+            ),
+            context="Review the supplied change and report concrete findings.",
+            now_epoch_seconds=1_000,
+        )
+        job = panel.next_job(now_epoch_seconds=1_000)
+        assert job is not None
+        generated_keys = (
+            job.session_key,
+            panel.reviewer_session_key("slot-1"),
+            panel.aggregator_session_key(),
+        )
+        for key in generated_keys:
+            name = session_name("repo", 7, key)
+            assert ":" not in name
