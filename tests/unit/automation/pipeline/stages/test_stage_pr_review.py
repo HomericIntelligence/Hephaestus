@@ -1620,3 +1620,73 @@ def test_journal_clear_re_run_uses_new_provider_sessions(
     assert first
     assert second
     assert first.isdisjoint(second)
+
+
+def test_unreadable_journal_is_replaced_and_keeps_its_pending_publication(
+    make_ctx: Any, make_work_item: Any, tmp_path: Path
+) -> None:
+    """An old-schema journal cannot drop a pending publication."""
+    from hephaestus.automation.pipeline.stages.pr_review import pr_review_panel
+    from hephaestus.automation.review_panel_journal import (
+        encode_pending_publication,
+        journal_path,
+        load_journal,
+    )
+
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)], state_root=tmp_path)
+    item.payload["reviewed_pr_head_sha"] = "a" * 40
+    item.payload["pr_base_sha"] = "b" * 40
+    item.payload["pr_diff"] = _DIFF
+    session = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+    for slot in session.panel.policy.reviewers:
+        session = pr_review_panel.record_job_result(
+            item,
+            ctx,
+            session,
+            pending={"kind": "participant", "scope": "review", "slot_key": slot.slot_key},
+            ok=True,
+            value=_review(),
+            error=None,
+            now_epoch=1_500,
+        )
+    session = pr_review_panel.record_job_result(
+        item,
+        ctx,
+        session,
+        pending={"kind": "aggregate", "scope": "review"},
+        ok=True,
+        value=_review(),
+        error=None,
+        now_epoch=1_500,
+    )
+    request = ReconcilePrReviewRequest(
+        pr_number=1001,
+        findings=FrozenJson.snapshot([]),
+        review_diff=_DIFF,
+        deadline_s=10_000.0,
+        resolved_thread_ids=(),
+        feedback=FrozenJson.snapshot({}),
+        summary="pending",
+    )
+    audit = ReviewAudit(
+        grade=None, summary="ok", findings=(), raw_feedback="", valid=True, verdict="GO"
+    )
+    pending = encode_pending_publication(request, audit)
+    pr_review_panel.save_pending_publication(item, ctx, session, pending)
+
+    path = journal_path(tmp_path, session.record.round_id)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["panel"]["schema_version"] = 1
+    payload["panel"].pop("session_epoch", None)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    replaced = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+
+    record = load_journal(tmp_path, replaced.record.round_id)
+
+    assert record is not None
+    assert record.pending_publication == pending

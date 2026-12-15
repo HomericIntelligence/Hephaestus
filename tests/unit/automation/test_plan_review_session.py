@@ -671,7 +671,8 @@ def test_legacy_stream_record_loads_as_generation_one(tmp_path: Path) -> None:
 
     assert legacy is not None
     assert legacy.session_generation == 1
-    assert legacy.session_key == f"{record.stream_key}#g1"
+    assert legacy.session_key == record.stream_key
+    assert legacy.provider_session_key == f"{record.stream_key}#g1"
 
     store.bind_stream_session(record.stream_key, "legacy-session")
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -683,6 +684,7 @@ def test_legacy_stream_record_loads_as_generation_one(tmp_path: Path) -> None:
 
     assert bound is not None
     assert bound.session_key == record.stream_key
+    assert bound.provider_session_key == record.stream_key
     assert bound.session_id == "legacy-session"
 
 

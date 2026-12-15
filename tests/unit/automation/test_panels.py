@@ -22,7 +22,7 @@ from hephaestus.automation.review_contracts import (
     ReviewPanelPolicy,
     ReviewSourceSnapshot,
 )
-from hephaestus.automation.review_panel import ReviewPanel
+from hephaestus.automation.review_panel import ReviewPanel, ReviewPanelError
 
 
 def test_parse_panel_member_accepts_supported_forms() -> None:
@@ -369,3 +369,24 @@ def test_fresh_panel_rounds_get_distinct_session_epochs() -> None:
 
     assert restored.session_epoch == first.session_epoch
     assert restored.reviewer_session_key(slot_key) == first.reviewer_session_key(slot_key)
+
+
+def test_panel_start_rejects_an_empty_session_epoch() -> None:
+    """An explicit blank epoch is an error, not a silent fresh identity."""
+    policy = default_panel(AgentSpec(agent="codex"))
+    source = ReviewSourceSnapshot(
+        source_kind="plan",
+        snapshot_id="plan-7",
+        content_digest="a" * 64,
+        plan_revision=7,
+    )
+
+    with pytest.raises(ReviewPanelError, match="session epoch"):
+        ReviewPanel.start(
+            round_id="round-3",
+            policy=policy,
+            source=source,
+            context="ctx",
+            now_epoch_seconds=1000,
+            session_epoch="   ",
+        )

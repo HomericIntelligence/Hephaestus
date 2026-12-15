@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -127,6 +127,17 @@ class PlanReviewSession:
     updated_at: str
 
 
+def stream_session_key(stream_key: str, generation: int) -> str:
+    """Return the provider session identity for one stream generation.
+
+    A reset must produce a new provider session. The stream key stays stable
+    across plan revisions, so the generation suffix keeps the derived session
+    identity distinct. Without it, a create request collides with the previous
+    round's transcript (#3948).
+    """
+    return f"{stream_key}#g{generation}"
+
+
 @dataclass(frozen=True)
 class PlanReviewStream:
     """Durable identity and transcript of one panel participant or aggregate.
@@ -154,6 +165,19 @@ class PlanReviewStream:
     artifacts: tuple[PlanReviewArtifact, ...]
     created_at: str
     updated_at: str
+
+    @property
+    def provider_session_key(self) -> str:
+        """Return the identity a provider session must use for this stream.
+
+        A record written before #3948 has no generation and the bare stream
+        key. An unbound record has no transcript, so it takes the generation
+        identity. A bound record keeps its bare key, because its transcript is
+        stored under that identity.
+        """
+        if self.session_id is None and self.session_key == self.stream_key:
+            return stream_session_key(self.stream_key, self.session_generation)
+        return self.session_key
 
 
 class PlanReviewSessionStore:
@@ -514,17 +538,6 @@ class PlanReviewSessionStore:
             raise ValueError("plan-review stream key must be non-empty")
         return sha256(stream_key.encode("utf-8")).hexdigest()
 
-    @staticmethod
-    def _stream_session_key(stream_key: str, generation: int) -> str:
-        """Return the provider session identity for one stream generation.
-
-        A reset must produce a new provider session. The stream key stays
-        stable across plan revisions, so the generation suffix keeps the
-        derived session identity distinct. Without it, a create request
-        collides with the previous round's transcript (#3948).
-        """
-        return f"{stream_key}#g{generation}"
-
     def stream_record_path(self, stream_key: str) -> Path:
         """Return the durable record path for one panel stream."""
         return self.root / "streams" / f"stream-{self._stream_digest(stream_key)}.json"
@@ -588,7 +601,7 @@ class PlanReviewSessionStore:
                 model=model,
                 reviewer_config=config,
                 reviewer_config_fingerprint=config_digest,
-                session_key=self._stream_session_key(stream_key, generation),
+                session_key=stream_session_key(stream_key, generation),
                 session_generation=generation,
                 session_id=None,
                 session_binding=None,
@@ -614,7 +627,10 @@ class PlanReviewSessionStore:
 
     def load_stream(self, stream_key: str) -> PlanReviewStream:
         """Load and validate one panel stream record."""
-        raw = json.loads(self.stream_record_path(stream_key).read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(self.stream_record_path(stream_key).read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise PlanReviewSessionLostError("review stream record is unreadable") from exc
         if not isinstance(raw, dict) or raw.get("schema_version") != STREAM_SCHEMA_VERSION:
             raise PlanReviewSessionLostError("review stream record schema is invalid")
         if raw.get("stream_key") != stream_key:
@@ -627,12 +643,6 @@ class PlanReviewSessionStore:
             record = PlanReviewStream(artifacts=artifacts, **raw)
         except (KeyError, TypeError, ValueError) as exc:
             raise PlanReviewSessionLostError("review stream record is invalid") from exc
-        # An unbound record written before #3948 carries the bare stream key.
-        # No provider transcript can exist for it, so give it the generation
-        # identity. A bound record keeps its key, because its transcript is
-        # stored under that identity.
-        if record.session_id is None and record.session_key == record.stream_key:
-            record = replace(record, session_key=self._stream_session_key(record.stream_key, 1))
         self._validate_stream(record)
         if tuple(a.sequence for a in artifacts) != tuple(range(len(artifacts))):
             raise PlanReviewSessionLostError("review stream artifact sequence is invalid")
@@ -667,10 +677,10 @@ class PlanReviewSessionStore:
         if not isinstance(record.session_generation, int) or record.session_generation < 1:
             raise PlanReviewSessionLostError("review stream session generation is invalid")
         # The session key must belong to the recorded generation. A record
-        # written before #3948 has generation one and the bare stream key.
-        expected_session_key = self._stream_session_key(
-            record.stream_key, record.session_generation
-        )
+        # written before #3948 is generation one and keeps the bare stream key;
+        # ``provider_session_key`` selects the generation identity for an
+        # unbound record at job-build time.
+        expected_session_key = stream_session_key(record.stream_key, record.session_generation)
         allowed_session_keys = {expected_session_key}
         if record.session_generation == 1:
             allowed_session_keys.add(record.stream_key)

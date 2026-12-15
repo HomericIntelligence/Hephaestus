@@ -118,7 +118,7 @@ class ReviewPanel:
             raise ReviewPanelError("The review panel state schema version is unsupported.")
         if not isinstance(self.policy, ReviewPanelPolicy):
             raise ReviewPanelError("The review panel policy is invalid.")
-        if not isinstance(self.session_epoch, str) or not self.session_epoch:
+        if not isinstance(self.session_epoch, str) or not self.session_epoch.strip():
             raise ReviewPanelError("The review panel session epoch is invalid.")
         if not isinstance(self.source, ReviewSourceSnapshot):
             raise ReviewPanelError("The review panel source is invalid.")
@@ -335,6 +335,8 @@ class ReviewPanel:
                 aggregate_state="pending",
                 deadline_epoch_seconds=now + policy.round_deadline_seconds,
             )
+            if session_epoch is not None and not session_epoch.strip():
+                raise ReviewPanelError("The review panel session epoch is invalid.")
             return cls(
                 round_id=round_id,
                 session_epoch=session_epoch or uuid4().hex,

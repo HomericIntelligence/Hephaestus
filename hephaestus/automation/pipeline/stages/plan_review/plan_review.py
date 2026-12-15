@@ -1122,7 +1122,7 @@ def _panel_job_session_key(stream: PlanReviewStream | None, stream_key: str) -> 
     use that key, because the derived provider session id must not collide
     with the previous round's transcript (#3948).
     """
-    return stream.session_key if stream is not None else stream_key
+    return stream.provider_session_key if stream is not None else stream_key
 
 
 def _panel_failure_class(error: str | None) -> str:
@@ -1959,35 +1959,16 @@ class PlanReviewStage(Stage):
         stored_model, selection_config = _durable_reviewer_selection(provider, model)
         if roster_config:
             selection_config = {**selection_config, **roster_config}
-        try:
-            return store.start_stream(
-                stream_key=stream_key,
-                role=role,
-                provider=provider,
-                model=stored_model,
-                reviewer_config=selection_config,
-                plan_revision=int(item.payload.get("plan_revision") or 1),
-                plan_fingerprint=plan_fingerprint(str(item.payload.get("plan_text") or "")),
-                round_index=int(item.payload.get("review_round") or 0),
-            )
-        except PlanReviewSessionLostError as exc:
-            logger.warning(
-                "plan_review:%s: replacing unusable panel stream %s: %s",
-                item.issue,
-                stream_key,
-                exc,
-            )
-            return store.start_stream(
-                stream_key=stream_key,
-                role=role,
-                provider=provider,
-                model=stored_model,
-                reviewer_config=selection_config,
-                plan_revision=int(item.payload.get("plan_revision") or 1),
-                plan_fingerprint=plan_fingerprint(str(item.payload.get("plan_text") or "")),
-                round_index=int(item.payload.get("review_round") or 0),
-                reset=True,
-            )
+        return store.start_stream(
+            stream_key=stream_key,
+            role=role,
+            provider=provider,
+            model=stored_model,
+            reviewer_config=selection_config,
+            plan_revision=int(item.payload.get("plan_revision") or 1),
+            plan_fingerprint=plan_fingerprint(str(item.payload.get("plan_text") or "")),
+            round_index=int(item.payload.get("review_round") or 0),
+        )
 
     def _panel_participant_job(
         self,
@@ -2048,7 +2029,9 @@ class PlanReviewStage(Stage):
             allowed_tools="Read,Glob,Grep",
             session_agent=AGENT_PLAN_REVIEWER,
             session_key=_panel_job_session_key(stream, stream_key),
-            require_new_session=stream is not None,
+            # The key is generation-scoped, so any transcript under it is this
+            # stream's own conversation. A retry after a crash resumes it.
+            require_new_session=False,
             resume_session_id=session_id,
             resume_binding=resume_binding,
             resume_selection=((provider, str(model)) if stream is not None else None),
@@ -2129,7 +2112,7 @@ class PlanReviewStage(Stage):
             allowed_tools="Read,Glob,Grep",
             session_agent=AGENT_PLAN_REVIEWER,
             session_key=_panel_job_session_key(stream, stream_key),
-            require_new_session=stream is not None,
+            require_new_session=False,
             resume_session_id=session_id,
             resume_binding=resume_binding,
             resume_selection=((provider, str(model)) if stream is not None else None),

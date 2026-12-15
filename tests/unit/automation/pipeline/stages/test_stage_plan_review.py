@@ -3909,7 +3909,9 @@ class TestPlanReviewPanelFollowups:
         assert job.resume_session_id is None
         assert job.execution_request is not None
         assert job.execution_request.lifecycle is SessionLifecycle.START_NEW
-        assert job.require_new_session is True
+        # The generation-scoped key proves any transcript is this stream's
+        # own conversation, so a retry resumes it instead of failing closed.
+        assert job.require_new_session is False
         assert "round one finding" in job.prompt_kwargs["review_transcript"]
 
         stage.on_job_done(
