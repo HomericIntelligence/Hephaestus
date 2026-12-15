@@ -172,7 +172,9 @@ def test_supported_build_fails_closed_when_sw_vers_is_absent(
     def missing_command(*_args: object, **_kwargs: object) -> object:
         raise FileNotFoundError("/usr/bin/sw_vers")
 
-    # pytest restores the shared subprocess module after this case.
+    # monkeypatch restores subprocess.run at teardown. A direct assignment
+    # leaks the stub into every later test in the session: unrelated fixtures
+    # that run git through subprocess.run then fail with this FileNotFoundError.
     monkeypatch.setattr(conftest.subprocess, "run", missing_command)
     assert conftest._codex_supported_build(manifest) is False
 
