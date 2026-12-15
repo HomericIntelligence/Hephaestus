@@ -144,6 +144,7 @@ class PlanReviewStream:
     reviewer_config: dict[str, object]
     reviewer_config_fingerprint: str
     session_key: str
+    session_generation: int
     session_id: str | None
     session_binding: str | None
     plan_revision: int
@@ -513,6 +514,17 @@ class PlanReviewSessionStore:
             raise ValueError("plan-review stream key must be non-empty")
         return sha256(stream_key.encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def _stream_session_key(stream_key: str, generation: int) -> str:
+        """Return the provider session identity for one stream generation.
+
+        A reset must produce a new provider session. The stream key stays
+        stable across plan revisions, so the generation suffix keeps the
+        derived session identity distinct. Without it, a create request
+        collides with the previous round's transcript (#3948).
+        """
+        return f"{stream_key}#g{generation}"
+
     def stream_record_path(self, stream_key: str) -> Path:
         """Return the durable record path for one panel stream."""
         return self.root / "streams" / f"stream-{self._stream_digest(stream_key)}.json"
@@ -539,7 +551,9 @@ class PlanReviewSessionStore:
 
         A changed role, provider, model, configuration, plan revision, or plan
         fingerprint starts a fresh session for the same stream key. A completed
-        stream is recovered as recorded until an explicit reset.
+        stream is recovered as recorded until an explicit reset. Each reset
+        advances ``session_generation`` so the new provider identity cannot
+        collide with the previous transcript. Review artifacts stay attached.
         """
         if role not in {"participant", "aggregate"}:
             raise ValueError("plan-review stream role is invalid")
@@ -561,6 +575,7 @@ class PlanReviewSessionStore:
             ):
                 return current
             cycletime = self._now()
+            generation = 1 if current is None else current.session_generation + 1
             config = dict(reviewer_config)
             config_digest = sha256(
                 json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
@@ -573,15 +588,16 @@ class PlanReviewSessionStore:
                 model=model,
                 reviewer_config=config,
                 reviewer_config_fingerprint=config_digest,
-                session_key=stream_key,
+                session_key=self._stream_session_key(stream_key, generation),
+                session_generation=generation,
                 session_id=None,
                 session_binding=None,
                 plan_revision=plan_revision,
                 plan_fingerprint=plan_fingerprint,
                 round_index=round_index,
                 state="starting",
-                artifacts=(),
-                created_at=cycletime,
+                artifacts=() if current is None else current.artifacts,
+                created_at=cycletime if current is None else current.created_at,
                 updated_at=cycletime,
             )
             self._write_stream(record)
@@ -605,6 +621,9 @@ class PlanReviewSessionStore:
             raise PlanReviewSessionLostError("review stream identity does not match")
         try:
             artifacts = tuple(PlanReviewArtifact(**entry) for entry in raw.pop("artifacts"))
+            # Records written before #3948 carry no generation. Their single
+            # session identity is generation one.
+            raw.setdefault("session_generation", 1)
             record = PlanReviewStream(artifacts=artifacts, **raw)
         except (KeyError, TypeError, ValueError) as exc:
             raise PlanReviewSessionLostError("review stream record is invalid") from exc
@@ -639,6 +658,8 @@ class PlanReviewSessionStore:
             or record.plan_revision < 1
         ):
             raise PlanReviewSessionLostError("review stream round or revision is invalid")
+        if not isinstance(record.session_generation, int) or record.session_generation < 1:
+            raise PlanReviewSessionLostError("review stream session generation is invalid")
         if not isinstance(record.reviewer_config, dict):
             raise PlanReviewSessionLostError("review stream configuration is invalid")
         if record.session_id is not None and (

@@ -474,6 +474,48 @@ def test_panel_streams_recover_independently(tmp_path: Path) -> None:
     assert restarted.stream_transcript(aggregate.stream_key) == "aggregate finding"
 
 
+def test_stream_revision_change_rotates_the_session_identity(tmp_path: Path) -> None:
+    """A new plan revision never starts a session under the old identity."""
+    store = _store(tmp_path)
+    config = {"model_selection_format": 1, "reasoning_effort": ""}
+    original = store.start_stream(
+        stream_key="plan-review:cycle-4:participant:slot-0",
+        role="participant",
+        provider="claude",
+        model="",
+        reviewer_config=config,
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+        round_index=0,
+    )
+    store.bind_stream_session(original.stream_key, "old-session")
+    store.append_stream_artifact(
+        original.stream_key,
+        kind="review",
+        content="round one finding",
+        round_index=0,
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+    )
+
+    revised = store.start_stream(
+        stream_key=original.stream_key,
+        role="participant",
+        provider="claude",
+        model="",
+        reviewer_config=config,
+        plan_revision=2,
+        plan_fingerprint="plan-v2",
+        round_index=1,
+    )
+
+    assert revised.session_id is None
+    assert revised.state == "starting"
+    assert revised.session_generation == original.session_generation + 1
+    assert revised.session_key != original.session_key
+    assert store.stream_transcript(original.stream_key) == "round one finding"
+
+
 def test_stream_provider_change_starts_a_fresh_session(tmp_path: Path) -> None:
     """A changed provider starts a fresh stream session instead of resuming."""
     store = _store(tmp_path)
@@ -510,8 +552,10 @@ def test_stream_provider_change_starts_a_fresh_session(tmp_path: Path) -> None:
     )
 
     assert changed.session_id is None
-    assert changed.artifacts == ()
     assert changed.provider == "codex"
+    assert changed.session_generation == original.session_generation + 1
+    assert changed.session_key != original.session_key
+    assert store.stream_transcript(original.stream_key) == "old finding"
 
 
 def test_artifact_kind_accepts_feedback_integration(tmp_path: Path) -> None:
@@ -571,3 +615,5 @@ def test_recovery_required_stream_starts_a_fresh_session(tmp_path: Path) -> None
 
     assert fresh.session_id is None
     assert fresh.state == "starting"
+    assert fresh.session_generation == original.session_generation + 1
+    assert fresh.session_key != original.session_key

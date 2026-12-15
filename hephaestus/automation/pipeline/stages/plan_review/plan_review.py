@@ -1114,6 +1114,17 @@ def _clear_panel_round(item: WorkItem) -> None:
         item.payload.pop(key, None)
 
 
+def _panel_job_session_key(stream: Any, stream_key: str) -> str:
+    """Return the provider session identity for one panel job.
+
+    A reset stream carries a new generation-scoped session key. The job must
+    use that key, because the derived provider session id must not collide
+    with the previous round's transcript (#3948).
+    """
+    stored = getattr(stream, "session_key", None)
+    return stored if isinstance(stored, str) and stored else stream_key
+
+
 def _panel_failure_class(error: str | None) -> str:
     """Return a bounded failure identifier for the panel controller."""
     text = (error or "").casefold()
@@ -2036,7 +2047,7 @@ class PlanReviewStage(Stage):
             sandbox="read-only",
             allowed_tools="Read,Glob,Grep",
             session_agent=AGENT_PLAN_REVIEWER,
-            session_key=stream_key,
+            session_key=_panel_job_session_key(stream, stream_key),
             require_new_session=stream is not None,
             resume_session_id=session_id,
             resume_binding=resume_binding,
@@ -2117,7 +2128,7 @@ class PlanReviewStage(Stage):
             sandbox="read-only",
             allowed_tools="Read,Glob,Grep",
             session_agent=AGENT_PLAN_REVIEWER,
-            session_key=stream_key,
+            session_key=_panel_job_session_key(stream, stream_key),
             require_new_session=stream is not None,
             resume_session_id=session_id,
             resume_binding=resume_binding,

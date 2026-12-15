@@ -3866,6 +3866,49 @@ class TestPlanReviewPanelFollowups:
         assert amend.job.prompt_builder is build_amend_prompt
         assert amend.job.prompt_kwargs["prior_review"] == aggregate_text
 
+    def test_panel_re_review_after_amendment_starts_a_new_session(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        """Round two of a cycle never reuses round one's provider identity."""
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 713, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        ctx = _panel_ctx(make_ctx, github, store)
+        item = make_work_item(
+            issue=713, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        self._drive_to_aggregate(stage, item, ctx, participant_text="round one finding")
+
+        cycle_id = str(item.payload["plan_review_cycle_id"])
+        stream_key = f"plan-review:{cycle_id}:participant:slot-0"
+        before = store.recover_stream(stream_key)
+        assert before is not None
+        assert before.session_id == "p0"
+
+        aggregate_text = "aggregate findings\n\nstate:plan-no-go"
+        stage.on_job_done(item, JobResult(ok=True, value=aggregate_text, session_id="agg"), ctx)
+        assert stage.step(item, ctx) == Continue(next_state="EVAL")
+        item.state = "EVAL"
+        assert stage.step(item, ctx) == Continue(next_state="AMEND_WAIT")
+        item.state = "AMEND_WAIT"
+        amend = stage.step(item, ctx)
+        assert isinstance(amend, JobRequest)
+        stage.on_job_done(item, JobResult(ok=True, value="Plan v2 with tests"), ctx)
+
+        item.state = "REVIEW_WAIT"
+        second = stage.step(item, ctx)
+
+        assert isinstance(second, JobRequest)
+        job = second.job
+        assert isinstance(job, AgentJob)
+        assert job.session_key != before.session_key
+        assert job.resume_session_id is None
+        assert job.execution_request is not None
+        assert job.execution_request.lifecycle is SessionLifecycle.START_NEW
+        assert "round one finding" in job.prompt_kwargs["review_transcript"]
+
     def test_aggregator_failure_writes_no_label_and_charges_no_round(
         self, make_ctx: Any, make_work_item: Any, tmp_path: Path
     ) -> None:
