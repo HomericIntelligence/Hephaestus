@@ -1262,10 +1262,16 @@ def build_config(
         "drive_green_spec": _pick("drive_green", "cicd_agent"),
     }
     if options["planner_timeout"] is None:
-        # An explicit --planner-timeout always wins. Otherwise the planner
-        # budget follows the provider that will run the PLANNING stage.
+        # The flag was omitted. The stored budget follows the provider that
+        # will run the PLANNING stage, but the budget is non-explicit:
+        # stage_timeout resolves the provider default (OpenCode, fixed) or
+        # the supplied adaptive ladder (every other provider) at use time.
+        options["planner_timeout_explicit"] = False
         planner_provider = specs["planner_spec"].agent or agent
         options["planner_timeout"] = planner_timeout_for_provider(planner_provider)
+    else:
+        # An explicit --planner-timeout always wins; it never falls back.
+        options["planner_timeout_explicit"] = True
     breaker_snapshots = None
     if args.metrics_port:
         from hephaestus.resilience import all_circuit_breaker_snapshots

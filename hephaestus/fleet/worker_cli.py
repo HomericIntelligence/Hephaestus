@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import signal
 import socket
 import socketserver
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,173 @@ from hephaestus.fleet.session_output import export_session_output
 from hephaestus.fleet.worker import FleetWorker
 
 _MAX_MESSAGE = 1024 * 1024
+
+
+async def _stage_channel_connection(url: str) -> Any:
+    """Connect and provision on the transport-owned event loop.
+
+    Optional imports stay method-local: the ``nats`` extra is only required when
+    the serve path builds the stage-object transport. Tests replace this seam.
+    """
+    import nats as nats_client
+
+    from hephaestus.nats.stage_channel import StageChannel
+
+    connection = await nats_client.connect(url)
+    try:
+        js = connection.jetstream()
+        channel = StageChannel.from_js(js)
+        await channel.prepare()
+    except BaseException:
+        await connection.close()
+        raise
+    return connection, channel
+
+
+class StageObjectTransport:
+    """Own one NATS connection and one running event loop per serve session."""
+
+    def __init__(self, url: str, *, connection_build: Any = None) -> None:
+        """Bind one NATS URL to a lazy connection build."""
+        self.url = url
+        self._connection_build = (
+            connection_build if connection_build is not None else _stage_channel_connection
+        )
+        self.channel: Any = None
+        self.connection: Any = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop_thread: threading.Thread | None = None
+
+    @staticmethod
+    def _run_loop(loop: asyncio.AbstractEventLoop, ready: threading.Event) -> None:
+        """Run and finally close the one loop that owns every NATS operation."""
+        asyncio.set_event_loop(loop)
+        ready.set()
+        try:
+            loop.run_forever()
+        finally:
+            pending = asyncio.all_tasks(loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            loop.close()
+
+    def _submit(self, operation: Any) -> Any:
+        """Run one coroutine on the transport loop from the synchronous worker."""
+        loop = self._loop
+        if loop is None:
+            operation.close()
+            raise RuntimeError("stage transport is not running")
+        return asyncio.run_coroutine_threadsafe(operation, loop).result()
+
+    def start(self) -> None:
+        """Start the loop, then connect and provision on that same loop."""
+        if self._loop is not None:
+            raise RuntimeError("stage transport is already running")
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+        thread = threading.Thread(
+            target=self._run_loop,
+            args=(loop, ready),
+            name="fleet-stage-nats",
+            daemon=True,
+        )
+        self._loop = loop
+        self._loop_thread = thread
+        thread.start()
+        ready.wait()
+        try:
+            connection, channel = self._submit(self._connection_build(self.url))
+            self.connection = connection
+            self.channel = AsyncStageChannelAdapter(channel, loop=loop)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """Close NATS on its owning loop, then stop and join that loop."""
+        connection, self.connection = self.connection, None
+        self.channel = None
+        loop, self._loop = self._loop, None
+        thread, self._loop_thread = self._loop_thread, None
+        try:
+            if connection is not None and loop is not None:
+                # Keep the owning loop alive until connection teardown completes.
+                future = asyncio.run_coroutine_threadsafe(connection.close(), loop)
+                future.result()
+        finally:
+            if loop is not None and thread is not None:
+                loop.call_soon_threadsafe(loop.stop)
+                thread.join()
+
+
+async def _await_with_deadline(operation: Any, timeout: float | None) -> Any:
+    """Await one channel operation, applying the caller's deadline."""
+    if timeout is None:
+        return await operation
+    return await asyncio.wait_for(operation, timeout)
+
+
+class AsyncStageChannelAdapter:
+    """Sync adapter over the async stage-object channel.
+
+    The production channel (``hephaestus.nats.stage_channel.StageChannel``) is
+    injected by the deployment; this adapter bridges it into the sync serve
+    loop. Bodies cross hosts only through this private channel.
+    """
+
+    def __init__(self, channel: Any, *, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        """Bind one async channel to its owning loop or a local test loop."""
+        self._channel = channel
+        self._loop = loop
+
+    def _run(self, operation: Any, timeout: float | None = None) -> Any:
+        """Run on the persistent production loop under the caller's deadline."""
+        if self._loop is None:
+            # Direct channel fakes do not own a NATS connection. Production
+            # transport always supplies its long-lived loop.
+            return asyncio.run(_await_with_deadline(operation, timeout))
+        future = asyncio.run_coroutine_threadsafe(operation, self._loop)
+        try:
+            return future.result(timeout=timeout)
+        except TimeoutError:
+            future.cancel()
+            raise
+
+    def read(self, *, reference: str, sha256: str | None, consumer: str) -> bytes:
+        """Read one body through the async channel."""
+        body = self._run(self._channel.read(reference=reference, sha256=sha256, consumer=consumer))
+        return body if isinstance(body, bytes) else bytes(body)
+
+    def write(
+        self,
+        *,
+        reference: str,
+        body: bytes,
+        sha256: str,
+        request_id: str,
+        timeout: float | None = None,
+    ) -> Any:
+        """Publish one body through the async channel under a deadline."""
+        return self._run(
+            self._channel.write(
+                reference=reference,
+                body=body,
+                sha256=sha256,
+                request_id=request_id,
+                timeout=timeout,
+            ),
+            timeout=timeout,
+        )
+
+
+def _stage_consumer_id(reference: str) -> str:
+    """Return the bounded worker consumer identity for one stage object."""
+    consumer = f"sw-{reference}"
+    if len(consumer) > 128 or not consumer[0].isalnum():
+        raise ValueError("stage consumer identity is out of bound")
+    return consumer
 
 
 def exchange(state_dir: Path, message: dict[str, Any], *, timeout: float = 40) -> dict[str, Any]:
@@ -74,10 +243,56 @@ def _receive_response(connection: socket.socket, deadline: float) -> bytes:
     return bytes(response)
 
 
+def _exchange_timeout(message: dict[str, Any]) -> float:
+    """Retain the local and cross-host stage deadline contracts."""
+    if message.get("operation") != "run-stage":
+        return 40.0
+    command = message.get("command")
+    nested = isinstance(command, dict)
+    raw_budgets = command.get("budgets") if isinstance(command, dict) else message.get("budgets")
+    budgets = raw_budgets if isinstance(raw_budgets, dict) else {}
+    deadline = budgets.get("deadlineSeconds")
+    if type(deadline) is int and deadline > 0:
+        if nested:
+            return float(deadline) + 60.0
+        if deadline <= 86_400:
+            return float(deadline) + 5.0
+    return 120.0 if nested else 40.0
+
+
+def _dispatch_run_stage(worker: FleetWorker, message: dict[str, Any]) -> dict[str, Any]:
+    """Resolve the prompt reference, then dispatch one admitted stage."""
+    command = message.get("command")
+    if not isinstance(command, dict):
+        raise ValueError("run_stage_command_missing")
+    channel = getattr(worker, "stage_channel", None)
+    if channel is None:
+        raise ValueError("stage_channel_unavailable")
+    adapter = (
+        channel
+        if isinstance(channel, AsyncStageChannelAdapter)
+        else AsyncStageChannelAdapter(channel)
+    )
+    reference = command.get("promptRef")
+    expected = command.get("promptSha256")
+    if not isinstance(reference, str) or not reference:
+        raise ValueError("run_stage_prompt_missing")
+    if not isinstance(expected, str) or not expected:
+        raise ValueError("prompt_digest_missing")
+    body = adapter.read(
+        reference=reference,
+        sha256=expected,
+        consumer=_stage_consumer_id(reference),
+    )
+    return worker.run_stage(message, prompt_body=body, object_channel=adapter)
+
+
 def _dispatch(worker: FleetWorker, message: dict[str, Any]) -> dict[str, Any]:
     operation = message.get("operation")
     if operation == "run-stage":
-        return worker.run_stage(message)
+        if not isinstance(message.get("command"), dict):
+            return worker.run_stage(message)
+        return _dispatch_run_stage(worker, message)
     if operation == "associate-job":
         return worker.associate_job(message)
     if operation == "job-result":
@@ -150,6 +365,38 @@ def serve(worker: FleetWorker) -> None:
         socket_path.unlink(missing_ok=True)
 
 
+def _serve(args: argparse.Namespace) -> int:
+    """Start the worker and the stage-object transport, then serve."""
+    options = vars(args).copy()
+    options.pop("operation")
+    options.pop("json")
+    contained_config = options.pop("contained_config")
+    codex_bin = options.pop("codex_bin")
+    nats_url = options.pop("nats_url")
+    options["provider_command"] = None if codex_bin is None else [codex_bin]
+    worker = FleetWorker(**options)
+    runtime = ContainedRuntime(worker, contained_config) if contained_config is not None else None
+    transport = None
+    try:
+        if nats_url:
+            transport = StageObjectTransport(nats_url)
+            transport.start()
+            worker.stage_channel = transport.channel
+        if runtime is None:
+            worker.start()
+        else:
+            runtime.start()
+        serve(worker)
+    finally:
+        if runtime is None:
+            worker.close()
+        else:
+            runtime.close()
+        if transport is not None:
+            transport.close()
+    return 0
+
+
 def _export_output(args: argparse.Namespace) -> int:
     try:
         result = export_session_output(
@@ -163,7 +410,7 @@ def _export_output(args: argparse.Namespace) -> int:
 
 
 def _attach(args: argparse.Namespace) -> int:
-    """Forward attach operations, including one bounded private stage message."""
+    """Forward attach operations, including the local flattened stage message."""
     if args.operation == "run-stage":
         data = sys.stdin.buffer.read(_MAX_MESSAGE + 1)
         if len(data) > _MAX_MESSAGE:
@@ -171,10 +418,7 @@ def _attach(args: argparse.Namespace) -> int:
         message = json.loads(data)
         if not isinstance(message, dict) or message.get("operation") != "run-stage":
             raise ValueError("invalid_message")
-        budgets = message.get("budgets", {})
-        deadline = budgets.get("deadlineSeconds") if isinstance(budgets, dict) else None
-        timeout = deadline + 5 if type(deadline) is int and 1 <= deadline <= 86_400 else 40
-        print(json.dumps(exchange(args.state_dir, message, timeout=timeout)))
+        print(json.dumps(exchange(args.state_dir, message, timeout=_exchange_timeout(message))))
         return 0
     for line in sys.stdin:
         message = json.loads(line)
@@ -207,6 +451,7 @@ def _run(argv: list[str] | None = None) -> int:
     serving.add_argument("--allocation-id")
     serving.add_argument("--codex-bin")
     serving.add_argument("--contained-config", type=Path)
+    serving.add_argument("--nats-url")
     exporting = subcommands.add_parser("export-output")
     exporting.add_argument("--state-dir", required=True, type=Path)
     exporting.add_argument("--session-id", required=True)
@@ -219,27 +464,7 @@ def _run(argv: list[str] | None = None) -> int:
             command.add_argument("--after", type=int, default=0)
     args = parser.parse_args(argv)
     if args.operation == "serve":
-        options = vars(args).copy()
-        options.pop("operation")
-        options.pop("json")
-        contained_config = options.pop("contained_config")
-        codex_bin = options.pop("codex_bin")
-        options["provider_command"] = None if codex_bin is None else [codex_bin]
-        worker = FleetWorker(**options)
-        runtime = (
-            ContainedRuntime(worker, contained_config) if contained_config is not None else None
-        )
-        try:
-            if runtime is None:
-                worker.start()
-            else:
-                runtime.start()
-            serve(worker)
-        finally:
-            if runtime is None:
-                worker.close()
-            else:
-                runtime.close()
+        return _serve(args)
     elif args.operation == "export-output":
         return _export_output(args)
     elif args.operation in {"attach", "run-stage"}:

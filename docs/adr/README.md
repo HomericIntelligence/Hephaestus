@@ -96,3 +96,4 @@ confirm all three.
 | [0080](0080-selectable-artifact-storage-backends.md) | Selectable plan and review artifact storage | Accepted |
 | [0081](0081-bounded-planning-reserve-and-fair-lookahead.md) | Bounded planning reserve and fair source lookahead | Accepted |
 | [0082](0082-event-log-diagnostics-are-node-local.md) | Event-log diagnostics and run claims are node local | Proposed |
+| [0083](0083-durable-two-host-stage-transport.md) | Durable private transport connects control and worker stage owners | Proposed |

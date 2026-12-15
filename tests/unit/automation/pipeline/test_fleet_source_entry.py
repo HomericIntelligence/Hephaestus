@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from dataclasses import replace
 from unittest.mock import Mock, patch
@@ -233,6 +234,32 @@ def test_fleet_plan_review_uses_the_authenticated_bound_body_without_comment_pla
             assert outcome.disposition is not Disposition.ADVANCE, outcome
         assert coordinator.github.mutation_log == []
         executor.client.fleet_command.assert_not_called()
+    finally:
+        coordinator._shutdown_pool()
+        loop.close()
+
+
+@pytest.mark.parametrize("admission", ["fresh-issue-body", "sealed-plan"])
+def test_fleet_intake_distinguishes_a_fresh_admission_from_a_changed_sealed_intake(
+    tmp_path, admission
+):
+    """Only an admission bound to the issue body may continue without a sealed plan."""
+    coordinator, executor, _, binding, loop, entry = _stage_case(tmp_path)
+    coordinator.github._issue_body = "An ordinary idea requires a new planning admission."
+    entry = replace(entry, issue_body=coordinator.github._issue_body)
+    try:
+        if admission == "fresh-issue-body":
+            executor.attempt = replace(
+                executor.attempt,
+                plan_sha256=hashlib.sha256(entry.issue_body.encode()).hexdigest(),
+            )
+        item = coordinator._prepare_direct_item(entry, "Athena", binding.revision, "e" * 32)
+        if admission == "fresh-issue-body":
+            assert item.result is None
+            assert item.stage is StageName.PLANNING
+        else:
+            assert item.result is not None and not item.result.passed
+            assert "reconciliation_required" in item.result.reason
     finally:
         coordinator._shutdown_pool()
         loop.close()

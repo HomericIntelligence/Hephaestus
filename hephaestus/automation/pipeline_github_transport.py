@@ -210,9 +210,12 @@ class PipelineGitHubTransport(PipelineGitHubDeadlineMixin, _PipelineGitHubHost):
             return argv
         return [*argv, "--repo", self._repo_slug]
 
-    def _gh(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def _gh(
+        self, argv: list[str], *, with_repo: bool = True, **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
         kwargs.setdefault("timeout", self._gh_timeout)
-        return self._deadline_gh_call(self._with_repo(argv), **kwargs)
+        command = self._with_repo(argv) if with_repo else list(argv)
+        return self._deadline_gh_call(command, **kwargs)
 
     def _label_names(self) -> set[str]:
         if self._repo_slug is None:

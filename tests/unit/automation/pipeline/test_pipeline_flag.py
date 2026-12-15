@@ -189,6 +189,29 @@ def test_planner_timeout_follows_the_configured_planner_provider(
     assert config.planner_timeout == expected
 
 
+@pytest.mark.parametrize(
+    ("argv", "expected_stored", "expected_explicit"),
+    [
+        # Omitted: the stored provider default stays, but the budget is non-explicit.
+        (["--agent", "claude"], 1800, False),
+        (["--agent", "opencode"], 7200, False),
+        (["--planner", "opencode2"], 7200, False),
+        (["--agent", "claude", "--planner", "opencode"], 7200, False),
+        # Explicit wins and stays explicit, including an explicit 1800.
+        (["--agent", "claude", "--planner-timeout", "1800"], 1800, True),
+        (["--agent", "opencode2", "--planner-timeout", "1800"], 1800, True),
+        (["--agent", "opencode2", "--planner-timeout", "123"], 123, True),
+    ],
+)
+def test_planner_timeout_explicitness_tracks_raw_flag(
+    argv: list[str], expected_stored: int, expected_explicit: bool
+) -> None:
+    """An omitted flag marks the budget non-explicit; an explicit one stays explicit."""
+    config = loop_runner.build_config(loop_runner.parse_args(argv), "acme", ["widget"])
+    assert config.planner_timeout == expected_stored
+    assert config.planner_timeout_explicit is expected_explicit
+
+
 def test_build_pipeline_config_maps_pyxis_image_path(
     dispatch: dict[str, MagicMock], tmp_path: Path
 ) -> None:

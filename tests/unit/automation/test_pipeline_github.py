@@ -3587,3 +3587,168 @@ def test_batch_dependency_facts_propagates_graphql_failures(tmp_path: Path) -> N
             (_dependency_node(10, "Issue", "CLOSED"),),
             graphql_error=True,
         )
+
+
+class TestStagePublicationReader:
+    """Read the worker publication evidence from the configured repository."""
+
+    def test_reads_branch_pull_request_and_changed_paths(
+        self, tmp_path: Path, command_runner: MagicMock
+    ) -> None:
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+        calls: list[tuple[list[str], dict[str, object]]] = []
+
+        def fake_gh_call(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append((argv, kwargs))
+            if argv[:2] == ["api", "repos/org/repo-a/branches/feature%2F3851"]:
+                stdout = "a" * 40 + "\n"
+            elif argv[:3] == ["pr", "view", "17"]:
+                stdout = json.dumps(
+                    {
+                        "baseRefName": "main",
+                        "baseRefOid": "b" * 40,
+                        "body": "Implementation.\n\nCloses #3851\n",
+                        "headRefName": "3851-auto-impl",
+                        "headRefOid": "a" * 40,
+                        "number": 17,
+                        "state": "OPEN",
+                        "url": "https://example.invalid/org/repo-a/pull/17",
+                    }
+                )
+            elif argv[:3] == ["pr", "diff", "17"]:
+                stdout = "tracked.txt\ndocs/design.md\n"
+            else:
+                raise AssertionError(f"unexpected command: {argv!r}")
+            return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+        command_runner.side_effect = fake_gh_call
+        started_at = time.monotonic()
+
+        assert adapter.branch_head("org/repo-a", "feature/3851") == "a" * 40
+        assert adapter.pull_request("org/repo-a", 17) == {
+            "number": 17,
+            "base": "b" * 40,
+            "baseRefName": "main",
+            "baseRefOid": "b" * 40,
+            "body": "Implementation.\n\nCloses #3851\n",
+            "headRefName": "3851-auto-impl",
+            "headRefOid": "a" * 40,
+            "state": "OPEN",
+            "url": "https://example.invalid/org/repo-a/pull/17",
+        }
+        assert adapter.changed_paths("org/repo-a", 17) == ("tracked.txt", "docs/design.md")
+
+        assert [argv for argv, _kwargs in calls] == [
+            ["api", "repos/org/repo-a/branches/feature%2F3851", "--jq", ".commit.sha"],
+            [
+                "pr",
+                "view",
+                "17",
+                "--json",
+                "baseRefName,baseRefOid,body,headRefName,headRefOid,number,state,url",
+                "--repo",
+                "org/repo-a",
+            ],
+            ["pr", "diff", "17", "--name-only", "--repo", "org/repo-a"],
+        ]
+        for _argv, kwargs in calls:
+            _assert_bounded_command_kwargs(kwargs, started_at)
+
+    @pytest.mark.parametrize("moved_head", [False, True])
+    def test_review_context_binds_real_diff_to_one_fresh_head(
+        self, tmp_path: Path, command_runner: MagicMock, moved_head: bool
+    ) -> None:
+        """The exact-head review read includes the real diff and detects movement."""
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+        payload = {
+            "id": "PR_node",
+            "title": "Implementation",
+            "body": "Implementation.\n\nCloses #3851\n",
+            "baseRefName": "main",
+            "baseRefOid": "b" * 40,
+            "headRefName": "3851-auto-impl",
+            "headRefOid": "a" * 40,
+            "state": "OPEN",
+            "url": "https://example.invalid/org/repo-a/pull/17",
+        }
+        calls: list[list[str]] = []
+
+        def fake_gh_call(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            if argv[:3] == ["pr", "view", "17"]:
+                current = dict(payload)
+                if (
+                    moved_head
+                    and len([call for call in calls if call[:3] == ["pr", "view", "17"]]) > 1
+                ):
+                    current["headRefOid"] = "c" * 40
+                stdout = json.dumps(current)
+            elif argv[:4] == ["pr", "diff", "17", "--name-only"]:
+                stdout = "tracked.txt\n"
+            elif argv[:3] == ["pr", "diff", "17"]:
+                stdout = "diff --git a/tracked.txt b/tracked.txt\n+new line\n"
+            else:
+                raise AssertionError(f"unexpected command: {argv!r}")
+            return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+        command_runner.side_effect = fake_gh_call
+
+        if moved_head:
+            with pytest.raises(RuntimeError, match="changed during the exact-head read"):
+                adapter.stage_pr_review_context("org/repo-a", 17)
+            return
+
+        context = adapter.stage_pr_review_context("org/repo-a", 17)
+        assert context is not None
+        assert context["pr_head_sha"] == "a" * 40
+        assert context["pr_head_branch"] == "3851-auto-impl"
+        assert context["pr_base_sha"] == "b" * 40
+        assert context["pr_description"] == payload["body"]
+        assert context["pr_diff"].startswith("diff --git a/tracked.txt")
+        assert context["changed_paths"] == ("tracked.txt",)
+        assert context["headRefOid"] == "a" * 40
+        assert context["headRefName"] == "3851-auto-impl"
+        assert len(calls) == 4
+
+    @pytest.mark.parametrize(
+        ("method", "arguments"),
+        [
+            ("branch_head", ("org/other", "feature/3851")),
+            ("pull_request", ("org/other", 17)),
+            ("changed_paths", ("org/other", 17)),
+        ],
+    )
+    def test_rejects_a_different_repository_before_transport(
+        self,
+        tmp_path: Path,
+        command_runner: MagicMock,
+        method: str,
+        arguments: tuple[object, ...],
+    ) -> None:
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+
+        with pytest.raises(ValueError, match="repository does not match"):
+            getattr(adapter, method)(*arguments)
+
+        command_runner.assert_not_called()
+
+    def test_branch_read_requires_one_full_commit_sha(
+        self, tmp_path: Path, command_runner: MagicMock
+    ) -> None:
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+        command_runner.side_effect = MagicMock(
+            return_value=subprocess.CompletedProcess(
+                [], 0, stdout='{"commit":{"sha":"short"}}\n', stderr=""
+            )
+        )
+
+        with pytest.raises(ValueError, match="branch head"):
+            adapter.branch_head("org/repo-a", "main")

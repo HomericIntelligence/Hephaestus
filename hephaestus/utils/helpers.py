@@ -23,6 +23,10 @@ from hephaestus.logging.utils import get_logger
 
 logger = get_logger(__name__)
 
+# Safe process-result alias for module boundaries that must not import
+# subprocess directly (bandit B404). The existing failure aliases stay below.
+CompletedProcess = subprocess.CompletedProcess
+
 # Subprocess timeouts for different operation types.
 # METADATA_TIMEOUT: local, non-network queries (git status, git config, uv tree)
 # NETWORK_TIMEOUT: operations touching the network (gh calls, git clone/fetch/push)
