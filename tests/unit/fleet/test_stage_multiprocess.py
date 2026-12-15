@@ -283,34 +283,38 @@ class Worker:
         """Count retained journal records of one ``kind`` for one idempotency key."""
         return sum(1 for record in self.journal_command_records(key) if record.get("kind") == kind)
 
+    def journal_records(self) -> list[dict[str, Any]]:
+        """Read complete journal records while the worker can still append.
+
+        ``poll()`` can append a record after a command reply. A read during
+        that write can see a trailing line without its newline, so discard it
+        instead of raising ``JSONDecodeError``.
+        """
+        journal = self.state_dir / "receipts.jsonl"
+        if not journal.exists():
+            return []
+        data = journal.read_bytes()
+        if data and not data.endswith(b"\n"):
+            data = data[: data.rfind(b"\n") + 1]
+        return [json.loads(line) for line in data.splitlines() if line.strip()]
+
     def journal_command_records(self, key: str) -> list[dict[str, Any]]:
         """Return retained intent and receipt records for one idempotency key.
 
         ``poll()`` can append session or event records after a command
         response, so compare the command records, not the raw journal bytes.
         """
-        journal = self.state_dir / "receipts.jsonl"
-        if not journal.exists():
-            return []
         return [
             record
-            for record in (
-                json.loads(line) for line in journal.read_text().splitlines() if line.strip()
-            )
+            for record in self.journal_records()
             if record.get("kind") in {"intent", "receipt"}
             and record.get("value", {}).get("key") == key
         ]
 
     def runtime_pid(self) -> int | None:
         """Return the last provider pid retained in the journal, if any."""
-        journal = self.state_dir / "receipts.jsonl"
-        if not journal.exists():
-            return None
         pid: int | None = None
-        for line in journal.read_text().splitlines():
-            if not line.strip():
-                continue
-            record = json.loads(line)
+        for record in self.journal_records():
             if record.get("kind") == "runtime":
                 pid = record.get("value", {}).get("pid")
         return pid

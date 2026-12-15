@@ -61,6 +61,51 @@ def _wait_for_zombie(pid: int, timeout: float = 5.0) -> None:
     pytest.fail("child did not become a zombie")
 
 
+def _process_state(pid: int) -> bytes | None:
+    """Return one process state byte, or None when procfs has no entry."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[-1].split()[0]
+    except (FileNotFoundError, IndexError):
+        return None
+
+
+def _wait_for_terminal_state(pid: int, timeout: float = 5.0) -> bool:
+    """Wait until a process can no longer execute."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _process_state(pid) in {None, b"Z", b"X", b"x"}:
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_preflight_stops_descendants_after_a_killed_leader(
+    unstarted_worker: FleetWorker,
+) -> None:
+    """A tool descendant in the retained group must not outlive a restart fence."""
+    if sys.platform != "linux" or not Path("/proc/self/stat").exists():
+        pytest.skip("procfs is unavailable")
+    worker = unstarted_worker
+    worker.provider.start()
+    process = worker.provider.process
+    assert process is not None
+    result = worker.provider.request(
+        "turn/start",
+        {
+            "threadId": "unused",
+            "input": [{"type": "text", "text": "orphan"}],
+        },
+    )
+    child_pid = result["childPid"]
+    process.wait(timeout=5)
+    worker.journal.append("runtime", {"pid": process.pid})
+    assert _process_state(child_pid) not in {None, b"Z", b"X", b"x"}
+
+    worker.preflight()
+
+    assert _wait_for_terminal_state(child_pid), "retained descendant still executes"
+
+
 def test_preflight_rejects_a_running_provider(unstarted_worker: FleetWorker) -> None:
     """A retained runtime pid that still runs blocks the new provider."""
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])

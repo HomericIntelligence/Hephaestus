@@ -284,8 +284,120 @@ def test_process_running_reports_an_unreaped_child_as_stopped() -> None:
             pytest.fail("child did not become a zombie")
         assert reg.process_alive(child.pid) is True
         assert reg.process_running(child.pid) is False
+        assert reg.process_group_running(child.pid) is False
     finally:
         child.wait()
+
+
+@pytest.mark.parametrize("state", [b"Z", b"X", b"x"])
+def test_process_running_reports_each_terminal_state_as_stopped(
+    monkeypatch: pytest.MonkeyPatch, state: bytes
+) -> None:
+    """The kernel can report a dead task as Z, X, or x."""
+
+    class _StatPath:
+        def __init__(self, _path: str) -> None:
+            pass
+
+        def read_bytes(self) -> bytes:
+            return b"123 (dead task) " + state + b" 1 123 123 0 -1 0"
+
+    monkeypatch.setattr(reg, "Path", _StatPath)
+    monkeypatch.setattr(reg, "process_alive", lambda _pid: True)
+
+    assert reg.process_running(123) is False
+
+
+def test_process_running_keeps_the_signal_result_for_an_unreadable_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unreadable procfs entry must not turn a live signal probe into dead."""
+
+    class _UnreadablePath:
+        def __init__(self, _path: str) -> None:
+            pass
+
+        def read_bytes(self) -> bytes:
+            raise PermissionError
+
+    monkeypatch.setattr(reg, "Path", _UnreadablePath)
+    monkeypatch.setattr(reg, "process_alive", lambda _pid: True)
+
+    assert reg.process_running(123) is True
+
+
+def test_process_running_reports_a_vanished_entry_as_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A process that vanishes between probes is not running."""
+
+    class _VanishedPath:
+        def __init__(self, _path: str) -> None:
+            pass
+
+        def read_bytes(self) -> bytes:
+            raise FileNotFoundError
+
+    monkeypatch.setattr(reg, "Path", _VanishedPath)
+    monkeypatch.setattr(reg, "process_alive", lambda _pid: True)
+
+    assert reg.process_running(123) is False
+
+
+def test_process_running_accepts_a_non_utf8_process_name() -> None:
+    """Procfs comm bytes are not UTF-8, so the liveness read must use bytes."""
+    if sys.platform != "linux":
+        pytest.skip("procfs is a Linux interface")
+    script = (
+        "import ctypes,time;"
+        "libc=ctypes.CDLL(None,use_errno=True);"
+        "name=ctypes.create_string_buffer(b'bad\\xff\\xfename');"
+        "libc.prctl(15,ctypes.byref(name),0,0,0);"
+        "time.sleep(60)"
+    )
+    child = subprocess.Popen([sys.executable, "-c", script])
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                raw = Path(f"/proc/{child.pid}/stat").read_bytes()
+            except FileNotFoundError:
+                pytest.skip("procfs is unavailable")
+            if b"\xff" in raw:
+                break
+            time.sleep(0.01)
+        else:
+            pytest.skip("the fixture could not set a non-UTF-8 process name")
+        assert reg.process_running(child.pid) is True
+    finally:
+        child.kill()
+        child.wait()
+
+
+@skip_no_pg
+def test_process_group_running_sees_a_descendant_after_leader_exit() -> None:
+    """A tool descendant keeps the group alive after its leader exits."""
+    script = (
+        "import subprocess,sys;"
+        "subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']);"
+        "print('ready',flush=True)"
+    )
+    proc = _spawn(script)
+    pgid = proc.pid
+    try:
+        proc.wait(timeout=5)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if not reg.process_running(pgid):
+                break
+            time.sleep(0.01)
+        assert reg.process_running(pgid) is False
+        assert reg.process_group_running(pgid) is True
+        assert reg.stop_process_group(pgid, wait_s=1.0) is True
+        assert reg.process_group_running(pgid) is False
+    finally:
+        reg.stop_process_group(pgid, wait_s=1.0)
+        _stop(proc)
 
 
 def test_process_alive_sleeping_child() -> None:

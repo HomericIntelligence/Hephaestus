@@ -34,6 +34,9 @@ _shutdown_started = False
 #: Time a child gets to honour ``SIGTERM`` before its group receives ``SIGKILL``.
 TERM_GRACE_S = 2.0
 _POLL_S = 0.02
+#: Procfs states for a task that cannot execute again. ``X``/``x`` mark a dead
+#: task that the kernel has not removed yet; ``Z`` marks an unreaped zombie.
+_TERMINAL_STATES = frozenset({b"Z", b"X", b"x"})
 
 
 def supported() -> bool:
@@ -71,21 +74,44 @@ def process_alive(pid: int) -> bool:
     return True
 
 
+def _stat_fields(pid: int) -> list[bytes] | None:
+    """Return one process's ``stat`` fields after its parenthesized name.
+
+    The process name can contain spaces, parentheses, and bytes that are not
+    valid UTF-8, so this function reads bytes and splits at the last ``)``.
+
+    Args:
+        pid: Positive process ID to read.
+
+    Returns:
+        The fields after the name, or ``None`` when the process entry vanished.
+
+    Raises:
+        OSError: If the entry exists but cannot be read.
+
+    """
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_bytes()
+    except FileNotFoundError:
+        return None
+    return raw.rsplit(b")", 1)[-1].split()
+
+
 def process_running(pid: int) -> bool:
     """Return whether a positive process ID names a running process.
 
-    Unlike :func:`process_alive`, this function reports false for a zombie. A
-    zombie has exited and holds no resources, so an owner that finds an
-    unreaped zombie must not treat the process as live. A container PID 1
-    often does not reap orphans, and the zombie can then stay visible.
+    Unlike :func:`process_alive`, this function reports false for a task in a
+    terminal state. A zombie or dead task holds no resources, so an owner that
+    finds an unreaped record must not treat the process as live. A container
+    PID 1 often does not reap orphans, and the record can then stay visible.
 
     Args:
         pid: Positive process ID to probe.
 
     Returns:
-        True when the process exists and is not a zombie. A permission error
-        means that the process exists, and an unreadable procfs entry keeps
-        the signal probe result.
+        True when the process exists and is not in a terminal state. A
+        permission error means that the process exists, and an unreadable
+        procfs entry keeps the signal probe result.
 
     Raises:
         ValueError: If ``pid`` is not positive.
@@ -96,11 +122,114 @@ def process_running(pid: int) -> bool:
     if not process_alive(pid):
         return False
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        fields = _stat_fields(pid)
     except OSError:
         return True
-    fields = stat.rsplit(")", 1)[-1].split()
-    return not (fields and fields[0] == "Z")
+    if fields is None:
+        # The process vanished between the signal probe and the stat read.
+        return False
+    return not (fields and fields[0] in _TERMINAL_STATES)
+
+
+def process_group_running(pgid: int) -> bool:
+    """Return whether a process group has a member that can still execute.
+
+    A zombie keeps its group membership until its owner reaps it, so a signal
+    probe cannot tell a group of dead processes from a group with a live tool
+    descendant. On Linux this function reads each member state from procfs.
+    Elsewhere it falls back to the leader state.
+
+    Args:
+        pgid: Positive process-group ID to probe.
+
+    Returns:
+        True when a group member is not in a terminal state.
+
+    Raises:
+        ValueError: If ``pgid`` is not positive.
+        OSError: If the operating system reports a group probe failure other
+            than a missing group.
+
+    """
+    if pgid <= 0:
+        msg = "pgid must be positive"
+        raise ValueError(msg)
+    if not _HAVE_KILLPG:
+        return process_running(pgid)
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        # A signal probe cannot see a zombie, so keep the conservative result.
+        return True
+    target = str(pgid).encode()
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            fields = _stat_fields(int(name))
+        except OSError:
+            # A group that this process owns is readable; skip foreign entries.
+            continue
+        if fields is None or len(fields) < 3 or fields[2] != target:
+            continue
+        if fields[0] not in _TERMINAL_STATES:
+            return True
+    return False
+
+
+def stop_process_group(pgid: int, *, wait_s: float = TERM_GRACE_S) -> bool:
+    """Stop every process in a group and report whether the group is gone.
+
+    A caller uses this function before a restart to stop tool descendants that
+    outlived their group leader. The function sends ``SIGTERM``, waits up to
+    ``wait_s`` seconds, then sends ``SIGKILL``.
+
+    Args:
+        pgid: Positive process-group ID to stop.
+        wait_s: Seconds to wait for each member to honour ``SIGTERM``.
+
+    Returns:
+        True when no live group member remains.
+
+    Raises:
+        ValueError: If ``pgid`` is not positive.
+        OSError: If the operating system reports a signal failure other than
+            a missing group.
+
+    """
+    if pgid <= 0:
+        msg = "pgid must be positive"
+        raise ValueError(msg)
+    if not process_group_running(pgid):
+        return True
+    if not _HAVE_KILLPG:
+        return False
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    grace_s = max(wait_s, 0.0)
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        if not process_group_running(pgid):
+            return True
+        time.sleep(_POLL_S)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        if not process_group_running(pgid):
+            return True
+        time.sleep(_POLL_S)
+    return not process_group_running(pgid)
 
 
 def begin_shutdown() -> None:

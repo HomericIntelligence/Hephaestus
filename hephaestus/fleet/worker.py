@@ -39,7 +39,7 @@ from hephaestus.fleet.provider import (
     ProviderError,
 )
 from hephaestus.fleet.session_output import retain_command
-from hephaestus.utils.subprocess_registry import process_running
+from hephaestus.utils.subprocess_registry import process_running, stop_process_group
 
 _REQUESTS = {
     "item/commandExecution/requestApproval": "waiting_approval",
@@ -253,13 +253,23 @@ class FleetWorker:
         self.journal.append("session", session)
 
     def preflight(self) -> None:
-        """Check retained ownership before creating runtime resources."""
+        """Check retained ownership before creating runtime resources.
+
+        A ``SIGKILL`` of the worker skips ``Provider.close()``, so a tool
+        descendant can stay in the retained provider group after its leader
+        exits. Stop that group before a new provider can use the workspace.
+        """
         self.storage_guard()
         if self.journal.generation not in {0, self.generation}:
             raise RuntimeError("generation_change_requires_reconciliation")
         if self.journal.runtime_uncertain:
             raise RuntimeError("prior_provider_cleanup_requires_reconciliation")
-        if self.journal.runtime_pid is not None and process_running(self.journal.runtime_pid):
+        pid = self.journal.runtime_pid
+        if pid is None:
+            return
+        if process_running(pid):
+            raise RuntimeError("prior_provider_may_be_running")
+        if not stop_process_group(pid):
             raise RuntimeError("prior_provider_may_be_running")
 
     def start(self) -> None:
