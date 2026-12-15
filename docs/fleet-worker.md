@@ -760,11 +760,13 @@ requires explicit recovery. The worker does not trim unresolved history.
 A retained provider PID blocks restart while that process might still exist.
 The worker also stops the retained provider process group, because a killed
 worker can leave tool descendants in that group after the leader exits. The
-worker records the provider start time with the PID. A recorded start time that
-does not agree with the current process stops the restart with
-`prior_provider_pid_reused`, so the worker never signals a group that a reused
-PID now names. A signal that access denies leaves the group unconfirmed and
-stops the restart. The fence assumes that the provider leader keeps a process
+worker records the provider start time with the PID. When the recorded start
+time and the current start time are both present and disagree, the restart stops
+with `prior_provider_pid_reused`. A separate check blocks the restart while the
+recorded PID might still exist. The worker cannot compare start times when a
+journal predates this field or the host has no procfs, so on those hosts the
+fence is best effort. A signal that access denies leaves the group unconfirmed
+and stops the restart. The fence assumes that the provider leader keeps a process
 group whose ID is its PID. A stop attempt can add two grace intervals, 2 s each
 by default, to a restart.
 An authentication-owner lock also covers the provider process. A different

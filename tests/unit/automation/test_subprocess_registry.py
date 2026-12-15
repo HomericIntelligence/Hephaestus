@@ -304,6 +304,7 @@ def test_process_running_reports_each_terminal_state_as_stopped(
         def read_bytes(self) -> bytes:
             return b"123 (dead task) " + state + b" 1 123 123 0 -1 0"
 
+    monkeypatch.setattr(reg, "_HAVE_PROCFS", True)
     monkeypatch.setattr(reg, "Path", _StatPath)
     monkeypatch.setattr(reg, "process_alive", lambda _pid: True)
 
@@ -340,6 +341,7 @@ def test_process_running_reports_a_vanished_entry_as_stopped(
         def read_bytes(self) -> bytes:
             raise FileNotFoundError
 
+    monkeypatch.setattr(reg, "_HAVE_PROCFS", True)
     monkeypatch.setattr(reg, "Path", _VanishedPath)
     monkeypatch.setattr(reg, "process_alive", lambda _pid: True)
 
@@ -404,7 +406,10 @@ def test_process_start_time_identifies_a_running_process() -> None:
     finally:
         child.kill()
         child.wait()
-    assert reg.process_start_time(child.pid) is None
+    # The ID can be reused after the child exits. A reused ID names a
+    # different process, so its start time differs from the child's.
+    final = reg.process_start_time(child.pid)
+    assert final is None or final != start_time
 
 
 def test_process_start_time_rejects_a_nonpositive_pid() -> None:
@@ -476,6 +481,7 @@ def test_process_group_running_reports_a_readable_dead_member_after_denial(
         def read_bytes(self) -> bytes:
             return b"123 (group member) " + state + b" 1 123 123 0 -1 0"
 
+    monkeypatch.setattr(reg, "_HAVE_PROCFS", True)
     monkeypatch.setattr(os, "killpg", _denied)
     monkeypatch.setattr(os, "listdir", lambda _path: ["123"])
     monkeypatch.setattr(reg, "Path", _TerminalPath)
@@ -492,9 +498,38 @@ def test_process_group_running_keeps_true_when_a_denied_group_is_unreadable(
     def _denied(_pgid: int, _sig: int) -> None:
         raise PermissionError
 
+    monkeypatch.setattr(reg, "_HAVE_PROCFS", True)
     monkeypatch.setattr(os, "killpg", _denied)
     monkeypatch.setattr(os, "listdir", lambda _path: ["123"])
     monkeypatch.setattr(reg, "Path", _UnreadableMemberPath)
+
+    assert reg.process_group_running(123) is True
+
+
+@skip_no_pg
+def test_process_group_running_keeps_true_for_a_terminal_and_unreadable_member(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A readable dead member does not clear an unreadable live member."""
+
+    def _denied(_pgid: int, _sig: int) -> None:
+        raise PermissionError
+
+    class _MixedPath:
+        """Serve one dead group member and refuse one foreign member."""
+
+        def __init__(self, path: str) -> None:
+            self._path = path
+
+        def read_bytes(self) -> bytes:
+            if self._path.endswith("/999/stat"):
+                raise PermissionError
+            return b"123 (group member) Z 1 123 123 0 -1 0"
+
+    monkeypatch.setattr(reg, "_HAVE_PROCFS", True)
+    monkeypatch.setattr(os, "killpg", _denied)
+    monkeypatch.setattr(os, "listdir", lambda _path: ["123", "999"])
+    monkeypatch.setattr(reg, "Path", _MixedPath)
 
     assert reg.process_group_running(123) is True
 
@@ -508,6 +543,7 @@ def test_process_group_running_reports_a_live_member_after_denial(
     def _denied(_pgid: int, _sig: int) -> None:
         raise PermissionError
 
+    monkeypatch.setattr(reg, "_HAVE_PROCFS", True)
     monkeypatch.setattr(os, "killpg", _denied)
     monkeypatch.setattr(os, "listdir", lambda _path: ["123"])
     monkeypatch.setattr(reg, "Path", _LiveMemberPath)

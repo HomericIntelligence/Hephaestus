@@ -192,8 +192,8 @@ def process_group_running(pgid: int) -> bool:
     Returns:
         True when a group member is not in a terminal state. A signal probe
         that access denies shows that the group exists. The function then reads
-        the state of each member that it can read. It keeps True when it can
-        read no member of the group.
+        the state of each member. It keeps True when a member is unreadable or
+        when it can read no member of the group.
 
     Raises:
         ValueError: If ``pgid`` is not positive.
@@ -225,23 +225,27 @@ def process_group_running(pgid: int) -> bool:
         return True
     target = str(pgid).encode()
     seen_member = False
+    unreadable_member = False
     for name in entries:
         if not name.isdigit():
             continue
         try:
             fields = _stat_fields(int(name))
         except OSError:
-            # A group that this process owns is readable; skip foreign entries.
+            # The entry exists but this process cannot read it. A hidden
+            # member may still run in the probed group, so keep the
+            # conservative result instead of skipping it.
+            unreadable_member = True
             continue
         if fields is None or len(fields) < 3 or fields[2] != target:
             continue
         seen_member = True
         if fields[0] not in _TERMINAL_STATES:
             return True
-    # The probe proved that the group exists. A member that the kernel hides
-    # from this process can still run, so report the group as running when no
-    # member was readable.
-    return not seen_member
+    # The probe proved that the group exists. A member that this process
+    # cannot read may still run, so do not report the group as stopped when
+    # a member was unreadable or no member was readable.
+    return unreadable_member or not seen_member
 
 
 def stop_process_group(pgid: int, *, wait_s: float = TERM_GRACE_S) -> bool:
