@@ -263,7 +263,7 @@ def test_aggregator_retry_does_not_rerun_reviewers() -> None:
 
     panel = panel.accept_aggregate(_canonical(panel))
     assert panel.progress.phase == "complete"
-    assert panel.completed_round == _canonical(_start())
+    assert panel.completed_round == _canonical(panel)
 
 
 def test_terminal_aggregator_failure_never_produces_a_canonical_review() -> None:
@@ -746,50 +746,55 @@ def test_constructor_rejects_inconsistent_state() -> None:
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=cast("ReviewPanelPolicy", object()),
             source=panel.source,
             context=panel.context,
             progress=bad_progress,
             participants=panel.participants,
             canonical_review=panel.canonical_review,
-            schema_version=1,
+            schema_version=2,
         )
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=cast("ReviewSourceSnapshot", object()),
             context=panel.context,
             progress=bad_progress,
             participants=panel.participants,
             canonical_review=panel.canonical_review,
-            schema_version=1,
+            schema_version=2,
         )
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
             progress=cast("ReviewPanelProgress", object()),
             participants=panel.participants,
             canonical_review=panel.canonical_review,
-            schema_version=1,
+            schema_version=2,
         )
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
             progress=bad_progress,
             participants=cast("tuple[ParticipantReviewResult, ...]", []),
             canonical_review=panel.canonical_review,
-            schema_version=1,
+            schema_version=2,
         )
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
@@ -811,13 +816,14 @@ def test_constructor_rejects_round_and_canonical_mismatches() -> None:
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
             progress=bad_round,
             participants=panel.participants,
             canonical_review=panel.canonical_review,
-            schema_version=1,
+            schema_version=2,
         )
 
     assert panel.canonical_review is not None
@@ -825,26 +831,28 @@ def test_constructor_rejects_round_and_canonical_mismatches() -> None:
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
             progress=panel.progress,
             participants=panel.participants,
             canonical_review=bad_round_canonical,
-            schema_version=1,
+            schema_version=2,
         )
 
     bad_stage = replace(panel.canonical_review, stage="pr_review", plan_verdict=None)
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
             progress=panel.progress,
             participants=panel.participants,
             canonical_review=bad_stage,
-            schema_version=1,
+            schema_version=2,
         )
 
 
@@ -864,25 +872,27 @@ def test_constructor_rejects_participant_inconsistencies() -> None:
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
             progress=bad_progress,
             participants=(),
             canonical_review=None,
-            schema_version=1,
+            schema_version=2,
         )
 
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
             progress=bad_progress,
             participants=(_completed(panel, "slot-1"),),
             canonical_review=None,
-            schema_version=1,
+            schema_version=2,
         )
 
 
@@ -901,13 +911,14 @@ def test_constructor_rejects_unknown_policy_slots_and_aggregator_attempt_bound()
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
             progress=bad_progress,
             participants=(),
             canonical_review=None,
-            schema_version=1,
+            schema_version=2,
         )
 
     complete = _start()
@@ -918,13 +929,14 @@ def test_constructor_rejects_unknown_policy_slots_and_aggregator_attempt_bound()
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=complete.round_id,
+            session_epoch=complete.session_epoch,
             policy=complete.policy,
             source=complete.source,
             context=complete.context,
             progress=over_bound_progress,
             participants=complete.participants,
             canonical_review=complete.canonical_review,
-            schema_version=1,
+            schema_version=2,
         )
 
 
@@ -1158,13 +1170,14 @@ def test_reviewer_attempt_count_cannot_exceed_the_policy_bound() -> None:
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
             progress=over_bound_progress,
             participants=panel.participants,
             canonical_review=panel.canonical_review,
-            schema_version=1,
+            schema_version=2,
         )
 
 
@@ -1397,13 +1410,14 @@ def test_constructor_rejects_an_aggregating_round_missing_an_reviewer() -> None:
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
             progress=progress,
             participants=participants,
             canonical_review=None,
-            schema_version=1,
+            schema_version=2,
         )
 
 
@@ -1429,13 +1443,14 @@ def test_constructor_rejects_a_complete_round_missing_an_reviewer() -> None:
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
             progress=progress,
             participants=participants,
             canonical_review=_canonical(panel),
-            schema_version=1,
+            schema_version=2,
         )
 
 
@@ -1459,8 +1474,9 @@ def test_resume_rejects_a_complete_round_missing_an_reviewer() -> None:
         aggregator_attempt_count=1,
     )
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "round_id": panel.round_id,
+        "session_epoch": panel.session_epoch,
         "policy": policy.to_dict(),
         "source": panel.source.to_dict(),
         "context": panel.context,
@@ -1500,13 +1516,14 @@ def test_constructor_rejects_an_invalid_canonical_review_type() -> None:
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
             progress=panel.progress,
             participants=panel.participants,
             canonical_review=cast("CanonicalReview", object()),
-            schema_version=1,
+            schema_version=2,
         )
 
 
@@ -1526,6 +1543,7 @@ def test_constructor_rejects_a_completed_slot_outside_the_policy() -> None:
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
@@ -1538,7 +1556,7 @@ def test_constructor_rejects_a_completed_slot_outside_the_policy() -> None:
                 ),
             ),
             canonical_review=None,
-            schema_version=1,
+            schema_version=2,
         )
 
 
@@ -1560,13 +1578,14 @@ def test_constructor_rejects_participant_session_and_round_anomalies() -> None:
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
             progress=progress,
             participants=(wrong_round,),
             canonical_review=None,
-            schema_version=1,
+            schema_version=2,
         )
 
     duplicate_sessions = replace(
@@ -1576,6 +1595,7 @@ def test_constructor_rejects_participant_session_and_round_anomalies() -> None:
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
@@ -1587,20 +1607,21 @@ def test_constructor_rejects_participant_session_and_round_anomalies() -> None:
             ),
             participants=(_completed(panel, "slot-0"), duplicate_sessions),
             canonical_review=None,
-            schema_version=1,
+            schema_version=2,
         )
 
     aggregator_session = panel.aggregator_session_key()
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
             progress=progress,
             participants=(replace(_completed(panel, "slot-0"), session_id=aggregator_session),),
             canonical_review=None,
-            schema_version=1,
+            schema_version=2,
         )
 
     wrong_slot_session = replace(
@@ -1610,13 +1631,14 @@ def test_constructor_rejects_participant_session_and_round_anomalies() -> None:
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
             progress=progress,
             participants=(wrong_slot_session,),
             canonical_review=None,
-            schema_version=1,
+            schema_version=2,
         )
 
 
@@ -1627,6 +1649,7 @@ def test_constructor_rejects_a_reviewing_panel_without_an_attempt_record_next() 
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
@@ -1641,12 +1664,13 @@ def test_constructor_rejects_a_reviewing_panel_without_an_attempt_record_next() 
             ),
             participants=(_completed(panel, "slot-0"), _completed(panel, "slot-1")),
             canonical_review=None,
-            schema_version=1,
+            schema_version=2,
         )
 
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
@@ -1661,12 +1685,13 @@ def test_constructor_rejects_a_reviewing_panel_without_an_attempt_record_next() 
             ),
             participants=(_completed(panel, "slot-0"),),
             canonical_review=None,
-            schema_version=1,
+            schema_version=2,
         )
 
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
@@ -1678,7 +1703,7 @@ def test_constructor_rejects_a_reviewing_panel_without_an_attempt_record_next() 
             ),
             participants=(_completed(panel, "slot-0"),),
             canonical_review=None,
-            schema_version=1,
+            schema_version=2,
         )
 
 
@@ -1695,13 +1720,14 @@ def test_constructor_rejects_an_oversized_canonical_review() -> None:
     with pytest.raises(ReviewPanelError):
         ReviewPanel(
             round_id=panel.round_id,
+            session_epoch=panel.session_epoch,
             policy=panel.policy,
             source=panel.source,
             context=panel.context,
             progress=panel.progress,
             participants=panel.participants,
             canonical_review=oversized,
-            schema_version=1,
+            schema_version=2,
         )
 
 

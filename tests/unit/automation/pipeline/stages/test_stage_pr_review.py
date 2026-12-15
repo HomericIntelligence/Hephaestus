@@ -562,10 +562,9 @@ def test_panel_slots_use_distinct_session_keys_and_do_not_resume_the_legacy_revi
     ]
     assert len({job.session_key for job in panel}) == len(panel)
     assert all(job.resume_session_id is None for job in panel)
-    # The key embeds (pr, head, scope), so an existing transcript under it is
-    # this panel's own conversation. A re-run after a journal clear resumes it
-    # instead of failing the create request with a session collision.
-    assert all(job.require_new_session is False for job in panel)
+    # The epoch makes the key new for a fresh journal, so the fail-closed
+    # first-attempt guard stays in place without a transcript collision.
+    assert all(job.require_new_session is True for job in panel)
 
 
 def test_free_form_aggregate_is_a_valid_review(make_ctx: Any, make_work_item: Any) -> None:
@@ -1601,3 +1600,23 @@ def test_delta_context_includes_earlier_canonical_review(
 
     assert "EARLIER CANONICAL REVIEW" in context
     assert "earlier open finding" in context
+
+
+def test_journal_clear_re_run_uses_new_provider_sessions(
+    make_ctx: Any, make_work_item: Any, tmp_path: Path
+) -> None:
+    """A cleared panel journal never reuses the earlier provider sessions."""
+    panel_descriptors = {"review_panel_participant", "review_panel_aggregate"}
+
+    def _keys() -> set[str]:
+        _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)], state_root=tmp_path)
+        seen: list[Any] = []
+        _drive_panel(PrReviewStage(), item, ctx, _scripted(_review(), _review()), seen)
+        return {job.session_key for job in seen if getattr(job, "descr", "") in panel_descriptors}
+
+    first = _keys()
+    second = _keys()
+
+    assert first
+    assert second
+    assert first.isdisjoint(second)

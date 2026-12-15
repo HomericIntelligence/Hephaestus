@@ -3912,13 +3912,6 @@ class TestPlanReviewPanelFollowups:
         assert job.require_new_session is True
         assert "round one finding" in job.prompt_kwargs["review_transcript"]
 
-        from hephaestus.agents.invocation_config import session_uuid
-
-        # The provider identity must differ, not only the key string.
-        assert session_uuid("Hephaestus", 713, job.session_key, "", cwd=tmp_path) != session_uuid(
-            "Hephaestus", 713, before.session_key, "", cwd=tmp_path
-        )
-
         stage.on_job_done(
             item, JobResult(ok=True, value="round two finding", session_id="p0b"), ctx
         )

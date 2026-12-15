@@ -15,6 +15,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Final, Self, cast
+from uuid import uuid4
 
 from hephaestus.automation.review_contracts import (
     AggregationRequest,
@@ -29,7 +30,7 @@ from hephaestus.automation.review_contracts import (
     ReviewSourceSnapshot,
 )
 
-REVIEW_PANEL_STATE_SCHEMA_VERSION: Final[int] = 1
+REVIEW_PANEL_STATE_SCHEMA_VERSION: Final[int] = 2
 
 _TERMINAL_PHASES: Final[frozenset[str]] = frozenset({"complete", "failed", "cancelled"})
 _FAILURE_CLASS_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
@@ -37,6 +38,7 @@ _STATE_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "schema_version",
         "round_id",
+        "session_epoch",
         "policy",
         "source",
         "context",
@@ -89,6 +91,7 @@ class ReviewPanel:
     """
 
     round_id: str
+    session_epoch: str
     policy: ReviewPanelPolicy
     source: ReviewSourceSnapshot
     context: str
@@ -115,6 +118,8 @@ class ReviewPanel:
             raise ReviewPanelError("The review panel state schema version is unsupported.")
         if not isinstance(self.policy, ReviewPanelPolicy):
             raise ReviewPanelError("The review panel policy is invalid.")
+        if not isinstance(self.session_epoch, str) or not self.session_epoch:
+            raise ReviewPanelError("The review panel session epoch is invalid.")
         if not isinstance(self.source, ReviewSourceSnapshot):
             raise ReviewPanelError("The review panel source is invalid.")
         if not isinstance(self.progress, ReviewPanelProgress):
@@ -310,8 +315,14 @@ class ReviewPanel:
         source: ReviewSourceSnapshot,
         context: str,
         now_epoch_seconds: int,
+        session_epoch: str | None = None,
     ) -> Self:
-        """Start one round at its first reviewer slot."""
+        """Start one round at its first reviewer slot.
+
+        A fresh round gets a new session epoch, so a cleared journal never
+        reuses an earlier provider conversation. A caller can pass an explicit
+        epoch for a deterministic test.
+        """
         now = _require_epoch(now_epoch_seconds)
         first = policy.reviewers[0]
         try:
@@ -326,6 +337,7 @@ class ReviewPanel:
             )
             return cls(
                 round_id=round_id,
+                session_epoch=session_epoch or uuid4().hex,
                 policy=policy,
                 source=source,
                 context=context,
@@ -539,13 +551,19 @@ class ReviewPanel:
         return self.canonical_review
 
     def reviewer_session_key(self, slot_key: str) -> str:
-        """Return the stable session key for one reviewer slot."""
+        """Return the stable session key for one reviewer slot.
+
+        The round ID comes from the pull request, head, and scope, so a fresh
+        journal for the same review keeps the same round ID. The epoch is part
+        of that segment, so a new journal starts a new conversation without
+        changing the key shape.
+        """
         slot = self._slot(slot_key)
-        return f"review-panel:{self.round_id}:reviewer:{slot.slot_key}"
+        return f"review-panel:{self.round_id}.{self.session_epoch}:reviewer:{slot.slot_key}"
 
     def aggregator_session_key(self) -> str:
         """Return the stable session key for the aggregator."""
-        return f"review-panel:{self.round_id}:aggregator"
+        return f"review-panel:{self.round_id}.{self.session_epoch}:aggregator"
 
     def attempt_count(self, slot_key: str) -> int:
         """Return the recorded attempt count for one reviewer slot."""
@@ -560,6 +578,7 @@ class ReviewPanel:
         return {
             "schema_version": self.schema_version,
             "round_id": self.round_id,
+            "session_epoch": self.session_epoch,
             "policy": self.policy.to_dict(),
             "source": self.source.to_dict(),
             "context": self.context,
@@ -588,6 +607,10 @@ class ReviewPanel:
                 round_id=_text(
                     state["round_id"],
                     "The review panel round ID is invalid.",
+                ),
+                session_epoch=_text(
+                    state["session_epoch"],
+                    "The review panel session epoch is invalid.",
                 ),
                 policy=ReviewPanelPolicy.from_dict(
                     _mapping(state["policy"], "The review panel policy is invalid.")

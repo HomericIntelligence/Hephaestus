@@ -101,6 +101,7 @@ from hephaestus.automation.plan_decomposition import (
 )
 from hephaestus.automation.plan_review_session import (
     PlanReviewSessionLostError,
+    PlanReviewStream,
     decomposition_generation_session_key,
     decomposition_review_session_key,
 )
@@ -1114,15 +1115,14 @@ def _clear_panel_round(item: WorkItem) -> None:
         item.payload.pop(key, None)
 
 
-def _panel_job_session_key(stream: Any, stream_key: str) -> str:
+def _panel_job_session_key(stream: PlanReviewStream | None, stream_key: str) -> str:
     """Return the provider session identity for one panel job.
 
     A reset stream carries a new generation-scoped session key. The job must
     use that key, because the derived provider session id must not collide
     with the previous round's transcript (#3948).
     """
-    stored = getattr(stream, "session_key", None)
-    return stored if isinstance(stored, str) and stored else stream_key
+    return stream.session_key if stream is not None else stream_key
 
 
 def _panel_failure_class(error: str | None) -> str:

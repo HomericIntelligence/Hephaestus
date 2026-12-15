@@ -312,8 +312,10 @@ def test_controller_policy_from_pipeline_config_drives_the_controller() -> None:
     )
     expected_reviewer_key = review.reviewer_session_key(policy.reviewers[0].slot_key)
     expected_aggregator_key = review.aggregator_session_key()
-    assert expected_reviewer_key == f"review-panel:round-1:reviewer:{policy.reviewers[0].slot_key}"
-    assert expected_aggregator_key == "review-panel:round-1:aggregator"
+    assert expected_reviewer_key == (
+        f"review-panel:round-1.{review.session_epoch}:reviewer:{policy.reviewers[0].slot_key}"
+    )
+    assert expected_aggregator_key == f"review-panel:round-1.{review.session_epoch}:aggregator"
 
     job = review.next_job(now_epoch_seconds=1000)
     assert job is not None
@@ -331,3 +333,39 @@ def test_controller_policy_roster_uses_unique_slot_keys_and_agent_spec_selection
         assert slot.selection.agent == "codex"
     assert isinstance(policy.aggregator, AgentSpec)
     assert policy.aggregator.agent == "codex"
+
+
+def test_fresh_panel_rounds_get_distinct_session_epochs() -> None:
+    """A cleared journal starts a new provider conversation per panel round."""
+    policy = default_panel(AgentSpec(agent="codex"))
+    source = ReviewSourceSnapshot(
+        source_kind="plan",
+        snapshot_id="plan-7",
+        content_digest="a" * 64,
+        plan_revision=7,
+    )
+    slot_key = policy.reviewers[0].slot_key
+    first = ReviewPanel.start(
+        round_id="round-2",
+        policy=policy,
+        source=source,
+        context="ctx",
+        now_epoch_seconds=1000,
+    )
+    second = ReviewPanel.start(
+        round_id="round-2",
+        policy=policy,
+        source=source,
+        context="ctx",
+        now_epoch_seconds=1000,
+    )
+
+    assert first.session_epoch
+    assert second.session_epoch
+    assert first.session_epoch != second.session_epoch
+    assert first.reviewer_session_key(slot_key) != second.reviewer_session_key(slot_key)
+
+    restored = ReviewPanel.from_dict(first.to_dict())
+
+    assert restored.session_epoch == first.session_epoch
+    assert restored.reviewer_session_key(slot_key) == first.reviewer_session_key(slot_key)

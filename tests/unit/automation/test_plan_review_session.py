@@ -643,7 +643,12 @@ def test_stream_session_key_must_match_its_generation(tmp_path: Path) -> None:
 
 
 def test_legacy_stream_record_loads_as_generation_one(tmp_path: Path) -> None:
-    """A record written before #3948 keeps its bare key as generation one."""
+    """A record written before #3948 loads as generation one.
+
+    An unbound record has no provider transcript, so it takes the generation
+    identity. A bound record keeps its bare key so its transcript still
+    resumes.
+    """
     store = _store(tmp_path)
     config = {"model_selection_format": 1, "reasoning_effort": ""}
     record = store.start_stream(
@@ -666,7 +671,19 @@ def test_legacy_stream_record_loads_as_generation_one(tmp_path: Path) -> None:
 
     assert legacy is not None
     assert legacy.session_generation == 1
-    assert legacy.session_key == record.stream_key
+    assert legacy.session_key == f"{record.stream_key}#g1"
+
+    store.bind_stream_session(record.stream_key, "legacy-session")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload.pop("session_generation")
+    payload["session_key"] = record.stream_key
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    bound = store.recover_stream(record.stream_key)
+
+    assert bound is not None
+    assert bound.session_key == record.stream_key
+    assert bound.session_id == "legacy-session"
 
 
 def test_bind_stream_session_rejects_a_different_identity(tmp_path: Path) -> None:

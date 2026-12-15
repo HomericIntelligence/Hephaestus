@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -627,6 +627,12 @@ class PlanReviewSessionStore:
             record = PlanReviewStream(artifacts=artifacts, **raw)
         except (KeyError, TypeError, ValueError) as exc:
             raise PlanReviewSessionLostError("review stream record is invalid") from exc
+        # An unbound record written before #3948 carries the bare stream key.
+        # No provider transcript can exist for it, so give it the generation
+        # identity. A bound record keeps its key, because its transcript is
+        # stored under that identity.
+        if record.session_id is None and record.session_key == record.stream_key:
+            record = replace(record, session_key=self._stream_session_key(record.stream_key, 1))
         self._validate_stream(record)
         if tuple(a.sequence for a in artifacts) != tuple(range(len(artifacts))):
             raise PlanReviewSessionLostError("review stream artifact sequence is invalid")

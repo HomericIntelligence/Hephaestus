@@ -461,6 +461,11 @@ def build_agent_job(
             )
         ].selection
     )
+    attempt_count = (
+        session.panel.aggregator_attempt_count
+        if aggregate
+        else session.panel.attempt_count(request.slot.slot_key)  # type: ignore[union-attr]
+    )
     workspace = source_workspace_binding(
         item,
         ctx,
@@ -494,11 +499,10 @@ def build_agent_job(
         workspace=workspace,
         session_agent=AGENT_PR_REVIEWER,
         session_key=job.session_key,
-        # The key embeds the deterministic round identity (pr, head, scope),
-        # so a transcript under it is this panel's own earlier conversation.
-        # Resume it after a journal clear instead of failing the create
-        # request with a session collision (#3948 audit).
-        require_new_session=False,
+        # A first attempt must not adopt an existing transcript. The session
+        # epoch in the key makes a fresh panel's identity new, so this guard
+        # stays fail-closed without a collision after a journal clear (#3948).
+        require_new_session=(attempt_count == 1),
         resume_session_id=item.session_ids.get(job.session_key),
         resume_binding=item.session_bindings.get(job.session_key),
         execution_request=ExecutionRequest(
