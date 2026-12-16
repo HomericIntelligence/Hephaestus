@@ -2196,7 +2196,7 @@ class TestRepoScoping:
     def test_repo_scoped_threads_reject_aggregate_hydration_byte_limit(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command_runner: MagicMock
     ) -> None:
-        """Many valid small threads cannot exceed the complete snapshot budget."""
+        """Many valid small open threads cannot exceed the complete snapshot budget."""
         adapter = PipelineGitHub(
             "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
         )
@@ -2206,21 +2206,121 @@ class TestRepoScoping:
             adapter,
             "_graphql",
             lambda _query, **_fields: {
+                "nodes": [{"id": f"T{index}", "isResolved": False} for index in range(10)],
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+            },
+        )
+        hydrated: list[str] = []
+
+        def _snapshot(_pr: int, thread_id: str) -> dict[str, Any]:
+            hydrated.append(thread_id)
+            return {
+                "id": thread_id,
+                "isResolved": False,
+                "path": "module.py",
+                "line": 1,
+                "side": "RIGHT",
+                "comments": [{"id": f"C-{thread_id}", "author": "dev", "body": "Done."}],
+            }
+
+        monkeypatch.setattr(adapter, "_review_thread_snapshot", _snapshot)
+
+        with pytest.raises(RuntimeError, match="complete PR review thread snapshot is too large"):
+            adapter.list_unresolved_review_threads(7)
+        # The early snapshot byte accumulator stops hydration before all 10 threads.
+        assert 0 < len(hydrated) < 10
+
+    def test_repo_scoped_threads_do_not_hydrate_resolved_threads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command_runner: MagicMock
+    ) -> None:
+        """Many resolved threads stay under the budget and never hydrate.
+
+        Regression for #3949: a pull request that accumulated many resolved
+        review threads must not push the complete snapshot over the byte cap.
+        Only open threads hydrate, so resolved threads cannot block a review.
+        """
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+        monkeypatch.setattr(adapter, "gh_pr_state", lambda _pr: _open_pr_identity())
+        # The budget holds the minimal resolved entries. Full hydration of the
+        # same threads is larger than this budget, which is what #3949 hit.
+        monkeypatch.setattr(queries_mod, "THREAD_SNAPSHOT_MAX_BYTES", 600)
+        listing_calls: list[dict[str, Any]] = []
+
+        def _listing(_query: Any, **fields: Any) -> dict[str, Any]:
+            listing_calls.append(fields)
+            return {
                 "nodes": [{"id": f"T{index}", "isResolved": True} for index in range(10)],
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+            }
+
+        monkeypatch.setattr(adapter, "_graphql", _listing)
+
+        def _no_hydration(*_args: Any) -> Any:
+            raise AssertionError("resolved threads must not hydrate")
+
+        monkeypatch.setattr(adapter, "_review_thread_snapshot", _no_hydration)
+
+        assert adapter.list_unresolved_review_threads(7) == []
+        # Two complete rereads traverse all 10 resolved threads.
+        assert len(listing_calls) == 2
+
+    def test_repo_scoped_threads_reject_a_thread_that_reopens_between_reads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command_runner: MagicMock
+    ) -> None:
+        """A thread that reopens between the two rereads fails closed."""
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+        monkeypatch.setattr(adapter, "gh_pr_state", lambda _pr: _open_pr_identity())
+        reads = {"count": 0}
+
+        def _listing(_query: Any, **_fields: Any) -> dict[str, Any]:
+            reads["count"] += 1
+            return {
+                "nodes": [{"id": "T1", "isResolved": reads["count"] == 1}],
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+            }
+
+        monkeypatch.setattr(adapter, "_graphql", _listing)
+        monkeypatch.setattr(
+            adapter,
+            "_review_thread_snapshot",
+            lambda _pr, thread_id: {
+                "id": thread_id,
+                "isResolved": False,
+                "path": "module.py",
+                "line": 1,
+                "side": "RIGHT",
+                "comments": [{"id": f"C-{thread_id}", "author": "dev", "body": "Done."}],
+            },
+        )
+
+        with pytest.raises(RuntimeError, match="could not stabilize all PR review threads"):
+            adapter.list_unresolved_review_threads(7)
+
+    def test_repo_scoped_threads_reject_resolved_only_canonical_cap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command_runner: MagicMock
+    ) -> None:
+        """A resolved-only snapshot larger than the byte cap still fails closed."""
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+        monkeypatch.setattr(adapter, "gh_pr_state", lambda _pr: _open_pr_identity())
+        monkeypatch.setattr(queries_mod, "THREAD_SNAPSHOT_MAX_BYTES", 600)
+        monkeypatch.setattr(
+            adapter,
+            "_graphql",
+            lambda _query, **_fields: {
+                "nodes": [{"id": f"T{index}", "isResolved": True} for index in range(100)],
                 "pageInfo": {"hasNextPage": False, "endCursor": None},
             },
         )
         monkeypatch.setattr(
             adapter,
             "_review_thread_snapshot",
-            lambda _pr, thread_id: {
-                "id": thread_id,
-                "isResolved": True,
-                "path": "module.py",
-                "line": 1,
-                "side": "RIGHT",
-                "comments": [{"id": f"C-{thread_id}", "author": "dev", "body": "Done."}],
-            },
+            lambda *_args: pytest.fail("resolved threads must not hydrate"),
         )
 
         with pytest.raises(RuntimeError, match="complete PR review thread snapshot is too large"):

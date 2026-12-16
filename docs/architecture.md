@@ -1985,9 +1985,12 @@ Architectural contract:
   stabilized by two matching complete rereads before they become remediation or
   mutation facts. Each reread binds the exact open PR identity before and after it,
   repeats the full pagination for all resolved and unresolved threads, and
-  reads the complete comment history for every thread. A final PR identity read
-  must also match. Only then does the host derive the unresolved set. A thread,
-  resolution, comment, or PR-head mutation makes the read fail closed.
+  reads the complete comment history for every open thread. A resolved thread
+  keeps a minimal `{id, isResolved}` entry and is not hydrated. A final PR
+  identity read must also match. Only then does the host derive the unresolved
+  set. A thread state change, an open-thread comment change, or a PR-head change
+  makes the read fail closed. A stale list that shows an open thread as resolved
+  in both rereads is the accepted exception (see "Resolved-thread state reads").
 - Standalone PR review-thread connections follow every `hasNextPage` cursor.
   Full per-thread comment histories are limited to 2,000 comments; exceeding
   that ceiling, malformed pagination, or a cursor cycle fails the read without
@@ -3347,6 +3350,16 @@ Exit-code priority is:
  severity marker, prevents a `pr_review` round from advancing. Severity
  (`critical|major|minor|nitpick`) is retained as annotation on newly posted
  findings, not as a waiver for an existing thread.
+- **Resolved-thread state reads** — the complete review-thread snapshot
+ hydrates the full node for every open thread and records a minimal
+ `{id, isResolved}` entry for each resolved thread. The pull-request-scoped
+ review-thread list is the only state authority for a resolved thread. If the
+ list is stale and shows an open thread as resolved in both rereads of the
+ stability check, the thread leaves the open set without a failure. This risk
+ is accepted. Recovery: run a new `pr_review` round after the list reports the
+ thread as unresolved. The canonical byte cap still bounds the complete
+ traversal: with the 192 KB production cap, about 6,000 short resolved threads
+ are necessary to trip it.
 
 - **Scope-expansion dependency gate** — `pr_review` starts with
   `SCOPE_DEPENDENCY_WAIT`. This mini-state reconciles actor-owned lifecycle
