@@ -160,7 +160,7 @@ def _deployment_lock(tmp_path: Path) -> tuple[Path, str, dict[str, Any]]:
         "example_adapter/__init__.py": b"def factory():\n    return object()\n",
         "example_adapter-1.0.dist-info/METADATA": b"Name: example-adapter\nVersion: 1.0\n",
         "example_adapter-1.0.dist-info/entry_points.txt": (
-            b"[hephaestus.codex_isolation_adapters]\nproduction = example_adapter:factory\n"
+            b"[hephaestus.agent_isolation_adapters]\nproduction = example_adapter:factory\n"
         ),
         "example_adapter-1.0.dist-info/RECORD": (
             b"example_adapter/__init__.py,,\n"
@@ -193,7 +193,7 @@ def _deployment_lock(tmp_path: Path) -> tuple[Path, str, dict[str, Any]]:
         "installed_tree_root": str(installed),
         "installed_tree_manifest": manifest,
         "installed_tree_sha256": hashlib.sha256(_canonical(manifest)).hexdigest(),
-        "entry_point_group": "hephaestus.codex_isolation_adapters",
+        "entry_point_group": "hephaestus.agent_isolation_adapters",
         "entry_point_name": "production",
         "entry_point_module": "example_adapter",
         "entry_point_factory": "factory",

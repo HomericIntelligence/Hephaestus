@@ -147,15 +147,15 @@ def _lock_dict(catalog: dict[str, Any], manifest: dict[str, Any]) -> dict[str, A
         "release_catalog_sha256": _digest(catalog),
         "release_id": manifest["release_id"],
         "podman_version": catalog["podman"]["version"],
-        "podman_executable_path": "/opt/hephaestus-codex/podman",
+        "podman_executable_path": "/opt/hephaestus-isolation/podman",
         "podman_executable_sha256": "d" * 64,
         "podman_package_receipt": "PLACEHOLDER-package-receipt",
         "podman_signing_identity": catalog["podman"]["signing_identity"],
         "podman_ownership": "release-owned",
-        "install_state_path": "/opt/hephaestus-codex/state/install.json",
+        "install_state_path": "/opt/hephaestus-isolation/state/install.json",
         "install_state_sha256": "e" * 64,
-        "install_root": "/opt/hephaestus-codex",
-        "machine_name": f"hephaestus-codex-{manifest_digest}",
+        "install_root": "/opt/hephaestus-isolation",
+        "machine_name": f"hephaestus-isolation-{manifest_digest}",
         "machine_provider": "applehv",
         "machine_rootful": False,
         "machine_connection_changed": False,
@@ -163,14 +163,14 @@ def _lock_dict(catalog: dict[str, Any], manifest: dict[str, Any]) -> dict[str, A
         "machine_image_sha256": catalog["machine_image"]["sha256"],
         "machine_os_release": catalog["machine_image"]["version"],
         "machine_os_repository": catalog["machine_image"]["release_repository"],
-        "oci_archive_path": "/opt/hephaestus-codex/oci/adapter.tar.zst",
+        "oci_archive_path": "/opt/hephaestus-isolation/oci/adapter.tar.zst",
         "oci_archive_sha256": manifest["oci_archive_sha256"],
         "oci_loaded_digest": manifest["oci_archive_sha256"],
         "oci_base_image_digest": catalog["oci"]["base_image_digest"],
         "relay_policy_sha256": manifest["relay_policy_sha256"],
         "codex_release_tag": catalog["codex"]["release_tag"],
         "codex_artifact_sha256": manifest["codex_artifact_sha256"],
-        "adapter_wheel_path": "/opt/hephaestus-codex/release/adapter.whl",
+        "adapter_wheel_path": "/opt/hephaestus-isolation/release/adapter.whl",
         "adapter_wheel_sha256": manifest["adapter_wheel_sha256"],
         "host": _host(),
         "resources": _resources(),
@@ -220,8 +220,8 @@ def _evidence(tmp_path: Path, **changes: Any) -> Any:
         "measured_digests": dict(measured),
         "installed_tree": tree,
         "installed_tree_digest": lock.adapter_wheel_sha256,
-        "entry_point_name": "codex-podman",
-        "entry_point_module": "codex_podman_adapter.lifecycle",
+        "entry_point_name": "podman-linux",
+        "entry_point_module": "agent_isolation_adapter.lifecycle",
         "entry_point_factory": "factory",
     }
     values.update(changes)
@@ -334,7 +334,7 @@ def test_macos_v2_admission_validates_and_imports(tmp_path: Path) -> None:
 
     admitted = _admit(module, evidence, request, _importer(calls))
 
-    assert calls == [(evidence.installed_tree, "codex_podman_adapter.lifecycle", "factory")]
+    assert calls == [(evidence.installed_tree, "agent_isolation_adapter.lifecycle", "factory")]
     assert admitted.lock is evidence.deployment_lock
     assert (
         admitted.deployment_lock_sha256

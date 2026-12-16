@@ -1,7 +1,8 @@
-# Runbook: Install, diagnose, and remove the Linux Codex Podman adapter
+# Runbook: Install, diagnose, and remove the Linux Podman isolation adapter
 
 Use this runbook when an operator needs to install the Linux x86_64 Podman
-Codex adapter, verify its state, or remove it.
+isolation adapter, verify its state, or remove it. The adapter package is
+harness-neutral; this deployment stages the host Codex executable.
 
 ## Before you start
 
@@ -25,13 +26,13 @@ Codex adapter, verify its state, or remove it.
 | ---- | ---- |
 | `hephaestus/automation/codex_adapter_installer.py` | Installer, diagnostics, and removal. |
 | `hephaestus/automation/codex_adapter_release_catalog_linux.json` | Canonical Linux release catalog (sha256-pinned by the installer). |
-| `packages/hephaestus_codex_podman_adapter/` | Self-contained adapter wheel. |
+| `packages/hephaestus_agent_isolation_adapter/` | Self-contained adapter wheel. |
 | `~/.config/odysseus/install-state/` (per the confined store) | Install-state records, active/prior records, and journal. |
 
 ## Install
 
 ```bash
-cd packages/hephaestus_codex_podman_adapter
+cd packages/hephaestus_agent_isolation_adapter
 python3 -m build --wheel --outdir <dir>
 ```
 
@@ -52,6 +53,19 @@ result = install_adapter(
 Install refuses an unsupported platform, a missing Podman executable, or a
 wheel that does not match the catalog. A failed install leaves no active
 record and removes the candidate tree and lock.
+
+### Guest base image
+
+The installer pulls the guest base image and verifies it before it writes the
+deployment lock. The reference and digest come from the release catalog
+(`base_image_ref` and `base_image_digest`). An unconfigured catalog fails the
+install before the lock is written; the failure path leaves no lock and no
+active record.
+
+The pull uses the host's Podman authentication. For a private registry, run
+`podman login <registry>` before you install. The lock binds the catalog
+digest. If the image is removed from the host after install, re-run the
+installer to restore it.
 
 ## Diagnose
 
@@ -132,12 +146,12 @@ Use an absolute, owner-only install root outside any repository worktree. The
 release evidence commands use:
 
 ```text
-CODEX_ADAPTER_INSTALL_ROOT=/Users/ci-runner/hephaestus-codex-adapter
+CODEX_ADAPTER_INSTALL_ROOT=/Users/ci-runner/hephaestus-isolation-adapter
 CODEX_ADAPTER_RELEASE_MANIFEST=$CODEX_ADAPTER_INSTALL_ROOT/release-manifest.json
 ```
 
 The adapter owns one rootless AppleHV machine named
-`hephaestus-codex-<release-digest>`. The machine uses 4 CPUs, 8192 MiB of
+`hephaestus-isolation-<release-digest>`. The machine uses 4 CPUs, 8192 MiB of
 memory, and a 20 GiB disk. It does not mount the operator home. It does not
 change the operator default Podman connection. The runtime container uses only
 the internal Podman network. The relay container also uses a separate egress
@@ -174,7 +188,7 @@ After a signed release, download the release assets and call the installer:
 
 ```bash
 gh release download "$RELEASE_TAG" --pattern "$RELEASE_MANIFEST" --dir "$CODEX_ADAPTER_INSTALL_ROOT"
-hephaestus-install-codex-podman-adapter install \
+hephaestus-install-agent-isolation-adapter install \
   --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST" \
   --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
 ```
@@ -190,7 +204,7 @@ change or remove it.
 ### Diagnostics
 
 ```bash
-hephaestus-install-codex-podman-adapter diagnose \
+hephaestus-install-agent-isolation-adapter diagnose \
   --install-root "$CODEX_ADAPTER_INSTALL_ROOT" --json
 ```
 
@@ -201,12 +215,12 @@ the report with the evidence.
 ### Upgrade, rollback, and removal
 
 ```bash
-hephaestus-install-codex-podman-adapter upgrade \
+hephaestus-install-agent-isolation-adapter upgrade \
   --release-manifest "$NEW_RELEASE_MANIFEST" \
   --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
-hephaestus-install-codex-podman-adapter rollback \
+hephaestus-install-agent-isolation-adapter rollback \
   --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
-hephaestus-install-codex-podman-adapter remove \
+hephaestus-install-agent-isolation-adapter remove \
   --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
 ```
 
@@ -237,12 +251,12 @@ first evidence dispatch:
    state remains.
 3. Enroll the runner in the Apple Silicon runner group owned by the operator.
 4. Add the labels `self-hosted`, `macOS`, `ARM64`, and
-   "hephaestus-codex-realhost" to that runner.
+   "hephaestus-isolation-realhost" to that runner.
 5. Confirm the runner is online, then dispatch
    `.github/workflows/codex-adapter-real-host.yml` by hand after the signed
    release.
 
-The "hephaestus-codex-realhost" label procedure: add the label only to a runner
+The "hephaestus-isolation-realhost" label procedure: add the label only to a runner
 whose reimage and enrollment are complete. Remove the label before any manual
 maintenance. Do not add the label to a hosted runner. The workflow cannot run
 on public Ubuntu runners.

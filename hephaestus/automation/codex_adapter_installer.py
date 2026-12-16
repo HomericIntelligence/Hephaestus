@@ -26,12 +26,14 @@ import platform
 import re
 import shutil
 import stat
+import subprocess
 import zipfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, ClassVar, Self, cast
 
+from hephaestus.agents.agent_isolation import AGENT_ISOLATION_ADAPTER_ENTRY_POINT_GROUP
 from hephaestus.agents.codex_adapter_admission import (
     CodexAdapterDeploymentLockV2,
     LockedTreeFileV1,
@@ -55,9 +57,9 @@ LINUX_RELEASE_SCHEMA_VERSION = 1
 LINUX_X86_64_TARGET = "x86_64-unknown-linux-musl"
 LINUX_X86_64_GUEST_PLATFORM = "x86_64-linux"
 # path-reference-exempt: external adapter entry-point group, not a module
-ADAPTER_ENTRY_POINT_GROUP = "hephaestus.codex_isolation_adapters"
-ADAPTER_ENTRY_POINT_NAME = "codex-podman"
-ADAPTER_ENTRY_POINT_MODULE = "codex_podman_adapter.lifecycle"
+ADAPTER_ENTRY_POINT_GROUP = AGENT_ISOLATION_ADAPTER_ENTRY_POINT_GROUP
+ADAPTER_ENTRY_POINT_NAME = "podman-linux"
+ADAPTER_ENTRY_POINT_MODULE = "agent_isolation_adapter.lifecycle"
 ADAPTER_ENTRY_POINT_FACTORY = "factory"
 ADAPTER_RELEASE_ID = "linux-x86_64-host"
 PODMAN_OWNERSHIP = "operator-owned-compatible"
@@ -428,6 +430,65 @@ def build_installed_tree(
         raise LinuxAdapterInstallError("adapter wheel tree cannot be built") from None
 
 
+_UNCONFIGURED_IMAGE_DIGEST = "0" * 64
+_GUEST_IMAGE_PULL_TIMEOUT_SECONDS = 300.0
+_GUEST_IMAGE_INSPECT_TIMEOUT_SECONDS = 30.0
+
+
+def _podman_run(args: tuple[str, ...], timeout: float) -> str:
+    """Run one podman command and return its stdout.
+
+    This is the subprocess seam: hermetic tests replace this function instead
+    of spawning podman.
+    """
+    completed = subprocess.run(["podman", *args], capture_output=True, check=True, timeout=timeout)
+    return completed.stdout.decode("utf-8", errors="replace")
+
+
+def stage_guest_image(catalog: LinuxReleaseCatalog) -> None:
+    """Pull and verify the guest base image before the lock is written.
+
+    The deployment lock binds the image digest. Writing the lock before the
+    image exists on the host produces a deployment that fails at the first
+    guest run. Pull by the exact ref@digest, then verify that the local image
+    reports the catalog digest. An unconfigured catalog raises before the
+    pull; the install failure path then leaves no lock and no active record.
+    """
+    ref = catalog.base_image_ref
+    digest = catalog.base_image_digest
+    if ref.startswith("PLACEHOLDER") or digest == _UNCONFIGURED_IMAGE_DIGEST:
+        raise LinuxAdapterInstallError(
+            "guest base image is not configured; set base_image_ref and "
+            "base_image_digest in the release catalog"
+        )
+    image = f"{ref}@sha256:{digest}"
+    try:
+        _podman_run(("pull", image), timeout=_GUEST_IMAGE_PULL_TIMEOUT_SECONDS)
+    except FileNotFoundError as exc:
+        raise LinuxAdapterInstallError(
+            "podman is unavailable on this host; install podman or correct the host check"
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        raise LinuxAdapterInstallError(
+            f"guest base image pull failed for {image}; check registry "
+            "authentication (podman login) and network access"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise LinuxAdapterInstallError(f"guest base image pull timed out for {image}") from exc
+    try:
+        local = _podman_run(
+            ("image", "inspect", "--format", "{{index .RepoDigests 0}}", image),
+            timeout=_GUEST_IMAGE_INSPECT_TIMEOUT_SECONDS,
+        ).strip()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise LinuxAdapterInstallError(f"guest base image verification failed for {image}") from exc
+    if local != image and not local.endswith(f"@sha256:{digest}"):
+        raise LinuxAdapterInstallError(
+            f"guest base image digest mismatch: catalog expects {digest}, "
+            f"local image reports {local or '<empty>'}"
+        )
+
+
 def build_deployment_lock(
     *,
     catalog: LinuxReleaseCatalog,
@@ -534,6 +595,7 @@ def install_adapter(
         _, manifest, tree_sha256 = build_installed_tree(
             Path(wheel.path), tree_root, expected_tags=wheel.tags
         )
+        stage_guest_image(catalog)
         lock, lock_bytes = build_deployment_lock(
             catalog=catalog,
             wheel_path=Path(wheel.path),

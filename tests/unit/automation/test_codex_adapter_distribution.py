@@ -149,15 +149,15 @@ def _lock_dict(catalog: dict[str, Any], manifest: dict[str, Any]) -> dict[str, A
         "release_catalog_sha256": hashlib.sha256(canonical_json(catalog)).hexdigest(),
         "release_id": manifest["release_id"],
         "podman_version": catalog["podman"]["version"],
-        "podman_executable_path": "/opt/hephaestus-codex/podman",
+        "podman_executable_path": "/opt/hephaestus-isolation/podman",
         "podman_executable_sha256": _PLACEHOLDER,
         "podman_package_receipt": "PLACEHOLDER-package-receipt",
         "podman_signing_identity": catalog["podman"]["signing_identity"],
         "podman_ownership": "release-owned",
-        "install_state_path": "/opt/hephaestus-codex/state/install.json",
+        "install_state_path": "/opt/hephaestus-isolation/state/install.json",
         "install_state_sha256": _PLACEHOLDER,
-        "install_root": "/opt/hephaestus-codex",
-        "machine_name": f"hephaestus-codex-{manifest_digest}",
+        "install_root": "/opt/hephaestus-isolation",
+        "machine_name": f"hephaestus-isolation-{manifest_digest}",
         "machine_provider": "applehv",
         "machine_rootful": False,
         "machine_connection_changed": False,
@@ -165,14 +165,14 @@ def _lock_dict(catalog: dict[str, Any], manifest: dict[str, Any]) -> dict[str, A
         "machine_image_sha256": catalog["machine_image"]["sha256"],
         "machine_os_release": catalog["machine_image"]["version"],
         "machine_os_repository": catalog["machine_image"]["release_repository"],
-        "oci_archive_path": "/opt/hephaestus-codex/oci/adapter.tar.zst",
+        "oci_archive_path": "/opt/hephaestus-isolation/oci/adapter.tar.zst",
         "oci_archive_sha256": manifest["oci_archive_sha256"],
         "oci_loaded_digest": _PLACEHOLDER,
         "oci_base_image_digest": catalog["oci"]["base_image_digest"],
         "relay_policy_sha256": manifest["relay_policy_sha256"],
         "codex_release_tag": catalog["codex"]["release_tag"],
         "codex_artifact_sha256": manifest["codex_artifact_sha256"],
-        "adapter_wheel_path": "/opt/hephaestus-codex/release/adapter.whl",
+        "adapter_wheel_path": "/opt/hephaestus-isolation/release/adapter.whl",
         "adapter_wheel_sha256": manifest["adapter_wheel_sha256"],
         "host": deepcopy(catalog["host"]),
         "resources": deepcopy(catalog["resources"]),
@@ -358,7 +358,7 @@ def test_deployment_lock_v2_rejects_noncanonical_bytes() -> None:
 def test_deployment_lock_v2_rejects_machine_name_outside_release() -> None:
     """Verify that deployment lock v2 rejects machine name outside release."""
     catalog_raw, manifest_raw, raw, _ = _parsed_lock()
-    raw["machine_name"] = "hephaestus-codex-" + "1" * 64
+    raw["machine_name"] = "hephaestus-isolation-" + "1" * 64
     lock = DeploymentLockV2.from_mapping(raw)
     catalog = ReleaseCatalog.from_mapping(catalog_raw)
     manifest = ReleaseManifest.from_mapping(manifest_raw)
@@ -388,7 +388,7 @@ def test_deployment_lock_v2_rejects_operator_incompatible_ownership_value() -> N
 def test_deployment_lock_v2_rejects_absolute_path_escape() -> None:
     """Verify that deployment lock v2 rejects absolute path escape."""
     _, _, raw, _ = _parsed_lock()
-    raw["install_root"] = "/opt/hephaestus-codex/../other"
+    raw["install_root"] = "/opt/hephaestus-isolation/../other"
     with pytest.raises(CodexAdapterDistributionError):
         DeploymentLockV2.from_mapping(raw)
 
