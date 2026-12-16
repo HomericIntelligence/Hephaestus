@@ -54,7 +54,9 @@ def test_canonical_bytes_rejects_non_canonical_values() -> None:
 def test_canonical_sha256_pins_the_encoding_vector() -> None:
     """The digest of one canonical value is a stable regression vector."""
     digest = agent_isolation.canonical_sha256(("command", 1, True))
-    assert digest == agent_isolation.canonical_sha256(agent_isolation.canonical_bytes(("command", 1, True)))
+    assert digest == agent_isolation.canonical_sha256(
+        agent_isolation.canonical_bytes(("command", 1, True))
+    )
     assert re.fullmatch(r"[0-9a-f]{64}", digest)
 
 
@@ -69,7 +71,10 @@ def test_new_run_nonce_format_and_uniqueness() -> None:
 
 def test_neutral_constants_match_the_contract() -> None:
     """The neutral constants carry the agreed values."""
-    assert agent_isolation.AGENT_ISOLATION_ADAPTER_ENTRY_POINT_GROUP == "hephaestus.agent_isolation_adapters"
+    assert (
+        agent_isolation.AGENT_ISOLATION_ADAPTER_ENTRY_POINT_GROUP
+        == "hephaestus.agent_isolation_adapters"
+    )
     assert agent_isolation.AGENT_ISOLATION_API_VERSION == 1
     assert agent_isolation.LINUX_ARM64_MUSL_TARGET == "aarch64-unknown-linux-musl"
     assert agent_isolation.LINUX_X86_64_MUSL_TARGET == "x86_64-unknown-linux-musl"
@@ -90,7 +95,9 @@ def test_codex_layer_keeps_the_legacy_constant_aliases() -> None:
         codex_isolation.CODEX_ISOLATION_ADAPTER_ENTRY_POINT_GROUP
         == agent_isolation.AGENT_ISOLATION_ADAPTER_ENTRY_POINT_GROUP
     )
-    assert codex_isolation.CODEX_ISOLATION_API_VERSION == agent_isolation.AGENT_ISOLATION_API_VERSION
+    assert (
+        codex_isolation.CODEX_ISOLATION_API_VERSION == agent_isolation.AGENT_ISOLATION_API_VERSION
+    )
     assert codex_isolation.CODEX_LINUX_TARGET == agent_isolation.LINUX_ARM64_MUSL_TARGET
     assert codex_isolation.CODEX_LINUX_X86_64_TARGET == agent_isolation.LINUX_X86_64_MUSL_TARGET
 
