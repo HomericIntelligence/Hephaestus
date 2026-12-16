@@ -1,4 +1,4 @@
-"""Install and recover the released AppleHV Codex adapter with JSON output."""
+"""Install and recover the released isolation adapter with JSON output."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ _DEFAULT_ROOT = Path("/opt/hephaestus-codex")
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="hephaestus-install-codex-podman-adapter")
+    parser = argparse.ArgumentParser(prog="hephaestus-install-agent-isolation-adapter")
     add_version_arg(parser)
     add_json_arg(parser)
     parser.add_argument("command", choices=("install", "diagnose", "upgrade", "rollback", "remove"))

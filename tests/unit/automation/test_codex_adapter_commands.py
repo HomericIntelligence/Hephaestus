@@ -58,7 +58,8 @@ def _seams(catalog: ReleaseCatalog, manifest: ReleaseManifest, root: Path) -> Fa
         ["/usr/bin/codesign", "-dv", "--verbose=4", str(paths.executable)],
         f"Authority={catalog.podman.signing_identity}",
     )
-    name = "hephaestus-codex-" + hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()
+    digest = hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()
+    name = "hephaestus-isolation-" + digest
     machine = {
         "Name": name,
         "Image": str(paths.machine_image),
@@ -186,18 +187,18 @@ def test_rollback_restores_retained_active_record(tmp_path: Path) -> None:
         schema_version=1,
         release_id="release-a",
         release_manifest_sha256="a" * 64,
-        machine_name="hephaestus-codex-" + "a" * 64,
+        machine_name="hephaestus-isolation-" + "a" * 64,
         podman_ownership="release-owned",
-        release_directory="/opt/hephaestus-codex/release-a",
+        release_directory="/opt/hephaestus-isolation/release-a",
     )
     store.write_active(first)
     second = InstallStateRecord(
         schema_version=1,
         release_id=manifest.release_id,
         release_manifest_sha256="b" * 64,
-        machine_name="hephaestus-codex-" + manifest.release_id,
+        machine_name="hephaestus-isolation-" + manifest.release_id,
         podman_ownership="release-owned",
-        release_directory="/opt/hephaestus-codex/" + manifest.release_id,
+        release_directory="/opt/hephaestus-isolation/" + manifest.release_id,
     )
     store.write_active(second)
 
@@ -292,7 +293,8 @@ def test_diagnose_command_does_not_require_a_release_manifest(tmp_path: Path) ->
 def test_remove_deletes_only_the_recorded_release_owned_candidate(tmp_path: Path) -> None:
     """Removal binds the active machine and records exactly what was removed."""
     _, manifest = _models()
-    name = "hephaestus-codex-" + hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()
+    digest = hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()
+    name = "hephaestus-isolation-" + digest
     root = tmp_path / "root"
     root.mkdir(mode=0o700)
     store = InstallStateStore(root, lock_timeout_seconds=0.01)
@@ -389,7 +391,7 @@ def test_failed_upgrade_restores_retained_package_and_active_record(tmp_path: Pa
         schema_version=1,
         release_id="release-a",
         release_manifest_sha256="a" * 64,
-        machine_name="hephaestus-codex-" + "a" * 64,
+        machine_name="hephaestus-isolation-" + "a" * 64,
         podman_ownership="release-owned",
         release_directory=str(root / "releases" / "release-a"),
     )
