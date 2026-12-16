@@ -26,10 +26,14 @@ def admitted_review_comment(
     comment_count: int,
     current_bytes: int,
 ) -> tuple[dict[str, object], int] | None:
-    """Normalize one reviewed comment and return its new bounded byte total."""
+    """Normalize one reviewed comment and return its new bounded byte total.
+
+    The owning review body is not part of the normalized comment. It would
+    repeat on every comment and every thread the review owns (#3952).
+    """
     if comment_count >= THREAD_COMMENT_MAX:
         return None
-    review_id, review_state, review_body, review_commit_sha = review
+    review_id, review_state, _review_body, review_commit_sha = review
     normalized = {
         "id": comment["id"],
         "body": comment["body"],
@@ -38,7 +42,6 @@ def admitted_review_comment(
         "viewer_did_author": comment["viewerDidAuthor"],
         "review_id": review_id,
         "review_state": review_state,
-        "review_body": review_body,
         "review_commit_sha": review_commit_sha,
     }
     new_size = current_bytes + len(

@@ -2326,6 +2326,77 @@ class TestRepoScoping:
         with pytest.raises(RuntimeError, match="complete PR review thread snapshot is too large"):
             adapter.list_unresolved_review_threads(7)
 
+    def test_review_thread_snapshot_omits_repeated_review_bodies(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command_runner: MagicMock
+    ) -> None:
+        """Five multi-finding reviews with 25 open threads fit the snapshot bound.
+
+        Regression for #3952: repeating one review body on each owned thread
+        and comment exhausted THREAD_SNAPSHOT_MAX_BYTES.
+        """
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+        monkeypatch.setattr(adapter, "gh_pr_state", lambda _pr: _open_pr_identity())
+        review_bodies = {f"R{index}": "x" * 8000 for index in range(5)}
+
+        def _page(_query: Any, **fields: Any) -> dict[str, Any]:
+            thread_id = fields.get("threadId")
+            if thread_id is None:
+                return {
+                    "nodes": [{"id": f"T{index}", "isResolved": False} for index in range(25)],
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                }
+            thread_index = int(str(thread_id)[1:])
+            review_id = f"R{thread_index // 5}"
+            return {
+                "pr_node_id": "PR1",
+                "pr_state": {
+                    "state": "OPEN",
+                    "headRefOid": "a" * 40,
+                    "autoMergeRequest": None,
+                },
+                "thread": {
+                    "id": thread_id,
+                    "isResolved": False,
+                    "path": "module.py",
+                    "line": 1,
+                    "side": "RIGHT",
+                    "pullRequest": {
+                        "id": "PR1",
+                        "number": 7,
+                        "repository": {"name": "repo-a", "owner": {"login": "org"}},
+                    },
+                },
+                "comments": {
+                    "nodes": [
+                        {
+                            "id": f"C{thread_id}",
+                            "body": f"Finding for {thread_id}.",
+                            "viewerDidAuthor": False,
+                            "author": {"login": "reviewer", "__typename": "User"},
+                            "pullRequestReview": {
+                                "id": review_id,
+                                "state": "COMMENTED",
+                                "body": review_bodies[review_id],
+                                "commit": {"oid": "a" * 40},
+                            },
+                        }
+                    ],
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                },
+            }
+
+        monkeypatch.setattr(adapter, "_graphql", _page)
+
+        threads = adapter.list_unresolved_review_threads(7)
+
+        assert sorted(thread["id"] for thread in threads) == sorted(
+            f"T{index}" for index in range(25)
+        )
+        assert "review_body" not in threads[0]
+        assert "review_body" not in threads[0]["comments"][0]
+
     def test_thread_snapshot_validator_rejects_duplicate_comment_ids(self) -> None:
         """A replayed comment page cannot pass the final snapshot proof."""
         thread = {
