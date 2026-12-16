@@ -2196,7 +2196,7 @@ class TestRepoScoping:
     def test_repo_scoped_threads_reject_aggregate_hydration_byte_limit(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command_runner: MagicMock
     ) -> None:
-        """Many valid small threads cannot exceed the complete snapshot budget."""
+        """Many valid small open threads cannot exceed the complete snapshot budget."""
         adapter = PipelineGitHub(
             "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
         )
@@ -2206,7 +2206,7 @@ class TestRepoScoping:
             adapter,
             "_graphql",
             lambda _query, **_fields: {
-                "nodes": [{"id": f"T{index}", "isResolved": True} for index in range(10)],
+                "nodes": [{"id": f"T{index}", "isResolved": False} for index in range(10)],
                 "pageInfo": {"hasNextPage": False, "endCursor": None},
             },
         )
@@ -2215,7 +2215,7 @@ class TestRepoScoping:
             "_review_thread_snapshot",
             lambda _pr, thread_id: {
                 "id": thread_id,
-                "isResolved": True,
+                "isResolved": False,
                 "path": "module.py",
                 "line": 1,
                 "side": "RIGHT",
@@ -2225,6 +2225,37 @@ class TestRepoScoping:
 
         with pytest.raises(RuntimeError, match="complete PR review thread snapshot is too large"):
             adapter.list_unresolved_review_threads(7)
+
+    def test_repo_scoped_threads_do_not_hydrate_resolved_threads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command_runner: MagicMock
+    ) -> None:
+        """Many resolved threads stay under the budget and never hydrate.
+
+        Regression for #3949: a pull request that accumulated many resolved
+        review threads must not push the complete snapshot over the byte cap.
+        Only open threads hydrate, so resolved threads cannot block a review.
+        """
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+        monkeypatch.setattr(adapter, "gh_pr_state", lambda _pr: _open_pr_identity())
+        monkeypatch.setattr(
+            adapter,
+            "_graphql",
+            lambda _query, **_fields: {
+                "nodes": [{"id": f"T{index}", "isResolved": True} for index in range(50)],
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+            },
+        )
+
+        def _no_hydration(*_args: Any) -> Any:
+            raise AssertionError("resolved threads must not hydrate")
+
+        monkeypatch.setattr(adapter, "_review_thread_snapshot", _no_hydration)
+
+        # The real byte budget easily holds the minimal resolved entries. The
+        # old behavior hydrated all 50 threads, which is what #3949 rejected.
+        assert adapter.list_unresolved_review_threads(7) == []
 
     def test_thread_snapshot_validator_rejects_duplicate_comment_ids(self) -> None:
         """A replayed comment page cannot pass the final snapshot proof."""

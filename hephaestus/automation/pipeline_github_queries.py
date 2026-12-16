@@ -396,6 +396,15 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
             threads: list[dict[str, Any]] = []
             snapshot_bytes = 2
             for thread_id, listed_resolved in read_thread_ids():
+                if listed_resolved:
+                    # The caller discards resolved threads. Record the
+                    # traversal fact so the complete all-thread snapshot stays
+                    # stable across two reads, but do not hydrate their
+                    # comments. Only unresolved threads count toward the byte
+                    # cap, so a pull request with many resolved threads does
+                    # not push the snapshot over the limit.
+                    threads.append({"id": thread_id, "isResolved": True})
+                    continue
                 # A review-thread list deliberately does not request a bounded
                 # nested comments connection. Fetch the complete, paginated
                 # node snapshot instead.
