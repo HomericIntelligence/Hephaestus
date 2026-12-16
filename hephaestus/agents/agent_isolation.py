@@ -64,7 +64,7 @@ _EXECUTABLE_COPY_CHUNK_SIZE = 1024 * 1024
 
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _ENTRY_POINT_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})?\Z")
-_LOOPBACK_RE = re.compile(r"127\.0\.0\.1:([0-9]{1,5})\Z")
+_LOOPBACK_RE = re.compile(r"127\.0\.0\.1:([1-9][0-9]{0,4})\Z")
 
 _FILE_IDENTITY_LENGTH = 6
 FileIdentity = tuple[int, int, int, int, int, int]
@@ -394,8 +394,8 @@ class IsolationRequestV3:
         _require_string(self.prompt, "prompt", allow_empty=True)
         if canonical_sha256(self.prompt) != self.prompt_digest:
             raise ValueError("prompt_digest does not match prompt")
-        if not _is_number(self.monotonic_deadline):
-            raise TypeError("monotonic_deadline must be a finite number")
+        if not _is_number(self.monotonic_deadline) or float(self.monotonic_deadline) <= 0:
+            raise TypeError("monotonic_deadline must be a positive finite number")
         _require_harness_id(self.harness_id)
         _require_string(self.harness_version, "harness_version")
         _require_string(self.harness_asset, "harness_asset")

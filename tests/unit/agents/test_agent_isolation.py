@@ -223,12 +223,32 @@ def test_v3_request_rejects_non_nonce_host_binding() -> None:
 
 @pytest.mark.parametrize(
     "address",
-    ["0.0.0.0:443", "127.0.0.1:0", "127.0.0.1:70000", "localhost:443", "127.0.0.1"],
+    [
+        "0.0.0.0:443",
+        "127.0.0.1:0",
+        "127.0.0.1:70000",
+        "localhost:443",
+        "127.0.0.1",
+        "127.0.0.1:00080",
+    ],
 )
 def test_v3_request_rejects_non_loopback_listener(address: str) -> None:
     """The guest listener is a fixed IPv4 loopback address with a valid port."""
     with pytest.raises(ValueError):
         agent_isolation.IsolationRequestV3(**_v3_values(guest_listener_address=address))
+
+
+@pytest.mark.parametrize("deadline", [0.0, -5.0, 0, "abc", float("nan")])
+def test_v3_request_rejects_non_positive_deadline(deadline: object) -> None:
+    """The monotonic deadline must be a positive finite number, as V1/V2 require."""
+    with pytest.raises(TypeError):
+        agent_isolation.IsolationRequestV3(**_v3_values(monotonic_deadline=deadline))
+
+
+def test_v3_request_rejects_worktree_mismatch() -> None:
+    """worktree_path and worktree_identity name the same worktree, as V1 required."""
+    with pytest.raises(ValueError):
+        agent_isolation.IsolationRequestV3(**_v3_values(worktree_identity="/other/tree"))
 
 
 def test_v3_request_rejects_empty_token_delivery() -> None:
