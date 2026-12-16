@@ -27,9 +27,14 @@ from hephaestus.agents.agent_isolation import (
     _EXECUTABLE_COPY_CHUNK_SIZE,
     AGENT_ISOLATION_ADAPTER_ENTRY_POINT_GROUP,
     AGENT_ISOLATION_API_VERSION,
+    AGENT_ISOLATION_STABLE_ERROR_CODES,
+    AGENT_ISOLATION_V3_SCHEMA_VERSION,
     LINUX_ARM64_MUSL_TARGET,
     LINUX_X86_64_MUSL_TARGET,
+    REQUEST_SCHEMA_VERSIONS_ATTRIBUTE,
+    AgentIsolationError,
     FileIdentity,
+    IsolationRequestV3,
     NamedFileIdentities,
     StringPairs,
     _is_exact_int,
@@ -44,6 +49,7 @@ from hephaestus.agents.agent_isolation import (
     _require_string,
     _require_string_pairs,
     _require_string_tuple,
+    adapter_accepts_request_schema,
     canonical_bytes,
     canonical_sha256,
     new_run_nonce,
@@ -1207,13 +1213,57 @@ def close_staged_linux_executable(staged: StagedLinuxExecutable) -> None:
         _fail("codex_adapter_protocol_mismatch")
 
 
+# ---------------------------------------------------------------------------
+# Version-3 harness binding (Codex).
+# ---------------------------------------------------------------------------
+
+CODEX_HARNESS_ID = "codex"
+CODEX_V3_ROLES = frozenset({"implementer"})
+_CODEX_V3_ASSETS = frozenset(
+    f"codex-{target}{suffix}"
+    for target in (LINUX_ARM64_MUSL_TARGET, LINUX_X86_64_MUSL_TARGET)
+    for suffix in ("", ".zst")
+)
+
+
+def validate_codex_harness_binding(request: IsolationRequestV3) -> None:
+    """Validate the Codex binding of a version-3 request.
+
+    The binding checks the harness identity, the release asset name, the
+    release version, and the role. It raises AgentIsolationError with
+    agent_isolation_harness_binding_invalid when any of them does not bind
+    to the codex harness.
+    """
+
+    def _invalid() -> Never:
+        raise AgentIsolationError("agent_isolation_harness_binding_invalid")
+
+    if request.harness_id != CODEX_HARNESS_ID:
+        _invalid()
+    if request.harness_asset not in _CODEX_V3_ASSETS:
+        _invalid()
+    if (
+        parse_release_tag(request.harness_version) is None
+        and parse_version_output(request.harness_version) is None
+    ):
+        _invalid()
+    if request.role not in CODEX_V3_ROLES:
+        _invalid()
+
+
 __all__ = [
+    "AGENT_ISOLATION_STABLE_ERROR_CODES",
+    "AGENT_ISOLATION_V3_SCHEMA_VERSION",
+    "CODEX_HARNESS_ID",
     "CODEX_ISOLATION_ADAPTER_ENTRY_POINT_GROUP",
     "CODEX_ISOLATION_API_VERSION",
     "CODEX_LINUX_TARGET",
     "CODEX_LINUX_X86_64_TARGET",
     "CODEX_MACOS_V2_HOST",
+    "CODEX_V3_ROLES",
+    "REQUEST_SCHEMA_VERSIONS_ATTRIBUTE",
     "STABLE_ERROR_CODES",
+    "AgentIsolationError",
     "CodexDescendantInventoryV1",
     "CodexExecutionPolicyV1",
     "CodexGitReceiptV1",
@@ -1225,7 +1275,9 @@ __all__ = [
     "CodexIsolationRequestV2",
     "CodexIsolationResultV1",
     "CodexIsolationResultV2",
+    "IsolationRequestV3",
     "StagedLinuxExecutable",
+    "adapter_accepts_request_schema",
     "canonical_bytes",
     "canonical_sha256",
     "close_staged_linux_executable",
@@ -1235,6 +1287,7 @@ __all__ = [
     "parse_version_output",
     "stage_linux_executable",
     "validate_adapter",
+    "validate_codex_harness_binding",
     "validate_prepared",
     "validate_prepared_v2",
     "validate_result",
