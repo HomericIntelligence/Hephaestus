@@ -9,6 +9,12 @@ from hephaestus.agents.execution_policy import (
 )
 from hephaestus.agents.workspace import SourceLane
 from hephaestus.automation.artifact_store import StoredReview
+from hephaestus.automation.observability import (
+    STAGE_PR_REVIEW,
+    emit_panel_deadline_expiry,
+    emit_panel_round_cancel,
+    emit_panel_round_complete,
+)
 from hephaestus.automation.review_contracts import (
     AggregationRequest,
     ParticipantReviewRequest,
@@ -458,6 +464,7 @@ class PrReviewJobs(_PrReviewHost):
         scope = str(item.payload.get(PANEL_SCOPE_KEY) or "")
         if item.payload.get("review_panel_cancelled") or ctx.cancellation.is_set():
             self._cancel_active_panel(item, ctx, scope)
+            emit_panel_round_cancel(ctx, stage=STAGE_PR_REVIEW)
             return StageOutcome(Disposition.RETRY, "review_panel_cancelled")
         if scope not in {
             PANEL_SCOPE_REVIEW,
@@ -497,6 +504,7 @@ class PrReviewJobs(_PrReviewHost):
         try:
             job = session.panel.next_job(now_epoch_seconds=now)
         except ReviewPanelDeadlineError:
+            emit_panel_deadline_expiry(ctx, stage=STAGE_PR_REVIEW)
             item.payload["review_audit_failure"] = True
             clear_panel(item, ctx)
             return Continue(next_state=EVAL)
@@ -535,6 +543,7 @@ class PrReviewJobs(_PrReviewHost):
             item.payload["review_audit_failure"] = True
             clear_panel(item, ctx)
             return Continue(next_state=EVAL)
+        emit_panel_round_complete(ctx, stage=STAGE_PR_REVIEW)
         item.payload.pop(PANEL_PENDING_KEY, None)
         if scope == PANEL_SCOPE_VALIDATION:
             item.payload["validation_result"] = review.body
@@ -661,7 +670,7 @@ class PrReviewJobs(_PrReviewHost):
             self._on_panel_job_done(item, result, ctx, pending)
             return
         if item.state == POST:
-            self._on_reconciliation_done(item, result)
+            self._on_reconciliation_done(item, result, ctx)
             return
         if self._consume_direct_worktree_result(item, result):
             return

@@ -28,16 +28,18 @@ links to the full section below.
 5. **Open the PR** ([Pull Request Process](#pull-request-process)) — use a
    Conventional Commit PR title, sign every commit (`git commit -S`), put
    `Closes #<issue-number>` on its own line in the body, and keep auto-merge
-   disabled. `$athena:pr-review` output is audit
-   evidence, not authorization. The loop applies `state:implementation-go`
-   only after a structural audit and fresh live GitHub facts confirm the exact
-   open, unarmed reviewed head, complete thread state, and exclusive label
-   transition by readback. `merge_wait` then revalidates the in-memory
-   reviewed-head proof and conditionally squash-merges that exact head without
-   mutating native auto-merge. Normal review may collect CI/CD evidence as
-   context, but the loop does not change CI/CD. Required CI/CD checks are the
-   merge contract; review prose does not independently authorize a merge. Do
-   not enable auto-merge manually.
+   disabled. `pr_review` runs a review panel with two to four reviewer slots
+   and one separate aggregator session. The host publishes one canonical
+   mono-review, applies labels, decides thread outcomes, and controls merge.
+   Reviewer and aggregator output and grades are not authorization. The host applies
+   `state:implementation-go` only when the aggregate verdict is `GO`, no review
+   thread is unresolved, and the current content is covered. Coverage is
+   private routing state, not an attestation or merge proof, and there is no
+   exact-head merge gate. `merge_wait` checks current coverage, arms GitHub
+   native auto-merge, and waits for the merge. A residual auto-merge race
+   remains after the host coverage check. Normal review may collect CI/CD
+   evidence as context, but the loop does not change CI/CD. Required CI/CD
+   checks are the merge contract. Do not enable auto-merge manually.
 
 If anything in steps 1–2 fails, see [Platform Support](#platform-support) for
 the supported Python versions and platform-specific test behavior.
@@ -261,7 +263,7 @@ must still pass for the merge candidate under the current merge policy.
 Record each command, branch head, result, and test summary. A hook result can
 supply focused evidence only when it collected and passed the selected tests
 on that head and recorded the command and result. Required PR checks provide
-head-bound merge evidence. Nightly CI/CD owns full suites and coverage. A fast
+merge evidence. Nightly CI/CD owns full suites and coverage. A fast
 PR result is not full-suite evidence. The checks in
 [Your first day](#your-first-day) verify a new development environment. They
 do not verify a later branch change.
@@ -379,18 +381,22 @@ sign-offs:
 3. **Sign off every commit**: include a DCO `Signed-off-by` trailer, normally
    with `git commit -s -S`.
 
-Do not enable auto-merge manually. The queue applies
-`state:implementation-go` only after a structural audit and fresh live GitHub
-facts confirm the PR's exact open, unarmed reviewed head, complete thread
-state, and exclusive label transition by readback. `$athena:pr-review` prose,
-grades, and decision-shaped output are audit evidence, not authorization.
-`merge_wait` consumes the loop-owned label together with its in-memory
-reviewed-head proof and conditionally squash-merges that exact head; it does
-not create, disable, adopt, or poll an auto-merge request. A restart has no
-proof and returns the PR to review without mutating labels. Normal review may
-collect CI/CD evidence as context, but the loop does not change CI/CD. Required
-CI/CD checks are the merge contract and do not independently authorize the
-loop-owned approval transition.
+Do not enable auto-merge manually. `pr_review` runs a review panel with two to
+four reviewer slots and one separate aggregator session. The reference
+composition runs the slots sequentially and a full round costs at least three
+agent calls. Only the aggregator produces the canonical mono-review. The host
+publishes one mono-review, applies labels, decides thread outcomes, and
+controls merge. Reviewer and aggregator text cannot apply a label or resolve a
+thread. The host applies `state:implementation-go` only when the aggregate
+verdict is `GO`, no review thread is unresolved, and the current content is
+covered. Reviewer and aggregator prose, grades, and decision-shaped output are
+not authorization. Coverage is private routing state, not an attestation or merge
+proof, and there is no exact-head merge gate. `merge_wait` checks current
+coverage, arms GitHub native auto-merge, and waits for GitHub to merge. A
+residual auto-merge race remains after the host coverage check. Normal review
+may collect CI/CD evidence as context, but the loop does not change CI/CD.
+Required CI/CD checks are the merge contract and do not independently authorize
+the loop-owned approval transition.
 
 Before you create the PR, complete the [change-verification sequence](#change-verification).
 Keep commits to logical units with

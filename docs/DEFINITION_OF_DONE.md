@@ -18,7 +18,7 @@ block a PR because it uses another branch naming format.
 |---|-------------|-------------|
 | 2 | PR body contains the literal line `Closes #<issue-number>` (capital C, no colon, on its own line) | CI gate `pr-policy` (`.github/workflows/_required.yml`) |
 | 3 | Every commit is cryptographically signed and DCO-signed (`git commit -S -s`) | `homeric-main-baseline` ruleset (`required_signatures`) + CI `pr-policy` DCO check |
-| 4 | `pr_review` writes loop-owned `state:implementation-go` only after the typed reviewer verdict is `GO`. Fresh GitHub facts must also confirm the exact open, unarmed reviewed head, complete thread state, and exclusive-label readback. A missing, malformed, `NOGO`, or `BLOCKED` verdict fails closed. A grade is audit metadata only. `merge_wait` requires that label and the current-process reviewed-head proof on an open pull request, then enables GitHub native auto-merge once. It does not revalidate the head before that request, does not gate on required status evidence, and does not rebase first. GitHub applies branch protection, the required CI/CD checks, and any merge queue; those remain the merge contract. The stage rebases only when the merge reports a real conflict. A restart needs a fresh review; a proof recovered from an earlier process cannot grant merge authority. A second GitHub user and a marked `APPROVED` review are not required. The merge budget (default: five) bounds actual requests and safe pre-dispatch retries, not readiness polling. No queue stage uses `gh pr merge` or an administrator bypass. | Queue gate and required CI/CD gate |
+| 4 | `pr_review` runs a review panel with two to four reviewer slots and one separate aggregator session. The reference composition runs the slots sequentially; a full round costs at least three agent calls. Only the aggregator produces the canonical mono-review. The host publishes that one review, applies labels, decides thread outcomes, and controls merge. Reviewer and aggregator text cannot apply a label or resolve a thread. A failed reviewer retries that slot alone; a failed aggregator retries aggregation without a second reviewer pass. One logical round produces one completed aggregate. The host applies loop-owned `state:implementation-go` only when the aggregate verdict is `GO`, no review thread is unresolved, and the current content is covered. A missing, malformed, `NOGO`, or `BLOCKED` verdict fails closed. A grade is audit metadata only. Content coverage compares current content with reviewed content as `unchanged`, `delta`, `base_interaction`, or `full`. Coverage is private routing state, not an attestation or merge proof, and no exact-head merge gate exists. `merge_wait` checks current content coverage on an open pull request with the exclusive GO label, then enables GitHub native auto-merge once and waits. It does not compare a head, gate on required status evidence, or rebase first. GitHub applies branch protection, the required CI/CD checks, and any merge queue; those remain the merge contract. A residual auto-merge race remains after the host coverage check. A second GitHub user and a marked `APPROVED` review are not required. The merge budget (default: five) bounds actual requests and safe pre-dispatch retries, not readiness polling. The merge mutation uses `gh pr merge --squash --auto` only to arm native auto-merge. No queue stage uses an administrator bypass. | Queue gate and required CI/CD gate |
 | 5 | The PR title uses an authored Conventional Commit form because it becomes the squash subject; each branch commit uses that form or a recognized Git-generated machinery form | CI gate `pr-policy` (Check 2) + local `commit-msg` hook `conventional-commit-msg` |
 | 6 | `uv run ruff check hephaestus/ tests/` passes | CI job `lint` |
 | 7 | `uv run ruff format --check hephaestus/ tests/` passes (no files would be reformatted) | CI job `lint` |
@@ -38,7 +38,7 @@ block a PR because it uses another branch naming format.
 | 22 | Every review thread is resolved (including bot-authored threads) | Org ruleset `required_review_thread_resolution` |
 | 23 | New or revised English technical prose follows the [ASD-STE100 writing standard](asd-ste100.md); principle declarations and specialized principle statements do not change only to satisfy the standard | Author and PR reviewer |
 | 24 | Each `required-checks-gate` dependency succeeds on pull-request and merge-group events; only `pr-policy` can skip on a push event | CI gate `required-checks-gate` + structural unit guard |
-| 25 | For a manual contribution, verify the canonical `upstream`, fetch `upstream/main`, rebase only for a conflict, necessary dependency, or explicit request, verify commit signatures and one matching final DCO trailer, and record clean exact-head evidence from focused checks. Cover affected behavior and each new or changed test; use applicable documentation checks for documentation-only changes. ADR-0053 and ADR-0055 define this manual sequence. No complete local suite is required. The automation loop retains ADR-0048. Pre-commit and required PR checks run the shared fast selection. Nightly CI owns full validation. | Author and source reviewer; focused local checks, fast tests in `lint`, full suites in nightly CI |
+| 25 | For a manual contribution, verify the canonical `upstream`, fetch `upstream/main`, rebase only for a conflict, necessary dependency, or explicit request, verify commit signatures and one matching final DCO trailer, and record focused check evidence for the current head. Cover affected behavior and each new or changed test; use applicable documentation checks for documentation-only changes. ADR-0053 and ADR-0055 define this manual sequence. No complete local suite is required. The automation loop retains ADR-0048. Pre-commit and required PR checks run the shared fast selection. Nightly CI owns full validation. | Author and source reviewer; focused local checks, fast tests in `lint`, full suites in nightly CI |
 
 ### Focused test evidence
 
@@ -77,7 +77,7 @@ must still pass for the merge candidate under the current merge policy.
 A hook result counts as focused evidence only when it collected and passed the
 selected tests on the applicable head and recorded the command and result.
 No complete local suite is required before PR creation or merge. Required PR
-checks supply exact-head merge evidence; nightly CI supplies full-suite and
+checks supply merge evidence; nightly CI supplies full-suite and
 coverage results. A fast PR result is not full-suite evidence. See ADR-0053.
 
 Source review does not execute tests and does not require a local review image.
@@ -107,13 +107,14 @@ and every later squash-merge title must satisfy the authored form above.
 > [`docs/ci/required-checks.md`](ci/required-checks.md) do. Review output is
 > audit evidence only;
 > `state:implementation-go` is automated implementation eligibility, not the
-> complete merge authority. `merge_wait` additionally requires its
-> current-process reviewed-head proof, no unresolved review threads, and
-> complete passing required status evidence for the exact head before
-> conditional merge admission. Check Runs must be complete and have a
-> `success`, `neutral`, or `skipped` conclusion. Commit statuses can satisfy
-> only unbound contexts and must have the `success` state. Required status
-> evidence does not create review authorization; it is a separate merge gate.
+> complete merge authority. `merge_wait` additionally requires the exclusive GO
+> label, an open pull request, and covered current content before it arms GitHub
+> native auto-merge. There is no exact-head merge gate. A residual auto-merge
+> race remains after the host coverage check. Check Runs must be complete and
+> have a `success`, `neutral`, or `skipped` conclusion. Commit statuses can
+> satisfy only unbound contexts and must have the `success` state. Required
+> status evidence does not create review authorization; it is a separate merge
+> gate.
 
 ## For new features
 

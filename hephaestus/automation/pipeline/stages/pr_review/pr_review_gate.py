@@ -1,7 +1,12 @@
 from typing import Any
 
+from hephaestus.automation.observability import (
+    emit_coverage_decision,
+    emit_coverage_full_fallback,
+    emit_coverage_uncovered,
+)
 from hephaestus.automation.review_contracts import ReviewCoverageSnapshot
-from hephaestus.automation.review_coverage import UNCHANGED
+from hephaestus.automation.review_coverage import FULL, UNCHANGED
 
 from ...stage_base import _terminal_pr_outcome, records_retry_exceeded_cap
 from .pr_review_threads import (
@@ -111,6 +116,10 @@ class PrReviewGate(_PrReviewHost):
             )
             return self._uncovered(item, ctx, "coverage evaluation failed")
         item.payload["review_coverage_decision"] = decision.decision
+        if decision.decision == FULL:
+            emit_coverage_full_fallback(ctx, reason=decision.reason)
+        else:
+            emit_coverage_decision(ctx, decision=decision.decision, reason=decision.reason)
         if decision.decision != UNCHANGED:
             return self._uncovered(item, ctx, decision.reason)
         return UNCHANGED
@@ -123,6 +132,7 @@ class PrReviewGate(_PrReviewHost):
             reason,
         )
         item.payload["review_coverage_uncovered_reason"] = reason
+        emit_coverage_uncovered(ctx, site="gate", reason=reason)
         if item.pr is not None:
             try:
                 state = ctx.github.gh_pr_state(item.pr)

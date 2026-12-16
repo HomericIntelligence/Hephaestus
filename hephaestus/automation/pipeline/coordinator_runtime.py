@@ -158,6 +158,7 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
                 org=self.config.org,
                 repo=repo,
             ),
+            metrics_registry=lambda: self._metrics_registry,
             cancellation=self.shutdown,
             plan_review_session_resets=set(self.config.reset_plan_review_sessions),
             branch_worktree_owner_status=self._branch_worktree_owner_status,

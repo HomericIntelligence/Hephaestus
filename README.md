@@ -370,11 +370,19 @@ and `--max-workers` for main worker capacity. Use `--learning-workers` and
 `--learning-queue-capacity` for the separate auxiliary lane.
 
 The implementation stage owns all branch changes, tests, commits, pushes, and
-implementation replies. PR review owns a detached source checkout and review
-evidence. Before merge, the pipeline requires review proof from the current
-process, passing required checks for that exact head, complete thread state,
-and the server merge route required by repository policy. A recovered label
-or publication receipt cannot replace fresh review proof.
+implementation replies. PR review runs a sequential review panel. The default
+panel has two independent reviewer slots and one separate aggregator; a panel
+has two to four reviewer slots and costs at least three agent calls per full
+round. Only the aggregator produces the canonical mono-review. The host owns
+publication, labels, thread decisions, and merge control. Reviewer and
+aggregator text cannot apply a label or resolve a thread. Content coverage
+compares the current PR content with the reviewed content. It is private
+routing state, not an attestation or merge proof, and there is no exact-head
+merge gate. A residual auto-merge race remains after the host coverage check;
+GitHub branch protection, required checks, and any merge queue remain the merge
+contract. External compositions use the versioned contracts in
+`hephaestus/automation/review_contracts.py` and the narrow ports there. See
+[ADR-0079](docs/adr/0079-review-panel-contracts-and-reference-composition.md).
 
 This queue migration removes old command names, option aliases, and legacy
 record readers. Stop old coordinators before the upgrade. Preserve unresolved
@@ -584,15 +592,17 @@ technical prose that you create or revise.
 
 The `main` branch is protected; all changes go through a pull request. The active
 ruleset requires signed commits, while `pr-policy` checks issue references,
-Conventional Commit subjects, and DCO trailers. The loop runs
-`$athena:pr-review`; its prose and grade are audit evidence, not authorization.
-`pr_review` writes `state:implementation-go` only when a structural audit and
-fresh live GitHub head, thread, and exclusive-label facts permit that
-transition. The GitHub label is the loop's sole durable implementation-state
-authority. `merge_wait` revalidates the current-process proof and conditionally
-squash-merges that exact head; it does not create, disable, adopt, or poll an
-auto-merge request. Normal review may collect CI/CD evidence as context, but
-the loop does not change CI/CD. Required CI/CD checks are the merge contract.
+Conventional Commit subjects, and DCO trailers. `pr_review` runs the review
+panel and the host publishes one canonical mono-review. The host applies
+`state:implementation-go` only when the aggregate verdict is `GO`, no review
+thread is unresolved, and the current content is covered. The GitHub label is
+the loop's sole durable implementation-state authority. Coverage is private
+routing state, not an attestation or merge proof, and there is no exact-head
+merge gate. `merge_wait` checks current content coverage, arms GitHub native
+auto-merge, and waits for GitHub to merge. A residual auto-merge race remains
+after the host coverage check. GitHub applies branch protection, required
+CI/CD checks, and any merge queue. Normal review may collect CI/CD evidence as
+context, but the loop does not change CI/CD.
 
 1. Create a feature branch. Prefer `<issue-number>-<description>`; this format
    is a recommendation, not a requirement.
@@ -608,8 +618,9 @@ the loop does not change CI/CD. Required CI/CD checks are the merge contract.
    squash-merge subject on `main`.
 6. Do not enable auto-merge manually. The automation loop's review and label
    stage owns approval, and `merge_wait` enables GitHub native auto-merge after
-   that approved `GO` head. GitHub applies branch protection and the required
-   checks as the separate merge gate.
+   the host applies `state:implementation-go` and checks content coverage.
+   GitHub applies branch protection and the required checks as the separate
+   merge gate.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the full process.
 

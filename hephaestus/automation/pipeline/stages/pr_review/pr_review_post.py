@@ -4,6 +4,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+from hephaestus.automation.observability import (
+    STAGE_PR_REVIEW,
+    emit_panel_publication,
+    emit_panel_round_cancel,
+)
 from hephaestus.automation.pipeline_github_reviews import (
     ReviewBodyOverflowError,
     render_review_body,
@@ -81,6 +86,7 @@ def _pre_publication_guard(item: WorkItem, ctx: StageContext) -> StepResult | No
         return StageOutcome(Disposition.FINISH_FAIL, "no_pr")
     if ctx.cancellation.is_set():
         _cancel_panel(item, ctx)
+        emit_panel_round_cancel(ctx, stage=STAGE_PR_REVIEW)
         return StageOutcome(Disposition.RETRY, "review_panel_cancelled")
     return None
 
@@ -301,7 +307,7 @@ class PrReviewPost(_PrReviewHost):
             item.payload["review_coverage_advance_failed"] = True
 
     @staticmethod
-    def _on_reconciliation_done(item: WorkItem, result: JobResult) -> None:
+    def _on_reconciliation_done(item: WorkItem, result: JobResult, ctx: StageContext) -> None:
         """Store the reconciliation receipt, or count the failure."""
         if not result.ok:
             exceeded = records_retry_exceeded_cap(
@@ -309,11 +315,14 @@ class PrReviewPost(_PrReviewHost):
             )
             logger.warning("pr_review:%s: posting the review failed: %s", item.issue, result.error)
             item.payload[_PR_REVIEW_RECEIPT_ERROR] = "failed" if exceeded else "retry"
+            emit_panel_publication(ctx, stage=STAGE_PR_REVIEW, result="failed")
             return
         if isinstance(result.value, PrReviewReconciled):
             item.payload[_PR_REVIEW_RECEIPT] = result.value
+            emit_panel_publication(ctx, stage=STAGE_PR_REVIEW, result="ok")
         else:
             item.payload[_PR_REVIEW_RECEIPT_ERROR] = "failed"
+            emit_panel_publication(ctx, stage=STAGE_PR_REVIEW, result="failed")
 
     def _post_apply(self, item: WorkItem, ctx: StageContext) -> StepResult:
         """Route on what GitHub lists after the review was posted."""

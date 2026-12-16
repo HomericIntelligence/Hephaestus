@@ -298,7 +298,7 @@ if _typing.TYPE_CHECKING:
             raise NotImplementedError
 
         @staticmethod
-        def _on_reconciliation_done(item: WorkItem, result: JobResult) -> None:
+        def _on_reconciliation_done(item: WorkItem, result: JobResult, ctx: StageContext) -> None:
             raise NotImplementedError
 
 

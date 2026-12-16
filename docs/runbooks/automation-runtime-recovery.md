@@ -84,4 +84,5 @@ The new clone has a different local repository identity.
 If any condition fails, retain the old campaign and report the precise recovery
 need. A fresh clone must not conceal unpublished work or an active writer.
 This procedure does not authorize deletion, production access, or merge without
-review and successful required checks.
+review and successful required checks. For review-panel or coverage recovery,
+see [review-panel recovery](automation-panel-recovery.md).
