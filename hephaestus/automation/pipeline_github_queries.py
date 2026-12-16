@@ -290,7 +290,7 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
                 return selected_pr
         return self._find_closing_pr(issue_number, state)
 
-    def _repo_unresolved_threads(  # noqa: C901 - complete thread hydration is fail-closed
+    def _repo_unresolved_threads(  # noqa: C901 - complete open-thread hydration is fail-closed
         self, pr_number: int
     ) -> list[dict[str, Any]]:
         """List unresolved PR review threads for this accessor's explicit repo."""
@@ -391,7 +391,7 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
             tuple[str, int, str, str, str, str, str, str],
             str,
         ]:
-            """Hydrate one complete all-thread traversal under one PR identity."""
+            """Read one complete all-thread traversal and hydrate every open thread."""
             before = read_pr_identity()
             threads: list[dict[str, Any]] = []
             snapshot_bytes = 2
@@ -401,8 +401,8 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
                     # traversal fact so the complete all-thread snapshot stays
                     # stable across two reads, but do not hydrate their
                     # comments. Only hydrated open-thread content counts
-                    # against the per-thread accumulator; the canonical check
-                    # bounds the complete traversal.
+                    # against snapshot_bytes; the canonical check bounds the
+                    # complete traversal.
                     threads.append({"id": thread_id, "isResolved": True})
                     continue
                 # A review-thread list deliberately does not request a bounded

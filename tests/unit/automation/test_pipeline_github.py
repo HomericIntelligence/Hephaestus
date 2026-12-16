@@ -2210,21 +2210,25 @@ class TestRepoScoping:
                 "pageInfo": {"hasNextPage": False, "endCursor": None},
             },
         )
-        monkeypatch.setattr(
-            adapter,
-            "_review_thread_snapshot",
-            lambda _pr, thread_id: {
+        hydrated: list[str] = []
+
+        def _snapshot(_pr: int, thread_id: str) -> dict[str, Any]:
+            hydrated.append(thread_id)
+            return {
                 "id": thread_id,
                 "isResolved": False,
                 "path": "module.py",
                 "line": 1,
                 "side": "RIGHT",
                 "comments": [{"id": f"C-{thread_id}", "author": "dev", "body": "Done."}],
-            },
-        )
+            }
+
+        monkeypatch.setattr(adapter, "_review_thread_snapshot", _snapshot)
 
         with pytest.raises(RuntimeError, match="complete PR review thread snapshot is too large"):
             adapter.list_unresolved_review_threads(7)
+        # The early snapshot byte accumulator stops hydration before all 10 threads.
+        assert 0 < len(hydrated) < 10
 
     def test_repo_scoped_threads_do_not_hydrate_resolved_threads(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command_runner: MagicMock
@@ -2296,19 +2300,20 @@ class TestRepoScoping:
         with pytest.raises(RuntimeError, match="could not stabilize all PR review threads"):
             adapter.list_unresolved_review_threads(7)
 
-    def test_repo_scoped_threads_ignore_resolved_thread_comment_changes(
+    def test_repo_scoped_threads_reject_resolved_only_canonical_cap(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command_runner: MagicMock
     ) -> None:
-        """A comment change on a resolved thread no longer fails the reread."""
+        """A resolved-only snapshot larger than the byte cap still fails closed."""
         adapter = PipelineGitHub(
             "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
         )
         monkeypatch.setattr(adapter, "gh_pr_state", lambda _pr: _open_pr_identity())
+        monkeypatch.setattr(queries_mod, "THREAD_SNAPSHOT_MAX_BYTES", 600)
         monkeypatch.setattr(
             adapter,
             "_graphql",
             lambda _query, **_fields: {
-                "nodes": [{"id": "T1", "isResolved": True}],
+                "nodes": [{"id": f"T{index}", "isResolved": True} for index in range(100)],
                 "pageInfo": {"hasNextPage": False, "endCursor": None},
             },
         )
@@ -2318,7 +2323,8 @@ class TestRepoScoping:
             lambda *_args: pytest.fail("resolved threads must not hydrate"),
         )
 
-        assert adapter.list_unresolved_review_threads(7) == []
+        with pytest.raises(RuntimeError, match="complete PR review thread snapshot is too large"):
+            adapter.list_unresolved_review_threads(7)
 
     def test_thread_snapshot_validator_rejects_duplicate_comment_ids(self) -> None:
         """A replayed comment page cannot pass the final snapshot proof."""
