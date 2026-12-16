@@ -66,7 +66,12 @@ def _wheel_bytes(directory: Path) -> Path:
     return wheel
 
 
-def _catalog(tmp_path: Path) -> Path:
+def _catalog(
+    tmp_path: Path,
+    *,
+    base_image_ref: str = "PLACEHOLDER/base-image",
+    base_image_digest: str = "0" * 64,
+) -> Path:
     """Write a valid canonical catalog next to the tests."""
     import json
 
@@ -78,8 +83,8 @@ def _catalog(tmp_path: Path) -> Path:
         "adapter_name": "hephaestus-agent-isolation-adapter",
         "adapter_version": "1.0.0",
         "adapter_wheel_asset": WHEEL_ASSET,
-        "base_image_digest": "0" * 64,
-        "base_image_ref": "PLACEHOLDER/base-image",
+        "base_image_digest": base_image_digest,
+        "base_image_ref": base_image_ref,
         "cpu_count": 2,
         "disk_gib": 20,
         "host_architecture": "x86_64",
@@ -121,6 +126,197 @@ def _fake_host_codex(monkeypatch, executable: Path, version_output: str = "codex
 
     monkeypatch.setattr(installer, "resolve_codex_installation", _resolve)
     monkeypatch.setattr(installer, "read_provider_version", _version)
+
+
+_CONFIGURED_IMAGE_REF = "example.test/achaean-lifeboat"
+_CONFIGURED_IMAGE_DIGEST = "ab" * 32
+
+
+def _configured_catalog(tmp_path: Path) -> Path:
+    """Write a catalog whose guest base image is configured."""
+    return _catalog(
+        tmp_path,
+        base_image_ref=_CONFIGURED_IMAGE_REF,
+        base_image_digest=_CONFIGURED_IMAGE_DIGEST,
+    )
+
+
+def _fake_podman(monkeypatch, *, local_image: str | None = None, fail_pull: bool = False):
+    """Replace the podman seam with a recorder; return the call list."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    calls: list[tuple[str, ...]] = []
+
+    def _run(args, *, timeout):
+        calls.append(tuple(args))
+        if fail_pull and args[0] == "pull":
+            raise installer.subprocess.CalledProcessError(1, ("podman", *args))
+        if args[0] == "image" and args[1] == "inspect":
+            if local_image is not None:
+                return local_image
+            return f"{_CONFIGURED_IMAGE_REF}@sha256:{_CONFIGURED_IMAGE_DIGEST}"
+        return ""
+
+    monkeypatch.setattr(installer, "_podman_run", _run)
+    return calls
+
+
+def _fake_stage_guest_image(monkeypatch, calls: list[str] | None = None) -> None:
+    """Replace the staging step with a call recorder."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    def _stage(catalog):
+        if calls is not None:
+            calls.append("stage")
+
+    monkeypatch.setattr(installer, "stage_guest_image", _stage)
+
+
+def test_stage_guest_image_rejects_an_unconfigured_catalog(monkeypatch, tmp_path: Path) -> None:
+    """A placeholder catalog fails fast and never reaches podman."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    calls = _fake_podman(monkeypatch)
+    catalog, _, _ = installer.load_linux_release_catalog(_catalog(tmp_path))
+    with pytest.raises(LinuxAdapterInstallError, match="not configured"):
+        installer.stage_guest_image(catalog)
+    assert calls == []
+
+
+def test_stage_guest_image_pulls_and_verifies_the_configured_image(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """The configured image is pulled by exact ref@digest and digest-checked."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    calls = _fake_podman(monkeypatch)
+    catalog, _, _ = installer.load_linux_release_catalog(_configured_catalog(tmp_path))
+    installer.stage_guest_image(catalog)
+    image = f"{_CONFIGURED_IMAGE_REF}@sha256:{_CONFIGURED_IMAGE_DIGEST}"
+    assert calls[0] == ("pull", image)
+    assert calls[1][:2] == ("image", "inspect")
+    assert image in calls[1]
+
+
+def test_stage_guest_image_rejects_a_digest_mismatch(monkeypatch, tmp_path: Path) -> None:
+    """A local image whose digest differs from the catalog fails the install."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    _fake_podman(
+        monkeypatch,
+        local_image=f"{_CONFIGURED_IMAGE_REF}@sha256:{'cd' * 32}",
+    )
+    catalog, _, _ = installer.load_linux_release_catalog(_configured_catalog(tmp_path))
+    with pytest.raises(LinuxAdapterInstallError, match="digest mismatch"):
+        installer.stage_guest_image(catalog)
+
+
+def test_stage_guest_image_reports_pull_failure_with_recovery(monkeypatch, tmp_path: Path) -> None:
+    """A failed pull names the recovery path instead of leaking a raw traceback."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    _fake_podman(monkeypatch, fail_pull=True)
+    catalog, _, _ = installer.load_linux_release_catalog(_configured_catalog(tmp_path))
+    with pytest.raises(LinuxAdapterInstallError, match="pull failed"):
+        installer.stage_guest_image(catalog)
+
+
+def test_stage_guest_image_reports_a_missing_podman(monkeypatch, tmp_path: Path) -> None:
+    """A missing podman executable maps to a clear error, not a raw OSError."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    def _missing(args, *, timeout):
+        raise FileNotFoundError(2, "No such file or directory: 'podman'")
+
+    monkeypatch.setattr(installer, "_podman_run", _missing)
+    catalog, _, _ = installer.load_linux_release_catalog(_configured_catalog(tmp_path))
+    with pytest.raises(LinuxAdapterInstallError, match="podman"):
+        installer.stage_guest_image(catalog)
+
+
+def test_stage_guest_image_maps_bounded_wait_timeouts(monkeypatch, tmp_path: Path) -> None:
+    """The pull and the inspect timeouts both map to install errors."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    catalog, _, _ = installer.load_linux_release_catalog(_configured_catalog(tmp_path))
+    calls: list[tuple[str, ...]] = []
+
+    def _timeout_on_pull(args, *, timeout):
+        calls.append(tuple(args))
+        raise installer.subprocess.TimeoutExpired(cmd=("podman", *args), timeout=timeout)
+
+    monkeypatch.setattr(installer, "_podman_run", _timeout_on_pull)
+    with pytest.raises(LinuxAdapterInstallError, match="timed out"):
+        installer.stage_guest_image(catalog)
+    assert len(calls) == 1
+
+    def _timeout_on_inspect(args, *, timeout):
+        calls.append(tuple(args))
+        if args[0] == "image":
+            raise installer.subprocess.TimeoutExpired(cmd=("podman", *args), timeout=timeout)
+        return ""
+
+    monkeypatch.setattr(installer, "_podman_run", _timeout_on_inspect)
+    with pytest.raises(LinuxAdapterInstallError, match="verification failed"):
+        installer.stage_guest_image(catalog)
+
+
+def test_install_adapter_cleans_up_when_guest_image_staging_fails(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A staging failure leaves no lock and no active record."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    executable = _fake_executable(tmp_path)
+    _fake_host_codex(monkeypatch, executable)
+
+    def _failing_run(args, *, timeout):
+        raise installer.subprocess.CalledProcessError(1, ("podman", *args))
+
+    monkeypatch.setattr(installer, "_podman_run", _failing_run)
+    wheel = _wheel_bytes(tmp_path)
+    root = tmp_path / "install-root"
+    with pytest.raises(LinuxAdapterInstallError, match="pull failed"):
+        install_adapter(
+            wheel_path=wheel,
+            install_root=root,
+            catalog_path=_configured_catalog(tmp_path),
+            host_platform="linux",
+            host_machine="x86_64",
+            podman_available=True,
+        )
+    assert not (root / "extracted").exists()
+    assert not (root / "deployment-lock.json").exists()
+
+
+def test_install_adapter_stages_the_guest_image_before_writing_the_lock(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Staging runs before the lock write, and the lock binds the catalog digest."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    executable = _fake_executable(tmp_path)
+    _fake_host_codex(monkeypatch, executable)
+    calls: list[str] = []
+    _fake_stage_guest_image(monkeypatch, calls)
+    real_lock = installer.build_deployment_lock
+
+    def _recording_lock(**kwargs):
+        calls.append("lock")
+        return real_lock(**kwargs)
+
+    monkeypatch.setattr(installer, "build_deployment_lock", _recording_lock)
+    wheel = _wheel_bytes(tmp_path)
+    result = install_adapter(
+        wheel_path=wheel,
+        install_root=tmp_path / "install-root",
+        catalog_path=_configured_catalog(tmp_path),
+        host_platform="linux",
+        host_machine="x86_64",
+        podman_available=True,
+    )
+    assert calls == ["stage", "lock"]
+    assert result.lock.guest_image_sha256 == _CONFIGURED_IMAGE_DIGEST
 
 
 def test_load_linux_release_catalog_parses_the_real_catalog() -> None:
@@ -257,8 +453,9 @@ def test_install_adapter_completes_the_full_chain(monkeypatch, tmp_path: Path) -
     """Verify that the full chain installs and records one locked deployment."""
     executable = _fake_executable(tmp_path)
     _fake_host_codex(monkeypatch, executable)
+    _fake_stage_guest_image(monkeypatch)
     wheel = _wheel_bytes(tmp_path)
-    catalog_path = _catalog(tmp_path)
+    catalog_path = _configured_catalog(tmp_path)
     root = tmp_path / "install-root"
     result = install_adapter(
         wheel_path=wheel,
@@ -277,6 +474,7 @@ def test_install_adapter_completes_the_full_chain(monkeypatch, tmp_path: Path) -
     assert result.record.release_directory == str(root)
     assert result.record.podman_ownership == "operator-owned-compatible"
     assert result.lock.codex_version_output == "codex-cli 0.172.0"
+    assert result.lock.guest_image_sha256 == _CONFIGURED_IMAGE_DIGEST
     assert result.lock.extracted_elf_path == str(executable)
     assert (
         result.lock.extracted_elf_sha256
@@ -341,8 +539,9 @@ def test_install_adapter_removes_tree_on_failure(monkeypatch, tmp_path: Path) ->
     """Verify that the tree is removed when installation fails."""
     executable = _fake_executable(tmp_path)
     _fake_host_codex(monkeypatch, executable)
+    _fake_stage_guest_image(monkeypatch)
     wheel = _wheel_bytes(tmp_path)
-    catalog_path = _catalog(tmp_path)
+    catalog_path = _configured_catalog(tmp_path)
     root = tmp_path / "install-root"
 
     from hephaestus.automation import codex_adapter_installer as installer
@@ -368,11 +567,13 @@ def test_remove_install_deletes_records_and_journals(monkeypatch, tmp_path: Path
     """Verify that removal deletes the records and journals."""
     executable = _fake_executable(tmp_path)
     _fake_host_codex(monkeypatch, executable)
+    _fake_stage_guest_image(monkeypatch)
     wheel = _wheel_bytes(tmp_path)
     root = tmp_path / "install-root"
     install_adapter(
         wheel_path=wheel,
         install_root=root,
+        catalog_path=_configured_catalog(tmp_path),
         host_platform="linux",
         host_machine="x86_64",
         podman_available=True,
@@ -392,11 +593,13 @@ def test_diagnose_install_reports_presence(monkeypatch, tmp_path: Path) -> None:
     """Verify that diagnostics report the installed record."""
     executable = _fake_executable(tmp_path)
     _fake_host_codex(monkeypatch, executable)
+    _fake_stage_guest_image(monkeypatch)
     wheel = _wheel_bytes(tmp_path)
     root = tmp_path / "install-root"
     install_adapter(
         wheel_path=wheel,
         install_root=root,
+        catalog_path=_configured_catalog(tmp_path),
         host_platform="linux",
         host_machine="x86_64",
         podman_available=True,
