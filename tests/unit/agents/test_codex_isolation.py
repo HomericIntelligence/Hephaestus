@@ -969,3 +969,42 @@ def test_request_rejects_an_unsupported_release_identity(tmp_path: Path) -> None
             executable_release="rust-v0.172.0-extra-suffix",
             executable_asset_name="codex-x86_64-unknown-linux-musl",
         )
+
+
+class TestCodexV3HarnessBinding:
+    """The Codex binding validates the harness fields of a V3 request (#3923)."""
+
+    def _v3_request(self, **changes: Any) -> Any:
+        from tests.unit.agents.test_agent_isolation import _v3_values
+
+        return _module().IsolationRequestV3(**_v3_values(**changes))
+
+    def test_binding_accepts_a_valid_codex_request(self) -> None:
+        """A codex harness_id, asset, release, and role pass the binding."""
+        assert self._v3_request() is not None
+        _module().validate_codex_harness_binding(self._v3_request())
+
+    @pytest.mark.parametrize(
+        "asset",
+        [
+            "claude-x86_64-unknown-linux-musl.zst",
+            "codex-x86_64-unknown-linux-gnu.zst",
+            "codex-.zst",
+            "codex",
+        ],
+    )
+    def test_binding_rejects_non_codex_assets(self, asset: str) -> None:
+        """Only codex release assets for supported Linux targets bind."""
+        with pytest.raises(_module().AgentIsolationError) as excinfo:
+            _module().validate_codex_harness_binding(self._v3_request(harness_asset=asset))
+        assert excinfo.value.code == "agent_isolation_harness_binding_invalid"
+
+    def test_binding_rejects_an_unparseable_version(self) -> None:
+        """The harness version must parse as a codex release or version line."""
+        with pytest.raises(_module().AgentIsolationError):
+            _module().validate_codex_harness_binding(self._v3_request(harness_version="nightly"))
+
+    def test_binding_rejects_an_unknown_role(self) -> None:
+        """The codex adapter accepts the implementer role only, as V1 did."""
+        with pytest.raises(_module().AgentIsolationError):
+            _module().validate_codex_harness_binding(self._v3_request(role="planner"))
