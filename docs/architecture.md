@@ -1989,7 +1989,8 @@ Architectural contract:
   keeps a minimal `{id, isResolved}` entry and is not hydrated. A final PR
   identity read must also match. Only then does the host derive the unresolved
   set. A thread state change, an open-thread comment change, or a PR-head change
-  makes the read fail closed.
+  makes the read fail closed. A stale list that shows an open thread as resolved
+  in both rereads is the accepted exception (see "Resolved-thread state reads").
 - Standalone PR review-thread connections follow every `hasNextPage` cursor.
   Full per-thread comment histories are limited to 2,000 comments; exceeding
   that ceiling, malformed pagination, or a cursor cycle fails the read without
@@ -3353,10 +3354,12 @@ Exit-code priority is:
  hydrates the full node for every open thread and records a minimal
  `{id, isResolved}` entry for each resolved thread. The pull-request-scoped
  review-thread list is the only state authority for a resolved thread. If the
- list reports a reopened thread as resolved in both rereads of the stability
- check, the thread leaves the open set without a failure. This risk is
- accepted. Recovery: run a new `pr_review` round after the list reports the
- thread as unresolved.
+ list is stale and shows an open thread as resolved in both rereads of the
+ stability check, the thread leaves the open set without a failure. This risk
+ is accepted. Recovery: run a new `pr_review` round after the list reports the
+ thread as unresolved. The canonical byte cap still bounds the complete
+ traversal: with the 192 KB production cap, about 6,000 short resolved threads
+ are necessary to trip it.
 
 - **Scope-expansion dependency gate** — `pr_review` starts with
   `SCOPE_DEPENDENCY_WAIT`. This mini-state reconciles actor-owned lifecycle
