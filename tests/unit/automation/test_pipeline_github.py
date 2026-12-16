@@ -2239,22 +2239,85 @@ class TestRepoScoping:
             "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
         )
         monkeypatch.setattr(adapter, "gh_pr_state", lambda _pr: _open_pr_identity())
-        monkeypatch.setattr(
-            adapter,
-            "_graphql",
-            lambda _query, **_fields: {
-                "nodes": [{"id": f"T{index}", "isResolved": True} for index in range(50)],
+        # The budget holds the minimal resolved entries. Full hydration of the
+        # same threads is larger than this budget, which is what #3949 hit.
+        monkeypatch.setattr(queries_mod, "THREAD_SNAPSHOT_MAX_BYTES", 600)
+        listing_calls: list[dict[str, Any]] = []
+
+        def _listing(_query: Any, **fields: Any) -> dict[str, Any]:
+            listing_calls.append(fields)
+            return {
+                "nodes": [{"id": f"T{index}", "isResolved": True} for index in range(10)],
                 "pageInfo": {"hasNextPage": False, "endCursor": None},
-            },
-        )
+            }
+
+        monkeypatch.setattr(adapter, "_graphql", _listing)
 
         def _no_hydration(*_args: Any) -> Any:
             raise AssertionError("resolved threads must not hydrate")
 
         monkeypatch.setattr(adapter, "_review_thread_snapshot", _no_hydration)
 
-        # The real byte budget easily holds the minimal resolved entries. The
-        # old behavior hydrated all 50 threads, which is what #3949 rejected.
+        assert adapter.list_unresolved_review_threads(7) == []
+        # Two complete rereads traverse all 10 resolved threads.
+        assert len(listing_calls) == 2
+
+    def test_repo_scoped_threads_reject_a_thread_that_reopens_between_reads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command_runner: MagicMock
+    ) -> None:
+        """A thread that reopens between the two rereads fails closed."""
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+        monkeypatch.setattr(adapter, "gh_pr_state", lambda _pr: _open_pr_identity())
+        reads = {"count": 0}
+
+        def _listing(_query: Any, **_fields: Any) -> dict[str, Any]:
+            reads["count"] += 1
+            return {
+                "nodes": [{"id": "T1", "isResolved": reads["count"] == 1}],
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+            }
+
+        monkeypatch.setattr(adapter, "_graphql", _listing)
+        monkeypatch.setattr(
+            adapter,
+            "_review_thread_snapshot",
+            lambda _pr, thread_id: {
+                "id": thread_id,
+                "isResolved": False,
+                "path": "module.py",
+                "line": 1,
+                "side": "RIGHT",
+                "comments": [{"id": f"C-{thread_id}", "author": "dev", "body": "Done."}],
+            },
+        )
+
+        with pytest.raises(RuntimeError, match="could not stabilize all PR review threads"):
+            adapter.list_unresolved_review_threads(7)
+
+    def test_repo_scoped_threads_ignore_resolved_thread_comment_changes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command_runner: MagicMock
+    ) -> None:
+        """A comment change on a resolved thread no longer fails the reread."""
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+        monkeypatch.setattr(adapter, "gh_pr_state", lambda _pr: _open_pr_identity())
+        monkeypatch.setattr(
+            adapter,
+            "_graphql",
+            lambda _query, **_fields: {
+                "nodes": [{"id": "T1", "isResolved": True}],
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+            },
+        )
+        monkeypatch.setattr(
+            adapter,
+            "_review_thread_snapshot",
+            lambda *_args: pytest.fail("resolved threads must not hydrate"),
+        )
+
         assert adapter.list_unresolved_review_threads(7) == []
 
     def test_thread_snapshot_validator_rejects_duplicate_comment_ids(self) -> None:

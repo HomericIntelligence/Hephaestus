@@ -400,9 +400,9 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
                     # The caller discards resolved threads. Record the
                     # traversal fact so the complete all-thread snapshot stays
                     # stable across two reads, but do not hydrate their
-                    # comments. Only unresolved threads count toward the byte
-                    # cap, so a pull request with many resolved threads does
-                    # not push the snapshot over the limit.
+                    # comments. Only hydrated open-thread content counts
+                    # against the per-thread accumulator; the canonical check
+                    # bounds the complete traversal.
                     threads.append({"id": thread_id, "isResolved": True})
                     continue
                 # A review-thread list deliberately does not request a bounded

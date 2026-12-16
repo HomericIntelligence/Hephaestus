@@ -3347,6 +3347,14 @@ Exit-code priority is:
  severity marker, prevents a `pr_review` round from advancing. Severity
  (`critical|major|minor|nitpick`) is retained as annotation on newly posted
  findings, not as a waiver for an existing thread.
+- **Resolved-thread state reads** — the complete review-thread snapshot
+ hydrates the full node for every open thread and records a minimal
+ `{id, isResolved}` entry for each resolved thread. The pull-request-scoped
+ review-thread list is the only state authority for a resolved thread. If the
+ list reports a reopened thread as resolved in both rereads of the stability
+ check, the thread leaves the open set without a failure. This risk is
+ accepted. Recovery: run a new `pr_review` round after the list reports the
+ thread as unresolved.
 
 - **Scope-expansion dependency gate** — `pr_review` starts with
   `SCOPE_DEPENDENCY_WAIT`. This mini-state reconciles actor-owned lifecycle
