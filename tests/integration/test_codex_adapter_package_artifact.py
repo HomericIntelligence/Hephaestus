@@ -20,7 +20,7 @@ pytestmark = [pytest.mark.artifact, pytest.mark.codex_release_artifact]
 _CONTAINERFILE = (
     Path(__file__).resolve().parents[2]
     / "packages"
-    / "hephaestus_codex_podman_adapter"
+    / "hephaestus_agent_isolation_adapter"
     / "Containerfile"
 )
 
@@ -95,9 +95,9 @@ def test_wheel_exposes_production_entry_points(
             "\n".join(
                 (
                     "import importlib.metadata as md",
-                    "eps=md.entry_points(group='hephaestus.codex_isolation_adapters')",
+                    "eps=md.entry_points(group='hephaestus.agent_isolation_adapters')",
                     "print(sorted(ep.name for ep in eps))",
-                    "print(md.version('hephaestus-codex-podman-adapter'))",
+                    "print(md.version('hephaestus-agent-isolation-adapter'))",
                 )
             ),
         ],
@@ -108,8 +108,8 @@ def test_wheel_exposes_production_entry_points(
         shell=False,
     )
     lines = probe.stdout.splitlines()
-    assert "codex-podman" in lines[0]
-    assert "codex-podman-applehv" in lines[0]
+    assert "podman-linux" in lines[0]
+    assert "podman-applehv" in lines[0]
     assert lines[1] == "1.0.0"
 
 
@@ -150,7 +150,7 @@ def test_uninstall_leaves_no_package_files(
             "pip",
             "uninstall",
             "-y",
-            "hephaestus-codex-podman-adapter",
+            "hephaestus-agent-isolation-adapter",
         ],
         capture_output=True,
         text=True,
@@ -165,7 +165,7 @@ def test_uninstall_leaves_no_package_files(
             "\n".join(
                 (
                     "import importlib.metadata as md",
-                    "print(md.distribution('hephaestus-codex-podman-adapter').files)",
+                    "print(md.distribution('hephaestus-agent-isolation-adapter').files)",
                 )
             ),
         ],
@@ -176,7 +176,7 @@ def test_uninstall_leaves_no_package_files(
         shell=False,
     )
     assert remaining.returncode != 0
-    assert not list(environment.glob("lib/python*/site-packages/codex_podman_adapter"))
+    assert not list(environment.glob("lib/python*/site-packages/agent_isolation_adapter"))
 
 
 def test_containerfile_is_digest_pinned_and_non_root() -> None:
@@ -186,4 +186,4 @@ def test_containerfile_is_digest_pinned_and_non_root() -> None:
     assert "USER 10001:10001" in text
     assert "apt-get" not in text
     assert "curl" not in text
-    assert "COPY --chown=10001:10001 src/codex_podman_adapter/relay.py" in text
+    assert "COPY --chown=10001:10001 src/agent_isolation_adapter/relay.py" in text

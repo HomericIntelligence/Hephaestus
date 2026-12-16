@@ -30,6 +30,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
 
+from hephaestus.agents.agent_isolation import AGENT_ISOLATION_ADAPTER_ENTRY_POINT_GROUP
 from hephaestus.agents.codex_isolation import (
     CODEX_LINUX_X86_64_TARGET,
     parse_release_tag,
@@ -37,7 +38,7 @@ from hephaestus.agents.codex_isolation import (
 )
 
 # path-reference-exempt: external adapter entry-point group, not a module
-_ENTRY_POINT_GROUP = "hephaestus.codex_isolation_adapters"
+_ENTRY_POINT_GROUP = AGENT_ISOLATION_ADAPTER_ENTRY_POINT_GROUP
 _TARGET = "aarch64-unknown-linux-musl"
 _LINUX_X86_64_TARGET = CODEX_LINUX_X86_64_TARGET
 _FULCIO_ISSUER = "O=sigstore.dev, CN=sigstore-intermediate"
@@ -1380,9 +1381,13 @@ class MemoryLoader(importlib.abc.Loader):
 
     def exec_module(self, module):
         origin = module.__spec__.origin
+        # The protocol closure is host-owned source: it gets the full
+        # builtins with only __import__ guarded. Locked adapter code gets
+        # the restricted safe builtins.
         module.__dict__["__builtins__"] = (
             protocol_builtins
-            if module.__name__ == "hephaestus.agents.codex_isolation"
+            if module.__name__
+            in ("hephaestus.agents.codex_isolation", "hephaestus.agents.agent_isolation")
             else safe_builtins
         )
         module.__dict__["__loader__"] = None
@@ -2090,6 +2095,13 @@ try:
         base64.b64decode(payload["protocol_source"]),
         False,
     )
+    # The neutral contract module is host-owned source like the protocol
+    # module. The protocol layer imports it, so the closed finder must serve
+    # it from this source set instead of the closed package path.
+    sources["hephaestus.agents.agent_isolation"] = (
+        base64.b64decode(payload["isolation_source"]),
+        False,
+    )
     hephaestus = types.ModuleType("hephaestus")
     hephaestus.__path__ = []
     agents = types.ModuleType("hephaestus.agents")
@@ -2110,6 +2122,10 @@ try:
     sys.meta_path[:] = [finder]
 
     protocol_name = "hephaestus.agents.codex_isolation"
+    # The neutral contract module is host-owned source like the protocol
+    # module. Its own imports bypass the capability wrapper for the same
+    # reason the protocol's imports do.
+    isolation_name = "hephaestus.agents.agent_isolation"
     safe_importlib = types.ModuleType("importlib")
     safe_builtins_module = types.ModuleType("builtins")
 
@@ -2134,7 +2150,8 @@ try:
                 raise ModuleNotFoundError(name)
         imported = builtins.__import__(name, globals, locals, fromlist, level)
         if root == adapter_root or (
-            isinstance(globals, dict) and globals.get("__name__") == protocol_name
+            isinstance(globals, dict)
+            and globals.get("__name__") in (protocol_name, isolation_name)
         ):
             return imported
         return close_value(imported)
@@ -2494,14 +2511,17 @@ class _IsolatedAdapterProcess:
         self._close_complete = False
         self._session_nonce = secrets.token_hex(32)
         protocol_path = Path(__file__).parent / "codex_isolation.py"
+        isolation_path = Path(__file__).parent / "agent_isolation.py"
         try:
             protocol_source = protocol_path.read_bytes()
+            isolation_source = isolation_path.read_bytes()
         except OSError as exc:
             raise CodexAdapterAdmissionError("host adapter protocol is unavailable") from exc
         bootstrap_upper_bound = (
             1024 * 1024
             + _json_string_size(_ISOLATED_ADAPTER_HELPER)
             + _base64_size(len(protocol_source))
+            + _base64_size(len(isolation_source))
             + sum(
                 _json_string_size(path) + _base64_size(len(value))
                 for path, value in installed_tree.files.items()
@@ -2522,6 +2542,7 @@ class _IsolatedAdapterProcess:
                 for path, value in installed_tree.files.items()
             },
             "protocol_source": base64.b64encode(protocol_source).decode("ascii"),
+            "isolation_source": base64.b64encode(isolation_source).decode("ascii"),
         }
         startup_deadline = time.monotonic() + _ISOLATED_ADAPTER_STARTUP_SECONDS
         try:

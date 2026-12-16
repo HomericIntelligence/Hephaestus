@@ -25,9 +25,9 @@ from hephaestus.automation.codex_adapter_installer import (
 )
 from hephaestus.fleet.provider import ProviderError
 
-WHEEL_ASSET = "hephaestus_codex_podman_adapter-1.0.0-py3-none-any.whl"
+WHEEL_ASSET = "hephaestus_agent_isolation_adapter-1.0.0-py3-none-any.whl"
 WHEEL_TAGS = ("py3", "none", "any")
-DIST_INFO = "hephaestus_codex_podman_adapter-1.0.0.dist-info"
+DIST_INFO = "hephaestus_agent_isolation_adapter-1.0.0.dist-info"
 
 
 def _wheel_bytes(directory: Path) -> Path:
@@ -35,26 +35,26 @@ def _wheel_bytes(directory: Path) -> Path:
     wheel = directory / WHEEL_ASSET
     with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr(
-            "codex_podman_adapter/__init__.py",
-            "from codex_podman_adapter.lifecycle import CodexPodmanAdapter, factory\n",
+            "agent_isolation_adapter/__init__.py",
+            "from agent_isolation_adapter.lifecycle import PodmanIsolationAdapter, factory\n",
         )
         archive.writestr(
-            "codex_podman_adapter/lifecycle.py",
-            "class CodexPodmanAdapter:\n    pass\n\n"
-            "def factory():\n    return CodexPodmanAdapter()\n",
+            "agent_isolation_adapter/lifecycle.py",
+            "class PodmanIsolationAdapter:\n    pass\n\n"
+            "def factory():\n    return PodmanIsolationAdapter()\n",
         )
         archive.writestr(
             f"{DIST_INFO}/METADATA",
-            "Metadata-Version: 2.1\nName: hephaestus-codex-podman-adapter\nVersion: 1.0.0\n",
+            "Metadata-Version: 2.1\nName: hephaestus-agent-isolation-adapter\nVersion: 1.0.0\n",
         )
         archive.writestr(
             f"{DIST_INFO}/entry_points.txt",
             f"[{ADAPTER_ENTRY_POINT_GROUP}]\n"
-            f"{ADAPTER_ENTRY_POINT_NAME} = codex_podman_adapter.lifecycle:factory\n",
+            f"{ADAPTER_ENTRY_POINT_NAME} = agent_isolation_adapter.lifecycle:factory\n",
         )
         rows = [
-            ("codex_podman_adapter/__init__.py", ""),
-            ("codex_podman_adapter/lifecycle.py", ""),
+            ("agent_isolation_adapter/__init__.py", ""),
+            ("agent_isolation_adapter/lifecycle.py", ""),
             (f"{DIST_INFO}/METADATA", ""),
             (f"{DIST_INFO}/entry_points.txt", ""),
             (f"{DIST_INFO}/RECORD", ""),
@@ -73,9 +73,9 @@ def _catalog(tmp_path: Path) -> Path:
     catalog = {
         "adapter_entry_point_factory": "factory",
         "adapter_entry_point_group": ADAPTER_ENTRY_POINT_GROUP,
-        "adapter_entry_point_module": "codex_podman_adapter.lifecycle",
+        "adapter_entry_point_module": "agent_isolation_adapter.lifecycle",
         "adapter_entry_point_name": ADAPTER_ENTRY_POINT_NAME,
-        "adapter_name": "hephaestus-codex-podman-adapter",
+        "adapter_name": "hephaestus-agent-isolation-adapter",
         "adapter_version": "1.0.0",
         "adapter_wheel_asset": WHEEL_ASSET,
         "base_image_digest": "0" * 64,

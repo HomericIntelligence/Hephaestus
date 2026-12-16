@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from codex_podman_adapter.relay import (
+from agent_isolation_adapter.relay import (
     ProviderRelay,
     RelayError,
     RelayPolicy,

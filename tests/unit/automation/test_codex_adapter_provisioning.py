@@ -481,9 +481,9 @@ def test_observe_podman_state_uses_injected_seams(tmp_path: Path) -> None:
             schema_version=1,
             release_id=manifest.release_id,
             release_manifest_sha256=digest,
-            machine_name=f"hephaestus-codex-{digest}",
+            machine_name=f"hephaestus-isolation-{digest}",
             podman_ownership=OWNERSHIP_RELEASE_OWNED,
-            release_directory="/opt/hephaestus-codex/release",
+            release_directory="/opt/hephaestus-isolation/release",
         )
     )
 
@@ -504,7 +504,7 @@ def test_create_candidate_machine_uses_unique_rootless_applehv_arguments(tmp_pat
     fake = FakeSeams()
     paths = _paths(tmp_path)
     manifest_digest = hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()
-    name = f"hephaestus-codex-{manifest_digest}"
+    name = f"hephaestus-isolation-{manifest_digest}"
     init = [
         "podman",
         "machine",
@@ -550,7 +550,8 @@ def test_create_candidate_machine_rejects_existing_machine(tmp_path: Path) -> No
     manifest = ReleaseManifest.from_mapping(_manifest_dict(catalog_raw))
     fake = FakeSeams()
     paths = _paths(tmp_path)
-    name = f"hephaestus-codex-{hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()}"
+    digest = hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()
+    name = f"hephaestus-isolation-{digest}"
     fake.respond(["podman", "machine", "list", "--format", "json"], json.dumps([{"Name": name}]))
 
     with pytest.raises(PodmanProvisioningError):
@@ -568,7 +569,8 @@ def test_create_candidate_machine_rejects_operator_home_mount(tmp_path: Path) ->
     manifest = ReleaseManifest.from_mapping(_manifest_dict(catalog_raw))
     fake = FakeSeams()
     paths = _paths(tmp_path)
-    name = f"hephaestus-codex-{hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()}"
+    digest = hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()
+    name = f"hephaestus-isolation-{digest}"
     document = _machine_document()
     document["Mounts"] = [{"Source": str(tmp_path / "operator-home"), "Type": "bind"}]
     fake.respond(["podman", "machine", "list", "--format", "json"], "[]")
@@ -587,7 +589,8 @@ def test_create_candidate_machine_rejects_missing_mount_inspection(tmp_path: Pat
     manifest = ReleaseManifest.from_mapping(_manifest_dict(catalog_raw))
     fake = FakeSeams()
     paths = _paths(tmp_path)
-    name = f"hephaestus-codex-{hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()}"
+    digest = hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()
+    name = f"hephaestus-isolation-{digest}"
     document = _machine_document()
     del document["Mounts"]
     fake.respond(["podman", "machine", "list", "--format", "json"], "[]")
@@ -606,7 +609,8 @@ def test_create_candidate_machine_rejects_default_connection_change(tmp_path: Pa
     manifest = ReleaseManifest.from_mapping(_manifest_dict(catalog_raw))
     fake = FakeSeams()
     paths = _paths(tmp_path)
-    name = f"hephaestus-codex-{hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()}"
+    digest = hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()
+    name = f"hephaestus-isolation-{digest}"
     fake.respond(["podman", "machine", "list", "--format", "json"], "[]")
     fake.respond(
         ["podman", "machine", "inspect", name, "--format", "json"],
@@ -639,7 +643,8 @@ def test_create_candidate_machine_rejects_rootful_machine(tmp_path: Path) -> Non
     manifest = ReleaseManifest.from_mapping(_manifest_dict(catalog_raw))
     fake = FakeSeams()
     paths = _paths(tmp_path)
-    name = f"hephaestus-codex-{hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()}"
+    digest = hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()
+    name = f"hephaestus-isolation-{digest}"
     fake.respond(["podman", "machine", "list", "--format", "json"], "[]")
     fake.respond(
         ["podman", "machine", "inspect", name, "--format", "json"],
@@ -659,14 +664,14 @@ def test_remove_incomplete_candidate_preserves_prior_active(tmp_path: Path) -> N
     fake = FakeSeams()
     store = _store(tmp_path)
     digest = hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()
-    name = f"hephaestus-codex-{digest}"
+    name = f"hephaestus-isolation-{digest}"
     prior = InstallStateRecord(
         schema_version=1,
         release_id="prior-release",
         release_manifest_sha256=_PLACEHOLDER,
-        machine_name=f"hephaestus-codex-{_PLACEHOLDER}",
+        machine_name=f"hephaestus-isolation-{_PLACEHOLDER}",
         podman_ownership=OWNERSHIP_OPERATOR_COMPATIBLE,
-        release_directory="/opt/hephaestus-codex/prior",
+        release_directory="/opt/hephaestus-isolation/prior",
     )
     store.write_active(prior)
     before = store.active_path.read_bytes()
@@ -711,7 +716,7 @@ def test_remove_incomplete_candidate_refuses_path_outside_root(tmp_path: Path) -
     fake = FakeSeams()
     store = _store(tmp_path)
     digest = hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()
-    name = f"hephaestus-codex-{digest}"
+    name = f"hephaestus-isolation-{digest}"
     outside = tmp_path / "outside" / "candidate"
     fake.files.add(outside)
 
@@ -737,7 +742,7 @@ def test_restore_release_package_after_failed_upgrade(tmp_path: Path) -> None:
     fake.respond([*_SUDO_PREFIX, "-pkg", str(retained), "-target", "/"], "installer ok")
     fake.hashes[paths.executable] = "c" * 64
     digest = hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest()
-    name = f"hephaestus-codex-{digest}"
+    name = f"hephaestus-isolation-{digest}"
     fake.respond(
         ["podman", "machine", "inspect", name, "--format", "json"],
         json.dumps([_machine_document()]),
@@ -784,7 +789,7 @@ def test_restore_release_package_requires_explicit_failure(tmp_path: Path) -> No
             store,
             fake.seams(),
             ownership=OWNERSHIP_RELEASE_OWNED,
-            machine_name="hephaestus-codex-" + "a" * 64,
+            machine_name="hephaestus-isolation-" + "a" * 64,
             explicit_failure=False,
             prior_executable_sha256="c" * 64,
         )
@@ -814,7 +819,7 @@ def test_restore_release_package_refuses_tampered_retained_package(tmp_path: Pat
             store,
             fake.seams(),
             ownership=OWNERSHIP_RELEASE_OWNED,
-            machine_name="hephaestus-codex-" + "a" * 64,
+            machine_name="hephaestus-isolation-" + "a" * 64,
             explicit_failure=True,
             prior_executable_sha256="c" * 64,
         )

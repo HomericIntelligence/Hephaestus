@@ -7,10 +7,10 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from codex_podman_adapter import lifecycle as lifecycle_module
-from codex_podman_adapter.lifecycle import (
+from agent_isolation_adapter import lifecycle as lifecycle_module
+from agent_isolation_adapter.lifecycle import (
     AdapterError,
-    CodexPodmanAdapter,
+    PodmanIsolationAdapter,
     factory,
 )
 
@@ -185,7 +185,7 @@ def adapter(monkeypatch):
     monkeypatch.setattr(lifecycle_module, "subprocess", _fake_subprocess())
 
     def _build():
-        return CodexPodmanAdapter()
+        return PodmanIsolationAdapter()
 
     return _build
 
@@ -206,7 +206,7 @@ def test_factory_returns_adapter_with_required_surface() -> None:
 def test_prepare_binds_the_request(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(lifecycle_module, "subprocess", _fake_subprocess())
     request = _request(tmp_path)
-    prepared = CodexPodmanAdapter().prepare(request)
+    prepared = PodmanIsolationAdapter().prepare(request)
     assert isinstance(prepared, iso.CodexIsolationPreparedV1)
     assert prepared.request_nonce == request.run_nonce
     assert prepared.request_digest == iso.canonical_sha256(request)
@@ -223,7 +223,7 @@ def test_prepare_binds_the_request(tmp_path, monkeypatch) -> None:
 def test_invoke_returns_evidence_bound_to_request(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(lifecycle_module, "subprocess", _fake_subprocess())
     request = _request(tmp_path)
-    adapter = CodexPodmanAdapter()
+    adapter = PodmanIsolationAdapter()
     prepared = adapter.prepare(request)
     result = adapter.invoke(prepared, str(tmp_path / "profile" / "auth.json"))
     assert isinstance(result, iso.CodexIsolationResultV1)
@@ -248,7 +248,7 @@ def test_invoke_returns_evidence_bound_to_request(tmp_path, monkeypatch) -> None
 def test_invoke_reports_timeout(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(lifecycle_module, "subprocess", _fake_subprocess(timeout=True))
     request = _request(tmp_path)
-    adapter = CodexPodmanAdapter()
+    adapter = PodmanIsolationAdapter()
     prepared = adapter.prepare(request)
     result = adapter.invoke(prepared, str(tmp_path / "profile" / "auth.json"))
     assert result.error_code == "codex_adapter_timeout"
@@ -258,7 +258,7 @@ def test_invoke_reports_timeout(tmp_path, monkeypatch) -> None:
 def test_destroy_returns_none(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(lifecycle_module, "subprocess", _fake_subprocess())
     request = _request(tmp_path)
-    adapter = CodexPodmanAdapter()
+    adapter = PodmanIsolationAdapter()
     prepared = adapter.prepare(request)
     assert adapter.destroy(prepared) is None
 
@@ -281,4 +281,4 @@ def test_prepare_rejects_a_missing_executable(tmp_path, monkeypatch) -> None:
     )
     request = _request(tmp_path)
     with pytest.raises(AdapterError):
-        CodexPodmanAdapter().prepare(request)
+        PodmanIsolationAdapter().prepare(request)
