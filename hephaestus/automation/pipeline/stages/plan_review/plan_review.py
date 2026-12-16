@@ -1959,16 +1959,27 @@ class PlanReviewStage(Stage):
         stored_model, selection_config = _durable_reviewer_selection(provider, model)
         if roster_config:
             selection_config = {**selection_config, **roster_config}
-        return store.start_stream(
-            stream_key=stream_key,
-            role=role,
-            provider=provider,
-            model=stored_model,
-            reviewer_config=selection_config,
-            plan_revision=int(item.payload.get("plan_revision") or 1),
-            plan_fingerprint=plan_fingerprint(str(item.payload.get("plan_text") or "")),
-            round_index=int(item.payload.get("review_round") or 0),
-        )
+        try:
+            return store.start_stream(
+                stream_key=stream_key,
+                role=role,
+                provider=provider,
+                model=stored_model,
+                reviewer_config=selection_config,
+                plan_revision=int(item.payload.get("plan_revision") or 1),
+                plan_fingerprint=plan_fingerprint(str(item.payload.get("plan_text") or "")),
+                round_index=int(item.payload.get("review_round") or 0),
+            )
+        except PlanReviewSessionLostError as exc:
+            # Fail closed. A new cycle (--reset-plan-review-session) gives new
+            # stream keys; this record never authorizes a prior verdict.
+            logger.warning(
+                "plan_review:%s: panel stream %s cannot be recovered: %s",
+                item.issue,
+                stream_key,
+                exc,
+            )
+            raise
 
     def _panel_participant_job(
         self,

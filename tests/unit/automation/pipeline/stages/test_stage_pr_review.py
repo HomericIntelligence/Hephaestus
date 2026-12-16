@@ -1625,7 +1625,7 @@ def test_journal_clear_re_run_uses_new_provider_sessions(
 def test_unreadable_journal_is_replaced_and_keeps_its_pending_publication(
     make_ctx: Any, make_work_item: Any, tmp_path: Path
 ) -> None:
-    """An old-schema journal cannot drop a pending publication."""
+    """An old-schema journal keeps its publication and never re-reviews."""
     from hephaestus.automation.pipeline.stages.pr_review import pr_review_panel
     from hephaestus.automation.review_panel_journal import (
         encode_pending_publication,
@@ -1690,3 +1690,14 @@ def test_unreadable_journal_is_replaced_and_keeps_its_pending_publication(
 
     assert record is not None
     assert record.pending_publication == pending
+
+    # The panel wait publishes the recorded request instead of reviewing again.
+    item.state = "PANEL_WAIT"
+    assert PrReviewStage().step(item, ctx) == Continue(next_state="POST")
+    item.state = "POST"
+    publication = PrReviewStage().step(item, ctx)
+
+    assert isinstance(publication, JobRequest)
+    assert isinstance(publication.job, GitHubJob)
+    assert isinstance(publication.job.request, ReconcilePrReviewRequest)
+    assert publication.job.request.summary == "pending"

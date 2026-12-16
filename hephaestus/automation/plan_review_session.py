@@ -131,11 +131,20 @@ def stream_session_key(stream_key: str, generation: int) -> str:
     """Return the provider session identity for one stream generation.
 
     A reset must produce a new provider session. The stream key stays stable
-    across plan revisions, so the generation suffix keeps the derived session
+    across plan revisions, so the generation keeps the derived session
     identity distinct. Without it, a create request collides with the previous
     round's transcript (#3948).
+
+    The generation goes into the cycle segment, so the key keeps the shape that
+    the agent-identity validator accepts: ``plan-review:<cycle>:participant:
+    <slot>`` and ``plan-review:<cycle>:round:<n>:aggregate``
+    (``hephaestus/agents/invocation_config.py``).
     """
-    return f"{stream_key}#g{generation}"
+    name, _, tail = stream_key.partition(":")
+    cycle, _, rest = tail.partition(":")
+    if not cycle or not rest:
+        return f"{stream_key}.g{generation}"
+    return f"{name}:{cycle}.g{generation}:{rest}"
 
 
 @dataclass(frozen=True)
@@ -172,8 +181,9 @@ class PlanReviewStream:
 
         A record written before #3948 has no generation and the bare stream
         key. An unbound record has no transcript, so it takes the generation
-        identity. A bound record keeps its bare key, because its transcript is
-        stored under that identity.
+        identity; its stored key stays bare until a later write. A bound record
+        keeps its bare key, because its transcript is stored under that
+        identity.
         """
         if self.session_id is None and self.session_key == self.stream_key:
             return stream_session_key(self.stream_key, self.session_generation)
@@ -609,6 +619,9 @@ class PlanReviewSessionStore:
                 plan_fingerprint=plan_fingerprint,
                 round_index=round_index,
                 state="starting",
+                # Retained artifacts keep their own round and revision
+                # metadata. The transcript and digest checks read them; the
+                # panel path uses the record fields.
                 artifacts=() if current is None else current.artifacts,
                 created_at=cycletime if current is None else current.created_at,
                 updated_at=cycletime,
@@ -668,13 +681,19 @@ class PlanReviewSessionStore:
         if record.state not in {"starting", "active", "completed", "recovery-required"}:
             raise PlanReviewSessionLostError("review stream state is invalid")
         if (
-            not isinstance(record.round_index, int)
+            isinstance(record.round_index, bool)
+            or not isinstance(record.round_index, int)
             or record.round_index < 0
+            or isinstance(record.plan_revision, bool)
             or not isinstance(record.plan_revision, int)
             or record.plan_revision < 1
         ):
             raise PlanReviewSessionLostError("review stream round or revision is invalid")
-        if not isinstance(record.session_generation, int) or record.session_generation < 1:
+        if (
+            isinstance(record.session_generation, bool)
+            or not isinstance(record.session_generation, int)
+            or record.session_generation < 1
+        ):
             raise PlanReviewSessionLostError("review stream session generation is invalid")
         # The session key must belong to the recorded generation. A record
         # written before #3948 is generation one and keeps the bare stream key;
@@ -737,6 +756,9 @@ class PlanReviewSessionStore:
                 raise PlanReviewSessionLostError("provider returned a different stream binding")
             return self._update_stream(
                 record,
+                # Persist the identity the provider session was created
+                # under, so a later job does not derive a different key.
+                session_key=record.provider_session_key,
                 session_id=session_id,
                 session_binding=binding_json or record.session_binding,
                 state="active",

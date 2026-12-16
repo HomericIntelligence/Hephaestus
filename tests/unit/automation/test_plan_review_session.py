@@ -14,6 +14,7 @@ from hephaestus.automation.plan_review_session import (
     PlanReviewSessionStore,
     decomposition_generation_session_key,
     decomposition_review_session_key,
+    stream_session_key,
 )
 
 
@@ -672,7 +673,7 @@ def test_legacy_stream_record_loads_as_generation_one(tmp_path: Path) -> None:
     assert legacy is not None
     assert legacy.session_generation == 1
     assert legacy.session_key == record.stream_key
-    assert legacy.provider_session_key == f"{record.stream_key}#g1"
+    assert legacy.provider_session_key == stream_session_key(record.stream_key, 1)
 
     store.bind_stream_session(record.stream_key, "legacy-session")
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -706,3 +707,51 @@ def test_bind_stream_session_rejects_a_different_identity(tmp_path: Path) -> Non
 
     with pytest.raises(PlanReviewSessionLostError, match="different stream session"):
         store.bind_stream_session(record.stream_key, "session-two")
+
+
+@pytest.mark.parametrize(
+    "stream_key",
+    [
+        "plan-review:cycle-8:participant:slot-0",
+        "plan-review:cycle-8:round:1:aggregate",
+    ],
+)
+def test_stream_session_keys_are_valid_agent_identities(stream_key: str, tmp_path: Path) -> None:
+    """Every generation keeps the key shape the provider validator accepts."""
+    from hephaestus.agents.invocation_config import session_uuid
+
+    for generation in (1, 2):
+        key = stream_session_key(stream_key, generation)
+        # session_uuid validates the key with _is_valid_agent and raises
+        # otherwise; the aggregate shape is the regression this pins.
+        assert session_uuid("Hephaestus", 3948, key, "", cwd=tmp_path)
+
+
+def test_bind_stream_session_persists_the_legacy_generation_identity(tmp_path: Path) -> None:
+    """Binding an unbound legacy stream records the identity the job used."""
+    store = _store(tmp_path)
+    config = {"model_selection_format": 1, "reasoning_effort": ""}
+    record = store.start_stream(
+        stream_key="plan-review:cycle-9:participant:slot-0",
+        role="participant",
+        provider="claude",
+        model="",
+        reviewer_config=config,
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+        round_index=0,
+    )
+    path = store.stream_record_path(record.stream_key)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload.pop("session_generation")
+    payload["session_key"] = record.stream_key
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    store.bind_stream_session(record.stream_key, "legacy-session")
+
+    bound = store.recover_stream(record.stream_key)
+
+    assert bound is not None
+    assert bound.session_key == stream_session_key(record.stream_key, 1)
+    assert bound.provider_session_key == bound.session_key
+    assert bound.session_id == "legacy-session"

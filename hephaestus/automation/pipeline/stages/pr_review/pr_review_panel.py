@@ -342,14 +342,20 @@ def start_or_resume_panel(
                 item.payload[PANEL_ROUND_ID_KEY] = round_id
                 item.payload[PANEL_SCOPE_KEY] = scope
                 return PanelSession(panel=resumed, scope=scope, record=record)
-        # The recorded round cannot continue. Keep its pending publication: the
-        # host must publish it without running the reviewers again.
+        # The recorded round cannot continue. Keep its pending publication:
+        # the panel wait publishes it without running the reviewers again.
         pending = record.pending_publication
+        if panel is None:
+            reason = "unreadable state"
+        elif is_expired(record, now):
+            reason = "expired deadline"
+        else:
+            reason = "recorded round does not match the current policy"
         logger.warning(
             "pr_review:%s: replacing panel journal round %s (%s)%s",
             item.pr,
             round_id,
-            "unreadable state" if panel is None else "expired deadline",
+            reason,
             "; keeping the pending publication" if pending is not None else "",
         )
     panel = ReviewPanel.start(
