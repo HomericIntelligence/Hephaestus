@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sys
 import time
 from collections.abc import Callable
@@ -40,6 +39,11 @@ from hephaestus.fleet.provider import (
     ProviderError,
 )
 from hephaestus.fleet.session_output import retain_command
+from hephaestus.utils.subprocess_registry import (
+    process_running,
+    process_start_time,
+    stop_process_group,
+)
 
 _REQUESTS = {
     "item/commandExecution/requestApproval": "waiting_approval",
@@ -254,19 +258,34 @@ class FleetWorker:
         self.journal.append("session", session)
 
     def preflight(self) -> None:
-        """Check retained ownership before creating runtime resources."""
+        """Check retained ownership before creating runtime resources.
+
+        A ``SIGKILL`` of the worker skips ``Provider.close()``, so a tool
+        descendant can stay in the retained provider group after its leader
+        exits. Stop that group before a new provider can use the workspace.
+        """
         self.storage_guard()
         if self.journal.generation not in {0, self.generation}:
             raise RuntimeError("generation_change_requires_reconciliation")
         if self.journal.runtime_uncertain:
             raise RuntimeError("prior_provider_cleanup_requires_reconciliation")
-        if self.journal.runtime_pid is not None:
-            try:
-                os.kill(self.journal.runtime_pid, 0)
-            except ProcessLookupError:
-                pass
-            else:
-                raise RuntimeError("prior_provider_may_be_running")
+        pid = self.journal.runtime_pid
+        if pid is None:
+            return
+        recorded_start = self.journal.runtime_start_time
+        current_start = process_start_time(pid)
+        if (
+            recorded_start is not None
+            and current_start is not None
+            and current_start != recorded_start
+        ):
+            # The journal ID now names a different process. A signal to its
+            # group would hit a process that this worker does not own.
+            raise RuntimeError("prior_provider_pid_reused")
+        if process_running(pid):
+            raise RuntimeError("prior_provider_may_be_running")
+        if not stop_process_group(pid):
+            raise RuntimeError("prior_provider_may_be_running")
 
     def start(self) -> None:
         """Fence prior processes before acquiring a new provider runtime."""
@@ -286,7 +305,10 @@ class FleetWorker:
         # Persist the measured version before any turn so offline export does
         # not need to start the provider or read its installation.
         self.journal.append("provider", {"name": "codex", "version": version})
-        self.journal.append("runtime", {"pid": process.pid})
+        self.journal.append(
+            "runtime",
+            {"pid": process.pid, "startTime": process_start_time(process.pid)},
+        )
         for session in list(self.journal.sessions.values()):
             if not session.get("released", False):
                 self._activity(session, "disconnected", "restart_requires_resume")

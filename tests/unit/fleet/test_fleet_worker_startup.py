@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,7 @@ import pytest
 from hephaestus.fleet.journal import WorkerJournal
 from hephaestus.fleet.provider import ProviderError
 from hephaestus.fleet.worker import FleetWorker
+from hephaestus.utils.subprocess_registry import process_alive, process_start_time
 
 pytestmark = pytest.mark.precommit
 FIXTURE = Path(__file__).parents[2] / "fixtures" / "fleet_provider.py"
@@ -44,6 +47,105 @@ def unstarted_worker(tmp_path: Path) -> Iterator[FleetWorker]:
         worker.close()
 
 
+def _wait_for_zombie(pid: int, timeout: float = 5.0) -> None:
+    """Wait until a child exits but its parent has not reaped it."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[-1].split()
+        except OSError:
+            pytest.skip("procfs is unavailable")
+        if fields and fields[0] == "Z":
+            return
+        time.sleep(0.01)
+    pytest.fail("child did not become a zombie")
+
+
+def _process_state(pid: int) -> bytes | None:
+    """Return one process state byte, or None when procfs has no entry."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[-1].split()[0]
+    except (FileNotFoundError, IndexError):
+        return None
+
+
+def _wait_for_terminal_state(pid: int, timeout: float = 5.0) -> bool:
+    """Wait until a process can no longer execute."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _process_state(pid) in {None, b"Z", b"X", b"x"}:
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_preflight_stops_descendants_after_a_killed_leader(
+    unstarted_worker: FleetWorker,
+) -> None:
+    """A tool descendant in the retained group must not outlive a restart fence."""
+    if sys.platform != "linux" or not Path("/proc/self/stat").exists():
+        pytest.skip("procfs is unavailable")
+    worker = unstarted_worker
+    worker.provider.start()
+    process = worker.provider.process
+    assert process is not None
+    result = worker.provider.request(
+        "turn/start",
+        {
+            "threadId": "unused",
+            "input": [{"type": "text", "text": "orphan"}],
+        },
+    )
+    child_pid = result["childPid"]
+    process.wait(timeout=5)
+    worker.journal.append("runtime", {"pid": process.pid})
+    assert _process_state(child_pid) not in {None, b"Z", b"X", b"x"}
+
+    worker.preflight()
+
+    assert _wait_for_terminal_state(child_pid), "retained descendant still executes"
+
+
+def test_preflight_rejects_a_running_provider(unstarted_worker: FleetWorker) -> None:
+    """A retained runtime pid that still runs blocks the new provider."""
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        unstarted_worker.journal.append("runtime", {"pid": child.pid})
+        with pytest.raises(RuntimeError, match="prior_provider_may_be_running"):
+            unstarted_worker.preflight()
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_preflight_rejects_a_reused_provider_pid(unstarted_worker: FleetWorker) -> None:
+    """A retained pid that names another process must not receive a signal."""
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        current = process_start_time(child.pid)
+        if current is None:
+            pytest.skip("procfs start time is unavailable")
+        unstarted_worker.journal.append("runtime", {"pid": child.pid, "startTime": current + 1})
+        with pytest.raises(RuntimeError, match="prior_provider_pid_reused"):
+            unstarted_worker.preflight()
+        assert child.poll() is None
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_preflight_ignores_an_unreaped_provider_zombie(unstarted_worker: FleetWorker) -> None:
+    """A zombie provider holds no lock, so preflight must not block a restart."""
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        _wait_for_zombie(child.pid)
+        assert process_alive(child.pid) is True
+        unstarted_worker.journal.append("runtime", {"pid": child.pid})
+        unstarted_worker.preflight()
+    finally:
+        child.wait()
+
+
 def test_start_records_uncertainty_before_provider_launch(
     unstarted_worker: FleetWorker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -70,6 +172,7 @@ def test_start_records_uncertainty_before_provider_launch(
     ]
     assert providers == [{"name": "codex", "version": "0.153.4"}]
     assert worker.journal.runtime_pid == worker.provider.process.pid
+    assert worker.journal.runtime_start_time == process_start_time(worker.provider.process.pid)
     assert worker.journal.runtime_uncertain is False
 
 

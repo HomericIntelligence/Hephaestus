@@ -23,6 +23,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from fleet_environment import git_environment
+
 from hephaestus.fleet import stage_runner
 from hephaestus.fleet.worker import FleetWorker
 from hephaestus.fleet.worker_cli import serve
@@ -47,12 +49,35 @@ def _fake_provider(state_dir: Path, inner: list[str]) -> list[str]:
     return [sys.executable, "-c", script]
 
 
+def _count_turns(worker: FleetWorker, state_dir: Path) -> None:
+    """Append one marker per admitted turn so replay is observable.
+
+    A process-start marker cannot tell a replayed receipt from a second turn
+    over the running app-server pipe. The wrapper records the intent to call
+    ``_input`` before the call, so a regression that starts a turn and then
+    returns the stored receipt still increments the count.
+    """
+    marker = state_dir / "turn-calls.jsonl"
+    input_method = worker._input
+
+    def counted(command: dict[str, Any], session: dict[str, Any]) -> dict[str, Any]:
+        with marker.open("a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps({"at": time.time(), "targetId": command.get("targetId")}) + "\n"
+            )
+        return input_method(command, session)
+
+    worker._input = counted  # type: ignore[method-assign]
+
+
 def _publish(monkeypatch_target: Any, state_dir: Path) -> None:
     """Patch the three publish seams to record and succeed without a remote."""
 
     def commit(issue: int, worktree: Path, **kwargs: Any) -> str:
         sha = subprocess.check_output(
-            ["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True
+            ["git", "-C", str(worktree), "rev-parse", "HEAD"],
+            text=True,
+            env=git_environment(),
         ).strip()
         _record(state_dir, "commit", {"issue": issue, "worktree": str(worktree), "sha": sha})
         return sha
@@ -124,6 +149,7 @@ def main() -> int:
         "bindingDigest": "digest",
     }
     _publish(None, args.state_dir)
+    _count_turns(worker, args.state_dir)
     worker.start()
     try:
         serve(worker)
