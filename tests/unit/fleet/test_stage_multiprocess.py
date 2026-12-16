@@ -24,6 +24,8 @@ from typing import Any
 import pytest
 
 from hephaestus.fleet import worker_cli
+from hephaestus.utils.subprocess_registry import process_running
+from tests.fixtures.fleet_environment import git_environment
 
 pytestmark = pytest.mark.precommit
 
@@ -44,6 +46,7 @@ def _git(cwd: Path, *arguments: str) -> str:
         ["git", "-C", str(cwd), *arguments],
         text=True,
         timeout=30,
+        env=git_environment(),
     ).strip()
 
 
@@ -201,7 +204,7 @@ class Worker:
             str(PROVIDER),
         ]
         self._clear_stale_socket()
-        self._process = subprocess.Popen(command)
+        self._process = subprocess.Popen(command, env=git_environment())
         self._wait_for_socket()
 
     def _clear_stale_socket(self) -> None:
@@ -256,19 +259,93 @@ class Worker:
             if line.strip() and json.loads(line).get("name") == name
         ]
 
-    def provider_call_count(self) -> int:
+    def provider_process_count(self) -> int:
+        """Count provider process starts, not provider turns.
+
+        The fixture wrapper writes one marker for the ``--version`` probe and one
+        for the app-server process, so each worker start adds two records. A
+        replayed stage turn speaks over the existing app-server pipe and adds
+        none.
+        """
         marker = self.state_dir / "provider-calls.jsonl"
         if not marker.exists():
             return 0
         return sum(1 for line in marker.read_text().splitlines() if line.strip())
+
+    def turn_count(self) -> int:
+        """Count admitted provider turns recorded by the harness ``_input`` wrapper."""
+        marker = self.state_dir / "turn-calls.jsonl"
+        if not marker.exists():
+            return 0
+        return sum(1 for line in marker.read_text().splitlines() if line.strip())
+
+    def journal_record_count(self, kind: str, key: str) -> int:
+        """Count retained journal records of one ``kind`` for one idempotency key."""
+        return sum(1 for record in self.journal_command_records(key) if record.get("kind") == kind)
+
+    def journal_records(self) -> list[dict[str, Any]]:
+        """Read complete journal records while the worker can still append.
+
+        ``poll()`` can append a record after a command reply. A read during
+        that write can see a trailing line without its newline, so discard it
+        instead of raising ``JSONDecodeError``.
+        """
+        journal = self.state_dir / "receipts.jsonl"
+        if not journal.exists():
+            return []
+        data = journal.read_bytes()
+        if data and not data.endswith(b"\n"):
+            data = data[: data.rfind(b"\n") + 1]
+        return [json.loads(line) for line in data.splitlines() if line.strip()]
+
+    def journal_command_records(self, key: str) -> list[dict[str, Any]]:
+        """Return retained intent and receipt records for one idempotency key.
+
+        ``poll()`` can append session or event records after a command
+        response, so compare the command records, not the raw journal bytes.
+        """
+        return [
+            record
+            for record in self.journal_records()
+            if record.get("kind") in {"intent", "receipt"}
+            and record.get("value", {}).get("key") == key
+        ]
+
+    def runtime_pid(self) -> int | None:
+        """Return the last provider pid retained in the journal, if any."""
+        pid: int | None = None
+        for record in self.journal_records():
+            if record.get("kind") == "runtime":
+                pid = record.get("value", {}).get("pid")
+        return pid
 
     def kill(self) -> None:
         if self._process is not None and self._process.poll() is None:
             self._process.send_signal(signal.SIGKILL)
             self._process.wait(timeout=10)
 
+    def _wait_for_provider_exit(self, timeout: float = 30.0) -> None:
+        """Wait for the prior provider process to exit after the harness is killed.
+
+        The provider runs in its own session and exits on stdin EOF, but
+        teardown is asynchronous. A relaunch that races the old provider fails
+        preflight while the old runtime pid is alive, or fails to acquire the
+        authentication lock. ``process_running`` treats an unreaped zombie as
+        dead, because a container PID 1 can keep the zombie visible.
+        """
+        pid = self.runtime_pid()
+        if pid is None:
+            return
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not process_running(pid):
+                return
+            time.sleep(0.05)
+        raise RuntimeError(f"prior provider pid {pid} did not exit")
+
     def restart(self) -> None:
         """Relaunch a fresh harness process against the same state directory."""
+        self._wait_for_provider_exit()
         command = [
             sys.executable,
             str(HARNESS),
@@ -294,7 +371,7 @@ class Worker:
             str(PROVIDER),
         ]
         self._clear_stale_socket()
-        self._process = subprocess.Popen(command)
+        self._process = subprocess.Popen(command, env=git_environment())
         self._wait_for_socket()
 
 
@@ -401,16 +478,16 @@ def test_stale_generation_is_rejected(workers: list[Worker]) -> None:
     assert worker.publish_records("push") == []
 
 
-@pytest.mark.xfail(
-    reason=(
-        "journal command key is not found in the reloaded journal after a process "
-        "restart, so the stage re-executes instead of replaying the recorded result; "
-        "needs a follow-up on WorkerJournal reload / harness restart (issue #3851)"
-    ),
-    strict=False,
-)
 def test_restart_replays_journal_without_reexecuting() -> None:
-    """A killed worker restarts and replays the recorded result without re-running."""
+    """A killed worker restarts and replays the recorded result without re-running.
+
+    ``turn_count`` counts admitted provider turns through the harness
+    ``_input`` wrapper, so a second turn is visible even when it speaks over an
+    existing app-server pipe. The unchanged intent and receipt records for the
+    key and the one-intent/one-receipt counts also prove that no new command
+    record was written. ``provider_process_count`` guards against a relaunched
+    provider process only.
+    """
     root = _short_root("single")
     worker = Worker(root, 0)
     worker.launch()
@@ -428,16 +505,36 @@ def test_restart_replays_journal_without_reexecuting() -> None:
         )
         first = worker.run_stage(command)
         assert first["status"] == "completed"
-        pushes_before = len(worker.publish_records("push"))
-        provider_before = worker.provider_call_count()
+        key = command["idempotencyKey"]
+        assert worker.journal_record_count("intent", key) == 1
+        assert worker.journal_record_count("receipt", key) == 1
+        assert worker.turn_count() == 1
+        # The harness reads the stage worktree, not a parent repository that an
+        # inherited GIT_DIR would name.
+        commits = worker.publish_records("commit")
+        assert len(commits) == 1, commits
+        assert commits[0]["sha"] == worker.base, commits[0]
 
         worker.kill()
         worker.restart()
-        # Replaying the same admitted command must not re-execute the provider.
+        # Bind the baseline after the restart. The relaunch appends its own
+        # session and runtime records and spawns one provider process pair, so a
+        # baseline taken before the restart would blame that start on the replay.
+        command_records_before = worker.journal_command_records(key)
+        provider_before = worker.provider_process_count()
+        turns_before = worker.turn_count()
+        pushes_before = len(worker.publish_records("push"))
+
+        # Replaying the same admitted command must return the retained receipt
+        # without re-executing the provider turn or appending command records.
         replay = worker.run_stage(command)
-        assert replay["status"] == "completed"
+        assert replay == first
+        assert worker.journal_command_records(key) == command_records_before
+        assert worker.turn_count() == turns_before, "provider turn re-executed on replay"
+        assert worker.provider_process_count() == provider_before, "provider restarted on replay"
         assert len(worker.publish_records("push")) == pushes_before, "duplicate push on replay"
-        assert worker.provider_call_count() == provider_before, "provider re-executed on replay"
+        assert worker.journal_record_count("intent", key) == 1
+        assert worker.journal_record_count("receipt", key) == 1
     finally:
         worker.kill()
         _remove(root)
