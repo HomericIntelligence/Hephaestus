@@ -330,6 +330,7 @@ def start_or_resume_panel(
     round_id = panel_round_id(int(item.pr or 0), str(snapshot.head_object_id), scope)
     now = _now(item, ctx) if now_epoch is None else now_epoch
     record = load_journal(_state_root(ctx, item), round_id)
+    pending: dict[str, object] | None = None
     if record is not None and record.source_digest == snapshot.content_digest:
         panel = restore_panel(record)
         if panel is not None and not is_expired(record, now):
@@ -341,6 +342,22 @@ def start_or_resume_panel(
                 item.payload[PANEL_ROUND_ID_KEY] = round_id
                 item.payload[PANEL_SCOPE_KEY] = scope
                 return PanelSession(panel=resumed, scope=scope, record=record)
+        # The recorded round cannot continue. Keep its pending publication:
+        # the panel wait publishes it without running the reviewers again.
+        pending = record.pending_publication
+        if panel is None:
+            reason = "unreadable state"
+        elif is_expired(record, now):
+            reason = "expired deadline"
+        else:
+            reason = "recorded round does not match the current policy"
+        logger.warning(
+            "pr_review:%s: replacing panel journal round %s (%s)%s",
+            item.pr,
+            round_id,
+            reason,
+            "; keeping the pending publication" if pending is not None else "",
+        )
     panel = ReviewPanel.start(
         round_id=round_id,
         policy=policy,
@@ -353,6 +370,7 @@ def start_or_resume_panel(
         pr_number=int(item.pr or 0),
         scope=scope,
         deadline_epoch_seconds=panel.progress.deadline_epoch_seconds,
+        pending=pending,
     )
     save_journal(updated, _state_root(ctx, item))
     item.payload[PANEL_ROUND_ID_KEY] = round_id
@@ -499,6 +517,9 @@ def build_agent_job(
         workspace=workspace,
         session_agent=AGENT_PR_REVIEWER,
         session_key=job.session_key,
+        # A first attempt must not adopt an existing transcript. The session
+        # epoch in the key makes a fresh panel's identity new, so this guard
+        # stays fail-closed without a collision after a journal clear (#3948).
         require_new_session=(attempt_count == 1),
         resume_session_id=item.session_ids.get(job.session_key),
         resume_binding=item.session_bindings.get(job.session_key),

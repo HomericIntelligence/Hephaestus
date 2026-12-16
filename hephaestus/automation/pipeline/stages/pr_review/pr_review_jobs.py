@@ -474,6 +474,19 @@ class PrReviewJobs(_PrReviewHost):
                 item.payload["review_audit_failure"] = True
                 return Continue(next_state=EVAL)
         phase = session.panel.progress.phase
+        if (
+            scope == PANEL_SCOPE_REVIEW
+            and phase != "complete"
+            and session.record.pending_publication is not None
+        ):
+            # The journal was replaced and kept a recorded publication. Publish
+            # it instead of reviewing again; a new panel would discard its own
+            # output at _post, which reuses the recorded request.
+            logger.warning(
+                "pr_review:%d: publishing the recorded pending review without re-running the panel",
+                item.issue,
+            )
+            return Continue(next_state=POST)
         if phase == "complete":
             return self._complete_panel(item, ctx, session, scope)
         if phase in {"failed", "cancelled"}:

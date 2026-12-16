@@ -127,6 +127,26 @@ class PlanReviewSession:
     updated_at: str
 
 
+def stream_session_key(stream_key: str, generation: int) -> str:
+    """Return the provider session identity for one stream generation.
+
+    A reset must produce a new provider session. The stream key stays stable
+    across plan revisions, so the generation keeps the derived session
+    identity distinct. Without it, a create request collides with the previous
+    round's transcript (#3948).
+
+    The generation goes into the cycle segment, so the key keeps the shape that
+    the agent-identity validator accepts: ``plan-review:<cycle>:participant:
+    <slot>`` and ``plan-review:<cycle>:round:<n>:aggregate``
+    (``hephaestus/agents/invocation_config.py``).
+    """
+    name, _, tail = stream_key.partition(":")
+    cycle, _, rest = tail.partition(":")
+    if not cycle or not rest:
+        return f"{stream_key}.g{generation}"
+    return f"{name}:{cycle}.g{generation}:{rest}"
+
+
 @dataclass(frozen=True)
 class PlanReviewStream:
     """Durable identity and transcript of one panel participant or aggregate.
@@ -144,6 +164,7 @@ class PlanReviewStream:
     reviewer_config: dict[str, object]
     reviewer_config_fingerprint: str
     session_key: str
+    session_generation: int
     session_id: str | None
     session_binding: str | None
     plan_revision: int
@@ -153,6 +174,20 @@ class PlanReviewStream:
     artifacts: tuple[PlanReviewArtifact, ...]
     created_at: str
     updated_at: str
+
+    @property
+    def provider_session_key(self) -> str:
+        """Return the identity a provider session must use for this stream.
+
+        A record written before #3948 has no generation and the bare stream
+        key. An unbound record has no transcript, so it takes the generation
+        identity; its stored key stays bare until a later write. A bound record
+        keeps its bare key, because its transcript is stored under that
+        identity.
+        """
+        if self.session_id is None and self.session_key == self.stream_key:
+            return stream_session_key(self.stream_key, self.session_generation)
+        return self.session_key
 
 
 class PlanReviewSessionStore:
@@ -539,7 +574,9 @@ class PlanReviewSessionStore:
 
         A changed role, provider, model, configuration, plan revision, or plan
         fingerprint starts a fresh session for the same stream key. A completed
-        stream is recovered as recorded until an explicit reset.
+        stream is recovered as recorded until an explicit reset. Each reset
+        advances ``session_generation`` so the new provider identity cannot
+        collide with the previous transcript. Review artifacts stay attached.
         """
         if role not in {"participant", "aggregate"}:
             raise ValueError("plan-review stream role is invalid")
@@ -561,6 +598,7 @@ class PlanReviewSessionStore:
             ):
                 return current
             cycletime = self._now()
+            generation = 1 if current is None else current.session_generation + 1
             config = dict(reviewer_config)
             config_digest = sha256(
                 json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
@@ -573,15 +611,19 @@ class PlanReviewSessionStore:
                 model=model,
                 reviewer_config=config,
                 reviewer_config_fingerprint=config_digest,
-                session_key=stream_key,
+                session_key=stream_session_key(stream_key, generation),
+                session_generation=generation,
                 session_id=None,
                 session_binding=None,
                 plan_revision=plan_revision,
                 plan_fingerprint=plan_fingerprint,
                 round_index=round_index,
                 state="starting",
-                artifacts=(),
-                created_at=cycletime,
+                # Retained artifacts keep their own round and revision
+                # metadata. The transcript and digest checks read them; the
+                # panel path uses the record fields.
+                artifacts=() if current is None else current.artifacts,
+                created_at=cycletime if current is None else current.created_at,
                 updated_at=cycletime,
             )
             self._write_stream(record)
@@ -598,13 +640,19 @@ class PlanReviewSessionStore:
 
     def load_stream(self, stream_key: str) -> PlanReviewStream:
         """Load and validate one panel stream record."""
-        raw = json.loads(self.stream_record_path(stream_key).read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(self.stream_record_path(stream_key).read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise PlanReviewSessionLostError("review stream record is unreadable") from exc
         if not isinstance(raw, dict) or raw.get("schema_version") != STREAM_SCHEMA_VERSION:
             raise PlanReviewSessionLostError("review stream record schema is invalid")
         if raw.get("stream_key") != stream_key:
             raise PlanReviewSessionLostError("review stream identity does not match")
         try:
             artifacts = tuple(PlanReviewArtifact(**entry) for entry in raw.pop("artifacts"))
+            # Records written before #3948 carry no generation and the bare
+            # stream key. They are the first generation of that stream.
+            raw.setdefault("session_generation", 1)
             record = PlanReviewStream(artifacts=artifacts, **raw)
         except (KeyError, TypeError, ValueError) as exc:
             raise PlanReviewSessionLostError("review stream record is invalid") from exc
@@ -633,12 +681,32 @@ class PlanReviewSessionStore:
         if record.state not in {"starting", "active", "completed", "recovery-required"}:
             raise PlanReviewSessionLostError("review stream state is invalid")
         if (
-            not isinstance(record.round_index, int)
+            isinstance(record.round_index, bool)
+            or not isinstance(record.round_index, int)
             or record.round_index < 0
+            or isinstance(record.plan_revision, bool)
             or not isinstance(record.plan_revision, int)
             or record.plan_revision < 1
         ):
             raise PlanReviewSessionLostError("review stream round or revision is invalid")
+        if (
+            isinstance(record.session_generation, bool)
+            or not isinstance(record.session_generation, int)
+            or record.session_generation < 1
+        ):
+            raise PlanReviewSessionLostError("review stream session generation is invalid")
+        # The session key must belong to the recorded generation. A record
+        # written before #3948 is generation one and keeps the bare stream key;
+        # ``provider_session_key`` selects the generation identity for an
+        # unbound record at job-build time.
+        expected_session_key = stream_session_key(record.stream_key, record.session_generation)
+        allowed_session_keys = {expected_session_key}
+        if record.session_generation == 1:
+            allowed_session_keys.add(record.stream_key)
+        if record.session_key not in allowed_session_keys:
+            raise PlanReviewSessionLostError(
+                "review stream session key does not match its generation"
+            )
         if not isinstance(record.reviewer_config, dict):
             raise PlanReviewSessionLostError("review stream configuration is invalid")
         if record.session_id is not None and (
@@ -688,6 +756,9 @@ class PlanReviewSessionStore:
                 raise PlanReviewSessionLostError("provider returned a different stream binding")
             return self._update_stream(
                 record,
+                # Persist the identity the provider session was created
+                # under, so a later job does not derive a different key.
+                session_key=record.provider_session_key,
                 session_id=session_id,
                 session_binding=binding_json or record.session_binding,
                 state="active",

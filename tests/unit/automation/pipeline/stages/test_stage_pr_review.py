@@ -562,6 +562,9 @@ def test_panel_slots_use_distinct_session_keys_and_do_not_resume_the_legacy_revi
     ]
     assert len({job.session_key for job in panel}) == len(panel)
     assert all(job.resume_session_id is None for job in panel)
+    # The epoch makes the key new for a fresh journal, so the fail-closed
+    # first-attempt guard stays in place without a transcript collision.
+    assert all(job.require_new_session is True for job in panel)
 
 
 def test_free_form_aggregate_is_a_valid_review(make_ctx: Any, make_work_item: Any) -> None:
@@ -1597,3 +1600,104 @@ def test_delta_context_includes_earlier_canonical_review(
 
     assert "EARLIER CANONICAL REVIEW" in context
     assert "earlier open finding" in context
+
+
+def test_journal_clear_re_run_uses_new_provider_sessions(
+    make_ctx: Any, make_work_item: Any, tmp_path: Path
+) -> None:
+    """A cleared panel journal never reuses the earlier provider sessions."""
+    panel_descriptors = {"review_panel_participant", "review_panel_aggregate"}
+
+    def _keys() -> set[str]:
+        _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)], state_root=tmp_path)
+        seen: list[Any] = []
+        _drive_panel(PrReviewStage(), item, ctx, _scripted(_review(), _review()), seen)
+        return {job.session_key for job in seen if getattr(job, "descr", "") in panel_descriptors}
+
+    first = _keys()
+    second = _keys()
+
+    assert first
+    assert second
+    assert first.isdisjoint(second)
+
+
+def test_unreadable_journal_is_replaced_and_keeps_its_pending_publication(
+    make_ctx: Any, make_work_item: Any, tmp_path: Path
+) -> None:
+    """An old-schema journal keeps its publication and never re-reviews."""
+    from hephaestus.automation.pipeline.stages.pr_review import pr_review_panel
+    from hephaestus.automation.review_panel_journal import (
+        encode_pending_publication,
+        journal_path,
+        load_journal,
+    )
+
+    _, ctx, item = _setup(make_ctx, make_work_item, [(0, 0, 0)], state_root=tmp_path)
+    item.payload["reviewed_pr_head_sha"] = "a" * 40
+    item.payload["pr_base_sha"] = "b" * 40
+    item.payload["pr_diff"] = _DIFF
+    session = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+    for slot in session.panel.policy.reviewers:
+        session = pr_review_panel.record_job_result(
+            item,
+            ctx,
+            session,
+            pending={"kind": "participant", "scope": "review", "slot_key": slot.slot_key},
+            ok=True,
+            value=_review(),
+            error=None,
+            now_epoch=1_500,
+        )
+    session = pr_review_panel.record_job_result(
+        item,
+        ctx,
+        session,
+        pending={"kind": "aggregate", "scope": "review"},
+        ok=True,
+        value=_review(),
+        error=None,
+        now_epoch=1_500,
+    )
+    request = ReconcilePrReviewRequest(
+        pr_number=1001,
+        findings=FrozenJson.snapshot([]),
+        review_diff=_DIFF,
+        deadline_s=10_000.0,
+        resolved_thread_ids=(),
+        feedback=FrozenJson.snapshot({}),
+        summary="pending",
+    )
+    audit = ReviewAudit(
+        grade=None, summary="ok", findings=(), raw_feedback="", valid=True, verdict="GO"
+    )
+    pending = encode_pending_publication(request, audit)
+    pr_review_panel.save_pending_publication(item, ctx, session, pending)
+
+    path = journal_path(tmp_path, session.record.round_id)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["panel"]["schema_version"] = 1
+    payload["panel"].pop("session_epoch", None)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    replaced = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+
+    record = load_journal(tmp_path, replaced.record.round_id)
+
+    assert record is not None
+    assert record.pending_publication == pending
+
+    # The panel wait publishes the recorded request instead of reviewing again.
+    item.state = "PANEL_WAIT"
+    assert PrReviewStage().step(item, ctx) == Continue(next_state="POST")
+    item.state = "POST"
+    publication = PrReviewStage().step(item, ctx)
+
+    assert isinstance(publication, JobRequest)
+    assert isinstance(publication.job, GitHubJob)
+    assert isinstance(publication.job.request, ReconcilePrReviewRequest)
+    assert publication.job.request.summary == "pending"

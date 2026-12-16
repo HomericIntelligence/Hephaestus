@@ -101,6 +101,7 @@ from hephaestus.automation.plan_decomposition import (
 )
 from hephaestus.automation.plan_review_session import (
     PlanReviewSessionLostError,
+    PlanReviewStream,
     decomposition_generation_session_key,
     decomposition_review_session_key,
 )
@@ -1114,6 +1115,16 @@ def _clear_panel_round(item: WorkItem) -> None:
         item.payload.pop(key, None)
 
 
+def _panel_job_session_key(stream: PlanReviewStream | None, stream_key: str) -> str:
+    """Return the provider session identity for one panel job.
+
+    A reset stream carries a new generation-scoped session key. The job must
+    use that key, because the derived provider session id must not collide
+    with the previous round's transcript (#3948).
+    """
+    return stream.provider_session_key if stream is not None else stream_key
+
+
 def _panel_failure_class(error: str | None) -> str:
     """Return a bounded failure identifier for the panel controller."""
     text = (error or "").casefold()
@@ -1960,23 +1971,15 @@ class PlanReviewStage(Stage):
                 round_index=int(item.payload.get("review_round") or 0),
             )
         except PlanReviewSessionLostError as exc:
+            # Fail closed. A new cycle (--reset-plan-review-session) gives new
+            # stream keys; this record never authorizes a prior verdict.
             logger.warning(
-                "plan_review:%s: replacing unusable panel stream %s: %s",
+                "plan_review:%s: panel stream %s cannot be recovered: %s",
                 item.issue,
                 stream_key,
                 exc,
             )
-            return store.start_stream(
-                stream_key=stream_key,
-                role=role,
-                provider=provider,
-                model=stored_model,
-                reviewer_config=selection_config,
-                plan_revision=int(item.payload.get("plan_revision") or 1),
-                plan_fingerprint=plan_fingerprint(str(item.payload.get("plan_text") or "")),
-                round_index=int(item.payload.get("review_round") or 0),
-                reset=True,
-            )
+            raise
 
     def _panel_participant_job(
         self,
@@ -2036,8 +2039,10 @@ class PlanReviewStage(Stage):
             sandbox="read-only",
             allowed_tools="Read,Glob,Grep",
             session_agent=AGENT_PLAN_REVIEWER,
-            session_key=stream_key,
-            require_new_session=stream is not None,
+            session_key=_panel_job_session_key(stream, stream_key),
+            # The key is generation-scoped, so any transcript under it is this
+            # stream's own conversation. A retry after a crash resumes it.
+            require_new_session=False,
             resume_session_id=session_id,
             resume_binding=resume_binding,
             resume_selection=((provider, str(model)) if stream is not None else None),
@@ -2117,8 +2122,8 @@ class PlanReviewStage(Stage):
             sandbox="read-only",
             allowed_tools="Read,Glob,Grep",
             session_agent=AGENT_PLAN_REVIEWER,
-            session_key=stream_key,
-            require_new_session=stream is not None,
+            session_key=_panel_job_session_key(stream, stream_key),
+            require_new_session=False,
             resume_session_id=session_id,
             resume_binding=resume_binding,
             resume_selection=((provider, str(model)) if stream is not None else None),
