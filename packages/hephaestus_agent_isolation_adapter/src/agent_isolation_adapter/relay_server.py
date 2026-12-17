@@ -572,19 +572,17 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
-    try:
-        server.bind()
-    except RelayError as exc:
-        sys.stderr.write(f"relay_server: {exc.code}\n")
-        return 2
-    watcher = threading.Thread(target=_watch_stop, args=(stop, server), daemon=True)
-    watcher.start()
-    sys.stdout.write("ready\n")
-    sys.stdout.flush()
-    try:
+    with server:
+        try:
+            server.bind()
+        except RelayError as exc:
+            sys.stderr.write(f"relay_server: {exc.code}\n")
+            return 2
+        watcher = threading.Thread(target=_watch_stop, args=(stop, server), daemon=True)
+        watcher.start()
+        sys.stdout.write("ready\n")
+        sys.stdout.flush()
         server.serve()
-    finally:
-        server.close()
     return 0
 
 
