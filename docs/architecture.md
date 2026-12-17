@@ -2352,7 +2352,8 @@ that mid-window classification failure as a hard exclusion for the rest of
 the run, even when the failure was transient. If the direct-scope bootstrap
 did not complete, the stored base SHA stays `None`, and the watch fails
 closed and lets the run exit. In dry-run mode the stored base SHA is an empty
-string and the watch remains available for preview.
+string and the watch remains available for preview. Preview mode still
+performs the watch GitHub reads; it suppresses mutations only.
 After `coordinator._seed_pass`, if all queues, active leases, source cursors,
 timers, and in-flight jobs are empty,
 [`_reseed_if_converged`](../hephaestus/automation/pipeline/coordinator.py)

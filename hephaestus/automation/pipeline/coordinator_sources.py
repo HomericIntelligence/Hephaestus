@@ -996,6 +996,9 @@ class SourceCoordinator(_CoordinatorHost):
                 issues=deque(new_issues),
                 base_sha=base_sha,
                 run_nonce=uuid.uuid4().hex,
+                # The watch gate runs only when no wave is active, so the
+                # direct wave lease is None here. Pass it for the same source
+                # shape as the direct bootstrap.
                 wave_lease=self._direct_wave_lease,
             )
             logger.info(

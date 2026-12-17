@@ -6092,6 +6092,57 @@ def test_watch_terminal_exclusion(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert ("repo-a", 1) in coordinator._terminal_issue_keys
 
 
+def test_watch_live_exclusion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A candidate that is still live is not admitted again by the watch."""
+    active_snapshot = [1, 2, 3]
+
+    def scripted_iter(_org: str, _repo: str, *, shutdown: Any, network_timeout: float) -> Any:
+        del shutdown, network_timeout
+        for number in active_snapshot:
+            yield {"number": number, "labels": [], "title": f"Issue {number}"}
+
+    def scripted_filter(_repo: Any, issues: list[int], **_kwargs: Any) -> list[int]:
+        return [number for number in issues if number in active_snapshot]
+
+    monkeypatch.setattr(
+        "hephaestus.automation.loop_repo_manager._iter_open_issue_meta",
+        scripted_iter,
+    )
+    monkeypatch.setattr(
+        "hephaestus.automation.pipeline.admission._filter_open_issues",
+        scripted_filter,
+    )
+    coordinator = Coordinator(
+        PipelineConfig(
+            org="org",
+            repos=["repo-a"],
+            issues=[1],
+            loops=1,
+            watch_issues=5,
+            projects_dir=tmp_path,
+            rate_guard_enabled=False,
+        ),
+        github=FakeStageGitHub(labels=["state:needs-plan"]),
+        **fake_worker_factories(FakeWorkerPool(), None),
+        install_signals=False,
+        monotonic=lambda: 0.0,
+    )
+    coordinator._direct_scope_repo = "repo-a"
+    coordinator._direct_scope_base_sha = "c" * 40
+    coordinator._idle_since = 0.0
+    terminal = WorkItem(repo="repo-a", kind=ItemKind.ISSUE, issue=1, stage=StageName.FINISHED)
+    terminal.result = ItemResult(passed=True, reason="done", final_stage=StageName.FINISHED)
+    coordinator._record_terminal_result(terminal)
+    live = _issue_item(2, StageName.PLANNING)
+    assert coordinator._push_item(live, StageName.PLANNING, enter=True) is True
+    assert ("repo-a", 2) in coordinator._live_issue_keys()
+
+    assert coordinator._watch_explicit_scope() is True
+    source = coordinator._direct_issue_source
+    assert source is not None
+    assert list(source.issues) == [3]
+
+
 def test_watch_no_base_sha_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A watch cannot refresh before the direct bootstrap finalizes."""
     discovery_calls: list[int] = []
