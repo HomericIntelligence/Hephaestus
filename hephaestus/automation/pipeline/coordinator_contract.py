@@ -132,11 +132,13 @@ if TYPE_CHECKING:
         _auxiliary_job_failure_count: int
         _auxiliary_job_deferred_count: int
 
-        def _direct_issue_identity(self, repo: str, issue: int) -> tuple[int | None, str]: ...
+        def _direct_issue_identity(self, repo: str, issue: int) -> tuple[int | None, str]:
+            pass
 
         def _prepare_direct_item(
             self, entry: _seeding.SeedEntry, repo: str, base_sha: str
-        ) -> WorkItem: ...
+        ) -> WorkItem:
+            pass
 
         def _seed_direct_issue_entry(
             self, repo: str, issue: int, *, github: StageGitHub
