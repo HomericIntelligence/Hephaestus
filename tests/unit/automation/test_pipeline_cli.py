@@ -1000,3 +1000,43 @@ def test_direct_build_config_mixed_pr_panel_and_unset_plan_panel(tmp_path: Path)
     assert pr.reviewers[1].selection == AgentSpec(agent="claude")
     assert pr.aggregator == AgentSpec(agent="opencode", model="mimo")
     assert config.plan_review_panel is None
+
+
+def test_watch_issues_requires_explicit_issues() -> None:
+    """A watch requires an explicit issue scope."""
+    cli = _cli()
+    for argv in (["--watch-issues"], ["--watch-issues", "30"], ["--prs", "7", "--watch-issues"]):
+        with pytest.raises(SystemExit) as error:
+            cli.parse_args(argv)
+        assert error.value.code == 2
+
+
+def test_watch_issues_rejects_prs_and_non_positive_seconds() -> None:
+    """A watch rejects PR scopes and values below one second."""
+    cli = _cli()
+    for argv in (
+        ["--issues", "1", "--prs", "2", "--watch-issues"],
+        ["--issues", "1", "--watch-issues", "0"],
+        ["--issues", "1", "--watch-issues=-3"],
+    ):
+        with pytest.raises(SystemExit) as error:
+            cli.parse_args(argv)
+        assert error.value.code == 2
+
+
+def test_watch_issues_transports_default_and_explicit_seconds(tmp_path: Path) -> None:
+    """The shared parser and config builder keep the watch bound."""
+    cli = _cli()
+    args = cli.parse_args(["--issues", "1", "--watch-issues", "--projects-dir", str(tmp_path)])
+    assert args.watch_issues == 300
+    assert cli.build_config(args, "acme", ["widget"]).watch_issues == 300
+
+    args = cli.parse_args(
+        ["--issues", "1", "--watch-issues", "11", "--projects-dir", str(tmp_path)]
+    )
+    assert args.watch_issues == 11
+    assert cli.build_config(args, "acme", ["widget"]).watch_issues == 11
+
+    args = cli.parse_args(["--issues", "1", "--projects-dir", str(tmp_path)])
+    assert args.watch_issues is None
+    assert cli.build_config(args, "acme", ["widget"]).watch_issues is None

@@ -69,6 +69,9 @@ if TYPE_CHECKING:
         auxiliary_in_flight: dict[JobHandle, WorkItem]
         _learning_work_permit_ids: set[int]
         _direct_scope_bootstrap_pending: bool
+        _direct_scope_repo: str | None
+        _direct_scope_base_sha: str | None
+        _terminal_issue_keys: set[tuple[str, int]]
         _grace_deadline: float | None
         _immediate: bool
         _progress: bool
@@ -460,6 +463,8 @@ if TYPE_CHECKING:
         def _has_pending_seed_source(self) -> bool: ...
 
         def _reseed_if_converged(self) -> bool: ...
+
+        def _watch_explicit_scope(self) -> bool: ...
 
 else:
 

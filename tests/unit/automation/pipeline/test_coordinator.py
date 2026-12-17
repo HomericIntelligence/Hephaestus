@@ -5843,3 +5843,321 @@ def test_coordinator_injects_heartbeat_registry_into_supporting_worker_factory(
     )
 
     assert captured == [coordinator._agent_heartbeats]
+
+
+class _WatchPassStage(Stage):
+    """Complete each watched issue without a worker job and record its number."""
+
+    def __init__(self, events: list[tuple[str, int]]) -> None:
+        self._events = events
+
+    def on_enter(self, item: WorkItem, ctx: Any) -> None:
+        del item, ctx
+
+    def step(self, item: WorkItem, ctx: Any) -> StageOutcome:
+        del ctx
+        assert item.issue is not None
+        self._events.append(("complete", item.issue))
+        return StageOutcome(Disposition.FINISH_PASS, f"completed #{item.issue}")
+
+    def on_job_done(self, item: WorkItem, result: Any, ctx: Any) -> None:
+        del item, result, ctx
+        raise AssertionError("the watched-pass stage must not submit a job")
+
+
+def test_watch_admits_new_lane_without_relaunch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A watched explicit scope admits a discovered issue without a new run."""
+    events: list[tuple[str, int]] = []
+    snapshots = deque([[1], [1, 2]])
+    active_snapshot = [1]
+    discovery_calls: list[list[int]] = []
+    waits: list[float] = []
+
+    def scripted_iter(_org: str, _repo: str, *, shutdown: Any, network_timeout: float) -> Any:
+        del shutdown, network_timeout
+        nonlocal active_snapshot
+        if snapshots:
+            active_snapshot = snapshots.popleft()
+        discovery_calls.append(list(active_snapshot))
+        for number in active_snapshot:
+            yield {"number": number, "labels": [], "title": f"Issue {number}"}
+
+    def scripted_filter(_repo: Any, issues: list[int], **_kwargs: Any) -> list[int]:
+        allowed = set(active_snapshot)
+        return [number for number in issues if number in allowed]
+
+    monkeypatch.setattr(
+        "hephaestus.automation.loop_repo_manager._iter_open_issue_meta",
+        scripted_iter,
+    )
+    monkeypatch.setattr(
+        "hephaestus.automation.pipeline.admission._filter_open_issues",
+        scripted_filter,
+    )
+    now = [0.0]
+
+    def clock() -> float:
+        return now[0]
+
+    coordinator = Coordinator(
+        PipelineConfig(
+            org="org",
+            repos=["repo-a"],
+            issues=[1],
+            loops=1,
+            watch_issues=2,
+            projects_dir=tmp_path,
+            rate_guard_enabled=False,
+        ),
+        github=FakeStageGitHub(labels=["state:needs-plan"]),
+        **fake_worker_factories(FakeWorkerPool(), None),
+        install_signals=False,
+        monotonic=clock,
+    )
+
+    def fake_wait(timeout: float) -> None:
+        waits.append(timeout)
+        now[0] += 1.0
+        coordinator._drain_completions()
+
+    monkeypatch.setattr(coordinator, "_wait_for_completion", fake_wait)
+    coordinator.stages[StageName.PLANNING] = _WatchPassStage(events)
+    seed_pass = MagicMock(wraps=coordinator._seed_pass)
+    monkeypatch.setattr(coordinator, "_seed_pass", seed_pass)
+
+    assert coordinator.run() == 0
+
+    assert events == [("complete", 1), ("complete", 2)]
+    assert seed_pass.call_count == 1
+    assert coordinator._loops_run == 1
+    assert coordinator._terminal_summary.total == 2
+    assert coordinator._terminal_summary.dispositions == {"pass": 2}
+    assert coordinator._terminal_issue_keys == {("repo-a", 1), ("repo-a", 2)}
+    assert discovery_calls[:2] == [[1], [1, 2]]
+    assert waits
+    assert coordinator._direct_issue_source is None
+    assert coordinator._all_idle()
+
+
+def test_watch_empty_pass_waits_then_exits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unchanged watched snapshot waits one poll and then exits at the bound."""
+    events: list[tuple[str, int]] = []
+    discovery_calls: list[list[int]] = []
+
+    def scripted_iter(_org: str, _repo: str, *, shutdown: Any, network_timeout: float) -> Any:
+        del shutdown, network_timeout
+        discovery_calls.append([1])
+        yield {"number": 1, "labels": [], "title": "Issue 1"}
+
+    def scripted_filter(_repo: Any, issues: list[int], **_kwargs: Any) -> list[int]:
+        return [number for number in issues if number == 1]
+
+    monkeypatch.setattr(
+        "hephaestus.automation.loop_repo_manager._iter_open_issue_meta",
+        scripted_iter,
+    )
+    monkeypatch.setattr(
+        "hephaestus.automation.pipeline.admission._filter_open_issues",
+        scripted_filter,
+    )
+    now = [0.0]
+
+    def clock() -> float:
+        return now[0]
+
+    coordinator = Coordinator(
+        PipelineConfig(
+            org="org",
+            repos=["repo-a"],
+            issues=[1],
+            loops=1,
+            watch_issues=1,
+            projects_dir=tmp_path,
+            rate_guard_enabled=False,
+        ),
+        github=FakeStageGitHub(labels=["state:needs-plan"]),
+        **fake_worker_factories(FakeWorkerPool(), None),
+        install_signals=False,
+        monotonic=clock,
+    )
+
+    def fake_wait(timeout: float) -> None:
+        del timeout
+        now[0] += 1.0
+        coordinator._drain_completions()
+
+    monkeypatch.setattr(coordinator, "_wait_for_completion", fake_wait)
+    coordinator.stages[StageName.PLANNING] = _WatchPassStage(events)
+
+    assert coordinator.run() == 0
+    assert events == [("complete", 1)]
+    assert discovery_calls == [[1]]
+    assert coordinator._terminal_summary.total == 1
+    assert coordinator._direct_issue_source is None
+
+
+def test_watch_deadline_expiry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An expired idle window exits without another discovery poll."""
+    discovery_calls: list[int] = []
+
+    def fail_iter(*_args: Any, **_kwargs: Any) -> Any:
+        discovery_calls.append(1)
+        yield {"number": 2, "labels": [], "title": "Issue 2"}
+
+    monkeypatch.setattr(
+        "hephaestus.automation.loop_repo_manager._iter_open_issue_meta",
+        fail_iter,
+    )
+    now = [10.0]
+
+    def clock() -> float:
+        return now[0]
+
+    coordinator = Coordinator(
+        PipelineConfig(
+            org="org",
+            repos=["repo-a"],
+            issues=[1],
+            loops=1,
+            watch_issues=1,
+            projects_dir=tmp_path,
+            rate_guard_enabled=False,
+        ),
+        github=FakeStageGitHub(labels=["state:needs-plan"]),
+        **fake_worker_factories(FakeWorkerPool(), None),
+        install_signals=False,
+        monotonic=clock,
+    )
+    coordinator._direct_scope_repo = "repo-a"
+    coordinator._direct_scope_base_sha = "a" * 40
+    coordinator._idle_since = 10.0
+    now[0] = 11.0
+
+    assert coordinator._watch_explicit_scope() is False
+    assert discovery_calls == []
+    assert coordinator._direct_issue_source is None
+
+
+def test_watch_terminal_exclusion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A terminal issue stays excluded even when GitHub still reports it open."""
+    active_snapshot = [1, 2]
+
+    def scripted_iter(_org: str, _repo: str, *, shutdown: Any, network_timeout: float) -> Any:
+        del shutdown, network_timeout
+        for number in active_snapshot:
+            yield {"number": number, "labels": [], "title": f"Issue {number}"}
+
+    def scripted_filter(_repo: Any, issues: list[int], **_kwargs: Any) -> list[int]:
+        return [number for number in issues if number in active_snapshot]
+
+    monkeypatch.setattr(
+        "hephaestus.automation.loop_repo_manager._iter_open_issue_meta",
+        scripted_iter,
+    )
+    monkeypatch.setattr(
+        "hephaestus.automation.pipeline.admission._filter_open_issues",
+        scripted_filter,
+    )
+    coordinator = Coordinator(
+        PipelineConfig(
+            org="org",
+            repos=["repo-a"],
+            issues=[1],
+            loops=1,
+            watch_issues=5,
+            projects_dir=tmp_path,
+            rate_guard_enabled=False,
+        ),
+        github=FakeStageGitHub(labels=["state:needs-plan"]),
+        **fake_worker_factories(FakeWorkerPool(), None),
+        install_signals=False,
+        monotonic=lambda: 0.0,
+    )
+    coordinator._direct_scope_repo = "repo-a"
+    coordinator._direct_scope_base_sha = "b" * 40
+    coordinator._idle_since = 0.0
+    terminal = WorkItem(repo="repo-a", kind=ItemKind.ISSUE, issue=1, stage=StageName.FINISHED)
+    terminal.result = ItemResult(passed=True, reason="done", final_stage=StageName.FINISHED)
+    coordinator._record_terminal_result(terminal)
+
+    assert coordinator._watch_explicit_scope() is True
+    source = coordinator._direct_issue_source
+    assert source is not None
+    assert list(source.issues) == [2]
+    assert source.repo == "repo-a"
+    assert source.base_sha == "b" * 40
+    assert len(source.run_nonce) == 32
+    assert ("repo-a", 1) in coordinator._terminal_issue_keys
+
+
+def test_watch_no_base_sha_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A watch cannot refresh before the direct bootstrap finalizes."""
+    discovery_calls: list[int] = []
+
+    def fail_iter(*_args: Any, **_kwargs: Any) -> Any:
+        discovery_calls.append(1)
+        yield {"number": 2, "labels": [], "title": "Issue 2"}
+
+    monkeypatch.setattr(
+        "hephaestus.automation.loop_repo_manager._iter_open_issue_meta",
+        fail_iter,
+    )
+    coordinator = Coordinator(
+        PipelineConfig(
+            org="org",
+            repos=["repo-a"],
+            issues=[1],
+            loops=1,
+            watch_issues=5,
+            projects_dir=tmp_path,
+            rate_guard_enabled=False,
+        ),
+        github=FakeStageGitHub(labels=["state:needs-plan"]),
+        **fake_worker_factories(FakeWorkerPool(), None),
+        install_signals=False,
+        monotonic=lambda: 0.0,
+    )
+    coordinator._idle_since = 0.0
+
+    assert coordinator._watch_explicit_scope() is False
+    assert discovery_calls == []
+    assert coordinator._direct_issue_source is None
+
+
+def test_watch_wave_mode_suppresses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A checkpointed wave takes precedence over the watched refresh."""
+    discovery_calls: list[int] = []
+
+    def fail_iter(*_args: Any, **_kwargs: Any) -> Any:
+        discovery_calls.append(1)
+        yield {"number": 2, "labels": [], "title": "Issue 2"}
+
+    monkeypatch.setattr(
+        "hephaestus.automation.loop_repo_manager._iter_open_issue_meta",
+        fail_iter,
+    )
+    coordinator = Coordinator(
+        PipelineConfig(
+            org="org",
+            repos=["repo-a"],
+            issues=[1],
+            loops=1,
+            watch_issues=5,
+            projects_dir=tmp_path,
+            rate_guard_enabled=False,
+        ),
+        github=FakeStageGitHub(labels=["state:needs-plan"]),
+        **fake_worker_factories(FakeWorkerPool(), None),
+        install_signals=False,
+        monotonic=lambda: 0.0,
+    )
+    coordinator._wave_mode_active = True
+    coordinator._direct_scope_repo = "repo-a"
+    coordinator._direct_scope_base_sha = "a" * 40
+    coordinator._idle_since = 0.0
+
+    assert coordinator._reseed_if_converged() is False
+    assert discovery_calls == []
+    assert coordinator._direct_issue_source is None

@@ -942,13 +942,18 @@ class SourceCoordinator(_CoordinatorHost):
         Explicit ``--issues`` or ``--prs`` selections are a finite operator
         scope, not a discovery source. Their stage queues own all retries and
         fail-backs, so a completed pass must never recreate their cursors.
+        A watched explicit ``--issues`` scope refreshes from open repository
+        issues while its bounded idle window is open.
         """
-        if self.config.issues or self.config.prs:
+        watch_active = self.config.watch_issues is not None and bool(self.config.issues)
+        if (self.config.issues or self.config.prs) and not watch_active:
             logger.info("explicit issue/PR selection drained; skipping discovery re-seed")
             return False
         if self._wave_mode_active:
             logger.info("checkpointed issue wave drained; suppressing --loops reseed")
             return False
+        if watch_active:
+            return self._watch_explicit_scope()
         if self._loops_run >= self.config.loops:
             logger.info("loop budget exhausted (%d/%d)", self._loops_run, self.config.loops)
             return False

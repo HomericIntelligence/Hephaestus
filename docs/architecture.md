@@ -328,6 +328,10 @@ tick does, in order:
  re-seed up to `--loops` and either exit on zero work or continue
  ([`_all_idle`](../hephaestus/automation/pipeline/coordinator.py),
  [`_reseed_if_converged`](../hephaestus/automation/pipeline/coordinator.py)).
+ A watched explicit `--issues` scope instead re-enumerates open repository
+ issues inside its bounded idle window, rebuilds the direct issue source when
+ new eligible issues exist, or waits one idle poll and continues. When the
+ window expires, the run exits through the normal convergence path.
  Otherwise wait on the completion/signal latch and drain the bounded
  completion queue.
 A defensive step watchdog ([`_STEP_WATCHDOG_S = 60.0`](../hephaestus/automation/pipeline/coordinator.py))
@@ -2314,6 +2318,27 @@ When `--issues` or `--prs` is set, the resolved `--repos` list is used
 ONLY for context — repo discovery is NOT enqueued, so a scoped run
 cannot reconstruct every open issue in the repo (deliberate scope
 isolation).
+Without `--watch-issues`, this explicit scope is finite. The direct issue
+cursor drains once, and the run exits after all stage queues, timers, and
+in-flight jobs drain.
+`--watch-issues [SECONDS]` is one bounded idle-window mode for an explicit
+`--issues` scope. It requires `--issues`, rejects `--prs`, defaults to 300
+seconds, and accepts at least 1 second. The `--loops` budget keeps its
+repository-discovery meaning and does not bound the watch.
+While the run is idle and the idle window is open, the coordinator re-enumerates
+open issues for the scoped repository through
+[`_iter_open_issue_meta`](../hephaestus/automation/loop_repo_manager.py). It
+applies the same open-issue filter, removes issues that are in the original
+`--issues` list, are live, or already reached a terminal result, and rebuilds
+the direct issue source when new eligible issues remain. A rebuild does not
+call `_seed_pass`, reset terminal totals, or consume a loop pass. When no new
+issue exists, the coordinator waits one idle poll before the next check. The
+idle window starts at the first idle tick and resets only after new work makes
+the run active again. Shutdown and grace expiry still stop the run before the
+watched branch. If the direct-scope bootstrap did not complete, the stored
+base SHA stays `None`, and the watch fails closed and lets the run exit. In
+dry-run mode the stored base SHA is an empty string and the watch remains
+available for preview.
 After `coordinator._seed_pass`, if all queues, active leases, source cursors,
 timers, and in-flight jobs are empty,
 [`_reseed_if_converged`](../hephaestus/automation/pipeline/coordinator.py)

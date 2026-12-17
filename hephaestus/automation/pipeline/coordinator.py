@@ -325,6 +325,9 @@ class Coordinator(
         self._direct_wave_lease: ct.WaveLease | None = None
         self._wave_mode_active = False
         self._direct_scope_bootstrap_pending = False
+        self._direct_scope_repo: str | None = None
+        self._direct_scope_base_sha: str | None = None
+        self._terminal_issue_keys: set[tuple[str, int]] = set()
         self._repo_entry_source: ct._RepoEntrySource | None = None
         self._repo_issue_sources: deque[ct._ActiveRepoIssueSource] = deque()
         # PLANNING and IMPLEMENTATION alternate only after an actual dispatch.
