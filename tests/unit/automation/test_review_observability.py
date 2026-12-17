@@ -279,6 +279,8 @@ def test_pr_review_panel_round_start_resume_and_completion(tmp_path: Path) -> No
         == 1.0
     )
 
+    # A restart loses the payload marker and reports the resume once.
+    item.payload.pop(pr_review_panel.PANEL_ROUND_REPORTED_KEY, None)
     resumed = pr_review_panel.start_or_resume_panel(
         item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
     )
@@ -377,6 +379,54 @@ def test_pr_review_panel_round_start_resume_and_completion(tmp_path: Path) -> No
             source="fresh",
         )
         == 2.0
+    )
+
+
+def test_pr_review_resume_counts_round_start_once(tmp_path: Path) -> None:
+    """Repeated resumes of one round emit one start and one recovery."""
+    registry = MetricsRegistry()
+    ctx, _ = _make_ctx(tmp_path, registry)
+    item = _make_item()
+
+    first = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+    second = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+    assert first.record.round_id == second.record.round_id
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_panel_round_start_total",
+            stage=STAGE_PR_REVIEW,
+            source="resume",
+        )
+        == 0.0
+    )
+
+    # A restarted item loses the reported marker; the resume counts once.
+    item.payload.pop(pr_review_panel.PANEL_ROUND_REPORTED_KEY, None)
+    pr_review_panel.start_or_resume_panel(item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW)
+    pr_review_panel.start_or_resume_panel(item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW)
+
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_panel_round_start_total",
+            stage=STAGE_PR_REVIEW,
+            source="resume",
+        )
+        == 1.0
+    )
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_recovery_total",
+            stage=STAGE_PR_REVIEW,
+            outcome="compatible",
+        )
+        == 1.0
     )
 
 
@@ -591,6 +641,16 @@ def test_pr_review_deadline_and_cancel_metrics(tmp_path: Path) -> None:
         )
         == 1.0
     )
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_panel_participant_failure_total",
+            stage=STAGE_PR_REVIEW,
+            slot="slot-0",
+            failure_class="deadline_exceeded",
+        )
+        == 1.0
+    )
 
     cancel_root = tmp_path / "cancel"
     cancel_root.mkdir()
@@ -630,14 +690,14 @@ def test_pr_review_deadline_and_cancel_metrics(tmp_path: Path) -> None:
             "the head changed in a classifiable text-only way",
             True,
             False,
-            True,
+            False,
         ),
         (
             "full",
             "no compatible coverage record",
             False,
             True,
-            True,
+            False,
         ),
     ],
 )
@@ -659,20 +719,17 @@ def test_coverage_decisions_emit_bounded_metrics(
 
     outcome = PrReviewStage()._coverage_decision(item, ctx)
 
-    if expect_uncovered:
+    if decision == "unchanged":
+        assert outcome == "unchanged"
+    else:
         assert isinstance(outcome, StageOutcome)
         assert outcome.note == "review_coverage_uncovered"
-        assert (
-            _metric_value(
-                registry,
-                "hephaestus_review_coverage_uncovered_total",
-                site="gate",
-                reason=reason,
-            )
-            == 1.0
-        )
-    else:
-        assert outcome == "unchanged"
+    assert _metric_value(
+        registry,
+        "hephaestus_review_coverage_uncovered_total",
+        site="gate",
+        reason=reason,
+    ) == (1.0 if expect_uncovered else 0.0)
     assert _metric_value(
         registry,
         "hephaestus_review_coverage_decision_total",
@@ -684,6 +741,38 @@ def test_coverage_decisions_emit_bounded_metrics(
         "hephaestus_review_coverage_full_fallback_total",
         reason=reason,
     ) == (1.0 if expect_full else 0.0)
+
+
+def test_gate_without_a_snapshot_counts_one_uncovered_refusal(tmp_path: Path) -> None:
+    """A gate refusal without a coverage decision emits uncovered only."""
+    registry = MetricsRegistry()
+    ctx, _ = _make_ctx(tmp_path, registry)
+    ctx = replace(ctx, review_coverage=_ScriptedCoverage("unchanged", "ok"))
+    item = _make_item()
+    item.state = "EVAL"
+
+    outcome = PrReviewStage()._coverage_decision(item, ctx)
+
+    assert isinstance(outcome, StageOutcome)
+    assert outcome.note == "review_coverage_uncovered"
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_coverage_uncovered_total",
+            site="gate",
+            reason="the current review content was not captured",
+        )
+        == 1.0
+    )
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_coverage_decision_total",
+            decision="unchanged",
+            reason="ok",
+        )
+        == 0.0
+    )
 
 
 def test_merge_admission_uncovered_metric(tmp_path: Path) -> None:
@@ -727,23 +816,28 @@ def test_merge_admission_uncovered_metric(tmp_path: Path) -> None:
 
 
 def test_publication_metric_records_ok_and_failed(tmp_path: Path) -> None:
-    """One publication attempt emits exactly one result."""
+    """A publication emits one result: ok on success, failed on exhaustion."""
     registry = MetricsRegistry()
     ctx, _ = _make_ctx(tmp_path, registry)
     item = _make_item()
     item.state = "POST"
 
-    PrReviewStage().on_job_done(item, JobResult(ok=False, error="transport failed"), ctx)
-    assert (
-        _metric_value(
-            registry,
-            "hephaestus_review_panel_publication_total",
-            stage=STAGE_PR_REVIEW,
-            result="failed",
+    # A retryable reconciliation failure is not a publication result.
+    for attempt in range(1, 4):
+        PrReviewStage().on_job_done(item, JobResult(ok=False, error="transport failed"), ctx)
+        expected = 1.0 if attempt > 2 else 0.0
+        assert (
+            _metric_value(
+                registry,
+                "hephaestus_review_panel_publication_total",
+                stage=STAGE_PR_REVIEW,
+                result="failed",
+            )
+            == expected
         )
-        == 1.0
-    )
 
+    ok_item = _make_item()
+    ok_item.state = "POST"
     request = ReconcilePrReviewRequest(
         pr_number=1001,
         findings=FrozenJson.snapshot([]),
@@ -754,7 +848,7 @@ def test_publication_metric_records_ok_and_failed(tmp_path: Path) -> None:
         request=request,
         unresolved_threads=FrozenJson.snapshot([]),
     )
-    PrReviewStage().on_job_done(item, JobResult(ok=True, value=reconciled), ctx)
+    PrReviewStage().on_job_done(ok_item, JobResult(ok=True, value=reconciled), ctx)
     assert (
         _metric_value(
             registry,
@@ -900,6 +994,56 @@ def test_plan_review_panel_round_slot_aggregation_and_completion_metrics(
         )
         == 1.0
     )
+
+
+def test_plan_review_publication_failure_counts_once_on_exhaustion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed plan-review publication counts one failed result at the cap."""
+    from hephaestus.automation.pipeline.stages.plan_review.plan_review import (
+        PlanReviewStage as Stage,
+        _AcceptedPlanReview,
+    )
+    from hephaestus.automation.review_types import ReviewVerdict
+
+    registry = MetricsRegistry()
+    ctx, _ = _make_ctx(tmp_path, registry)
+    stage = Stage()
+
+    def _fail(self: Any, item: Any, ctx: Any) -> Any:
+        raise RuntimeError("publication transport failed")
+
+    monkeypatch.setattr(Stage, "_eval", _fail)
+    item = WorkItem(
+        repo="test-repo",
+        kind=ItemKind.ISSUE,
+        issue=700,
+        stage=StageName.PLAN_REVIEW,
+        state="EVAL",
+    )
+    item.payload["accepted_plan_review"] = _AcceptedPlanReview(
+        verdict=ReviewVerdict(grade=None, verdict="GO", raw="review\n\nstate:plan-go"),
+        revision=1,
+        plan_comment_body="plan",
+    )
+
+    outcome: Any = None
+    for _ in range(5):
+        outcome = stage._publish_accepted_review(item, ctx)
+        failed = _metric_value(
+            registry,
+            "hephaestus_review_panel_publication_total",
+            stage=STAGE_PLAN_REVIEW,
+            result="failed",
+        )
+        exhausted = isinstance(outcome, StageOutcome) and (
+            outcome.disposition is Disposition.FINISH_FAIL
+        )
+        assert failed == (1.0 if exhausted else 0.0)
+        if exhausted:
+            break
+    assert isinstance(outcome, StageOutcome)
+    assert outcome.disposition is Disposition.FINISH_FAIL
 
 
 def test_emitted_metrics_and_warnings_contain_no_sensitive_text(

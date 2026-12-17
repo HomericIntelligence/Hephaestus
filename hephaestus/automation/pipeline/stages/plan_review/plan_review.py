@@ -96,6 +96,7 @@ from hephaestus.automation.observability import (
     emit_panel_participant_failure,
     emit_panel_participant_retry,
     emit_panel_participant_success,
+    emit_panel_publication,
     emit_panel_recovery,
     emit_panel_round_cancel,
     emit_panel_round_complete,
@@ -1762,13 +1763,25 @@ class PlanReviewStage(Stage):
         except ReviewPanelDeadlineError:
             emit_panel_deadline_expiry(ctx, stage=STAGE_PLAN_REVIEW)
             if panel.progress.phase == "reviewing":
+                slot_key = panel.progress.next_slot_key or ""
+                emit_panel_participant_failure(
+                    ctx,
+                    stage=STAGE_PLAN_REVIEW,
+                    slot=slot_key,
+                    failure_class="deadline_exceeded",
+                )
                 panel = panel.record_reviewer_failure(
-                    slot_key=panel.progress.next_slot_key or "",
+                    slot_key=slot_key,
                     failure_class="deadline_exceeded",
                     retryable=False,
                     now_epoch_seconds=int(ctx.now()),
                 )
             else:
+                emit_panel_aggregation_failure(
+                    ctx,
+                    stage=STAGE_PLAN_REVIEW,
+                    failure_class="deadline_exceeded",
+                )
                 panel = panel.record_aggregator_failure(
                     failure_class="deadline_exceeded",
                     retryable=False,
@@ -2555,6 +2568,7 @@ class PlanReviewStage(Stage):
             retries = int(item.payload.get("review_publication_retries", 0)) + 1
             item.payload["review_publication_retries"] = retries
             if retries > REVIEW_ERROR_RETRY_CAP:
+                emit_panel_publication(ctx, stage=STAGE_PLAN_REVIEW, result="failed")
                 return StageOutcome(Disposition.FINISH_FAIL, "review publication retries exhausted")
             item.payload["retry_delay_s"] = float(2 ** (retries - 1))
         return outcome
@@ -2678,6 +2692,7 @@ class PlanReviewStage(Stage):
             )
             review = replace(review, comment_published=True)
             item.payload["accepted_plan_review"] = review
+            emit_panel_publication(ctx, stage=STAGE_PLAN_REVIEW, result="ok")
         if identity_outcome := self._review_identity_outcome(item, ctx, review):
             return identity_outcome
 

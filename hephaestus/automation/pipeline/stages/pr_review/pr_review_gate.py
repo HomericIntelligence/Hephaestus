@@ -121,10 +121,14 @@ class PrReviewGate(_PrReviewHost):
         else:
             emit_coverage_decision(ctx, decision=decision.decision, reason=decision.reason)
         if decision.decision != UNCHANGED:
-            return self._uncovered(item, ctx, decision.reason)
+            # The decision metric already records this refusal. Count the
+            # refusal as uncovered only when no decision metric exists.
+            return self._uncovered(item, ctx, decision.reason, emit_metric=False)
         return UNCHANGED
 
-    def _uncovered(self, item: WorkItem, ctx: StageContext, reason: str) -> StageOutcome:
+    def _uncovered(
+        self, item: WorkItem, ctx: StageContext, reason: str, *, emit_metric: bool = True
+    ) -> StageOutcome:
         """Refuse approval for uncovered content and route back to review."""
         logger.warning(
             "pr_review:%s: uncovered content (%s); refusing GO",
@@ -132,7 +136,8 @@ class PrReviewGate(_PrReviewHost):
             reason,
         )
         item.payload["review_coverage_uncovered_reason"] = reason
-        emit_coverage_uncovered(ctx, site="gate", reason=reason)
+        if emit_metric:
+            emit_coverage_uncovered(ctx, site="gate", reason=reason)
         if item.pr is not None:
             try:
                 state = ctx.github.gh_pr_state(item.pr)

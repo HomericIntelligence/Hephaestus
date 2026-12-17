@@ -11,7 +11,9 @@ from hephaestus.agents.workspace import SourceLane
 from hephaestus.automation.artifact_store import StoredReview
 from hephaestus.automation.observability import (
     STAGE_PR_REVIEW,
+    emit_panel_aggregation_failure,
     emit_panel_deadline_expiry,
+    emit_panel_participant_failure,
     emit_panel_round_cancel,
     emit_panel_round_complete,
 )
@@ -504,7 +506,7 @@ class PrReviewJobs(_PrReviewHost):
         try:
             job = session.panel.next_job(now_epoch_seconds=now)
         except ReviewPanelDeadlineError:
-            emit_panel_deadline_expiry(ctx, stage=STAGE_PR_REVIEW)
+            self._emit_panel_deadline(ctx, session)
             item.payload["review_audit_failure"] = True
             clear_panel(item, ctx)
             return Continue(next_state=EVAL)
@@ -529,6 +531,24 @@ class PrReviewJobs(_PrReviewHost):
             return Continue(next_state=EVAL)
         item.payload[PANEL_PENDING_KEY] = pending
         return JobRequest(agent_job, on_done_state=PANEL_WAIT)
+
+    @staticmethod
+    def _emit_panel_deadline(ctx: StageContext, session: PanelSession) -> None:
+        """Record one deadline expiry and its matching failure class."""
+        emit_panel_deadline_expiry(ctx, stage=STAGE_PR_REVIEW)
+        if session.panel.progress.phase == "reviewing":
+            emit_panel_participant_failure(
+                ctx,
+                stage=STAGE_PR_REVIEW,
+                slot=session.panel.progress.next_slot_key or "",
+                failure_class="deadline_exceeded",
+            )
+        else:
+            emit_panel_aggregation_failure(
+                ctx,
+                stage=STAGE_PR_REVIEW,
+                failure_class="deadline_exceeded",
+            )
 
     def _complete_panel(
         self,

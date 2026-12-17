@@ -315,7 +315,8 @@ class PrReviewPost(_PrReviewHost):
             )
             logger.warning("pr_review:%s: posting the review failed: %s", item.issue, result.error)
             item.payload[_PR_REVIEW_RECEIPT_ERROR] = "failed" if exceeded else "retry"
-            emit_panel_publication(ctx, stage=STAGE_PR_REVIEW, result="failed")
+            if exceeded:
+                emit_panel_publication(ctx, stage=STAGE_PR_REVIEW, result="failed")
             return
         if isinstance(result.value, PrReviewReconciled):
             item.payload[_PR_REVIEW_RECEIPT] = result.value

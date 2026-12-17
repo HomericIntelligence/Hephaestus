@@ -4543,3 +4543,26 @@ def test_empty_participant_output_retries_within_the_panel_budget(
 
     assert isinstance(outcome, StageOutcome)
     assert item.payload["review_round"] == 0
+
+
+def test_eval_go_emits_publication_ok_metric(make_ctx: Any, make_work_item: Any) -> None:
+    """A successful review publication emits one ok result."""
+    from hephaestus.observability.metrics import MetricsRegistry
+
+    stage = PlanReviewStage()
+    github = FakeStageGitHub()
+    registry = MetricsRegistry()
+    ctx = replace(
+        make_ctx(github=github, config_overrides={"enable_learn": False}),
+        metrics_registry=lambda: registry,
+    )
+    item = _review_item(make_work_item, github, issue=2, state="EVAL")
+    item.payload["review_verdict"] = _verdict("GO")
+
+    result = stage.step(item, ctx)
+
+    assert isinstance(result, StageOutcome)
+    assert (
+        'hephaestus_review_panel_publication_total{result="ok",stage="plan-review"} 1\n'
+        in registry.render_prometheus()
+    )

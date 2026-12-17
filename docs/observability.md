@@ -220,7 +220,7 @@ a warning and does not stop a review round.
 | `hephaestus_review_panel_publication_total` | counter | `stage`: `plan-review`, `pr-review`; `result`: `ok`, `failed` | 4 | Host review publication results by stage. |
 | `hephaestus_review_coverage_decision_total` | counter | `decision`: `unchanged`, `delta`, `base_interaction`; `reason`: 13 bounded reasons | 4 | Reuse-capable coverage decisions by kind and reason. |
 | `hephaestus_review_coverage_full_fallback_total` | counter | `reason`: 13 bounded reasons | 6 | Conservative full-review fallbacks by reason. |
-| `hephaestus_review_coverage_uncovered_total` | counter | `site`: `gate`, `merge_admission`; `reason`: 13 bounded reasons | 26 | Uncovered-content admission refusals by site and reason. |
+| `hephaestus_review_coverage_uncovered_total` | counter | `site`: `gate`, `merge_admission`; `reason`: 13 bounded reasons | 26 | Uncovered-content admission refusals without a coverage decision, or at merge admission, by site and reason. |
 | `hephaestus_review_recovery_total` | counter | `stage`: `plan-review`, `pr-review`; `outcome`: `compatible`, `incompatible` | 4 | Review-panel state recoveries by stage and outcome. |
 | `hephaestus_metrics_series_overflow_total` | counter | `family`: overflowing registered metric-family name | one per overflowing family | New metric-series updates discarded after a family cap. |
 
@@ -232,6 +232,15 @@ The bounded review `failure_class` values are `agent_error`,
 from `review_coverage.py`, its two unchanged reasons, its base-interaction
 reason, its delta reason, the two gate fail-closed reasons, and the merge
 admission fallback reason. An invalid review metric label is a warning no-op.
+
+Each review event counts once. A coverage decision counts in the decision or
+full-fallback family; the matching gate refusal counts as uncovered only when
+no decision exists (a missing snapshot or a failed evaluation). A deadline
+expiry also records a participant or aggregation failure with
+`failure_class="deadline_exceeded"`. A host publication counts one result: `ok`
+on success, or `failed` when its retry budget is exhausted. A round reports
+one start and one compatible recovery per process; repeated resumes of the same
+round do not increase either series.
 
 Every metric family has a cap. The registry default is 100 series, while
 pipeline families above use the smaller explicit caps shown here. An admitted

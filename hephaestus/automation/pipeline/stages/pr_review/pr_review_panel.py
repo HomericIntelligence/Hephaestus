@@ -31,6 +31,7 @@ from hephaestus.automation.observability import (
     emit_panel_participant_success,
     emit_panel_recovery,
     emit_panel_round_start,
+    normalize_failure_class,
 )
 from hephaestus.automation.panels import default_panel
 from hephaestus.automation.prompts.pr_review import (
@@ -90,6 +91,9 @@ PANEL_SCOPE_VALIDATION = "validation"
 PANEL_ROUND_ID_KEY = "review_panel_round_id"
 PANEL_SCOPE_KEY = "review_panel_scope"
 PANEL_PENDING_KEY = "review_panel_job_pending"
+# Last round whose start and recovery were counted. The dedup key stays when
+# the review round markers clear, so a journal resume never double counts.
+PANEL_ROUND_REPORTED_KEY = "review_panel_round_reported"
 
 _MAX_DIFF_CHARS = 120_000
 _MAX_THREADS_CHARS = 40_000
@@ -351,8 +355,10 @@ def start_or_resume_panel(
             if resumed is not None:
                 item.payload[PANEL_ROUND_ID_KEY] = round_id
                 item.payload[PANEL_SCOPE_KEY] = scope
-                emit_panel_round_start(ctx, stage=STAGE_PR_REVIEW, source="resume")
-                emit_panel_recovery(ctx, stage=STAGE_PR_REVIEW, outcome="compatible")
+                if item.payload.get(PANEL_ROUND_REPORTED_KEY) != round_id:
+                    emit_panel_round_start(ctx, stage=STAGE_PR_REVIEW, source="resume")
+                    emit_panel_recovery(ctx, stage=STAGE_PR_REVIEW, outcome="compatible")
+                    item.payload[PANEL_ROUND_REPORTED_KEY] = round_id
                 return PanelSession(panel=resumed, scope=scope, record=record)
         # The recorded round cannot continue. Keep its pending publication:
         # the panel wait publishes it without running the reviewers again.
@@ -401,6 +407,7 @@ def start_or_resume_panel(
     item.payload[PANEL_ROUND_ID_KEY] = round_id
     item.payload[PANEL_SCOPE_KEY] = scope
     emit_panel_round_start(ctx, stage=STAGE_PR_REVIEW, source="fresh")
+    item.payload[PANEL_ROUND_REPORTED_KEY] = round_id
     return PanelSession(panel=panel, scope=scope, record=updated)
 
 
@@ -562,6 +569,18 @@ def build_agent_job(
     )
 
 
+def _bounded_failure_class(error: str | None) -> str:
+    """Return one bounded failure class for a failed panel job."""
+    text = (error or "").casefold()
+    if "timeout" in text or "timed out" in text:
+        return "timeout"
+    if "provider" in text or "unavailable" in text:
+        return "provider_unavailable"
+    if "session" in text:
+        return "agent_job_failed"
+    return normalize_failure_class("agent_error")
+
+
 def record_job_result(  # noqa: C901 - participant and aggregate branches share bounds
     item: WorkItem,
     ctx: StageContext,
@@ -577,7 +596,7 @@ def record_job_result(  # noqa: C901 - participant and aggregate branches share 
     kind = str(pending.get("kind") or "")
     panel = session.panel
     if not ok:
-        failure = "agent_error"
+        failure = _bounded_failure_class(error)
         try:
             if kind == "participant":
                 slot_key = str(pending.get("slot_key") or "")
@@ -697,6 +716,7 @@ def panel_context_digest(session: PanelSession) -> str:
 __all__ = [
     "PANEL_PENDING_KEY",
     "PANEL_ROUND_ID_KEY",
+    "PANEL_ROUND_REPORTED_KEY",
     "PANEL_SCOPE_KEY",
     "PANEL_SCOPE_REVIEW",
     "PANEL_SCOPE_VALIDATION",

@@ -153,7 +153,7 @@ _METRIC_SPECS: Final[dict[str, _MetricSpec]] = {
         6,
     ),
     _COVERAGE_UNCOVERED: _MetricSpec(
-        "Uncovered review content by admission site and reason.",
+        "Uncovered review content refused without a coverage decision, or at merge admission.",
         {"site": _SITE_LABELS, "reason": _REASON_LABELS},
         26,
     ),
