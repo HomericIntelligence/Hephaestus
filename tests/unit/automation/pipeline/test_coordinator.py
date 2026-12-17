@@ -5941,6 +5941,68 @@ def test_watch_admits_new_lane_without_relaunch(
     assert coordinator._all_idle()
 
 
+def test_watch_resets_idle_window_after_admitted_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """New work resets the idle window so a later issue is still admitted."""
+    events: list[tuple[str, int]] = []
+    snapshots = deque([[1], [1, 2], [1, 2, 3]])
+    active_snapshot = [1]
+    discovery_calls: list[list[int]] = []
+
+    def scripted_iter(_org: str, _repo: str, *, shutdown: Any, network_timeout: float) -> Any:
+        del shutdown, network_timeout
+        nonlocal active_snapshot
+        if snapshots:
+            active_snapshot = snapshots.popleft()
+        discovery_calls.append(list(active_snapshot))
+        for number in active_snapshot:
+            yield {"number": number, "labels": [], "title": f"Issue {number}"}
+
+    def scripted_filter(_repo: Any, issues: list[int], **_kwargs: Any) -> list[int]:
+        allowed = set(active_snapshot)
+        return [number for number in issues if number in allowed]
+
+    monkeypatch.setattr(
+        "hephaestus.automation.loop_repo_manager._iter_open_issue_meta",
+        scripted_iter,
+    )
+    monkeypatch.setattr(
+        "hephaestus.automation.pipeline.admission._filter_open_issues",
+        scripted_filter,
+    )
+    now = [0.0]
+
+    def fake_wait(timeout: float) -> None:
+        del timeout
+        now[0] += 1.0
+        coordinator._drain_completions()
+
+    coordinator = Coordinator(
+        PipelineConfig(
+            org="org",
+            repos=["repo-a"],
+            issues=[1],
+            loops=1,
+            watch_issues=2,
+            projects_dir=tmp_path,
+            rate_guard_enabled=False,
+        ),
+        github=FakeStageGitHub(labels=["state:needs-plan"]),
+        **fake_worker_factories(FakeWorkerPool(), None),
+        install_signals=False,
+        monotonic=lambda: now[0],
+    )
+    monkeypatch.setattr(coordinator, "_wait_for_completion", fake_wait)
+    coordinator.stages[StageName.PLANNING] = _WatchPassStage(events)
+
+    assert coordinator.run() == 0
+    assert events == [("complete", 1), ("complete", 2), ("complete", 3)]
+    assert discovery_calls[:3] == [[1], [1, 2], [1, 2, 3]]
+    assert coordinator._direct_issue_source is None
+    assert coordinator._all_idle()
+
+
 def test_watch_empty_pass_waits_then_exits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An unchanged watched snapshot waits one poll and then exits at the bound."""
     events: list[tuple[str, int]] = []
