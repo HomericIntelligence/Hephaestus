@@ -355,13 +355,16 @@ def test_load_linux_release_catalog_rejects_noncanonical_bytes(tmp_path: Path) -
         load_linux_release_catalog(path)
 
 
-def test_load_linux_release_catalog_requires_the_forwarder_image(tmp_path: Path) -> None:
-    """A catalog without the forwarder image binding is rejected."""
+@pytest.mark.parametrize("field", ["forwarder_image_digest", "forwarder_image_ref"])
+def test_load_linux_release_catalog_requires_the_forwarder_image(
+    tmp_path: Path, field: str
+) -> None:
+    """A catalog without either forwarder image field is rejected."""
     import json
 
     path = _catalog(tmp_path)
     data = json.loads(path.read_bytes())
-    del data["forwarder_image_digest"]
+    del data[field]
     path.write_bytes(
         json.dumps(data, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("utf-8")
     )
