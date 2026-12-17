@@ -87,6 +87,8 @@ def _catalog(
         "base_image_ref": base_image_ref,
         "cpu_count": 2,
         "disk_gib": 20,
+        "forwarder_image_digest": "cd" * 32,
+        "forwarder_image_ref": "ghcr.io/example/achaean-relay-forwarder",
         "host_architecture": "x86_64",
         "host_operating_system": "linux",
         "host_provider": "podman",
@@ -349,6 +351,45 @@ def test_load_linux_release_catalog_rejects_noncanonical_bytes(tmp_path: Path) -
     """Verify that noncanonical catalog bytes are rejected."""
     path = _catalog(tmp_path)
     path.write_bytes(b'{"schema_version": 1}\n')
+    with pytest.raises(LinuxAdapterInstallError):
+        load_linux_release_catalog(path)
+
+
+def test_load_linux_release_catalog_requires_the_forwarder_image(tmp_path: Path) -> None:
+    """A catalog without the forwarder image binding is rejected."""
+    import json
+
+    path = _catalog(tmp_path)
+    data = json.loads(path.read_bytes())
+    del data["forwarder_image_digest"]
+    path.write_bytes(
+        json.dumps(data, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    )
+    with pytest.raises(LinuxAdapterInstallError):
+        load_linux_release_catalog(path)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("forwarder_image_ref", "bad ref"),
+        ("forwarder_image_digest", "not-a-digest"),
+        ("forwarder_image_digest", "A" * 64),
+    ],
+    ids=("ref-with-space", "short-digest", "uppercase-digest"),
+)
+def test_load_linux_release_catalog_rejects_a_bad_forwarder_binding(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    """A malformed forwarder image ref or digest is rejected at the catalog boundary."""
+    import json
+
+    path = _catalog(tmp_path)
+    data = json.loads(path.read_bytes())
+    data[field] = value
+    path.write_bytes(
+        json.dumps(data, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    )
     with pytest.raises(LinuxAdapterInstallError):
         load_linux_release_catalog(path)
 
