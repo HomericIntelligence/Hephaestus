@@ -75,6 +75,7 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
     _idle_since: float | None
     _direct_scope_repo: str | None
     _direct_scope_base_sha: str | None
+    _watch_refresh_failed: bool
     _terminal_issue_keys: set[tuple[str, int]]
     _grace_deadline: float | None
     _last_fair_stage: ct.StageName

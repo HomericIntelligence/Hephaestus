@@ -327,6 +327,7 @@ class Coordinator(
         self._direct_scope_bootstrap_pending = False
         self._direct_scope_repo: str | None = None
         self._direct_scope_base_sha: str | None = None
+        self._watch_refresh_failed = False
         self._terminal_issue_keys: set[tuple[str, int]] = set()
         self._repo_entry_source: ct._RepoEntrySource | None = None
         self._repo_issue_sources: deque[ct._ActiveRepoIssueSource] = deque()

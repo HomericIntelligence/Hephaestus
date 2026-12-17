@@ -29,6 +29,7 @@ class SourceCoordinator(_CoordinatorHost):
 
     _repo_entry_source: ct._RepoEntrySource | None
     _idle_since: float | None
+    _watch_refresh_failed: bool
 
     def _externalize_repo_issue_source(self, item: ct.WorkItem, source: ct.RepoIssueSource) -> bool:
         """Retire setup work and enroll its cursor in the bounded FIFO registry."""
@@ -958,8 +959,8 @@ class SourceCoordinator(_CoordinatorHost):
             return False
         repo = self._direct_scope_repo
         base_sha = self._direct_scope_base_sha
-        github = self._ctx_for_repo(repo).github
         try:
+            github = self._ctx_for_repo(repo).github
             candidates = [
                 int(row["number"])
                 for row in _repo_manager._iter_open_issue_meta(
@@ -977,13 +978,17 @@ class SourceCoordinator(_CoordinatorHost):
                 shutdown=self.shutdown,
             )
         except Exception as exc:
-            logger.warning(
-                "watched issue scope refresh failed for %s: %s; check GitHub connectivity "
-                "and retry on the next idle poll",
-                repo,
-                exc,
-            )
+            if not self._watch_refresh_failed:
+                self._watch_refresh_failed = True
+                logger.warning(
+                    "watched issue scope refresh failed for %s: %s; check GitHub connectivity "
+                    "and retry on the next idle poll",
+                    repo,
+                    exc,
+                )
             open_issues = []
+        else:
+            self._watch_refresh_failed = False
         excluded = self._terminal_issue_keys | self._live_issue_keys()
         new_issues = [
             number

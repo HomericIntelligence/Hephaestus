@@ -2340,9 +2340,9 @@ is bounded by `network_timeout`, and the candidate issue-state reads are
 bounded by `gh_timeout`. A long watch window can therefore run many sweeps. Long windows
 on busy repositories increase GitHub API load.
 When no new issue exists, the coordinator waits one idle poll before the next
-check. If the open-issue sweep or the filter raises an error, the coordinator
-logs a warning that names the recovery step, waits one idle poll, and tries
-again inside the window. The idle window starts at the first idle tick and
+check. If the GitHub context, the open-issue sweep, or the filter raises an
+error, the coordinator logs a warning once per failure streak that names the
+recovery step, waits one idle poll, and tries again inside the window. The idle window starts at the first idle tick and
 resets only after new work makes the run active again. Shutdown and grace
 expiry still stop the run before the watched branch.
 `_terminal_issue_keys` is run-wide and is not reset by `_seed_pass`. A newly
@@ -2350,8 +2350,8 @@ admitted issue that fails early classification reaches
 `_record_terminal_result` and enters `_terminal_issue_keys`. The watch treats
 that mid-window classification failure as a hard exclusion for the rest of
 the run, even when the failure was transient. If the direct-scope bootstrap
-did not complete, the stored base SHA stays `None`, and the watch fails
-closed and lets the run exit. In dry-run mode the stored base SHA is an empty
+did not complete, the stored repo or base SHA stays `None`, and the watch
+fails closed and lets the run exit. In dry-run mode the stored base SHA is an empty
 string and the watch remains available for preview. Preview mode still
 performs the watch GitHub reads; it suppresses mutations only.
 After `coordinator._seed_pass`, if all queues, active leases, source cursors,

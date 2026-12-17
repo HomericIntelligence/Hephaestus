@@ -6177,6 +6177,50 @@ def test_watch_no_base_sha_fails_closed(tmp_path: Path, monkeypatch: pytest.Monk
     assert coordinator._direct_issue_source is None
 
 
+def test_watch_refresh_failure_warns_once_per_streak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Repeated refresh failures in one streak log one warning."""
+
+    def failing_iter(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("failed to list open issues")
+
+    monkeypatch.setattr(
+        "hephaestus.automation.loop_repo_manager._iter_open_issue_meta",
+        failing_iter,
+    )
+    coordinator = Coordinator(
+        PipelineConfig(
+            org="org",
+            repos=["repo-a"],
+            issues=[1],
+            loops=1,
+            watch_issues=5,
+            projects_dir=tmp_path,
+            rate_guard_enabled=False,
+        ),
+        github=FakeStageGitHub(labels=["state:needs-plan"]),
+        **fake_worker_factories(FakeWorkerPool(), None),
+        install_signals=False,
+        monotonic=lambda: 0.0,
+    )
+    coordinator._direct_scope_repo = "repo-a"
+    coordinator._direct_scope_base_sha = "d" * 40
+    coordinator._idle_since = 0.0
+    monkeypatch.setattr(coordinator, "_idle_wait", lambda: None)
+
+    with caplog.at_level(logging.WARNING):
+        assert coordinator._watch_explicit_scope() is True
+        assert coordinator._watch_explicit_scope() is True
+
+    warnings = [
+        record
+        for record in caplog.records
+        if "watched issue scope refresh failed" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+
+
 def test_watch_wave_mode_suppresses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A checkpointed wave takes precedence over the watched refresh."""
     discovery_calls: list[int] = []
