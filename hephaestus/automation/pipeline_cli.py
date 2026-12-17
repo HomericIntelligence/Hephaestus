@@ -923,7 +923,8 @@ def build_parser(*, profile: str = "full") -> argparse.ArgumentParser:
         help=text(
             "Keep a drained explicit --issues scope alive for at most SECONDS (default: 300) "
             "and re-read the repository's open issues on each idle poll. Requires --issues "
-            "and cannot be combined with --prs."
+            "and cannot be combined with --prs. Accepted by every command; admitted issues "
+            "enter only that command's configured stages."
         ),
     )
     parser.add_argument(

@@ -2336,15 +2336,23 @@ the direct issue source when new eligible issues remain. A rebuild does not
 call `_seed_pass`, reset terminal totals, or consume a loop pass. Each idle
 poll uses the normal idle poll interval (about 1 second) and runs one full
 open-issue sweep plus one issue-state read for each candidate. Each sweep page
-is bounded by `network_timeout`, and the candidate issue-state reads are
-bounded by `gh_timeout`. A long watch window can therefore run many sweeps. Long windows
-on busy repositories increase GitHub API load.
+is bounded by `network_timeout`. The candidate issue-state reads share one
+absolute `gh_timeout` deadline for the whole sweep; candidates checked after
+that deadline expires are kept without a state read. A long watch window can
+therefore run many sweeps. Long windows on busy repositories increase GitHub
+API load. Expiry is checked at sweep start, so one sweep can complete after
+the configured window elapses. All four commands expose `--watch-issues`, and
+each run admits new issues only into its configured stages.
 When no new issue exists, the coordinator waits one idle poll before the next
 check. If the GitHub context, the open-issue sweep, or the filter raises an
 error, the coordinator logs a warning once per failure streak that names the
 recovery step, waits one idle poll, and tries again inside the window. The idle window starts at the first idle tick and
 resets only after new work makes the run active again. Shutdown and grace
 expiry still stop the run before the watched branch.
+A newly admitted issue is pinned to the base SHA captured by the direct-scope
+bootstrap; the watch does not derive a new base SHA for each sweep. The watch
+does not select newly admitted issues for `--update-plan` updates, because
+that selection uses the original `--issues` list.
 `_terminal_issue_keys` is run-wide and is not reset by `_seed_pass`. A newly
 admitted issue that fails early classification reaches
 `_record_terminal_result` and enters `_terminal_issue_keys`. The watch treats

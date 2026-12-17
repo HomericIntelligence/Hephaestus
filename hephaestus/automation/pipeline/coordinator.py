@@ -76,6 +76,14 @@ def _require_percentage_threshold(threshold: int) -> None:
         raise ValueError("alert_queue_depth_threshold must be a percentage between 0 and 100")
 
 
+def _require_watch_config(config: ct.PipelineConfig) -> None:
+    """Reject a library watch configuration that would be inert or mixed."""
+    if config.watch_issues is not None and (
+        config.watch_issues < 1 or not config.issues or config.prs
+    ):
+        raise ValueError("watch_issues requires explicit issues, no prs, and a positive window")
+
+
 def _worker_runtime_options(
     worker_factory: Callable[..., MainWorker],
     run_identity: str,
@@ -161,6 +169,7 @@ class Coordinator(
             raise ValueError("learning_workers must be positive")
         if config.learning_queue_capacity < 1:
             raise ValueError("learning_queue_capacity must be positive")
+        _require_watch_config(config)
         _require_percentage_threshold(config.alert_queue_depth_threshold)
         self._monotonic = monotonic or time.monotonic
         self._agent_heartbeats = AgentHeartbeatRegistry(clock=self._monotonic)

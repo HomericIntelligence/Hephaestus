@@ -6143,6 +6143,39 @@ def test_watch_live_exclusion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert list(source.issues) == [3]
 
 
+@pytest.mark.parametrize(
+    ("issues", "prs", "watch_seconds"),
+    [
+        ([], [], 5),
+        ([1], [2], 5),
+        ([1], [], 0),
+    ],
+)
+def test_watch_library_config_rejects_invalid_scope(
+    tmp_path: Path,
+    issues: list[int],
+    prs: list[int],
+    watch_seconds: int,
+) -> None:
+    """A library caller cannot silently disable or mix the watch scope."""
+    with pytest.raises(ValueError, match="watch_issues requires"):
+        Coordinator(
+            PipelineConfig(
+                org="org",
+                repos=["repo-a"],
+                issues=issues,
+                prs=prs,
+                loops=1,
+                watch_issues=watch_seconds,
+                projects_dir=tmp_path,
+                rate_guard_enabled=False,
+            ),
+            github=FakeStageGitHub(),
+            **fake_worker_factories(FakeWorkerPool(), None),
+            install_signals=False,
+        )
+
+
 def test_watch_no_base_sha_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A watch cannot refresh before the direct bootstrap finalizes."""
     discovery_calls: list[int] = []
