@@ -176,6 +176,7 @@ def build_pyxis_srun_command(
     argv: tuple[str, ...],
     environment: Mapping[str, str],
     timeout_s: int,
+    process_limit: int,
     placement: PyxisExecutionPlacement | None = None,
 ) -> tuple[str, ...]:
     """Build one fixed ``srun`` command with Pyxis isolation flags."""
@@ -198,6 +199,8 @@ def build_pyxis_srun_command(
     environment_items = tuple(f"{key}={value}" for key, value in sorted(environment.items()))
     if timeout_s < 1:
         raise ValueError("host-verification timeout must be positive")
+    if process_limit < 1:
+        raise ValueError("host-verification process limit must be positive")
     hours, seconds = divmod(timeout_s, 3600)
     minutes, seconds = divmod(seconds, 60)
     slurm_time = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
@@ -248,7 +251,7 @@ def build_pyxis_srun_command(
         f"{min(timeout_s, HOST_VERIFICATION_CPU_MAX_S)}",
         f"--fsize={HOST_VERIFICATION_OUTPUT_FILE_MAX_BLOCKS * 512}:"
         f"{HOST_VERIFICATION_OUTPUT_FILE_MAX_BLOCKS * 512}",
-        f"--nproc={HOST_VERIFICATION_PROCESS_HEADROOM}:{HOST_VERIFICATION_PROCESS_HEADROOM}",
+        f"--nproc={process_limit}:{process_limit}",
         f"--nofile={HOST_VERIFICATION_OPEN_FILES_MAX}:{HOST_VERIFICATION_OPEN_FILES_MAX}",
         "--",
         *container_argv,

@@ -278,6 +278,7 @@ def test_build_pyxis_srun_command_uses_read_only_source_and_no_network(
         argv=("uv", "run", "pytest", "tests/unit"),
         environment={"HOME": str(scratch / "home"), "UV_OFFLINE": "1"},
         timeout_s=300,
+        process_limit=164,
     )
 
     assert command[0] == "srun"
@@ -302,7 +303,7 @@ def test_build_pyxis_srun_command_uses_read_only_source_and_no_network(
         "/usr/bin/prlimit",
         "--cpu=240:240",
         "--fsize=67108864:67108864",
-        "--nproc=64:64",
+        "--nproc=164:164",
         "--nofile=1024:1024",
         "--",
         "/usr/local/bin/uv",
@@ -600,6 +601,7 @@ def test_pyxis_placement_adds_only_explicit_scheduler_pair(tmp_path: Path, node:
         argv=("true",),
         environment={},
         timeout_s=30,
+        process_limit=164,
     )
     default = build_command()
     explicit = build_command(placement=placement)
@@ -608,6 +610,25 @@ def test_pyxis_placement_adds_only_explicit_scheduler_pair(tmp_path: Path, node:
     assert explicit[index : index + 2] == pair
     assert index < explicit.index(f"--container-image={metadata.path}")
     assert explicit[:index] + explicit[index + 2 :] == default
+
+
+def test_build_pyxis_srun_command_rejects_a_nonpositive_process_limit(tmp_path: Path) -> None:
+    """The in-container process ceiling must be positive."""
+    image, digest = _image(tmp_path)
+    _authority(image, digest)
+
+    with pytest.raises(ValueError, match="process limit"):
+        build_pyxis_srun_command(
+            image=validate_pyxis_image(image),
+            source=tmp_path,
+            git_metadata=tmp_path,
+            scratch=tmp_path,
+            pi_smoke_logs=tmp_path,
+            argv=("true",),
+            environment={},
+            timeout_s=30,
+            process_limit=0,
+        )
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux resource limits")
@@ -633,6 +654,7 @@ def test_execution_node_resource_limits(tmp_path: Path, low_hard_limit: bool) ->
         ),
         environment={},
         timeout_s=20,
+        process_limit=164,
     )
     # Run the execution-node limit stage without a Slurm allocation.
     child = command[command.index("/usr/bin/prlimit") :]
@@ -653,4 +675,9 @@ def test_execution_node_resource_limits(tmp_path: Path, low_hard_limit: bool) ->
         assert not result.stdout
     else:
         assert result.returncode == 0, result.stderr
-        assert json.loads(result.stdout) == [[20, 20], [67108864, 67108864], [64, 64], [1024, 1024]]
+        assert json.loads(result.stdout) == [
+            [20, 20],
+            [67108864, 67108864],
+            [164, 164],
+            [1024, 1024],
+        ]

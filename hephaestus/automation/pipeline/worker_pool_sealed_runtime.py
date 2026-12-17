@@ -306,22 +306,29 @@ def _host_verification_command(
     )
 
 
-def _linux_resource_limited_command(command: tuple[str, ...], *, timeout_s: int) -> tuple[str, ...]:
-    """Apply inherited Linux limits before Slurm dispatches the fixed command."""
-    if timeout_s < 1:
-        raise _HostVerificationBoundaryError("host_verification_timeout_invalid")
-    cpu_limit = min(timeout_s, _HOST_VERIFICATION_CPU_MAX_S)
-    # RLIMIT_NPROC is an absolute per-user ceiling on Linux. Add the fixed
-    # headroom to the live baseline so a busy shared host still lets the fixed
-    # command start its threads. An unreadable baseline fails closed; a low
-    # fallback ceiling would recreate the abort this wrapper prevents.
+def _linux_process_limit() -> int:
+    """Return the live RLIMIT_NPROC ceiling used by Linux host verification.
+
+    RLIMIT_NPROC is an absolute per-user ceiling on Linux. Add the fixed
+    headroom to the live baseline so a busy shared host still lets the fixed
+    command start its threads. An unreadable baseline fails closed; a low
+    fallback ceiling would recreate the abort this wrapper prevents.
+    """
     try:
         baseline = _active_process_count()
     except OSError as exc:
         raise _HostVerificationBoundaryError(
             "host_verification_process_baseline_unavailable"
         ) from exc
-    process_limit = baseline + _HOST_VERIFICATION_PROCESS_HEADROOM
+    return baseline + _HOST_VERIFICATION_PROCESS_HEADROOM
+
+
+def _linux_resource_limited_command(command: tuple[str, ...], *, timeout_s: int) -> tuple[str, ...]:
+    """Apply inherited Linux limits before Slurm dispatches the fixed command."""
+    if timeout_s < 1:
+        raise _HostVerificationBoundaryError("host_verification_timeout_invalid")
+    cpu_limit = min(timeout_s, _HOST_VERIFICATION_CPU_MAX_S)
+    process_limit = _linux_process_limit()
     return (
         sys.executable,
         "-I",
