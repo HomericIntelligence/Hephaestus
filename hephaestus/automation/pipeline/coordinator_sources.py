@@ -950,9 +950,10 @@ class SourceCoordinator(_CoordinatorHost):
             logger.info("watched issue scope cannot refresh without a completed direct bootstrap")
             return False
         now = self._monotonic()
-        if self._idle_since is None:
-            self._idle_since = now
-        if now - self._idle_since >= watch_seconds:
+        idle_since = self._idle_since if self._idle_since is not None else now
+        # Expiry is checked at sweep start; one sweep completes before the
+        # next check.
+        if now - idle_since >= watch_seconds:
             logger.info("watched issue scope idle window expired after %ds", watch_seconds)
             return False
         repo = self._direct_scope_repo

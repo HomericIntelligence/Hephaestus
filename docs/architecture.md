@@ -2335,8 +2335,9 @@ applies the same open-issue filter, removes issues that are in the original
 the direct issue source when new eligible issues remain. A rebuild does not
 call `_seed_pass`, reset terminal totals, or consume a loop pass. Each idle
 poll uses the normal idle poll interval (about 1 second) and runs one full
-open-issue sweep plus one issue-state read for each candidate, bounded by
-`gh_timeout`. A long watch window can therefore run many sweeps. Long windows
+open-issue sweep plus one issue-state read for each candidate. Each sweep page
+is bounded by `network_timeout`, and the candidate issue-state reads are
+bounded by `gh_timeout`. A long watch window can therefore run many sweeps. Long windows
 on busy repositories increase GitHub API load.
 When no new issue exists, the coordinator waits one idle poll before the next
 check. If the open-issue sweep or the filter raises an error, the coordinator
