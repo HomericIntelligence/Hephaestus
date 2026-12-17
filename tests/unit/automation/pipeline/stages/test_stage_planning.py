@@ -1141,10 +1141,10 @@ class TestPlanningSourceWorkspacePreparation:
         assert result.disposition is Disposition.RETRY
         assert item.state == state
         assert item.attempts["source_workspace"] == 1
-        assert item.payload["retry_delay_s"] == 1.0
+        assert item.payload["retry_delay_s"] == 2.0
         assert item.attempts["plan"] == 0
         assert any(
-            "git_metadata_lock_unavailable" in record.message and "attempt 1/2" in record.message
+            "git_metadata_lock_unavailable" in record.message and "attempt 1/6" in record.message
             for record in caplog.records
         )
 
