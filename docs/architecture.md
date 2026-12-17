@@ -2336,14 +2336,13 @@ the direct issue source when new eligible issues remain. A rebuild does not
 call `_seed_pass`, reset terminal totals, or consume a loop pass. Each idle
 poll uses the normal idle poll interval (about 1 second) and runs one full
 open-issue sweep plus one issue-state read for each candidate. Each sweep page
-is bounded by `network_timeout`. The shared page loop has no total page cap and
-is not bounded by the idle window, so a sweep can read every open-issue page
-and complete after the configured window elapses. The candidate issue-state
-reads share one absolute `gh_timeout` deadline for the whole sweep; candidates
-checked after that deadline expires are kept without a state read. A long watch
-window can therefore run many sweeps. Long windows on busy repositories
-increase GitHub API load. Expiry is checked at sweep start, so one sweep can
-complete after the configured window elapses. All four commands expose
+is bounded by `network_timeout`. The shared page loop has no total page cap,
+and expiry is checked only at sweep start, so one sweep can read every
+open-issue page and complete after the configured window elapses. The candidate
+issue-state reads share one absolute `gh_timeout` deadline for the whole sweep;
+candidates checked after that deadline expires are kept without a state read.
+A long watch window can therefore run many sweeps. Long windows on busy
+repositories increase GitHub API load. All four commands expose
 `--watch-issues`, and each run admits new issues only into its configured
 stages.
 When no new issue exists, the coordinator waits one idle poll before the next
