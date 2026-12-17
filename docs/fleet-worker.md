@@ -7,13 +7,14 @@ discover issues, assign tasks, change state labels, or run another task queue.
 The worker measures the installed provider version at startup and records it in
 its private journal. It does not select a repository-pinned patch version.
 The CLI supports contained runtime startup and inspection. The managed `v2`
-topology runs the measured host Codex inside one per-agent container. A legacy
-`v1` topology keeps one shared host provider and a separate tool container. One
-fresh Linux session can execute through its matching supervisor-owned boundary
-at worker capacity one. Native macOS, Linux without that boundary, higher
-capacity, and cold resume remain unsupported. The deployment must separately
-validate the installed provider's restricted startup and ordinary model/tool
-route.
+topology runs the measured host Codex inside one per-agent container and accepts
+one configured environment. The shared-provider `v1` topology keeps one host
+Codex app-server and maps each configured logical session (up to 24) to its own
+supervisor-owned tool container. Each fresh Linux session executes only through
+its matching active boundary. Native macOS, Linux without that boundary, cold
+resume, dynamic registry updates, and capacity beyond the fixed environment
+inventory remain unsupported. The deployment must separately validate the
+installed provider's restricted startup and ordinary model/tool route.
 The design record [Contained Codex attachment](specs/2026-09-11-contained-attachment-design.md)
 preserves an unadopted routing proposal from pull request 3330.
 
@@ -175,12 +176,15 @@ records are mutually exclusive. Retention does not claim container disposal.
 The legacy `v1` schema has no `provider` object. It keeps one shared host
 app-server and mounts a disposable tool container at `/workspace`. The
 `environmentId` and `spec` fields match the `v2` example, but no `agentId` is
-present. Use `v1` only for the existing job-result and tool-container path.
+present. `v1` is the shared-provider multi-conversation topology (and keeps
+the existing job-result and tool-container path); `v2` remains the per-agent
+provider-container topology.
 
-The configuration accepts 1–24 entries within the declared worker capacity.
-Execution currently requires capacity one and its single entry. Each entry needs separate
-session, execution, environment, and workspace identities. The worker and
-generation must match the CLI arguments. Workspaces must be below the worker
+The `v1` shared-provider configuration accepts 1–24 entries within the declared
+worker capacity and maps each entry to one logical session. The `v2`
+provider-container configuration accepts exactly one entry. Each entry needs
+separate session, execution, environment, and workspace identities. The worker
+and generation must match the CLI arguments. Workspaces must be below the worker
 workspace root. No workspace can contain or overlap another workspace or a
 protected authority root. The runtime includes authentication, worker and
 supervisor state, engine context, and both the attachment invocation path and
@@ -227,9 +231,10 @@ does not retry thread creation, attachment, or disposal.
 These checks retain the restricted filesystem profile, outbound-only container
 network, selected credentials, and disabled local fallback. They do not replace
 the deployment measurement of ordinary model/tool routing. Cold resume returns
-`environment_resume_requires_reconciliation`; higher worker capacity returns
-`contained_execution_requires_capacity_one`.
-Cold session resume and dynamic registry updates remain unsupported.
+`environment_resume_requires_reconciliation`. A session outside the fixed
+environment registry returns `environment_not_owned`; a full worker returns
+`worker_capacity`. Cold session resume and dynamic registry updates remain
+unsupported.
 
 Shutdown stops the provider, closes attachment connections, and joins serving
 threads with one 45-second deadline. Local engine attachment cleanup uses
@@ -637,8 +642,9 @@ event and block replay at its cursor. The controller therefore keeps this stop
 pending and blocks new controls. Resume and explicit recovery remain deployment
 gates. Closing an attachment or worker does not substitute for cancellation or
 prove contained disposal. The optional contained configuration constructs the
-supervisor and fixed registry. Only the capacity-one fresh Linux path can pass
-the current execution checks.
+supervisor and fixed registry. Each fresh Linux session must have its own
+matching active supervisor lease; the `v2` provider-container topology remains
+one container per logical agent.
 
 Prompt text, model output, shell command text, and credential values are excluded
 from activity facts and command receipts.
@@ -801,8 +807,8 @@ The worker therefore rejects native macOS session admission with
 `native_macos_requires_isolated_linux_worker`. A laptop Linux VM or container
 boundary must separately demonstrate its filesystem and resource isolation.
 Linux without an owned contained registry also rejects admission with
-`linux_execution_requires_verified_boundary`. The capacity-one contained path
-checks the actual boundary before startup and again before each execution effect.
+`linux_execution_requires_verified_boundary`. The contained path checks each
+session's actual boundary before startup and again before each execution effect.
 The platform name and a test report cannot enable execution. A shared container
 around 24 conversations does not establish separate tool boundaries.
 The worker does not expose a CLI bypass. See the pinned
@@ -1231,6 +1237,7 @@ New denials do not authorize additional permissions or sandbox changes.
 Restricted startup, normal model-tool routing, and complete deployment private-root
 configuration still need evidence from the actual deployment. The default CLI
 does not provision contained environments; use the fixed contained configuration
-for the capacity-one fresh Linux path. Cold resume and higher capacity remain
+for fresh Linux sessions up to its declared environment inventory. Cold resume,
+dynamic registry updates, and capacity beyond the fixed inventory remain
 unsupported. Retain the measured installed Codex version, the existing sandbox
 policy, disabled nested subagents, and disabled local fallback.

@@ -509,8 +509,6 @@ class FleetWorker:
         try:
             if sys.platform != "linux" or self.environment_registry is None:
                 require_execution_platform(sys.platform)
-            if self.capacity != 1:
-                raise ValueError("contained_execution_requires_capacity_one")
             registry = self.environment_registry
             owner = self.containment_supervisor
             if registry is None or owner is None:
