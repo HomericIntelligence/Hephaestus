@@ -220,11 +220,10 @@ def test_review_workspace_wait_retries_transient_lock_contention(
     monkeypatch, tmp_path: Path
 ) -> None:
     """The review stage retries the Git metadata lock instead of poisoning."""
-    import hephaestus.automation.pipeline.stages.plan_review.plan_review as pr
-    from hephaestus.automation.pipeline.stages.plan_review.plan_review import PlanReviewStage
+    from hephaestus.automation.pipeline.stages.plan_review import plan_review as pr
     from hephaestus.git.source_worktree import SourceWorkspacePreparationCause
 
-    stage = PlanReviewStage()
+    stage = pr.PlanReviewStage()
     cause = SourceWorkspacePreparationCause.GIT_METADATA_LOCK_UNAVAILABLE
 
     def unavailable(*args: object, **kwargs: object) -> None:
