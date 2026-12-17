@@ -464,8 +464,6 @@ if TYPE_CHECKING:
 
         def _reseed_if_converged(self) -> bool: ...
 
-        def _watch_explicit_scope(self) -> bool: ...
-
 else:
 
     class _CoordinatorHost:

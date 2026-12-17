@@ -6,6 +6,7 @@ from collections import deque
 from contextlib import suppress
 
 import hephaestus.automation.issue_waves as issue_waves_mod
+import hephaestus.automation.loop_repo_manager as _repo_manager
 import hephaestus.automation.pipeline.admission as _admission
 import hephaestus.automation.pipeline.coordinator_types as ct
 import hephaestus.automation.pipeline.seeding as _seeding
@@ -27,6 +28,7 @@ class SourceCoordinator(_CoordinatorHost):
     """Own bounded repository, issue, and PR source cursors."""
 
     _repo_entry_source: ct._RepoEntrySource | None
+    _idle_since: float | None
 
     def _externalize_repo_issue_source(self, item: ct.WorkItem, source: ct.RepoIssueSource) -> bool:
         """Retire setup work and enroll its cursor in the bounded FIFO registry."""
@@ -930,6 +932,82 @@ class SourceCoordinator(_CoordinatorHost):
                 self._direct_scope_bootstrap_pending,
             )
         )
+
+    def _watch_explicit_scope(self) -> bool:
+        """Refresh a watched explicit issue scope while its idle window is open.
+
+        Returns:
+            ``True`` to continue the run after rebuilding a source or waiting
+            one idle poll inside the window. ``False`` to exit when the window
+            expires, the watch mode is inactive, or the direct bootstrap never
+            finalized.
+
+        """
+        watch_seconds = self.config.watch_issues
+        if watch_seconds is None or not self.config.issues:
+            return False
+        if self._direct_scope_repo is None or self._direct_scope_base_sha is None:
+            logger.info("watched issue scope cannot refresh without a completed direct bootstrap")
+            return False
+        now = self._monotonic()
+        if self._idle_since is None:
+            self._idle_since = now
+        if now - self._idle_since >= watch_seconds:
+            logger.info("watched issue scope idle window expired after %ds", watch_seconds)
+            return False
+        repo = self._direct_scope_repo
+        base_sha = self._direct_scope_base_sha
+        github = self._ctx_for_repo(repo).github
+        try:
+            candidates = [
+                int(row["number"])
+                for row in _repo_manager._iter_open_issue_meta(
+                    self.config.org,
+                    repo,
+                    shutdown=self.shutdown,
+                    network_timeout=self.config.network_timeout,
+                )
+            ]
+            open_issues = _admission._filter_open_issues(
+                (self.config.org, repo),
+                candidates,
+                github=github,
+                deadline_s=self._monotonic() + self.config.gh_timeout,
+                shutdown=self.shutdown,
+            )
+        except Exception as exc:
+            logger.warning(
+                "watched issue scope refresh failed for %s: %s; check GitHub connectivity "
+                "and retry on the next idle poll",
+                repo,
+                exc,
+            )
+            open_issues = []
+        excluded = self._terminal_issue_keys | self._live_issue_keys()
+        new_issues = [
+            number
+            for number in dict.fromkeys(open_issues)
+            if number not in self.config.issues and (repo, number) not in excluded
+        ]
+        if new_issues:
+            self._direct_issue_source = ct._DirectIssueSource(
+                repo=repo,
+                issues=deque(new_issues),
+                base_sha=base_sha,
+                run_nonce=uuid.uuid4().hex,
+                wave_lease=self._direct_wave_lease,
+            )
+            logger.info(
+                "watched issue scope refreshed: admitting %d new issue(s) for %s",
+                len(new_issues),
+                repo,
+            )
+            return True
+        # Deliberate watch waiting is not a stalled pipeline. Mark progress so
+        # _idle_wait resets its stall counter instead of retrying empty queues.
+        self._progress = True
+        self._idle_wait()
+        return True
 
     def _reseed_if_converged(self) -> bool:
         """Re-seed repository discovery after full drain; False = stop.

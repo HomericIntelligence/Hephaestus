@@ -6161,3 +6161,74 @@ def test_watch_wave_mode_suppresses(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert coordinator._reseed_if_converged() is False
     assert discovery_calls == []
     assert coordinator._direct_issue_source is None
+
+
+@pytest.mark.parametrize("failure_kind", ["enumeration", "filter"])
+def test_watch_refresh_failure_waits_and_exits_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure_kind: str,
+) -> None:
+    """A discovery or filter failure warns, waits one poll, and exits cleanly."""
+    events: list[tuple[str, int]] = []
+    filter_calls = 0
+
+    def scripted_iter(_org: str, _repo: str, *, shutdown: Any, network_timeout: float) -> Any:
+        del shutdown, network_timeout
+        if failure_kind == "enumeration":
+            raise RuntimeError("failed to list open issues")
+        yield {"number": 2, "labels": [], "title": "Issue 2"}
+
+    def scripted_filter(_repo: Any, issues: list[int], **_kwargs: Any) -> list[int]:
+        nonlocal filter_calls
+        filter_calls += 1
+        if failure_kind == "filter" and filter_calls > 1:
+            raise RuntimeError("filter failed")
+        return list(issues)
+
+    monkeypatch.setattr(
+        "hephaestus.automation.loop_repo_manager._iter_open_issue_meta",
+        scripted_iter,
+    )
+    monkeypatch.setattr(
+        "hephaestus.automation.pipeline.admission._filter_open_issues",
+        scripted_filter,
+    )
+    now = [0.0]
+
+    def clock() -> float:
+        return now[0]
+
+    coordinator = Coordinator(
+        PipelineConfig(
+            org="org",
+            repos=["repo-a"],
+            issues=[1],
+            loops=1,
+            watch_issues=1,
+            projects_dir=tmp_path,
+            rate_guard_enabled=False,
+        ),
+        github=FakeStageGitHub(labels=["state:needs-plan"]),
+        **fake_worker_factories(FakeWorkerPool(), None),
+        install_signals=False,
+        monotonic=clock,
+    )
+
+    def fake_wait(timeout: float) -> None:
+        del timeout
+        now[0] += 1.0
+        coordinator._drain_completions()
+
+    monkeypatch.setattr(coordinator, "_wait_for_completion", fake_wait)
+    coordinator.stages[StageName.PLANNING] = _WatchPassStage(events)
+
+    with caplog.at_level(logging.WARNING):
+        assert coordinator.run() == 0
+
+    assert coordinator._fatal is False
+    assert events == [("complete", 1)]
+    assert coordinator._direct_issue_source is None
+    assert "watched issue scope refresh failed" in caplog.text
+    assert "retry on the next idle poll" in caplog.text

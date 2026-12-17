@@ -2324,21 +2324,34 @@ in-flight jobs drain.
 `--watch-issues [SECONDS]` is one bounded idle-window mode for an explicit
 `--issues` scope. It requires `--issues`, rejects `--prs`, defaults to 300
 seconds, and accepts at least 1 second. The `--loops` budget keeps its
-repository-discovery meaning and does not bound the watch.
+repository-discovery meaning and does not bound the watch. A checkpointed
+issue wave takes precedence: when `_wave_mode_active` is set, the watched
+branch does not run and the drain exits.
 While the run is idle and the idle window is open, the coordinator re-enumerates
 open issues for the scoped repository through
 [`_iter_open_issue_meta`](../hephaestus/automation/loop_repo_manager.py). It
 applies the same open-issue filter, removes issues that are in the original
 `--issues` list, are live, or already reached a terminal result, and rebuilds
 the direct issue source when new eligible issues remain. A rebuild does not
-call `_seed_pass`, reset terminal totals, or consume a loop pass. When no new
-issue exists, the coordinator waits one idle poll before the next check. The
-idle window starts at the first idle tick and resets only after new work makes
-the run active again. Shutdown and grace expiry still stop the run before the
-watched branch. If the direct-scope bootstrap did not complete, the stored
-base SHA stays `None`, and the watch fails closed and lets the run exit. In
-dry-run mode the stored base SHA is an empty string and the watch remains
-available for preview.
+call `_seed_pass`, reset terminal totals, or consume a loop pass. Each idle
+poll uses the normal idle poll interval (about 1 second) and runs one full
+open-issue sweep plus one issue-state read for each candidate, bounded by
+`gh_timeout`. A long watch window can therefore run many sweeps. Long windows
+on busy repositories increase GitHub API load.
+When no new issue exists, the coordinator waits one idle poll before the next
+check. If the open-issue sweep or the filter raises an error, the coordinator
+logs a warning that names the recovery step, waits one idle poll, and tries
+again inside the window. The idle window starts at the first idle tick and
+resets only after new work makes the run active again. Shutdown and grace
+expiry still stop the run before the watched branch.
+`_terminal_issue_keys` is run-wide and is not reset by `_seed_pass`. A newly
+admitted issue that fails early classification reaches
+`_record_terminal_result` and enters `_terminal_issue_keys`. The watch treats
+that mid-window classification failure as a hard exclusion for the rest of
+the run, even when the failure was transient. If the direct-scope bootstrap
+did not complete, the stored base SHA stays `None`, and the watch fails
+closed and lets the run exit. In dry-run mode the stored base SHA is an empty
+string and the watch remains available for preview.
 After `coordinator._seed_pass`, if all queues, active leases, source cursors,
 timers, and in-flight jobs are empty,
 [`_reseed_if_converged`](../hephaestus/automation/pipeline/coordinator.py)

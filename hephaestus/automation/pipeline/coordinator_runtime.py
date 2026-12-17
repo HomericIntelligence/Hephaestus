@@ -4,13 +4,9 @@ import heapq
 import logging
 import signal
 import time
-import uuid
-from collections import deque
 from contextlib import suppress
 from pathlib import Path
 
-import hephaestus.automation.loop_repo_manager as _repo_manager
-import hephaestus.automation.pipeline.admission as _admission
 import hephaestus.automation.pipeline.coordinator_observability as _observability
 import hephaestus.automation.pipeline.coordinator_types as ct
 import hephaestus.automation.pipeline.direct_scope_keys as direct_scope_keys
@@ -77,7 +73,6 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
     _event_log_disabled: bool
     _last_snapshot_emit: float | None
     _idle_since: float | None
-    _direct_issue_source: ct._DirectIssueSource | None
     _direct_scope_repo: str | None
     _direct_scope_base_sha: str | None
     _terminal_issue_keys: set[tuple[str, int]]
@@ -740,73 +735,6 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         if self.timers:
             timeout = min(timeout, max(0.01, self.timers[0][0] - self._monotonic()))
         self._wait_for_completion(timeout=timeout)
-
-    def _watch_explicit_scope(self) -> bool:
-        """Refresh a watched explicit issue scope while its idle window is open.
-
-        Returns:
-            ``True`` to continue the run after rebuilding a source or waiting
-            one idle poll inside the window. ``False`` to exit when the window
-            expires, the watch mode is inactive, or the direct bootstrap never
-            finalized.
-
-        """
-        watch_seconds = self.config.watch_issues
-        if watch_seconds is None or not self.config.issues:
-            return False
-        if self._direct_scope_repo is None or self._direct_scope_base_sha is None:
-            logger.info("watched issue scope cannot refresh without a completed direct bootstrap")
-            return False
-        now = self._monotonic()
-        if self._idle_since is None:
-            self._idle_since = now
-        if now - self._idle_since >= watch_seconds:
-            logger.info("watched issue scope idle window expired after %ds", watch_seconds)
-            return False
-        repo = self._direct_scope_repo
-        base_sha = self._direct_scope_base_sha
-        github = self._ctx_for_repo(repo).github
-        candidates = [
-            int(row["number"])
-            for row in _repo_manager._iter_open_issue_meta(
-                self.config.org,
-                repo,
-                shutdown=self.shutdown,
-                network_timeout=self.config.network_timeout,
-            )
-        ]
-        open_issues = _admission._filter_open_issues(
-            (self.config.org, repo),
-            candidates,
-            github=github,
-            deadline_s=self._monotonic() + self.config.gh_timeout,
-            shutdown=self.shutdown,
-        )
-        excluded = self._terminal_issue_keys | self._live_issue_keys()
-        new_issues = [
-            number
-            for number in dict.fromkeys(open_issues)
-            if number not in self.config.issues and (repo, number) not in excluded
-        ]
-        if new_issues:
-            self._direct_issue_source = ct._DirectIssueSource(
-                repo=repo,
-                issues=deque(new_issues),
-                base_sha=base_sha,
-                run_nonce=uuid.uuid4().hex,
-                wave_lease=self._direct_wave_lease,
-            )
-            logger.info(
-                "watched issue scope refreshed: admitting %d new issue(s) for %s",
-                len(new_issues),
-                repo,
-            )
-            return True
-        # Deliberate watch waiting is not a stalled pipeline. Mark progress so
-        # _idle_wait resets its stall counter instead of retrying empty queues.
-        self._progress = True
-        self._idle_wait()
-        return True
 
     def _retry_stalled_queues(self) -> None:
         """Use normal queue admission after a bounded number of idle ticks."""
