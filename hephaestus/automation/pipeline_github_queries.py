@@ -425,7 +425,6 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
                     )
                 first_comment = comments[0]
                 authors: list[str] = []
-                review_body = ""
                 review_commit_sha = ""
                 for comment in comments:
                     if not isinstance(comment, dict):
@@ -439,9 +438,11 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
                         )
                     if author:
                         authors.append(author)
-                    if not review_body:
-                        review_body = str(comment.get("review_body") or "")
+                    if not review_commit_sha:
                         review_commit_sha = str(comment.get("review_commit_sha") or "")
+                # The owning review body is not part of the thread record. One
+                # review body would otherwise repeat on every comment and every
+                # thread it owns and exhaust the snapshot byte cap (#3952).
                 normalized = {
                     "id": thread_id,
                     "isResolved": listed_resolved,
@@ -454,7 +455,6 @@ class PipelineGitHubQueries(_PipelineGitHubHost):
                     "authors": authors,
                     "comments": [dict(comment) for comment in comments],
                     "review_id": comments[0].get("review_id", "") if comments else "",
-                    "review_body": review_body,
                     "review_commit_sha": review_commit_sha,
                     "pr_node_id": snapshot.get("pr_node_id"),
                     "pr_state": snapshot.get("pr_state"),

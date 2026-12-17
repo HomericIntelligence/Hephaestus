@@ -1442,7 +1442,7 @@ def pipeline_thread_snapshot_page_query(
         "node(id:$threadId){... on PullRequestReviewThread{id isResolved path line side:diffSide "
         "pullRequest{id number repository{name owner{login}}} comments(first:100,after:$after){"
         "pageInfo{hasNextPage endCursor} nodes{id body viewerDidAuthor author{login __typename} "
-        "pullRequestReview{id state body commit{oid}}}}}}}"
+        "pullRequestReview{id state commit{oid}}}}}}}"
     )
 
     def validate(data: dict[str, Any]) -> dict[str, Any]:

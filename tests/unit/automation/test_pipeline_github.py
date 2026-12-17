@@ -2326,6 +2326,89 @@ class TestRepoScoping:
         with pytest.raises(RuntimeError, match="complete PR review thread snapshot is too large"):
             adapter.list_unresolved_review_threads(7)
 
+    def test_review_thread_snapshot_omits_repeated_review_bodies(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command_runner: MagicMock
+    ) -> None:
+        """25 open threads across five 8 KB review bodies fit the snapshot bound.
+
+        Regression for #3952: each review body was stored on every comment and
+        again on the thread. Repeating 5 * 8 KB on 25 threads exceeded the
+        192 KB snapshot cap. The normalized records must carry no review_body.
+        """
+        adapter = PipelineGitHub(
+            "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
+        )
+        monkeypatch.setattr(adapter, "gh_pr_state", lambda _pr: _open_pr_identity())
+        review_bodies = {f"R{index}": "x" * 8000 for index in range(5)}
+        # The duplicated bodies alone exceed the cap: 5 reviews x 5 threads x
+        # 2 copies (comment and thread) x 8 KB > 192 KB.
+        assert len(review_bodies) * 5 * 2 * 8000 > queries_mod.THREAD_SNAPSHOT_MAX_BYTES
+
+        def _page(_query: Any, **fields: Any) -> dict[str, Any]:
+            thread_id = fields.get("threadId")
+            if thread_id is None:
+                return {
+                    "nodes": [{"id": f"T{index}", "isResolved": False} for index in range(25)],
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                }
+            thread_index = int(str(thread_id)[1:])
+            review_id = f"R{thread_index // 5}"
+            return {
+                "pr_node_id": "PR1",
+                "pr_state": {
+                    "state": "OPEN",
+                    "headRefOid": "a" * 40,
+                    "autoMergeRequest": None,
+                },
+                "thread": {
+                    "id": thread_id,
+                    "isResolved": False,
+                    "path": "module.py",
+                    "line": 1,
+                    "side": "RIGHT",
+                    "pullRequest": {
+                        "id": "PR1",
+                        "number": 7,
+                        "repository": {"name": "repo-a", "owner": {"login": "org"}},
+                    },
+                },
+                "comments": {
+                    "nodes": [
+                        {
+                            "id": f"C{thread_id}",
+                            "body": f"Finding for {thread_id}.",
+                            "viewerDidAuthor": False,
+                            "author": {"login": "reviewer", "__typename": "User"},
+                            "pullRequestReview": {
+                                "id": review_id,
+                                "state": "COMMENTED",
+                                "body": review_bodies[review_id],
+                                "commit": {"oid": "a" * 40},
+                            },
+                        },
+                        {
+                            "id": f"D{thread_id}",
+                            "body": f"Reply for {thread_id}.",
+                            "viewerDidAuthor": False,
+                            "author": {"login": "author", "__typename": "User"},
+                            "pullRequestReview": None,
+                        },
+                    ],
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                },
+            }
+
+        monkeypatch.setattr(adapter, "_graphql", _page)
+
+        threads = adapter.list_unresolved_review_threads(7)
+
+        assert sorted(thread["id"] for thread in threads) == sorted(
+            f"T{index}" for index in range(25)
+        )
+        for thread in threads:
+            assert "review_body" not in thread
+            assert all("review_body" not in comment for comment in thread["comments"])
+
     def test_thread_snapshot_validator_rejects_duplicate_comment_ids(self) -> None:
         """A replayed comment page cannot pass the final snapshot proof."""
         thread = {
