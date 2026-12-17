@@ -2329,16 +2329,20 @@ class TestRepoScoping:
     def test_review_thread_snapshot_omits_repeated_review_bodies(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command_runner: MagicMock
     ) -> None:
-        """Five multi-finding reviews with 25 open threads fit the snapshot bound.
+        """25 open threads across five 8 KB review bodies fit the snapshot bound.
 
-        Regression for #3952: repeating one review body on each owned thread
-        and comment exhausted THREAD_SNAPSHOT_MAX_BYTES.
+        Regression for #3952: each review body was stored on every comment and
+        again on the thread. Repeating 5 * 8 KB on 25 threads exceeded the
+        192 KB snapshot cap. The normalized records must carry no review_body.
         """
         adapter = PipelineGitHub(
             "org", repo="repo-a", repo_root=tmp_path, command_runner=command_runner
         )
         monkeypatch.setattr(adapter, "gh_pr_state", lambda _pr: _open_pr_identity())
         review_bodies = {f"R{index}": "x" * 8000 for index in range(5)}
+        # The duplicated bodies alone exceed the cap: 5 reviews x 5 threads x
+        # 2 copies (comment and thread) x 8 KB > 192 KB.
+        assert len(review_bodies) * 5 * 2 * 8000 > queries_mod.THREAD_SNAPSHOT_MAX_BYTES
 
         def _page(_query: Any, **fields: Any) -> dict[str, Any]:
             thread_id = fields.get("threadId")
@@ -2381,7 +2385,14 @@ class TestRepoScoping:
                                 "body": review_bodies[review_id],
                                 "commit": {"oid": "a" * 40},
                             },
-                        }
+                        },
+                        {
+                            "id": f"D{thread_id}",
+                            "body": f"Reply for {thread_id}.",
+                            "viewerDidAuthor": False,
+                            "author": {"login": "author", "__typename": "User"},
+                            "pullRequestReview": None,
+                        },
                     ],
                     "pageInfo": {"hasNextPage": False, "endCursor": None},
                 },
@@ -2394,8 +2405,9 @@ class TestRepoScoping:
         assert sorted(thread["id"] for thread in threads) == sorted(
             f"T{index}" for index in range(25)
         )
-        assert "review_body" not in threads[0]
-        assert "review_body" not in threads[0]["comments"][0]
+        for thread in threads:
+            assert "review_body" not in thread
+            assert all("review_body" not in comment for comment in thread["comments"])
 
     def test_thread_snapshot_validator_rejects_duplicate_comment_ids(self) -> None:
         """A replayed comment page cannot pass the final snapshot proof."""

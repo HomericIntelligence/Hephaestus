@@ -22,7 +22,7 @@ def admitted_review_comment(
     *,
     author: str,
     author_type: str,
-    review: tuple[str | None, str | None, str, str],
+    review: tuple[str | None, str | None, str],
     comment_count: int,
     current_bytes: int,
 ) -> tuple[dict[str, object], int] | None:
@@ -33,7 +33,7 @@ def admitted_review_comment(
     """
     if comment_count >= THREAD_COMMENT_MAX:
         return None
-    review_id, review_state, _review_body, review_commit_sha = review
+    review_id, review_state, review_commit_sha = review
     normalized = {
         "id": comment["id"],
         "body": comment["body"],
@@ -309,7 +309,6 @@ class PipelineGitHubReviews(_PipelineGitHubHost):
                 body = comment.get("body")
                 review_id = review.get("id") if isinstance(review, dict) else ""
                 review_state = review.get("state") if isinstance(review, dict) else ""
-                review_body = review.get("body") if isinstance(review, dict) else ""
                 review_commit_sha = commit.get("oid") if isinstance(commit, dict) else ""
                 if (
                     not isinstance(comment_id, str)
@@ -320,7 +319,6 @@ class PipelineGitHubReviews(_PipelineGitHubHost):
                     or not isinstance(comment.get("viewerDidAuthor"), bool)
                     or not isinstance(review_id, str)
                     or not isinstance(review_state, str)
-                    or not isinstance(review_body, str)
                     or not isinstance(review_commit_sha, str)
                 ):
                     return None
@@ -331,7 +329,7 @@ class PipelineGitHubReviews(_PipelineGitHubHost):
                     comment,
                     author=author,
                     author_type=author_type,
-                    review=(review_id, review_state, review_body, review_commit_sha),
+                    review=(review_id, review_state, review_commit_sha),
                     comment_count=len(comments),
                     current_bytes=comment_bytes,
                 )
