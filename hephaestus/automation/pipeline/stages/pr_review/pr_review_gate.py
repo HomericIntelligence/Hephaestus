@@ -135,7 +135,6 @@ class PrReviewGate(_PrReviewHost):
             item.issue,
             reason,
         )
-        item.payload["review_coverage_uncovered_reason"] = reason
         if emit_metric:
             emit_coverage_uncovered(ctx, site="gate", reason=reason)
         if item.pr is not None:

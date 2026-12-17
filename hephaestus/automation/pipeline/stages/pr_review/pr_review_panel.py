@@ -31,7 +31,6 @@ from hephaestus.automation.observability import (
     emit_panel_participant_success,
     emit_panel_recovery,
     emit_panel_round_start,
-    normalize_failure_class,
 )
 from hephaestus.automation.panels import default_panel
 from hephaestus.automation.prompts.pr_review import (
@@ -153,9 +152,13 @@ def _emit_incompatible_once(
         separators=(",", ":"),
     )
     marker = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
-    if item.payload.get(PANEL_INCOMPATIBLE_REPORTED_KEY) == marker:
+    seen = item.payload.get(PANEL_INCOMPATIBLE_REPORTED_KEY)
+    if not isinstance(seen, set):
+        seen = set()
+        item.payload[PANEL_INCOMPATIBLE_REPORTED_KEY] = seen
+    if marker in seen:
         return
-    item.payload[PANEL_INCOMPATIBLE_REPORTED_KEY] = marker
+    seen.add(marker)
     emit_panel_recovery(ctx, stage=STAGE_PR_REVIEW, outcome="incompatible")
 
 
@@ -626,7 +629,7 @@ def _bounded_failure_class(error: str | None) -> str:
         return "provider_unavailable"
     if "session" in text:
         return "agent_job_failed"
-    return normalize_failure_class("agent_error")
+    return "agent_error"
 
 
 def record_job_result(  # noqa: C901 - participant and aggregate branches share bounds

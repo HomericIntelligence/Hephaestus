@@ -179,7 +179,10 @@ A missing journal, a changed source digest, an unsupported schema, a changed
 policy, an unreadable record, or an expired deadline makes the round
 incompatible. The host emits
 `hephaestus_review_recovery_total{stage,outcome="incompatible"}` and starts a
-fresh panel. The fresh round emits `round_start_total{stage,source="fresh"}`.
+fresh panel. A fresh round emits `round_start_total{stage,source="fresh"}` when
+that round identity has not already been reported in this process. A
+same-identity fresh restart after a compatible round does not add another
+start.
 
 Plan review can also reject a round when the canonical plan changes during the
 panel. It records the incompatible recovery and returns to planning. A changed

@@ -1121,11 +1121,16 @@ def _panel_round_id(item: WorkItem, ctx: StageContext, source: ReviewSourceSnaps
     return f"{prefix}-r{source.plan_revision}"
 
 
-def _panel_incompatible_marker(round_id: str, source_digest: str, policy: Any) -> str:
+def _panel_incompatible_marker(round_id: str, source_digest: str, policy: Any, cause: str) -> str:
     """Return one bounded dedup marker for an incompatible panel recovery."""
     policy_payload = policy.to_dict() if hasattr(policy, "to_dict") else policy
     encoded = json.dumps(
-        {"round_id": round_id, "source_digest": source_digest, "policy": policy_payload},
+        {
+            "round_id": round_id,
+            "source_digest": source_digest,
+            "policy": policy_payload,
+            "cause": cause,
+        },
         sort_keys=True,
         separators=(",", ":"),
         default=str,
@@ -1140,12 +1145,17 @@ def _emit_panel_incompatible_once(
     round_id: str,
     source_digest: str,
     policy: Any,
+    cause: str,
 ) -> None:
-    """Emit an incompatible recovery once per round, source, and policy."""
-    marker = _panel_incompatible_marker(round_id, source_digest, policy)
-    if item.payload.get(_PANEL_INCOMPATIBLE_REPORTED_KEY) == marker:
+    """Emit an incompatible recovery once per round, source, policy, and cause."""
+    marker = _panel_incompatible_marker(round_id, source_digest, policy, cause)
+    seen = item.payload.get(_PANEL_INCOMPATIBLE_REPORTED_KEY)
+    if not isinstance(seen, set):
+        seen = set()
+        item.payload[_PANEL_INCOMPATIBLE_REPORTED_KEY] = seen
+    if marker in seen:
         return
-    item.payload[_PANEL_INCOMPATIBLE_REPORTED_KEY] = marker
+    seen.add(marker)
     emit_panel_recovery(ctx, stage=STAGE_PLAN_REVIEW, outcome="incompatible")
 
 
@@ -1753,6 +1763,7 @@ class PlanReviewStage(Stage):
                     round_id=stored_round_id,
                     source_digest=source.content_digest,
                     policy=policy,
+                    cause="canonical_plan_changed",
                 )
                 _clear_panel_round(item)
                 return StageOutcome(Disposition.FAIL_BACK, "plan_changed")
@@ -1780,6 +1791,7 @@ class PlanReviewStage(Stage):
                 round_id=stored_round_id,
                 source_digest=source.content_digest,
                 policy=policy,
+                cause="resume_rejected",
             )
             panel = self._start_panel(item, ctx, policy, source)
         item.payload[_PANEL_STATE_KEY] = panel.to_dict()
@@ -1917,7 +1929,7 @@ class PlanReviewStage(Stage):
                 slot_key = str(current.get("slot_key") or "")
                 panel = panel.record_reviewer_failure(
                     slot_key=slot_key,
-                    failure_class=failure_class,
+                    failure_class=bounded_failure,
                     retryable=True,
                     now_epoch_seconds=int(ctx.now()),
                 )
@@ -1931,7 +1943,7 @@ class PlanReviewStage(Stage):
                     emit_panel_participant_retry(ctx, stage=STAGE_PLAN_REVIEW, slot=slot_key)
                 return panel
             panel = panel.record_aggregator_failure(
-                failure_class=failure_class,
+                failure_class=bounded_failure,
                 retryable=True,
                 now_epoch_seconds=int(ctx.now()),
             )
