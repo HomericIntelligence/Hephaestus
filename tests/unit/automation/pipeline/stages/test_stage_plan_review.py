@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from hephaestus.agents.execution_policy import AgentRole, SessionLifecycle
+from hephaestus.agents.invocation_config import session_uuid
 from hephaestus.agents.model_selection import AgentModelSelection
 from hephaestus.agents.pi_session import create_pi_binding
 from hephaestus.agents.selection import AgentSpec
@@ -3906,6 +3907,9 @@ class TestPlanReviewPanelFollowups:
         job = second.job
         assert isinstance(job, AgentJob)
         assert job.session_key != before.session_key
+        assert session_uuid(
+            job.repo, job.issue, job.session_key, job.model, cwd=job.cwd
+        ) != session_uuid(job.repo, job.issue, before.session_key, job.model, cwd=job.cwd)
         assert job.resume_session_id is None
         assert job.execution_request is not None
         assert job.execution_request.lifecycle is SessionLifecycle.START_NEW
@@ -3924,6 +3928,19 @@ class TestPlanReviewPanelFollowups:
         assert isinstance(second_aggregate, JobRequest)
         assert isinstance(second_aggregate.job, AgentJob)
         assert second_aggregate.job.session_key != first_aggregate.job.session_key
+        assert session_uuid(
+            second_aggregate.job.repo,
+            second_aggregate.job.issue,
+            second_aggregate.job.session_key,
+            second_aggregate.job.model,
+            cwd=second_aggregate.job.cwd,
+        ) != session_uuid(
+            first_aggregate.job.repo,
+            first_aggregate.job.issue,
+            first_aggregate.job.session_key,
+            first_aggregate.job.model,
+            cwd=first_aggregate.job.cwd,
+        )
 
     def test_aggregator_failure_writes_no_label_and_charges_no_round(
         self, make_ctx: Any, make_work_item: Any, tmp_path: Path

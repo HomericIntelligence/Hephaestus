@@ -390,3 +390,25 @@ def test_panel_start_rejects_an_empty_session_epoch() -> None:
             now_epoch_seconds=1000,
             session_epoch="   ",
         )
+
+
+@pytest.mark.parametrize("invalid", ["epoch:1", "epoch/1", "epoch 1"])
+def test_panel_start_rejects_a_malformed_session_epoch(invalid: str) -> None:
+    """An epoch character outside [A-Za-z0-9._-] cannot build a valid key."""
+    policy = default_panel(AgentSpec(agent="codex"))
+    source = ReviewSourceSnapshot(
+        source_kind="plan",
+        snapshot_id="plan-7",
+        content_digest="a" * 64,
+        plan_revision=7,
+    )
+
+    with pytest.raises(ReviewPanelError, match="session epoch"):
+        ReviewPanel.start(
+            round_id="round-3",
+            policy=policy,
+            source=source,
+            context="ctx",
+            now_epoch_seconds=1000,
+            session_epoch=invalid,
+        )
