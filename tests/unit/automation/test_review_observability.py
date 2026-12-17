@@ -359,6 +359,16 @@ def test_pr_review_panel_round_start_resume_and_completion(tmp_path: Path) -> No
         )
         == 1.0
     )
+    again = PrReviewStage()._complete_panel(item, ctx, session, pr_review_panel.PANEL_SCOPE_REVIEW)
+    assert isinstance(again, Continue)
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_panel_round_complete_total",
+            stage=STAGE_PR_REVIEW,
+        )
+        == 1.0
+    )
 
     item.payload["pr_diff"] = _OTHER_DIFF
     pr_review_panel.start_or_resume_panel(item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW)
@@ -453,6 +463,31 @@ def test_fresh_panel_restart_counts_one_fresh_start(tmp_path: Path) -> None:
             "hephaestus_review_panel_round_start_total",
             stage=STAGE_PR_REVIEW,
             source="fresh",
+        )
+        == 1.0
+    )
+
+
+def test_pr_review_incompatible_recovery_counts_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repeated identical incompatible recovery emits one counter increment."""
+    registry = MetricsRegistry()
+    ctx, _ = _make_ctx(tmp_path, registry)
+    item = _make_item()
+    pr_review_panel.start_or_resume_panel(item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW)
+    item.payload["pr_diff"] = _OTHER_DIFF
+    monkeypatch.setattr(pr_review_panel, "save_journal", lambda *args, **kwargs: None)
+
+    pr_review_panel.start_or_resume_panel(item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW)
+    pr_review_panel.start_or_resume_panel(item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW)
+
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_recovery_total",
+            stage=STAGE_PR_REVIEW,
+            outcome="incompatible",
         )
         == 1.0
     )
@@ -877,6 +912,62 @@ def test_merge_admission_uncovered_metric(tmp_path: Path) -> None:
     )
 
 
+def test_coverage_reason_domains_are_family_specific(tmp_path: Path) -> None:
+    """Each coverage counter accepts only the reasons its call sites emit."""
+    registry = MetricsRegistry()
+    ctx, _ = _make_ctx(tmp_path, registry)
+
+    emit_coverage_full_fallback(ctx, reason="merge admission uncovered")
+    emit_coverage_uncovered(ctx, site="gate", reason="no compatible coverage record")
+    emit_coverage_full_fallback(ctx, reason="no compatible coverage record")
+    emit_coverage_uncovered(ctx, site="gate", reason="coverage evaluation failed")
+    emit_coverage_uncovered(ctx, site="merge_admission", reason="merge admission uncovered")
+
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_coverage_full_fallback_total",
+            reason="no compatible coverage record",
+        )
+        == 1.0
+    )
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_coverage_full_fallback_total",
+            reason="merge admission uncovered",
+        )
+        == 0.0
+    )
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_coverage_uncovered_total",
+            site="gate",
+            reason="no compatible coverage record",
+        )
+        == 0.0
+    )
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_coverage_uncovered_total",
+            site="gate",
+            reason="coverage evaluation failed",
+        )
+        == 1.0
+    )
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_coverage_uncovered_total",
+            site="merge_admission",
+            reason="merge admission uncovered",
+        )
+        == 1.0
+    )
+
+
 def test_publication_metric_records_ok_and_failed(tmp_path: Path) -> None:
     """A publication emits one result: ok on success, failed on exhaustion."""
     registry = MetricsRegistry()
@@ -1053,6 +1144,116 @@ def test_plan_review_panel_round_slot_aggregation_and_completion_metrics(
             registry,
             "hephaestus_review_panel_round_complete_total",
             stage=STAGE_PLAN_REVIEW,
+        )
+        == 1.0
+    )
+    repeated = stage._panel_accept_completed_round(item, ctx, panel)
+    assert isinstance(repeated, Continue)
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_panel_round_complete_total",
+            stage=STAGE_PLAN_REVIEW,
+        )
+        == 1.0
+    )
+
+
+def test_plan_review_cancel_and_incompatible_recovery_count_once(tmp_path: Path) -> None:
+    """Plan-review cancel and incompatible recovery are latched per cause."""
+    registry = MetricsRegistry()
+    ctx, _ = _make_ctx(tmp_path, registry)
+    ctx = replace(ctx, artifact_store=SimpleNamespace(issue_comments=lambda _issue: []))
+    stage = PlanReviewStage()
+    policy = _policy()
+
+    cancel_item = WorkItem(
+        repo="test-repo",
+        kind=ItemKind.ISSUE,
+        issue=705,
+        stage=StageName.PLAN_REVIEW,
+        state="REVIEW_WAIT",
+    )
+    cancel_item.payload.update({"plan_text": "Plan v1", "plan_revision": 1})
+    source = plan_review_module._panel_source(cancel_item)
+    panel = stage._start_panel(cancel_item, ctx, policy, source)
+    cancelled_state = panel.cancel().to_dict()
+    cancel_item.payload[plan_review_module._PANEL_STATE_KEY] = cancelled_state
+
+    first_cancel = stage._panel_review_step(cancel_item, ctx)
+    assert first_cancel == StageOutcome(Disposition.BLOCKED, "plan review panel cancelled")
+    cancel_item.payload[plan_review_module._PANEL_STATE_KEY] = cancelled_state
+    second_cancel = stage._panel_review_step(cancel_item, ctx)
+    assert second_cancel == StageOutcome(Disposition.BLOCKED, "plan review panel cancelled")
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_panel_round_cancel_total",
+            stage=STAGE_PLAN_REVIEW,
+        )
+        == 1.0
+    )
+
+    change_item = WorkItem(
+        repo="test-repo",
+        kind=ItemKind.ISSUE,
+        issue=706,
+        stage=StageName.PLAN_REVIEW,
+        state="REVIEW_WAIT",
+    )
+    change_item.payload.update({"plan_text": "Plan v1", "plan_revision": 1})
+    original_source = plan_review_module._panel_source(change_item)
+    original_state = stage._start_panel(change_item, ctx, policy, original_source).to_dict()
+    change_item.payload["plan_text"] = "Plan changed"
+    changed = stage._panel_review_step(change_item, ctx)
+    assert changed == StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+    change_item.payload[plan_review_module._PANEL_STATE_KEY] = original_state
+    stage._panel_review_step(change_item, ctx)
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_recovery_total",
+            stage=STAGE_PLAN_REVIEW,
+            outcome="incompatible",
+        )
+        == 1.0
+    )
+
+
+def test_plan_review_session_lost_normalizes_to_agent_job_failed(tmp_path: Path) -> None:
+    """Lost-session failures share the PR-review bounded failure class."""
+    registry = MetricsRegistry()
+    ctx, _ = _make_ctx(tmp_path, registry)
+    ctx = replace(ctx, artifact_store=SimpleNamespace(issue_comments=lambda _issue: []))
+    item = WorkItem(
+        repo="test-repo",
+        kind=ItemKind.ISSUE,
+        issue=707,
+        stage=StageName.PLAN_REVIEW,
+        state="REVIEW_WAIT",
+    )
+    item.payload.update({"plan_text": "Plan v1", "plan_revision": 1})
+    source = plan_review_module._panel_source(item)
+    stage = PlanReviewStage()
+    policy = _policy()
+    panel = stage._start_panel(item, ctx, policy, source)
+    item.payload[plan_review_module._PANEL_CURRENT_KEY] = {
+        "kind": "participant",
+        "slot_key": "slot-0",
+        "stream_key": "",
+    }
+
+    stage.on_job_done(item, JobResult(ok=False, session_lost=True, error="lost"), ctx)
+    assert item.payload[plan_review_module._PANEL_FAILURE_KEY]["class"] == "agent_job_failed"
+    stage._panel_apply_result(item, ctx, panel, policy)
+
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_panel_participant_failure_total",
+            stage=STAGE_PLAN_REVIEW,
+            slot="slot-0",
+            failure_class="agent_job_failed",
         )
         == 1.0
     )

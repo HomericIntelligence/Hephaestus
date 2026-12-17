@@ -411,6 +411,9 @@ _REVIEWED_PLAN_COMMENT_BODY = "reviewed_plan_comment_body"
 _PANEL_STATE_KEY = "plan_review_panel_state"
 _PANEL_ROUND_ID_KEY = "plan_review_panel_round_id"
 _PANEL_ROUND_REPORTED_KEY = "plan_review_panel_round_reported"
+_PANEL_CANCEL_REPORTED_KEY = "plan_review_panel_cancel_reported"
+_PANEL_COMPLETE_REPORTED_KEY = "plan_review_panel_complete_reported"
+_PANEL_INCOMPATIBLE_REPORTED_KEY = "plan_review_panel_incompatible_reported"
 _PANEL_CURRENT_KEY = "plan_review_panel_current"
 _PANEL_RAW_KEY = "plan_review_panel_raw"
 _PANEL_FAILURE_KEY = "plan_review_panel_failure"
@@ -1118,6 +1121,34 @@ def _panel_round_id(item: WorkItem, ctx: StageContext, source: ReviewSourceSnaps
     return f"{prefix}-r{source.plan_revision}"
 
 
+def _panel_incompatible_marker(round_id: str, source_digest: str, policy: Any) -> str:
+    """Return one bounded dedup marker for an incompatible panel recovery."""
+    policy_payload = policy.to_dict() if hasattr(policy, "to_dict") else policy
+    encoded = json.dumps(
+        {"round_id": round_id, "source_digest": source_digest, "policy": policy_payload},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
+
+
+def _emit_panel_incompatible_once(
+    item: WorkItem,
+    ctx: StageContext,
+    *,
+    round_id: str,
+    source_digest: str,
+    policy: Any,
+) -> None:
+    """Emit an incompatible recovery once per round, source, and policy."""
+    marker = _panel_incompatible_marker(round_id, source_digest, policy)
+    if item.payload.get(_PANEL_INCOMPATIBLE_REPORTED_KEY) == marker:
+        return
+    item.payload[_PANEL_INCOMPATIBLE_REPORTED_KEY] = marker
+    emit_panel_recovery(ctx, stage=STAGE_PLAN_REVIEW, outcome="incompatible")
+
+
 def _clear_panel_round(item: WorkItem) -> None:
     """Discard panel state so the next plan starts a complete new panel."""
     for key in (
@@ -1713,7 +1744,16 @@ class PlanReviewStage(Stage):
                     "rejecting the round",
                     item.issue,
                 )
-                emit_panel_recovery(ctx, stage=STAGE_PLAN_REVIEW, outcome="incompatible")
+                stored_round_id = str(raw_state.get("round_id") or "") or _panel_round_id(
+                    item, ctx, source
+                )
+                _emit_panel_incompatible_once(
+                    item,
+                    ctx,
+                    round_id=stored_round_id,
+                    source_digest=source.content_digest,
+                    policy=policy,
+                )
                 _clear_panel_round(item)
                 return StageOutcome(Disposition.FAIL_BACK, "plan_changed")
         try:
@@ -1731,7 +1771,16 @@ class PlanReviewStage(Stage):
                 item.issue,
                 exc,
             )
-            emit_panel_recovery(ctx, stage=STAGE_PLAN_REVIEW, outcome="incompatible")
+            stored_round_id = (
+                str(raw_state.get("round_id") or "") if isinstance(raw_state, dict) else ""
+            ) or _panel_round_id(item, ctx, source)
+            _emit_panel_incompatible_once(
+                item,
+                ctx,
+                round_id=stored_round_id,
+                source_digest=source.content_digest,
+                policy=policy,
+            )
             panel = self._start_panel(item, ctx, policy, source)
         item.payload[_PANEL_STATE_KEY] = panel.to_dict()
         panel = self._panel_apply_result(item, ctx, panel, policy)
@@ -1740,8 +1789,11 @@ class PlanReviewStage(Stage):
         if panel.progress.phase == "complete":
             return self._panel_accept_completed_round(item, ctx, panel)
         if panel.progress.phase == "cancelled":
+            round_id = panel.round_id
             _clear_panel_round(item)
-            emit_panel_round_cancel(ctx, stage=STAGE_PLAN_REVIEW)
+            if round_id and item.payload.get(_PANEL_CANCEL_REPORTED_KEY) != round_id:
+                item.payload[_PANEL_CANCEL_REPORTED_KEY] = round_id
+                emit_panel_round_cancel(ctx, stage=STAGE_PLAN_REVIEW)
             return StageOutcome(Disposition.BLOCKED, "plan review panel cancelled")
         if panel.progress.phase == "failed":
             failure = panel.progress.failure_class or "failed"
@@ -2327,13 +2379,20 @@ class PlanReviewStage(Stage):
                     completion_state="completed",
                 )
                 panel = panel.accept_participant(result)
+                emit_panel_participant_success(ctx, stage=STAGE_PLAN_REVIEW, slot=slot_key)
             else:
                 if len(text) > policy.aggregate_output_max_chars:
-                    return panel.record_aggregator_failure(
+                    panel = panel.record_aggregator_failure(
                         failure_class="aggregate_output_too_large",
                         retryable=True,
                         now_epoch_seconds=int(ctx.now()),
                     )
+                    emit_panel_aggregation_failure(
+                        ctx,
+                        stage=STAGE_PLAN_REVIEW,
+                        failure_class="aggregate_output_too_large",
+                    )
+                    return panel
                 panel = self._panel_accept_aggregate_text(item, ctx, panel, text)
                 if panel.progress.phase == "aggregating":
                     return panel
@@ -2369,7 +2428,10 @@ class PlanReviewStage(Stage):
         canonical = panel.completed_round
         if canonical is None:
             return StageOutcome(Disposition.BLOCKED, "plan review panel has no aggregate")
-        emit_panel_round_complete(ctx, stage=STAGE_PLAN_REVIEW)
+        round_id = panel.round_id
+        if round_id and item.payload.get(_PANEL_COMPLETE_REPORTED_KEY) != round_id:
+            item.payload[_PANEL_COMPLETE_REPORTED_KEY] = round_id
+            emit_panel_round_complete(ctx, stage=STAGE_PLAN_REVIEW)
         parsed = parse_plan_review_verdict(canonical.body)
         if parsed.is_error:
             return _reviewer_failure(item, "invalid aggregate plan review verdict")
@@ -3580,7 +3642,7 @@ class PlanReviewStage(Stage):
                 if store is not None and stream_key:
                     store.mark_stream_recovery_required(stream_key)
                 item.payload[_PANEL_FAILURE_KEY] = {
-                    "class": "session_lost",
+                    "class": "agent_job_failed",
                     "error": "panel session lost",
                 }
                 return
@@ -3590,7 +3652,7 @@ class PlanReviewStage(Stage):
                 except PlanReviewSessionLostError:
                     store.mark_stream_recovery_required(stream_key)
                     item.payload[_PANEL_FAILURE_KEY] = {
-                        "class": "session_lost",
+                        "class": "agent_job_failed",
                         "error": "panel session identity changed",
                     }
                     return

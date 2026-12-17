@@ -218,9 +218,9 @@ a warning and does not stop a review round.
 | `hephaestus_review_panel_aggregation_failure_total` | counter | `stage`: `plan-review`, `pr-review`; `failure_class`: 12 bounded classes | 24 | Failed aggregations by stage and failure class. |
 | `hephaestus_review_panel_deadline_expiry_total` | counter | `stage`: `plan-review`, `pr-review` | 2 | Expired review-panel round deadlines by stage. |
 | `hephaestus_review_panel_publication_total` | counter | `stage`: `plan-review`, `pr-review`; `result`: `ok`, `failed` | 4 | Host review publication results by stage. |
-| `hephaestus_review_coverage_decision_total` | counter | `decision`: `unchanged`, `delta`, `base_interaction`; `reason`: 4 reachable `(decision, reason)` pairs from the 13-value reason domain | 4 | Reuse-capable coverage decisions by kind and reason. |
-| `hephaestus_review_coverage_full_fallback_total` | counter | `reason`: 13 bounded reasons | 6 | Conservative full-review fallbacks by reason. |
-| `hephaestus_review_coverage_uncovered_total` | counter | `site`: `gate`, `merge_admission`; `reason`: 13 bounded reasons | 26 | Uncovered-content admission refusals without a coverage decision, or at merge admission, by site and reason. |
+| `hephaestus_review_coverage_decision_total` | counter | `decision`: `unchanged`, `delta`, `base_interaction`; `reason`: 4 reachable `(decision, reason)` pairs | 4 | Reuse-capable coverage decisions by kind and reason. |
+| `hephaestus_review_coverage_full_fallback_total` | counter | `reason`: 6 full-review reasons | 6 | Conservative full-review fallbacks by reason. |
+| `hephaestus_review_coverage_uncovered_total` | counter | `site`: `gate`, `merge_admission`; `reason`: 3 reachable `(site, reason)` pairs (2 gate fail-closed, 1 merge-admission) | 6 | Uncovered-content admission refusals without a coverage decision, or at merge admission, by site and reason. |
 | `hephaestus_review_recovery_total` | counter | `stage`: `plan-review`, `pr-review`; `outcome`: `compatible`, `incompatible` | 4 | Review-panel state recoveries by stage and outcome. |
 | `hephaestus_metrics_series_overflow_total` | counter | `family`: overflowing registered metric-family name | one per overflowing family | New metric-series updates discarded after a family cap. |
 
@@ -229,18 +229,22 @@ The bounded review `failure_class` values are `agent_error`,
 `empty_aggregate`, `invalid_request`, `aggregate_input_exceeded`,
 `aggregate_output_too_large`, `invalid_verdict`, `deadline_exceeded`, and
 `other`. The bounded coverage `reason` values are the six full-review reasons
-from `review_coverage.py`, its one unchanged reason, its two base-interaction
-reasons, its delta reason, the two gate fail-closed reasons, and the merge
-admission fallback reason. An invalid review metric label is a warning no-op.
+from `review_coverage.py`, its two unchanged reasons, its one base-interaction
+reason, its delta reason, the two gate fail-closed reasons, and the merge
+admission fallback reason: 13 values in total. An invalid review metric label
+is a warning no-op.
 
 Each review event counts once. A coverage decision counts in the decision or
 full-fallback family; the matching gate refusal counts as uncovered only when
 no decision exists (a missing snapshot or a failed evaluation). A deadline
 expiry also records a participant or aggregation failure with
 `failure_class="deadline_exceeded"`. A host publication counts one result: `ok`
-on success, or `failed` when its retry budget is exhausted. A round reports
-one start and one compatible recovery per process; repeated resumes of the same
-round do not increase either series.
+on success, or `failed` when its retry budget is exhausted. Dedup markers on
+the work item limit panel emissions for one round identity: one round start,
+one compatible recovery, one incompatible recovery per distinct cause, one
+cancellation, and one completion while the markers remain. Repeated resumes,
+identical incompatible retries, and re-entered completion or cancel paths do
+not increase those counters.
 
 Every metric family has a cap. The registry default is 100 series, while
 pipeline families above use the smaller explicit caps shown here. An admitted

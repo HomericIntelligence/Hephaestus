@@ -44,7 +44,7 @@ _FAILURE_CLASS_LABELS: Final[frozenset[str]] = frozenset(
         "other",
     }
 )
-_REASON_LABELS: Final[frozenset[str]] = frozenset(
+_FULL_REASON_LABELS: Final[frozenset[str]] = frozenset(
     {
         "no compatible coverage record",
         "coverage record belongs to a different pull request",
@@ -52,16 +52,23 @@ _REASON_LABELS: Final[frozenset[str]] = frozenset(
         "the canonical review is not readable",
         "the current snapshot evidence is incomplete",
         "the changed content cannot be mapped to a safe delta",
+    }
+)
+_DECISION_REASON_LABELS: Final[frozenset[str]] = frozenset(
+    {
         "the current content and base interaction are covered",
         "the base moved without changing content that the pull request uses",
         "the base changed content that the pull request uses",
         "the head changed in a classifiable text-only way",
+    }
+)
+_UNCOVERED_REASON_LABELS: Final[frozenset[str]] = frozenset(
+    {
         "the current review content was not captured",
         "coverage evaluation failed",
         "merge admission uncovered",
     }
 )
-
 _ROUND_START = "hephaestus_review_panel_round_start_total"
 _ROUND_COMPLETE = "hephaestus_review_panel_round_complete_total"
 _ROUND_CANCEL = "hephaestus_review_panel_round_cancel_total"
@@ -144,18 +151,18 @@ _METRIC_SPECS: Final[dict[str, _MetricSpec]] = {
     ),
     _COVERAGE_DECISION: _MetricSpec(
         "Review coverage decisions by kind and reason.",
-        {"decision": _DECISION_LABELS, "reason": _REASON_LABELS},
+        {"decision": _DECISION_LABELS, "reason": _DECISION_REASON_LABELS},
         4,
     ),
     _COVERAGE_FULL_FALLBACK: _MetricSpec(
         "Review coverage full-review fallbacks by reason.",
-        {"reason": _REASON_LABELS},
+        {"reason": _FULL_REASON_LABELS},
         6,
     ),
     _COVERAGE_UNCOVERED: _MetricSpec(
         "Uncovered review content refused without a coverage decision, or at merge admission.",
-        {"site": _SITE_LABELS, "reason": _REASON_LABELS},
-        26,
+        {"site": _SITE_LABELS, "reason": _UNCOVERED_REASON_LABELS},
+        6,
     ),
     _RECOVERY: _MetricSpec(
         "Review-panel state recoveries by stage and outcome.",

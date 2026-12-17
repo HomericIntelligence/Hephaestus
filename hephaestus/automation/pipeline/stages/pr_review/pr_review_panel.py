@@ -96,6 +96,10 @@ PANEL_PENDING_KEY = "review_panel_job_pending"
 PANEL_ROUND_REPORTED_KEY = "review_panel_round_reported"
 # Last round whose cancellation was counted, so a latched cancel counts once.
 PANEL_CANCEL_REPORTED_KEY = "review_panel_cancel_reported"
+# Last round whose completion was counted, so re-entry counts once.
+PANEL_COMPLETE_REPORTED_KEY = "review_panel_complete_reported"
+# Last incompatible recovery cause counted, so a repeated mismatch counts once.
+PANEL_INCOMPATIBLE_REPORTED_KEY = "review_panel_incompatible_reported"
 
 _MAX_DIFF_CHARS = 120_000
 _MAX_THREADS_CHARS = 40_000
@@ -126,6 +130,33 @@ def panel_round_id(pr_number: int, head_object_id: str, scope: str) -> str:
     failure, so a new round never inherits a completed record.
     """
     return f"pr-{pr_number}-{head_object_id[:12]}-{scope}"
+
+
+def _emit_incompatible_once(
+    item: WorkItem,
+    ctx: StageContext,
+    *,
+    round_id: str,
+    policy: ReviewPanelPolicy,
+    snapshot: ReviewSourceSnapshot,
+    cause: str,
+) -> None:
+    """Emit an incompatible recovery once per round, source, policy, and cause."""
+    encoded = json.dumps(
+        {
+            "round_id": round_id,
+            "source_digest": snapshot.content_digest,
+            "policy": policy.to_dict(),
+            "cause": cause,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    marker = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
+    if item.payload.get(PANEL_INCOMPATIBLE_REPORTED_KEY) == marker:
+        return
+    item.payload[PANEL_INCOMPATIBLE_REPORTED_KEY] = marker
+    emit_panel_recovery(ctx, stage=STAGE_PR_REVIEW, outcome="incompatible")
 
 
 def panel_policy(ctx: StageContext) -> ReviewPanelPolicy:
@@ -378,7 +409,14 @@ def start_or_resume_panel(
             reason,
             "; keeping the pending publication" if pending is not None else "",
         )
-        emit_panel_recovery(ctx, stage=STAGE_PR_REVIEW, outcome="incompatible")
+        _emit_incompatible_once(
+            item,
+            ctx,
+            round_id=round_id,
+            policy=policy,
+            snapshot=snapshot,
+            cause=f"{reason}:{record.source_digest}",
+        )
     elif record is not None:
         logger.warning(
             "pr_review:%s: replacing panel journal round %s (source digest mismatch)%s",
@@ -390,7 +428,14 @@ def start_or_resume_panel(
                 else ""
             ),
         )
-        emit_panel_recovery(ctx, stage=STAGE_PR_REVIEW, outcome="incompatible")
+        _emit_incompatible_once(
+            item,
+            ctx,
+            round_id=round_id,
+            policy=policy,
+            snapshot=snapshot,
+            cause=f"source_digest_mismatch:{record.source_digest}",
+        )
     panel = ReviewPanel.start(
         round_id=round_id,
         policy=policy,
@@ -718,6 +763,8 @@ def panel_context_digest(session: PanelSession) -> str:
 
 __all__ = [
     "PANEL_CANCEL_REPORTED_KEY",
+    "PANEL_COMPLETE_REPORTED_KEY",
+    "PANEL_INCOMPATIBLE_REPORTED_KEY",
     "PANEL_PENDING_KEY",
     "PANEL_ROUND_ID_KEY",
     "PANEL_ROUND_REPORTED_KEY",

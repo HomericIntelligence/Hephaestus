@@ -36,6 +36,7 @@ from ...stage_base import _terminal_pr_outcome
 from ...summary import record_review_run
 from .pr_review_panel import (
     PANEL_CANCEL_REPORTED_KEY,
+    PANEL_COMPLETE_REPORTED_KEY,
     PANEL_PENDING_KEY,
     PANEL_ROUND_ID_KEY,
     PANEL_SCOPE_KEY,
@@ -574,7 +575,10 @@ class PrReviewJobs(_PrReviewHost):
             item.payload["review_audit_failure"] = True
             clear_panel(item, ctx)
             return Continue(next_state=EVAL)
-        emit_panel_round_complete(ctx, stage=STAGE_PR_REVIEW)
+        round_id = session.panel.round_id
+        if round_id and item.payload.get(PANEL_COMPLETE_REPORTED_KEY) != round_id:
+            item.payload[PANEL_COMPLETE_REPORTED_KEY] = round_id
+            emit_panel_round_complete(ctx, stage=STAGE_PR_REVIEW)
         item.payload.pop(PANEL_PENDING_KEY, None)
         if scope == PANEL_SCOPE_VALIDATION:
             item.payload["validation_result"] = review.body
