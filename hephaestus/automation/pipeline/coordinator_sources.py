@@ -1002,6 +1002,8 @@ class SourceCoordinator(_CoordinatorHost):
                 repo=repo,
                 issues=deque(new_issues),
                 base_sha=base_sha,
+                # Direct issue identity does not vary by nonce; the fresh
+                # value keeps the source shape identical to bootstrap.
                 run_nonce=uuid.uuid4().hex,
                 # The watch gate runs only when no wave is active, so the
                 # direct wave lease is None here. Pass it for the same source
