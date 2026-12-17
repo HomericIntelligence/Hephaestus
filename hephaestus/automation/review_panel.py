@@ -34,6 +34,7 @@ REVIEW_PANEL_STATE_SCHEMA_VERSION: Final[int] = 2
 
 _TERMINAL_PHASES: Final[frozenset[str]] = frozenset({"complete", "failed", "cancelled"})
 _FAILURE_CLASS_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+_SESSION_EPOCH_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9._-]+\Z")
 _STATE_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "schema_version",
@@ -118,7 +119,9 @@ class ReviewPanel:
             raise ReviewPanelError("The review panel state schema version is unsupported.")
         if not isinstance(self.policy, ReviewPanelPolicy):
             raise ReviewPanelError("The review panel policy is invalid.")
-        if not isinstance(self.session_epoch, str) or not self.session_epoch.strip():
+        if not isinstance(self.session_epoch, str) or not _SESSION_EPOCH_PATTERN.fullmatch(
+            self.session_epoch
+        ):
             raise ReviewPanelError("The review panel session epoch is invalid.")
         if not isinstance(self.source, ReviewSourceSnapshot):
             raise ReviewPanelError("The review panel source is invalid.")
@@ -335,7 +338,10 @@ class ReviewPanel:
                 aggregate_state="pending",
                 deadline_epoch_seconds=now + policy.round_deadline_seconds,
             )
-            if session_epoch is not None and not session_epoch.strip():
+            if session_epoch is not None and (
+                not isinstance(session_epoch, str)
+                or not _SESSION_EPOCH_PATTERN.fullmatch(session_epoch)
+            ):
                 raise ReviewPanelError("The review panel session epoch is invalid.")
             return cls(
                 round_id=round_id,

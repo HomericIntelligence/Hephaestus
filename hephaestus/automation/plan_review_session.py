@@ -142,8 +142,8 @@ def stream_session_key(stream_key: str, generation: int) -> str:
     """
     name, _, tail = stream_key.partition(":")
     cycle, _, rest = tail.partition(":")
-    if not cycle or not rest:
-        return f"{stream_key}.g{generation}"
+    if not name or not cycle or not rest:
+        raise ValueError(f"plan-review stream key is malformed: {stream_key!r}")
     return f"{name}:{cycle}.g{generation}:{rest}"
 
 

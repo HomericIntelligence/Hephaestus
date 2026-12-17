@@ -727,6 +727,13 @@ def test_stream_session_keys_are_valid_agent_identities(stream_key: str, tmp_pat
         assert session_uuid("Hephaestus", 3948, key, "", cwd=tmp_path)
 
 
+@pytest.mark.parametrize("stream_key", ["missing-colons", "plan-review:only-one"])
+def test_stream_session_key_rejects_a_malformed_key(stream_key: str) -> None:
+    """A malformed stream key raises instead of returning an invalid identity."""
+    with pytest.raises(ValueError, match="stream key is malformed"):
+        stream_session_key(stream_key, 1)
+
+
 def test_bind_stream_session_persists_the_legacy_generation_identity(tmp_path: Path) -> None:
     """Binding an unbound legacy stream records the identity the job used."""
     store = _store(tmp_path)
