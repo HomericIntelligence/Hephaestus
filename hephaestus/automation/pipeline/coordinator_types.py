@@ -429,6 +429,11 @@ class PipelineConfig:
     # They are appended so positional construction keeps every existing field.
     plan_review_panel: ReviewPanelPolicy | None = None
     pr_review_panel: ReviewPanelPolicy | None = None
+    # Optional bounded idle window for an explicit --issues scope. When set,
+    # a drained direct issue scope refreshes from open repository issues
+    # instead of exiting until the idle window expires. Appended so
+    # positional construction keeps every existing field.
+    watch_issues: int | None = None
 
     @property
     def enable_advise(self) -> bool:

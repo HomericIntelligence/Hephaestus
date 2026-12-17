@@ -6,6 +6,7 @@ from collections import deque
 from contextlib import suppress
 
 import hephaestus.automation.issue_waves as issue_waves_mod
+import hephaestus.automation.loop_repo_manager as _repo_manager
 import hephaestus.automation.pipeline.admission as _admission
 import hephaestus.automation.pipeline.coordinator_types as ct
 import hephaestus.automation.pipeline.seeding as _seeding
@@ -27,6 +28,9 @@ class SourceCoordinator(_CoordinatorHost):
     """Own bounded repository, issue, and PR source cursors."""
 
     _repo_entry_source: ct._RepoEntrySource | None
+    _idle_since: float | None
+    _watch_refresh_failed: bool
+    _excluded_issue_keys: set[tuple[str, int]]
 
     def _externalize_repo_issue_source(self, item: ct.WorkItem, source: ct.RepoIssueSource) -> bool:
         """Retire setup work and enroll its cursor in the bounded FIFO registry."""
@@ -504,6 +508,7 @@ class SourceCoordinator(_CoordinatorHost):
             )
         if entry.stage is None:
             logger.info("seed excluded: %s", entry.reason)
+            self._excluded_issue_keys.add((source.repo, issue))
             return None
         item = self._prepare_direct_item(entry, source.repo, source.base_sha, source.run_nonce)
         self._restore_learning_intents(item, entry.stage, entry.reason)
@@ -931,6 +936,93 @@ class SourceCoordinator(_CoordinatorHost):
             )
         )
 
+    def _watch_explicit_scope(self) -> bool:
+        """Refresh a watched explicit issue scope while its idle window is open.
+
+        Returns:
+            ``True`` to continue the run after rebuilding a source or waiting
+            one idle poll inside the window. ``False`` to exit when the window
+            expires, the watch mode is inactive, or the direct bootstrap never
+            finalized.
+
+        """
+        watch_seconds = self.config.watch_issues
+        if watch_seconds is None or not self.config.issues:
+            return False
+        if self._direct_scope_repo is None or self._direct_scope_base_sha is None:
+            logger.info("watched issue scope cannot refresh without a completed direct bootstrap")
+            return False
+        now = self._monotonic()
+        idle_since = self._idle_since if self._idle_since is not None else now
+        # Expiry is checked at sweep start; one sweep completes before the
+        # next check.
+        if now - idle_since >= watch_seconds:
+            logger.info("watched issue scope idle window expired after %ds", watch_seconds)
+            return False
+        repo = self._direct_scope_repo
+        base_sha = self._direct_scope_base_sha
+        try:
+            github = self._ctx_for_repo(repo).github
+            candidates = [
+                int(row["number"])
+                for row in _repo_manager._iter_open_issue_meta(
+                    self.config.org,
+                    repo,
+                    shutdown=self.shutdown,
+                    network_timeout=self.config.network_timeout,
+                )
+            ]
+            open_issues = _admission._filter_open_issues(
+                (self.config.org, repo),
+                candidates,
+                github=github,
+                deadline_s=self._monotonic() + self.config.gh_timeout,
+                shutdown=self.shutdown,
+            )
+        except Exception as exc:
+            if not self._watch_refresh_failed:
+                self._watch_refresh_failed = True
+                logger.warning(
+                    "watched issue scope refresh failed for %s: %s; check GitHub connectivity "
+                    "and retry on the next idle poll",
+                    repo,
+                    exc,
+                )
+            open_issues = []
+        else:
+            self._watch_refresh_failed = False
+        excluded = self._terminal_issue_keys | self._live_issue_keys() | self._excluded_issue_keys
+        new_issues = [
+            number
+            for number in dict.fromkeys(open_issues)
+            if number not in self.config.issues and (repo, number) not in excluded
+        ]
+        if new_issues:
+            self._direct_issue_source = ct._DirectIssueSource(
+                repo=repo,
+                issues=deque(new_issues),
+                base_sha=base_sha,
+                # Direct issue identity does not vary by nonce; the fresh
+                # value keeps the source shape identical to bootstrap.
+                run_nonce=uuid.uuid4().hex,
+                # The watch gate runs only when no wave is active, so the
+                # direct wave lease is None here. Pass it for the same source
+                # shape as the direct bootstrap.
+                wave_lease=self._direct_wave_lease,
+            )
+            logger.info(
+                "watched issue scope refreshed: admitting %d new issue(s) for %s",
+                len(new_issues),
+                repo,
+            )
+        # Deliberate watch waiting is not a stalled pipeline. Mark progress so
+        # _idle_wait resets its stall counter instead of retrying empty queues.
+        # Every idle poll waits one poll interval, including a poll that
+        # rebuilt the source.
+        self._progress = True
+        self._idle_wait()
+        return True
+
     def _reseed_if_converged(self) -> bool:
         """Re-seed repository discovery after full drain; False = stop.
 
@@ -942,13 +1034,18 @@ class SourceCoordinator(_CoordinatorHost):
         Explicit ``--issues`` or ``--prs`` selections are a finite operator
         scope, not a discovery source. Their stage queues own all retries and
         fail-backs, so a completed pass must never recreate their cursors.
+        A watched explicit ``--issues`` scope refreshes from open repository
+        issues while its bounded idle window is open.
         """
-        if self.config.issues or self.config.prs:
+        watch_active = self.config.watch_issues is not None and bool(self.config.issues)
+        if (self.config.issues or self.config.prs) and not watch_active:
             logger.info("explicit issue/PR selection drained; skipping discovery re-seed")
             return False
         if self._wave_mode_active:
             logger.info("checkpointed issue wave drained; suppressing --loops reseed")
             return False
+        if watch_active:
+            return self._watch_explicit_scope()
         if self._loops_run >= self.config.loops:
             logger.info("loop budget exhausted (%d/%d)", self._loops_run, self.config.loops)
             return False

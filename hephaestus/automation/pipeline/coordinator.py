@@ -76,6 +76,14 @@ def _require_percentage_threshold(threshold: int) -> None:
         raise ValueError("alert_queue_depth_threshold must be a percentage between 0 and 100")
 
 
+def _require_watch_config(config: ct.PipelineConfig) -> None:
+    """Reject a library watch configuration that would be inert or mixed."""
+    if config.watch_issues is not None and (
+        config.watch_issues < 1 or not config.issues or config.prs
+    ):
+        raise ValueError("watch_issues requires explicit issues, no prs, and a positive window")
+
+
 def _worker_runtime_options(
     worker_factory: Callable[..., MainWorker],
     run_identity: str,
@@ -161,6 +169,7 @@ class Coordinator(
             raise ValueError("learning_workers must be positive")
         if config.learning_queue_capacity < 1:
             raise ValueError("learning_queue_capacity must be positive")
+        _require_watch_config(config)
         _require_percentage_threshold(config.alert_queue_depth_threshold)
         self._monotonic = monotonic or time.monotonic
         self._agent_heartbeats = AgentHeartbeatRegistry(clock=self._monotonic)
@@ -325,6 +334,11 @@ class Coordinator(
         self._direct_wave_lease: ct.WaveLease | None = None
         self._wave_mode_active = False
         self._direct_scope_bootstrap_pending = False
+        self._direct_scope_repo: str | None = None
+        self._direct_scope_base_sha: str | None = None
+        self._watch_refresh_failed = False
+        self._terminal_issue_keys: set[tuple[str, int]] = set()
+        self._excluded_issue_keys: set[tuple[str, int]] = set()
         self._repo_entry_source: ct._RepoEntrySource | None = None
         self._repo_issue_sources: deque[ct._ActiveRepoIssueSource] = deque()
         # PLANNING and IMPLEMENTATION alternate only after an actual dispatch.

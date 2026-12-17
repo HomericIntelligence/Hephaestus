@@ -73,6 +73,11 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
     _event_log_disabled: bool
     _last_snapshot_emit: float | None
     _idle_since: float | None
+    _direct_scope_repo: str | None
+    _direct_scope_base_sha: str | None
+    _watch_refresh_failed: bool
+    _terminal_issue_keys: set[tuple[str, int]]
+    _excluded_issue_keys: set[tuple[str, int]]
     _grace_deadline: float | None
     _last_fair_stage: ct.StageName
     _observed_circuit_breaker_states: dict[str, str]
@@ -537,6 +542,8 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         if item.result is None or item.payload.get("_summary_recorded", False):
             return
         item.payload["_summary_recorded"] = True
+        if item.kind is work_item_mod.ItemKind.ISSUE and item.issue is not None:
+            self._terminal_issue_keys.add((item.repo, item.issue))
         self._observe_timing(item, activity=work_item_mod.PhaseActivity.ACTIVE)
         summary = work_item_mod.sanitized_terminal_summary(
             item, source_revision=self.config.source_revision
@@ -1410,6 +1417,8 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
             self._ctx_for_repo(item.repo).github.ensure_state_labels()
             self._begin_direct_pr_source(item.repo, base_sha)
             self._begin_direct_issue_source(item.repo, base_sha)
+            self._direct_scope_repo = item.repo
+            self._direct_scope_base_sha = base_sha
         except Exception as exc:
             self._direct_scope_bootstrap_pending = False
             logger.warning(

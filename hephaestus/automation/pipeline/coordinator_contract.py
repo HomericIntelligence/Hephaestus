@@ -69,6 +69,11 @@ if TYPE_CHECKING:
         auxiliary_in_flight: dict[JobHandle, WorkItem]
         _learning_work_permit_ids: set[int]
         _direct_scope_bootstrap_pending: bool
+        _direct_scope_repo: str | None
+        _direct_scope_base_sha: str | None
+        _watch_refresh_failed: bool
+        _terminal_issue_keys: set[tuple[str, int]]
+        _excluded_issue_keys: set[tuple[str, int]]
         _grace_deadline: float | None
         _immediate: bool
         _progress: bool

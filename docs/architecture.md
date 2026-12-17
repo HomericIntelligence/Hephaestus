@@ -328,6 +328,10 @@ tick does, in order:
  re-seed up to `--loops` and either exit on zero work or continue
  ([`_all_idle`](../hephaestus/automation/pipeline/coordinator.py),
  [`_reseed_if_converged`](../hephaestus/automation/pipeline/coordinator.py)).
+ A watched explicit `--issues` scope instead re-enumerates open repository
+ issues inside its bounded idle window, rebuilds the direct issue source when
+ new eligible issues exist, or waits one idle poll and continues. When the
+ window expires, the run exits through the normal convergence path.
  Otherwise wait on the completion/signal latch and drain the bounded
  completion queue.
 A defensive step watchdog ([`_STEP_WATCHDOG_S = 60.0`](../hephaestus/automation/pipeline/coordinator.py))
@@ -2314,6 +2318,57 @@ When `--issues` or `--prs` is set, the resolved `--repos` list is used
 ONLY for context — repo discovery is NOT enqueued, so a scoped run
 cannot reconstruct every open issue in the repo (deliberate scope
 isolation).
+Without `--watch-issues`, this explicit scope is finite. The direct issue
+cursor drains once, and the run exits after all stage queues, timers, and
+in-flight jobs drain.
+`--watch-issues [SECONDS]` is one bounded idle-window mode for an explicit
+`--issues` scope. It requires `--issues`, rejects `--prs`, defaults to 300
+seconds, and accepts at least 1 second. The `--loops` budget keeps its
+repository-discovery meaning and does not bound the watch. A checkpointed
+issue wave takes precedence: when `_wave_mode_active` is set, the watched
+branch does not run and the drain exits.
+While the run is idle and the idle window is open, the coordinator re-enumerates
+open issues for the scoped repository through
+[`_iter_open_issue_meta`](../hephaestus/automation/loop_repo_manager.py). It
+applies the same open-issue filter, removes issues that are in the original
+`--issues` list, are live, or already reached a terminal result, and rebuilds
+the direct issue source when new eligible issues remain. A rebuild does not
+call `_seed_pass`, reset terminal totals, or consume a loop pass. Each idle
+poll uses the normal idle poll interval (about 1 second) and runs one full
+open-issue sweep plus one issue-state read for each candidate. Each sweep page
+is bounded by `network_timeout`. The shared page loop has no total page cap,
+and expiry is checked only at sweep start, so one sweep can read every
+open-issue page and complete after the configured window elapses. The candidate
+issue-state reads share one absolute `gh_timeout` deadline for the whole sweep;
+candidates checked after that deadline expires are kept without a state read.
+A long watch window can therefore run many sweeps. Long windows on busy
+repositories increase GitHub API load. All four commands expose
+`--watch-issues`, and each run admits new issues only into its configured
+stages.
+When no new issue exists, the coordinator waits one idle poll before the next
+check. If the GitHub context, the open-issue sweep, or the filter raises an
+error, the coordinator logs a warning once per failure streak that names the
+recovery step, waits one idle poll, and tries again inside the window. The idle window starts at the first idle tick and
+resets only after new work makes the run active again. Shutdown and grace
+expiry still stop the run before the watched branch.
+A newly admitted issue is pinned to the base SHA captured by the direct-scope
+bootstrap; the watch does not derive a new base SHA for each sweep. The watch
+does not select newly admitted issues for `--update-plan` updates, because
+that selection uses the original `--issues` list.
+`_terminal_issue_keys` is run-wide and is not reset by `_seed_pass`. A newly
+admitted issue that fails early classification reaches
+`_record_terminal_result` and enters `_terminal_issue_keys`; interrupted work
+parked as resumable enters the same set. The watch treats that mid-window
+classification failure as a hard exclusion for the rest of the run, even when
+the failure was transient. An issue that classification excludes (for example
+`state:skip`, `state:blocked`, or contradictory state labels) enters
+`_excluded_issue_keys`, and the watch does not admit it again during the run.
+Each idle poll waits one poll interval, including a poll that rebuilt the
+direct issue source. If the direct-scope bootstrap
+did not complete, the stored repo or base SHA stays `None`, and the watch
+fails closed and lets the run exit. In dry-run mode the stored base SHA is an empty
+string and the watch remains available for preview. Preview mode still
+performs the watch GitHub reads; it suppresses mutations only.
 After `coordinator._seed_pass`, if all queues, active leases, source cursors,
 timers, and in-flight jobs are empty,
 [`_reseed_if_converged`](../hephaestus/automation/pipeline/coordinator.py)

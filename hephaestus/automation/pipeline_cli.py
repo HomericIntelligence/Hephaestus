@@ -914,6 +914,20 @@ def build_parser(*, profile: str = "full") -> argparse.ArgumentParser:
         help=text("Comma-separated PR numbers in one repository."),
     )
     parser.add_argument(
+        "--watch-issues",
+        nargs="?",
+        const=300,
+        default=None,
+        type=int,
+        metavar="SECONDS",
+        help=text(
+            "Keep a drained explicit --issues scope alive for at most SECONDS (default: 300) "
+            "and re-read the repository's open issues on each idle poll. Requires --issues "
+            "and cannot be combined with --prs. Accepted by every command; admitted issues "
+            "enter only that command's configured stages."
+        ),
+    )
+    parser.add_argument(
         "--repos",
         type=_parse_repo_list,
         default=None,
@@ -1111,6 +1125,18 @@ def build_parser(*, profile: str = "full") -> argparse.ArgumentParser:
     return parser
 
 
+def _validate_watch_issues(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Reject conflicting or out-of-range watch options."""
+    if args.watch_issues is None:
+        return
+    if args.prs:
+        parser.error(text("--watch-issues cannot be combined with --prs"))
+    if not args.issues:
+        parser.error(text("--watch-issues requires explicit --issues"))
+    if args.watch_issues < 1:
+        parser.error(text("--watch-issues must be at least 1 second"))
+
+
 def parse_args(argv: list[str] | None = None, *, profile: str = "full") -> argparse.Namespace:
     """Parse one current command and reject conflicting issue scopes."""
     parser = build_parser(profile=profile)
@@ -1143,6 +1169,7 @@ def parse_args(argv: list[str] | None = None, *, profile: str = "full") -> argpa
         parser.error(text("--rebase requires the implementation stage"))
     if args.reset_plan_review_session and not args.issues:
         parser.error(text("--reset-plan-review-session requires explicit --issues"))
+    _validate_watch_issues(parser, args)
     if (
         args.artifact_backend == "github-discussion"
         and not args.artifact_discussion_category.strip()
@@ -1238,6 +1265,7 @@ def build_config(
         "artifact_backend",
         "artifact_discussion_category",
         "provider_max_concurrency",
+        "watch_issues",
     )
     options = {name: getattr(args, name) for name in common_fields}
     agent = args.agent_spec.agent or getattr(args, "agent", None) or "claude"
