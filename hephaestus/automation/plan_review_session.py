@@ -139,6 +139,10 @@ def stream_session_key(stream_key: str, generation: int) -> str:
     the agent-identity validator accepts: ``plan-review:<cycle>:participant:
     <slot>`` and ``plan-review:<cycle>:round:<n>:aggregate``
     (``hephaestus/agents/invocation_config.py``).
+
+    Raises:
+        ValueError: If ``stream_key`` does not have three colon-separated segments.
+
     """
     name, _, tail = stream_key.partition(":")
     cycle, _, rest = tail.partition(":")
@@ -699,7 +703,10 @@ class PlanReviewSessionStore:
         # written before #3948 is generation one and keeps the bare stream key;
         # ``provider_session_key`` selects the generation identity for an
         # unbound record at job-build time.
-        expected_session_key = stream_session_key(record.stream_key, record.session_generation)
+        try:
+            expected_session_key = stream_session_key(record.stream_key, record.session_generation)
+        except ValueError as exc:
+            raise PlanReviewSessionLostError("review stream session key is invalid") from exc
         allowed_session_keys = {expected_session_key}
         if record.session_generation == 1:
             allowed_session_keys.add(record.stream_key)

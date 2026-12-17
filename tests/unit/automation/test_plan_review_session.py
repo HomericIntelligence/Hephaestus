@@ -734,6 +734,28 @@ def test_stream_session_key_rejects_a_malformed_key(stream_key: str) -> None:
         stream_session_key(stream_key, 1)
 
 
+def test_malformed_stream_key_record_fails_closed_as_session_lost(tmp_path: Path) -> None:
+    """A corrupt stream key maps to PlanReviewSessionLostError, not ValueError."""
+    store = _store(tmp_path)
+    config = {"model_selection_format": 1, "reasoning_effort": ""}
+    record = store.start_stream(
+        stream_key="plan-review:cycle-5:participant:slot-0",
+        role="participant",
+        provider="claude",
+        model="",
+        reviewer_config=config,
+        plan_revision=1,
+        plan_fingerprint="plan-v1",
+        round_index=0,
+    )
+    payload = json.loads(store.stream_record_path(record.stream_key).read_text(encoding="utf-8"))
+    payload["stream_key"] = "malformed"
+    store.stream_record_path("malformed").write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(PlanReviewSessionLostError, match="session key is invalid"):
+        store.load_stream("malformed")
+
+
 def test_bind_stream_session_persists_the_legacy_generation_identity(tmp_path: Path) -> None:
     """Binding an unbound legacy stream records the identity the job used."""
     store = _store(tmp_path)
