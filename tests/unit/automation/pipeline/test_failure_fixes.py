@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
-from hephaestus.automation.pipeline.routing import Disposition, StageName
+from hephaestus.automation.pipeline.routing import Disposition, StageName, StageOutcome
 from hephaestus.automation.pipeline.stage_base import StageContext
 from hephaestus.automation.pipeline.stages.planning.planning import (
     _closed_issue_snapshot_outcome,
@@ -214,3 +214,46 @@ def test_legacy_stable_branch_direct_continuation_is_not_applicable(tmp_path: Pa
 
     assert result.ok is True
     assert result.value.get("dirty_direct_not_applicable") is True
+
+
+def test_review_workspace_wait_retries_transient_lock_contention(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """The review stage retries the Git metadata lock instead of poisoning."""
+    import hephaestus.automation.pipeline.stages.plan_review.plan_review as pr
+    from hephaestus.automation.pipeline.stages.plan_review.plan_review import PlanReviewStage
+    from hephaestus.git.source_worktree import SourceWorkspacePreparationCause
+
+    stage = PlanReviewStage()
+    cause = SourceWorkspacePreparationCause.GIT_METADATA_LOCK_UNAVAILABLE
+
+    def unavailable(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise SourceWorkspacePreparationError(cause)
+
+    monkeypatch.setattr(pr, "planning_source_workspace_binding", unavailable)
+
+    item = WorkItem(
+        repo="comet",
+        issue=9,
+        kind=ItemKind.ISSUE,
+        stage=StageName.PLAN_REVIEW,
+        state="REVIEW_WAIT",
+    )
+    ctx = _ctx(_ClosedNoPRGitHub(), budget=2)
+
+    outcome = stage._review_workspace_wait(item, ctx)
+    assert isinstance(outcome, StageOutcome)
+    assert outcome.disposition is Disposition.RETRY
+    assert item.attempts.get("source_workspace") == 1
+    assert item.payload["retry_delay_s"] == 2.0
+
+    item.attempts["source_workspace"] = 4
+    outcome = stage._review_workspace_wait(item, ctx)
+    assert isinstance(outcome, StageOutcome)
+    assert outcome.disposition is Disposition.RETRY
+
+    item.attempts["source_workspace"] = 6
+    outcome = stage._review_workspace_wait(item, ctx)
+    assert isinstance(outcome, StageOutcome)
+    assert outcome.disposition is Disposition.FINISH_FAIL
