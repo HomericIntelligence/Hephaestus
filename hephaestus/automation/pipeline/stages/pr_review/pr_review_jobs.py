@@ -35,7 +35,9 @@ from ...diagnostics import redact_diagnostic_text
 from ...stage_base import _terminal_pr_outcome
 from ...summary import record_review_run
 from .pr_review_panel import (
+    PANEL_CANCEL_REPORTED_KEY,
     PANEL_PENDING_KEY,
+    PANEL_ROUND_ID_KEY,
     PANEL_SCOPE_KEY,
     PANEL_SCOPE_REVIEW,
     PANEL_SCOPE_VALIDATION,
@@ -465,9 +467,7 @@ class PrReviewJobs(_PrReviewHost):
         """Submit the next panel job, or move on when the round completes."""
         scope = str(item.payload.get(PANEL_SCOPE_KEY) or "")
         if item.payload.get("review_panel_cancelled") or ctx.cancellation.is_set():
-            self._cancel_active_panel(item, ctx, scope)
-            emit_panel_round_cancel(ctx, stage=STAGE_PR_REVIEW)
-            return StageOutcome(Disposition.RETRY, "review_panel_cancelled")
+            return self._cancel_wait(item, ctx, scope)
         if scope not in {
             PANEL_SCOPE_REVIEW,
             PANEL_SCOPE_VALIDATION,
@@ -551,6 +551,15 @@ class PrReviewJobs(_PrReviewHost):
                 stage=STAGE_PR_REVIEW,
                 failure_class="deadline_exceeded",
             )
+
+    def _cancel_wait(self, item: WorkItem, ctx: StageContext, scope: str) -> StageOutcome:
+        """Cancel the round, and count the cancellation once per round."""
+        round_id = str(item.payload.get(PANEL_ROUND_ID_KEY) or "")
+        self._cancel_active_panel(item, ctx, scope)
+        if round_id and item.payload.get(PANEL_CANCEL_REPORTED_KEY) != round_id:
+            item.payload[PANEL_CANCEL_REPORTED_KEY] = round_id
+            emit_panel_round_cancel(ctx, stage=STAGE_PR_REVIEW)
+        return StageOutcome(Disposition.RETRY, "review_panel_cancelled")
 
     def _complete_panel(
         self,

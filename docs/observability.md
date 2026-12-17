@@ -229,8 +229,8 @@ The bounded review `failure_class` values are `agent_error`,
 `empty_aggregate`, `invalid_request`, `aggregate_input_exceeded`,
 `aggregate_output_too_large`, `invalid_verdict`, `deadline_exceeded`, and
 `other`. The bounded coverage `reason` values are the six full-review reasons
-from `review_coverage.py`, its two unchanged reasons, its base-interaction
-reason, its delta reason, the two gate fail-closed reasons, and the merge
+from `review_coverage.py`, its one unchanged reason, its two base-interaction
+reasons, its delta reason, the two gate fail-closed reasons, and the merge
 admission fallback reason. An invalid review metric label is a warning no-op.
 
 Each review event counts once. A coverage decision counts in the decision or

@@ -94,6 +94,8 @@ PANEL_PENDING_KEY = "review_panel_job_pending"
 # Last round whose start and recovery were counted. The dedup key stays when
 # the review round markers clear, so a journal resume never double counts.
 PANEL_ROUND_REPORTED_KEY = "review_panel_round_reported"
+# Last round whose cancellation was counted, so a latched cancel counts once.
+PANEL_CANCEL_REPORTED_KEY = "review_panel_cancel_reported"
 
 _MAX_DIFF_CHARS = 120_000
 _MAX_THREADS_CHARS = 40_000
@@ -406,7 +408,8 @@ def start_or_resume_panel(
     save_journal(updated, _state_root(ctx, item))
     item.payload[PANEL_ROUND_ID_KEY] = round_id
     item.payload[PANEL_SCOPE_KEY] = scope
-    emit_panel_round_start(ctx, stage=STAGE_PR_REVIEW, source="fresh")
+    if item.payload.get(PANEL_ROUND_REPORTED_KEY) != round_id:
+        emit_panel_round_start(ctx, stage=STAGE_PR_REVIEW, source="fresh")
     item.payload[PANEL_ROUND_REPORTED_KEY] = round_id
     return PanelSession(panel=panel, scope=scope, record=updated)
 
@@ -714,6 +717,7 @@ def panel_context_digest(session: PanelSession) -> str:
 
 
 __all__ = [
+    "PANEL_CANCEL_REPORTED_KEY",
     "PANEL_PENDING_KEY",
     "PANEL_ROUND_ID_KEY",
     "PANEL_ROUND_REPORTED_KEY",

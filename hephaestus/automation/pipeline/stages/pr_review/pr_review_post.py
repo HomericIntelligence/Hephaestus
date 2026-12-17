@@ -32,6 +32,8 @@ from ...stage_base import (
 )
 from ..durable_request import PENDING_GITHUB_REQUEST, pending_request
 from .pr_review_panel import (
+    PANEL_CANCEL_REPORTED_KEY,
+    PANEL_ROUND_ID_KEY,
     PANEL_SCOPE_KEY,
     PANEL_SCOPE_VALIDATION,
     clear_panel,
@@ -85,8 +87,11 @@ def _pre_publication_guard(item: WorkItem, ctx: StageContext) -> StepResult | No
     if item.pr is None:
         return StageOutcome(Disposition.FINISH_FAIL, "no_pr")
     if ctx.cancellation.is_set():
+        round_id = str(item.payload.get(PANEL_ROUND_ID_KEY) or "")
         _cancel_panel(item, ctx)
-        emit_panel_round_cancel(ctx, stage=STAGE_PR_REVIEW)
+        if round_id and item.payload.get(PANEL_CANCEL_REPORTED_KEY) != round_id:
+            item.payload[PANEL_CANCEL_REPORTED_KEY] = round_id
+            emit_panel_round_cancel(ctx, stage=STAGE_PR_REVIEW)
         return StageOutcome(Disposition.RETRY, "review_panel_cancelled")
     return None
 
@@ -322,8 +327,13 @@ class PrReviewPost(_PrReviewHost):
             item.payload[_PR_REVIEW_RECEIPT] = result.value
             emit_panel_publication(ctx, stage=STAGE_PR_REVIEW, result="ok")
         else:
-            item.payload[_PR_REVIEW_RECEIPT_ERROR] = "failed"
-            emit_panel_publication(ctx, stage=STAGE_PR_REVIEW, result="failed")
+            exceeded = records_retry_exceeded_cap(
+                item.payload, "pr_review_reconciliation_retries", REVIEW_ERROR_RETRY_CAP
+            )
+            logger.warning("pr_review:%s: reconciliation returned no receipt", item.issue)
+            item.payload[_PR_REVIEW_RECEIPT_ERROR] = "failed" if exceeded else "retry"
+            if exceeded:
+                emit_panel_publication(ctx, stage=STAGE_PR_REVIEW, result="failed")
 
     def _post_apply(self, item: WorkItem, ctx: StageContext) -> StepResult:
         """Route on what GitHub lists after the review was posted."""

@@ -371,6 +371,8 @@ def test_pr_review_panel_round_start_resume_and_completion(tmp_path: Path) -> No
         )
         == 1.0
     )
+    # A changed digest restarts the panel for the same round id. The round
+    # start counts once per round in the process, so the fresh series holds.
     assert (
         _metric_value(
             registry,
@@ -378,7 +380,7 @@ def test_pr_review_panel_round_start_resume_and_completion(tmp_path: Path) -> No
             stage=STAGE_PR_REVIEW,
             source="fresh",
         )
-        == 2.0
+        == 1.0
     )
 
 
@@ -428,6 +430,53 @@ def test_pr_review_resume_counts_round_start_once(tmp_path: Path) -> None:
         )
         == 1.0
     )
+
+
+def test_fresh_panel_restart_counts_one_fresh_start(tmp_path: Path) -> None:
+    """A same-process fresh restart of one round counts one fresh start."""
+    registry = MetricsRegistry()
+    ctx, _ = _make_ctx(tmp_path, registry)
+    item = _make_item()
+
+    first = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+    pr_review_panel.clear_panel(item, ctx)
+    second = pr_review_panel.start_or_resume_panel(
+        item, ctx, scope=pr_review_panel.PANEL_SCOPE_REVIEW
+    )
+
+    assert first.record.round_id == second.record.round_id
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_panel_round_start_total",
+            stage=STAGE_PR_REVIEW,
+            source="fresh",
+        )
+        == 1.0
+    )
+
+
+def test_malformed_reconciliation_counts_failed_at_exhaustion(tmp_path: Path) -> None:
+    """A malformed reconciliation result counts failed once, at the cap."""
+    registry = MetricsRegistry()
+    ctx, _ = _make_ctx(tmp_path, registry)
+    item = _make_item()
+    item.state = "POST"
+
+    for attempt in range(1, 4):
+        PrReviewStage().on_job_done(item, JobResult(ok=True, value="not a receipt"), ctx)
+        expected = 1.0 if attempt > 2 else 0.0
+        assert (
+            _metric_value(
+                registry,
+                "hephaestus_review_panel_publication_total",
+                stage=STAGE_PR_REVIEW,
+                result="failed",
+            )
+            == expected
+        )
 
 
 def test_pr_review_participant_failure_and_retry(tmp_path: Path) -> None:
@@ -665,6 +714,16 @@ def test_pr_review_deadline_and_cancel_metrics(tmp_path: Path) -> None:
 
     assert isinstance(cancelled, StageOutcome)
     assert cancelled.note == "review_panel_cancelled"
+    assert (
+        _metric_value(
+            registry,
+            "hephaestus_review_panel_round_cancel_total",
+            stage=STAGE_PR_REVIEW,
+        )
+        == 1.0
+    )
+    # A retried wait while cancellation is still latched counts nothing more.
+    PrReviewStage()._panel_wait(cancel_item, cancel_ctx)
     assert (
         _metric_value(
             registry,

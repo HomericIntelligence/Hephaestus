@@ -1770,12 +1770,12 @@ class PlanReviewStage(Stage):
                         slot=slot_key,
                         failure_class="deadline_exceeded",
                     )
-                panel = panel.record_reviewer_failure(
-                    slot_key=slot_key,
-                    failure_class="deadline_exceeded",
-                    retryable=False,
-                    now_epoch_seconds=int(ctx.now()),
-                )
+                    panel = panel.record_reviewer_failure(
+                        slot_key=slot_key,
+                        failure_class="deadline_exceeded",
+                        retryable=False,
+                        now_epoch_seconds=int(ctx.now()),
+                    )
             else:
                 emit_panel_aggregation_failure(
                     ctx,
@@ -2004,12 +2004,13 @@ class PlanReviewStage(Stage):
             now_epoch_seconds=int(ctx.now()),
         )
         item.payload[_PANEL_ROUND_ID_KEY] = round_id
-        item.payload[_PANEL_ROUND_REPORTED_KEY] = round_id
         item.payload[_PANEL_STATE_KEY] = panel.to_dict()
         item.payload.pop(_PANEL_CURRENT_KEY, None)
         item.payload.pop(_PANEL_RAW_KEY, None)
         item.payload.pop(_PANEL_FAILURE_KEY, None)
-        emit_panel_round_start(ctx, stage=STAGE_PLAN_REVIEW, source="fresh")
+        if item.payload.get(_PANEL_ROUND_REPORTED_KEY) != round_id:
+            emit_panel_round_start(ctx, stage=STAGE_PLAN_REVIEW, source="fresh")
+        item.payload[_PANEL_ROUND_REPORTED_KEY] = round_id
         logger.info(
             "plan_review:%s: starting review panel round=%s reviewers=%d",
             item.issue,
