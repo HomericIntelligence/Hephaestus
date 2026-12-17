@@ -179,6 +179,7 @@ from ...github_jobs import (
     DecompositionParentTransitionRequest,
     FrozenJson,
 )
+from ...panel_recovery import emit_panel_incompatible_once
 from ...plan_journal import (
     DecompositionBindings,
     DecompositionIntent,
@@ -1121,44 +1122,6 @@ def _panel_round_id(item: WorkItem, ctx: StageContext, source: ReviewSourceSnaps
     return f"{prefix}-r{source.plan_revision}"
 
 
-def _panel_incompatible_marker(round_id: str, source_digest: str, policy: Any, cause: str) -> str:
-    """Return one bounded dedup marker for an incompatible panel recovery."""
-    policy_payload = policy.to_dict() if hasattr(policy, "to_dict") else policy
-    encoded = json.dumps(
-        {
-            "round_id": round_id,
-            "source_digest": source_digest,
-            "policy": policy_payload,
-            "cause": cause,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
-
-
-def _emit_panel_incompatible_once(
-    item: WorkItem,
-    ctx: StageContext,
-    *,
-    round_id: str,
-    source_digest: str,
-    policy: Any,
-    cause: str,
-) -> None:
-    """Emit an incompatible recovery once per round, source, policy, and cause."""
-    marker = _panel_incompatible_marker(round_id, source_digest, policy, cause)
-    seen = item.payload.get(_PANEL_INCOMPATIBLE_REPORTED_KEY)
-    if not isinstance(seen, set):
-        seen = set()
-        item.payload[_PANEL_INCOMPATIBLE_REPORTED_KEY] = seen
-    if marker in seen:
-        return
-    seen.add(marker)
-    emit_panel_recovery(ctx, stage=STAGE_PLAN_REVIEW, outcome="incompatible")
-
-
 def _clear_panel_round(item: WorkItem) -> None:
     """Discard panel state so the next plan starts a complete new panel."""
     for key in (
@@ -1757,9 +1720,11 @@ class PlanReviewStage(Stage):
                 stored_round_id = str(raw_state.get("round_id") or "") or _panel_round_id(
                     item, ctx, source
                 )
-                _emit_panel_incompatible_once(
+                emit_panel_incompatible_once(
                     item,
                     ctx,
+                    stage=STAGE_PLAN_REVIEW,
+                    marker_key=_PANEL_INCOMPATIBLE_REPORTED_KEY,
                     round_id=stored_round_id,
                     source_digest=source.content_digest,
                     policy=policy,
@@ -1785,9 +1750,11 @@ class PlanReviewStage(Stage):
             stored_round_id = (
                 str(raw_state.get("round_id") or "") if isinstance(raw_state, dict) else ""
             ) or _panel_round_id(item, ctx, source)
-            _emit_panel_incompatible_once(
+            emit_panel_incompatible_once(
                 item,
                 ctx,
+                stage=STAGE_PLAN_REVIEW,
+                marker_key=_PANEL_INCOMPATIBLE_REPORTED_KEY,
                 round_id=stored_round_id,
                 source_digest=source.content_digest,
                 policy=policy,

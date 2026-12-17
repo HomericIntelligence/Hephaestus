@@ -23,10 +23,6 @@ from hephaestus.automation.issue_waves import is_full_commit_sha as is_full_comm
 # discovery retains per-issue fresh-trunk semantics.
 DIRECT_SCOPE_BOOTSTRAP_KEY = "_direct_scope_bootstrap"
 DIRECT_SCOPE_BASE_SHA_KEY = "_direct_scope_base_sha"
-# The coordinator creates one UUID4 hex value per explicit issue cursor. A
-# fresh direct run carries it through to its writer worktree so a preserved
-# failed checkout cannot block a later run for the same issue.
-DIRECT_SCOPE_WORKTREE_NONCE_KEY = "_direct_scope_worktree_nonce"
 # A direct-scope worker returns this receipt only after it has atomically
 # reserved the remote implementation branch. It remains on the item until a
 # coordinator-owned push publishes a commit or the Finished stage releases the
@@ -48,7 +44,7 @@ DIRECT_SCOPE_LOCAL_BRANCH_CLEANUP_KEY = "_direct_scope_local_branch_cleanup"
 
 
 def is_direct_scope_worktree_nonce(value: object) -> TypeGuard[str]:
-    """Return whether ``value`` is the coordinator's UUID4 hex token."""
+    """Return whether ``value`` is a direct-branch worktree nonce token."""
     return bool(
         isinstance(value, str)
         and len(value) == 32
@@ -63,7 +59,6 @@ __all__ = [
     "DIRECT_SCOPE_RESERVATION_COLLISION_KEY",
     "DIRECT_SCOPE_RESERVATION_KEY",
     "DIRECT_SCOPE_STALE_STATE_KEY",
-    "DIRECT_SCOPE_WORKTREE_NONCE_KEY",
     "is_direct_scope_worktree_nonce",
     "is_full_commit_sha",
 ]

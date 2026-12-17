@@ -441,19 +441,14 @@ class Coordinator(
 
         self._learning_claim_registry = LearningClaimRegistry()
 
-    def _direct_issue_identity(
-        self, repo: str, issue: int, run_nonce: str
-    ) -> tuple[int | None, str]:
+    def _direct_issue_identity(self, repo: str, issue: int) -> tuple[int | None, str]:
         """Resolve a direct issue's existing PR or its stable implementation branch."""
-        del run_nonce  # The source cursor nonce never identifies durable issue work.
         github = self._ctx_for_repo(repo).github
         existing_pr = github.find_pr_for_issue(issue)
         branch = "" if existing_pr is not None else issue_auto_impl_branch_name(issue)
         return existing_pr, branch
 
-    def _prepare_direct_item(
-        self, entry: _seeding.SeedEntry, repo: str, base_sha: str, run_nonce: str | None = None
-    ) -> WorkItem:
+    def _prepare_direct_item(self, entry: _seeding.SeedEntry, repo: str, base_sha: str) -> WorkItem:
         """Materialize a direct entry and apply its scope-specific metadata."""
         item = self._entry_to_item(entry, repo)
         if self._fleet_executor is not None:
@@ -469,7 +464,6 @@ class Coordinator(
             item.payload[DIRECT_SCOPE_BASE_SHA_KEY] = base_sha
             if item.kind is ItemKind.ISSUE and item.pr is None and item.issue is not None:
                 item.branch = issue_auto_impl_branch_name(item.issue)
-        del run_nonce  # Direct issue identity does not vary between source cursors.
         if (
             self.config.update_plan
             and item.stage is StageName.PLANNING

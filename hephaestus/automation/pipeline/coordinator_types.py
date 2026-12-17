@@ -487,7 +487,6 @@ class _DirectIssueSource:
     repo: str
     issues: deque[int]
     base_sha: str
-    run_nonce: str
     wave_lease: WaveLease | None = None
     overlap_blocked_claims: frozenset[_admission.PlanFileClaim] | None = None
     deferred: deque[_DeferredIssue] = field(default_factory=deque)

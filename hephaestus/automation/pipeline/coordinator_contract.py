@@ -132,12 +132,10 @@ if TYPE_CHECKING:
         _auxiliary_job_failure_count: int
         _auxiliary_job_deferred_count: int
 
-        def _direct_issue_identity(
-            self, repo: str, issue: int, run_nonce: str
-        ) -> tuple[int | None, str]: ...
+        def _direct_issue_identity(self, repo: str, issue: int) -> tuple[int | None, str]: ...
 
         def _prepare_direct_item(
-            self, entry: _seeding.SeedEntry, repo: str, base_sha: str, run_nonce: str | None = None
+            self, entry: _seeding.SeedEntry, repo: str, base_sha: str
         ) -> WorkItem: ...
 
         def _seed_direct_issue_entry(

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import uuid
 from collections import deque
 from contextlib import suppress
 
@@ -465,7 +464,6 @@ class SourceCoordinator(_CoordinatorHost):
             repo=repo,
             issues=deque(unique_open_issues),
             base_sha=base_sha,
-            run_nonce=uuid.uuid4().hex,
             wave_lease=self._direct_wave_lease,
         )
 
@@ -492,7 +490,7 @@ class SourceCoordinator(_CoordinatorHost):
         issue: int,
     ) -> ct.WorkItem | None:
         """Classify one source issue before queue admission."""
-        existing_pr, branch = self._direct_issue_identity(source.repo, issue, source.run_nonce)
+        existing_pr, branch = self._direct_issue_identity(source.repo, issue)
         github = self._ctx_for_repo(source.repo).github
         if source.wave_lease is None:
             entry = self._seed_direct_issue_entry(source.repo, issue, github=github)
@@ -510,7 +508,7 @@ class SourceCoordinator(_CoordinatorHost):
             logger.info("seed excluded: %s", entry.reason)
             self._excluded_issue_keys.add((source.repo, issue))
             return None
-        item = self._prepare_direct_item(entry, source.repo, source.base_sha, source.run_nonce)
+        item = self._prepare_direct_item(entry, source.repo, source.base_sha)
         self._restore_learning_intents(item, entry.stage, entry.reason)
         if existing_pr is not None:
             item.branch = branch
@@ -1002,9 +1000,6 @@ class SourceCoordinator(_CoordinatorHost):
                 repo=repo,
                 issues=deque(new_issues),
                 base_sha=base_sha,
-                # Direct issue identity does not vary by nonce; the fresh
-                # value keeps the source shape identical to bootstrap.
-                run_nonce=uuid.uuid4().hex,
                 # The watch gate runs only when no wave is active, so the
                 # direct wave lease is None here. Pass it for the same source
                 # shape as the direct bootstrap.

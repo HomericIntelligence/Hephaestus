@@ -351,7 +351,7 @@ def test_placement_intake_seeds_the_worker_route(tmp_path, monkeypatch):
     try:
         entry = coordinator._seed_direct_issue_entry("Athena", _ISSUE, github=github)
         assert entry.stage is StageName.PLANNING
-        item = coordinator._prepare_direct_item(entry, "Athena", _BASE, "e" * 32)
+        item = coordinator._prepare_direct_item(entry, "Athena", _BASE)
 
         # Placement intake: never a local worktree; the placement is bound;
         # the issue body is admitted and sealed. The executor is resolved
@@ -407,7 +407,6 @@ def test_placement_route_advances_past_implementation_to_pr_review(tmp_path, mon
             coordinator._seed_direct_issue_entry("Athena", _ISSUE, github=github),
             "Athena",
             _BASE,
-            "e" * 32,
         )
         coordinator._push_item(item, item.stage, enter=True)
         for _ in range(8):
@@ -499,7 +498,6 @@ def test_fresh_planning_implementation_review_share_one_admitted_session(tmp_pat
             coordinator._seed_direct_issue_entry("Athena", _ISSUE, github=github),
             "Athena",
             _BASE,
-            "e" * 32,
         )
         assert item.result is None, item.result
         coordinator._push_item(item, item.stage, enter=True)

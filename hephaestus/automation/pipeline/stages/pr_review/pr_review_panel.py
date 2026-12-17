@@ -65,6 +65,7 @@ from hephaestus.automation.review_panel_journal import (
 )
 
 from ...coordinator_sessions import agent_session_lifecycle
+from ...panel_recovery import emit_panel_incompatible_once
 from ...stage_base import (
     AgentJob,
     StageContext,
@@ -116,11 +117,6 @@ class PanelSession:
     record: ReviewPanelJournalRecord
 
 
-def _wall_clock_seconds() -> int:
-    """Return the wall-clock epoch used for the panel recovery deadline."""
-    return wall_clock_seconds()
-
-
 def panel_round_id(pr_number: int, head_object_id: str, scope: str) -> str:
     """Return the deterministic round identity for one logical review scope.
 
@@ -129,37 +125,6 @@ def panel_round_id(pr_number: int, head_object_id: str, scope: str) -> str:
     failure, so a new round never inherits a completed record.
     """
     return f"pr-{pr_number}-{head_object_id[:12]}-{scope}"
-
-
-def _emit_incompatible_once(
-    item: WorkItem,
-    ctx: StageContext,
-    *,
-    round_id: str,
-    policy: ReviewPanelPolicy,
-    snapshot: ReviewSourceSnapshot,
-    cause: str,
-) -> None:
-    """Emit an incompatible recovery once per round, source, policy, and cause."""
-    encoded = json.dumps(
-        {
-            "round_id": round_id,
-            "source_digest": snapshot.content_digest,
-            "policy": policy.to_dict(),
-            "cause": cause,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    marker = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
-    seen = item.payload.get(PANEL_INCOMPATIBLE_REPORTED_KEY)
-    if not isinstance(seen, set):
-        seen = set()
-        item.payload[PANEL_INCOMPATIBLE_REPORTED_KEY] = seen
-    if marker in seen:
-        return
-    seen.add(marker)
-    emit_panel_recovery(ctx, stage=STAGE_PR_REVIEW, outcome="incompatible")
 
 
 def panel_policy(ctx: StageContext) -> ReviewPanelPolicy:
@@ -357,7 +322,7 @@ def panel_now(item: WorkItem, ctx: StageContext) -> int:
     injected = item.payload.get("review_panel_now_epoch")
     if isinstance(injected, int) and not isinstance(injected, bool):
         return injected
-    return _wall_clock_seconds()
+    return wall_clock_seconds()
 
 
 _now = panel_now
@@ -412,12 +377,14 @@ def start_or_resume_panel(
             reason,
             "; keeping the pending publication" if pending is not None else "",
         )
-        _emit_incompatible_once(
+        emit_panel_incompatible_once(
             item,
             ctx,
+            stage=STAGE_PR_REVIEW,
+            marker_key=PANEL_INCOMPATIBLE_REPORTED_KEY,
             round_id=round_id,
+            source_digest=snapshot.content_digest,
             policy=policy,
-            snapshot=snapshot,
             cause=f"{reason}:{record.source_digest}",
         )
     elif record is not None:
@@ -431,12 +398,14 @@ def start_or_resume_panel(
                 else ""
             ),
         )
-        _emit_incompatible_once(
+        emit_panel_incompatible_once(
             item,
             ctx,
+            stage=STAGE_PR_REVIEW,
+            marker_key=PANEL_INCOMPATIBLE_REPORTED_KEY,
             round_id=round_id,
+            source_digest=snapshot.content_digest,
             policy=policy,
-            snapshot=snapshot,
             cause=f"source_digest_mismatch:{record.source_digest}",
         )
     panel = ReviewPanel.start(
@@ -759,11 +728,6 @@ def aggregate_audit(session: PanelSession) -> Any:
     return parse_review_audit(review.body)
 
 
-def panel_context_digest(session: PanelSession) -> str:
-    """Return the recorded snapshot digest for the loaded round."""
-    return session.panel.source.content_digest
-
-
 __all__ = [
     "PANEL_CANCEL_REPORTED_KEY",
     "PANEL_COMPLETE_REPORTED_KEY",
@@ -780,7 +744,6 @@ __all__ = [
     "clear_panel",
     "load_session",
     "next_job",
-    "panel_context_digest",
     "panel_now",
     "panel_policy",
     "panel_round_id",
