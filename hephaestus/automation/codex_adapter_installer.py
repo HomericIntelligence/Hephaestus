@@ -197,6 +197,8 @@ class LinuxReleaseCatalog(_StrictModel):
     adapter_entry_point_factory: str
     base_image_ref: str
     base_image_digest: str
+    forwarder_image_ref: str
+    forwarder_image_digest: str
     cpu_count: int
     memory_mib: int
     disk_gib: int
@@ -218,6 +220,8 @@ class LinuxReleaseCatalog(_StrictModel):
         "adapter_entry_point_factory": _enum((ADAPTER_ENTRY_POINT_FACTORY,)),
         "base_image_ref": _ref_validator,
         "base_image_digest": _digest_validator,
+        "forwarder_image_ref": _ref_validator,
+        "forwarder_image_digest": _digest_validator,
         "cpu_count": _integer_validator(1, 64),
         "memory_mib": _integer_validator(1024, 262144),
         "disk_gib": _integer_validator(1, 4096),
