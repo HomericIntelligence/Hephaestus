@@ -6176,6 +6176,123 @@ def test_watch_library_config_rejects_invalid_scope(
         )
 
 
+def test_watch_rebuild_waits_one_idle_poll(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A watch sweep that rebuilds the source still waits one idle poll."""
+    active_snapshot = [1, 2]
+
+    def scripted_iter(_org: str, _repo: str, *, shutdown: Any, network_timeout: float) -> Any:
+        del shutdown, network_timeout
+        for number in active_snapshot:
+            yield {"number": number, "labels": [], "title": f"Issue {number}"}
+
+    def scripted_filter(_repo: Any, issues: list[int], **_kwargs: Any) -> list[int]:
+        return list(issues)
+
+    monkeypatch.setattr(
+        "hephaestus.automation.loop_repo_manager._iter_open_issue_meta",
+        scripted_iter,
+    )
+    monkeypatch.setattr(
+        "hephaestus.automation.pipeline.admission._filter_open_issues",
+        scripted_filter,
+    )
+    now = [0.0]
+
+    def fake_wait(timeout: float) -> None:
+        del timeout
+        now[0] += 1.0
+
+    coordinator = Coordinator(
+        PipelineConfig(
+            org="org",
+            repos=["repo-a"],
+            issues=[1],
+            loops=1,
+            watch_issues=5,
+            projects_dir=tmp_path,
+            rate_guard_enabled=False,
+        ),
+        github=FakeStageGitHub(labels=["state:needs-plan"]),
+        **fake_worker_factories(FakeWorkerPool(), None),
+        install_signals=False,
+        monotonic=lambda: now[0],
+    )
+    coordinator._direct_scope_repo = "repo-a"
+    coordinator._direct_scope_base_sha = "e" * 40
+    coordinator._idle_since = 0.0
+    monkeypatch.setattr(coordinator, "_wait_for_completion", fake_wait)
+
+    assert coordinator._watch_explicit_scope() is True
+    assert coordinator._direct_issue_source is not None
+    assert now[0] == 1.0
+
+
+def test_watch_excluded_open_issue_not_readmitted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An excluded open issue is recorded and not re-admitted every sweep."""
+    events: list[tuple[str, int]] = []
+    discovery_calls = 0
+    active_snapshot = [1, 2]
+
+    def scripted_iter(_org: str, _repo: str, *, shutdown: Any, network_timeout: float) -> Any:
+        nonlocal discovery_calls
+        del shutdown, network_timeout
+        discovery_calls += 1
+        for number in active_snapshot:
+            yield {"number": number, "labels": [], "title": f"Issue {number}"}
+
+    def scripted_filter(_repo: Any, issues: list[int], **_kwargs: Any) -> list[int]:
+        return list(issues)
+
+    monkeypatch.setattr(
+        "hephaestus.automation.loop_repo_manager._iter_open_issue_meta",
+        scripted_iter,
+    )
+    monkeypatch.setattr(
+        "hephaestus.automation.pipeline.admission._filter_open_issues",
+        scripted_filter,
+    )
+    now = [0.0]
+
+    def fake_wait(timeout: float) -> None:
+        del timeout
+        now[0] += 1.0
+        coordinator._drain_completions()
+
+    gh = FakeStageGitHub(labels=["state:needs-plan"])
+    gh.labels[2] = {"state:skip"}
+    coordinator = Coordinator(
+        PipelineConfig(
+            org="org",
+            repos=["repo-a"],
+            issues=[1],
+            loops=1,
+            watch_issues=3,
+            projects_dir=tmp_path,
+            rate_guard_enabled=False,
+        ),
+        github=gh,
+        **fake_worker_factories(FakeWorkerPool(), None),
+        install_signals=False,
+        monotonic=lambda: now[0],
+    )
+    monkeypatch.setattr(coordinator, "_wait_for_completion", fake_wait)
+    coordinator.stages[StageName.PLANNING] = _WatchPassStage(events)
+
+    with caplog.at_level(logging.INFO):
+        assert coordinator.run() == 0
+
+    assert events == [("complete", 1)]
+    assert ("repo-a", 2) in coordinator._excluded_issue_keys
+    assert sum("seed excluded" in r.getMessage() for r in caplog.records) == 1
+    assert sum("watched issue scope refreshed" in r.getMessage() for r in caplog.records) == 1
+    assert discovery_calls <= 5
+    assert coordinator._direct_issue_source is None
+
+
 def test_watch_no_base_sha_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A watch cannot refresh before the direct bootstrap finalizes."""
     discovery_calls: list[int] = []

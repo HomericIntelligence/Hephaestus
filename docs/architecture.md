@@ -2355,9 +2355,14 @@ does not select newly admitted issues for `--update-plan` updates, because
 that selection uses the original `--issues` list.
 `_terminal_issue_keys` is run-wide and is not reset by `_seed_pass`. A newly
 admitted issue that fails early classification reaches
-`_record_terminal_result` and enters `_terminal_issue_keys`. The watch treats
-that mid-window classification failure as a hard exclusion for the rest of
-the run, even when the failure was transient. If the direct-scope bootstrap
+`_record_terminal_result` and enters `_terminal_issue_keys`; interrupted work
+parked as resumable enters the same set. The watch treats that mid-window
+classification failure as a hard exclusion for the rest of the run, even when
+the failure was transient. An issue that classification excludes (for example
+`state:skip`, `state:blocked`, or contradictory state labels) enters
+`_excluded_issue_keys`, and the watch does not admit it again during the run.
+Each idle poll waits one poll interval, including a poll that rebuilt the
+direct issue source. If the direct-scope bootstrap
 did not complete, the stored repo or base SHA stays `None`, and the watch
 fails closed and lets the run exit. In dry-run mode the stored base SHA is an empty
 string and the watch remains available for preview. Preview mode still

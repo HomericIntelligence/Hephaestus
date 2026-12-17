@@ -73,6 +73,7 @@ if TYPE_CHECKING:
         _direct_scope_base_sha: str | None
         _watch_refresh_failed: bool
         _terminal_issue_keys: set[tuple[str, int]]
+        _excluded_issue_keys: set[tuple[str, int]]
         _grace_deadline: float | None
         _immediate: bool
         _progress: bool

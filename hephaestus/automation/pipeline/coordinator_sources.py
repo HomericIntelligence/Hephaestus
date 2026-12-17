@@ -30,6 +30,7 @@ class SourceCoordinator(_CoordinatorHost):
     _repo_entry_source: ct._RepoEntrySource | None
     _idle_since: float | None
     _watch_refresh_failed: bool
+    _excluded_issue_keys: set[tuple[str, int]]
 
     def _externalize_repo_issue_source(self, item: ct.WorkItem, source: ct.RepoIssueSource) -> bool:
         """Retire setup work and enroll its cursor in the bounded FIFO registry."""
@@ -507,6 +508,7 @@ class SourceCoordinator(_CoordinatorHost):
             )
         if entry.stage is None:
             logger.info("seed excluded: %s", entry.reason)
+            self._excluded_issue_keys.add((source.repo, issue))
             return None
         item = self._prepare_direct_item(entry, source.repo, source.base_sha, source.run_nonce)
         self._restore_learning_intents(item, entry.stage, entry.reason)
@@ -989,7 +991,7 @@ class SourceCoordinator(_CoordinatorHost):
             open_issues = []
         else:
             self._watch_refresh_failed = False
-        excluded = self._terminal_issue_keys | self._live_issue_keys()
+        excluded = self._terminal_issue_keys | self._live_issue_keys() | self._excluded_issue_keys
         new_issues = [
             number
             for number in dict.fromkeys(open_issues)
@@ -1011,9 +1013,10 @@ class SourceCoordinator(_CoordinatorHost):
                 len(new_issues),
                 repo,
             )
-            return True
         # Deliberate watch waiting is not a stalled pipeline. Mark progress so
         # _idle_wait resets its stall counter instead of retrying empty queues.
+        # Every idle poll waits one poll interval, including a poll that
+        # rebuilt the source.
         self._progress = True
         self._idle_wait()
         return True
