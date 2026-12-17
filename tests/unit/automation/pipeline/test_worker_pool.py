@@ -4315,13 +4315,25 @@ class TestWorkerPoolSubmitComplete:
             patch(f"{_WP}._prepare_host_output_aliases"),
             patch(f"{_WP}._build_pyxis_environment", return_value={"UV_OFFLINE": "1"}),
             patch(
+                "hephaestus.automation.pipeline.worker_pool_sealed_runtime._active_process_count",
+                return_value=500,
+            ),
+            patch(
                 f"{_WP}._build_pyxis_srun_command", return_value=("srun", "true")
             ) as build_command,
             patch(f"{_WP}._run_bounded_host_command", return_value=command_result) as run_command,
         ):
             result = pool._run_build_test(job)
 
+        from hephaestus.automation.pipeline.host_verification_pyxis import (
+            HOST_VERIFICATION_PROCESS_HEADROOM,
+        )
+
         assert build_command.call_args.kwargs["placement"] is placement
+        assert (
+            build_command.call_args.kwargs["process_limit"]
+            == 500 + HOST_VERIFICATION_PROCESS_HEADROOM
+        )
         assert result.ok is True
         assert result.value == {
             "container_image": str(image.resolve()),
