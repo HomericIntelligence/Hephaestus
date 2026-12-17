@@ -62,7 +62,8 @@ ALL_STATE_LABELS = (STATE_NEEDS_PLAN, STATE_PLAN_NO_GO, STATE_PLAN_GO)
 
 # PR-scoped implementation-review state labels. These deliberately live outside
 # ALL_STATE_LABELS so issue-level plan state remains independent from PR review
-# state.
+# state. Only the host applies these labels from the GitHub review-thread and
+# content-coverage state. Reviewer and aggregator text cannot apply a label.
 STATE_IMPLEMENTATION_NO_GO = "state:implementation-no-go"
 STATE_IMPLEMENTATION_GO = "state:implementation-go"
 ALL_IMPLEMENTATION_STATE_LABELS = (STATE_IMPLEMENTATION_NO_GO, STATE_IMPLEMENTATION_GO)
@@ -139,14 +140,13 @@ STATE_LABEL_SPECS: dict[str, dict[str, str]] = {
     STATE_IMPLEMENTATION_NO_GO: {
         "color": "d93f0b",  # red — blocked
         "description": (
-            "Current reviewed head has unresolved implementation-review threads; revise."
+            "Implementation review has unresolved findings or uncovered content; revise."
         ),
     },
     STATE_IMPLEMENTATION_GO: {
         "color": "0e8a16",  # green — approved
         "description": (
-            "Exact head has no unresolved review threads; merge-wait also requires "
-            "its process-local head proof."
+            "Review found no unresolved threads and covered content; merge wait still gates."
         ),
     },
     STATE_SKIP: {

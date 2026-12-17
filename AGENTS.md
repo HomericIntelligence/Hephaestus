@@ -191,7 +191,8 @@ the same source review as a library change.
   warning list, and the reported-finding text.
 - **Sign-off follows GitHub.** The `state:implementation-go` label and the
   review threads on GitHub are the record. A reviewer verdict is free-form text.
-  A missing grade or severity never blocks a label.
+  A missing grade or severity never blocks a label. Content coverage is private
+  routing state. It is not an attestation, a review proof, or a merge proof.
 
 Change the omit list, a module floor, or `fail_under` only in a commit that
 also updates this section.
@@ -635,16 +636,49 @@ recovery.
 3. PR titles follow `type(scope)!: description` because the title becomes the
    squash-merge subject.
 
-The `pr_review` stage runs `$athena:pr-review`. The reviewer posts ordinary
-GitHub review comments. The author agent runs `$athena:address-review`, which
+`pr_review` runs the review panel. The default panel has two independent
+reviewer slots and one separate aggregator. A panel has two to four reviewer
+slots. The reference composition runs the slots sequentially in v1.0.0. Each
+reviewer slot and the aggregator use a separate session. The aggregator starts
+only after every reviewer slot completes. One logical round produces one
+completed aggregate and one canonical mono-review. A full round costs at least
+three agent calls: two reviewers and one aggregator.
+
+Reviewer and aggregator output is untrusted data. The host owns publication,
+labels, thread decisions, and merge control. Reviewer or aggregator text
+cannot apply a label or resolve a thread. The host publishes the one canonical
+mono-review through GitHub. The host applies `state:implementation-go` only
+when the aggregate verdict is `GO`, no review thread is unresolved, and the
+current content is covered. The host applies `state:implementation-no-go` when
+review work remains. The author agent runs `$athena:address-review`, which
 replies to every thread and resolves it.
 
-When no review thread is unresolved, the reviewer applies
-`state:implementation-go`. Hephaestus then runs `gh pr merge --squash --auto`
-unless the agent already armed auto-merge. If `state:implementation-no-go` is
-applied, Hephaestus runs `gh pr merge --disable-auto`. GitHub applies branch
+A failed reviewer slot retries that slot alone within the panel bound. A failed
+aggregator retries aggregation without a second reviewer pass. A failed slot
+cannot reduce the panel to one reviewer. A round deadline bounds the panel. A
+failed or malformed aggregate never approves.
+
+Review coverage compares the current PR content with the content that the
+canonical review covered. The decisions are `unchanged`, `delta`,
+`base_interaction`, and `full`. Only `unchanged` can approve without a new
+review. A `delta` or `base_interaction` result needs a completed review of the
+changed content. Any missing, corrupt, or incompatible record selects the
+conservative `full` fallback. Coverage is private routing and recovery state,
+not an attestation or merge proof. There is no exact-head equality gate for
+merge.
+
+`merge_wait` checks the exclusive `state:implementation-go` label and the
+current content coverage on an open pull request. It arms GitHub native
+auto-merge once and waits for GitHub to merge. GitHub applies branch
 protection, the required checks, and any merge queue. If the merge reports a
-real conflict, the agent rebases and continues.
+real conflict, the agent rebases and continues. A residual auto-merge race
+remains after the host coverage check: a commit that arrives after that check
+is subject to GitHub checks and branch protection.
+
+The current coordinator is the reference composition. External compositions
+use the versioned contracts in `hephaestus/automation/review_contracts.py` and
+the narrow ports there. They do not import coordinator internals. See
+[ADR-0079](docs/adr/0079-review-panel-contracts-and-reference-composition.md).
 
 ```bash
 git checkout -b <issue-number>-description
@@ -822,11 +856,17 @@ optional `--agent` CLI flag or auto-detected with a Claude preference when
 omitted (see `hephaestus.agents.runtime.add_agent_argument`).
 Pi is never auto-selected.
 
-**Approval:** `pr_review` invokes `$athena:pr-review`. Its comments are
-posted as written. A pull request with no unresolved review thread gets
-`state:implementation-go`; otherwise it gets `state:implementation-no-go` and
-the author agent addresses the threads. Any actor that follows this flow, human
-or agent, may apply the label.
+**Approval:** `pr_review` runs a review panel with two to four reviewer slots
+and one separate aggregator session. A full round has at least two reviewer
+sessions and one aggregation session. The reference composition runs the slots
+sequentially in v1.0.0. Only the aggregator produces the canonical review, and
+the host publishes it as one mono-review. Reviewer and aggregator text never
+applies a label or resolves a thread. The host publishes, applies labels,
+decides thread outcomes, and controls merge. A pull request with no unresolved
+review thread and covered content gets `state:implementation-go`; otherwise it
+gets `state:implementation-no-go` and the author agent addresses the threads.
+Coverage is not an attestation or a merge proof. Any actor that follows this
+flow, human or agent, may apply the label.
 
 A reviewer can report that a fix must ship as its own child issue. The host
 creates that child issue and the source PR stays in `state:implementation-no-go`
@@ -847,10 +887,10 @@ states. Cover the real error cases a caller can reach.
 |-------------|--------|---------|
 | repo | `hephaestus.automation.pipeline.stages.repo.repo` | Clone/discover, classify issues/PRs, and seed entry queues |
 | planning | `hephaestus.automation.pipeline.stages.planning.planning` | Advise and produce an implementation plan |
-| plan_review | `hephaestus.automation.pipeline.stages.plan_review.plan_review` | Strict plan review, amendment, and plan labels |
+| plan_review | `hephaestus.automation.pipeline.stages.plan_review.plan_review` | Review-panel aggregation, strict plan review, amendment, and plan labels |
 | implementation | `hephaestus.automation.pipeline.stages.implementation.implementation` | PR-writer worktree, rebase, implementation, tests, commit/push, and PR creation |
-| pr_review | `hephaestus.automation.pipeline.stages.pr_review.pr_review` | Detached read-only review with an informational grade and per-comment severity, one batched inline review, and implementation labels from the open threads |
-| merge_wait | `hephaestus.automation.pipeline.stages.merge_wait.merge_wait` | Enables native auto-merge after GO approval, waits for the merge, and emits post-merge learning intent |
+| pr_review | `hephaestus.automation.pipeline.stages.pr_review.pr_review` | Sequential review panel, one host-published mono-review, content coverage, and implementation labels from the open threads |
+| merge_wait | `hephaestus.automation.pipeline.stages.merge_wait.merge_wait` | Coverage admission, native auto-merge after GO approval, merge wait, and post-merge learning intent |
 | learning | `hephaestus.automation.pipeline.stages.learning.learning` | Claims durable intents and submits host-owned learning work |
 | finished | `hephaestus.automation.pipeline.stages.finished.finished` | Terminal ledger and auxiliary worktree cleanup/preservation |
 
@@ -944,6 +984,19 @@ flag uses the unified `<agent>[:<model>[:<thinking>]]` format; the first
 non-unset flag wins. There is no model catalog or alias translation.
 Implementation helpers inherit the implementation tool and model. See ADR-0044.
 
+Panel configuration uses `--plan-review-panel` and `--pr-review-panel`
+(repeat each for more members) plus `--plan-review-aggregator` and
+`--pr-review-aggregator`. The resolved panel values live in `plan_review_panel`
+and `pr_review_panel` with their aggregator selections. The default panel
+derives two reviewer slots and one aggregator from the resolved scalar
+selection. Existing public constructors and scalar stage flags stay valid.
+Panel member values use the same
+`<agent>[:<model>[:<thinking>]]` grammar. A session with a different provider
+or model does not resume. The `[automation]` extra still gates the product
+layer. External consumers use the versioned contracts in
+`hephaestus/automation/review_contracts.py`, not coordinator internals. See
+[ADR-0079](docs/adr/0079-review-panel-contracts-and-reference-composition.md).
+
 The planning budget follows the provider that runs the planning stage. An
 explicit `--planner-timeout` always wins. Without one, an OpenCode planner uses
 7200 s and every other provider uses 1800 s. OpenCode plans with its configured
@@ -1013,7 +1066,7 @@ through the shared Claude invocation path.
 | Call site | Tools | Scope / controls |
 | --- | --- | --- |
 | `pipeline/worker_pool.py:WorkerPool._invoke_agent` | Job scope, role scope, or `Read,Glob,Grep` | The worker applies the selected tool scope, `dontAsk`, the source lease, and the operation deadline. |
-| `pipeline/stages/pr_review/pr_review_jobs.py:PrReviewJobs._submit_review_job` | `Read,Glob,Grep,Bash,Skill,Agent,WebFetch` | The queue submits a read-only review job for the exact source head. The host owns review publication, labels, and merge admission. |
+| `pipeline/stages/pr_review/pr_review_panel.py:build_agent_job` | `Read,Glob,Grep` | The queue submits one read-only participant or aggregation job for one panel round. The host owns review publication, labels, thread decisions, and merge admission. |
 | `pipeline/stages/implementation/implementation.py` | `Read,Write,Edit,Glob,Grep,Bash` | The implementation job uses an isolated writer workspace. Host operations own Git publication and its policy checks. |
 | `git/github/fleet_sync/conflict_resolver.py:_run_conflict_agent` | `none` | The conflict planner returns JSON edits from fenced input. The host validates paths and owns Git continuation, signing, and push. |
 

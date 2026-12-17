@@ -1,13 +1,14 @@
 """Merge-wait: arm native auto-merge for a GO pull request and let GitHub merge it.
 
-``pr_review`` applies ``state:implementation-go`` when no review thread is
-unresolved. This stage arms GitHub native auto-merge for an open pull request
-that carries the label, unless an agent already armed it. GitHub owns branch
-protection, the required checks, and any merge queue. A conflict or an origin
-advance returns the exact reviewed head to implementation for base
-synchronization. The stage compares no head and checks no required-status
-evidence. It polls the pull request, with a bounded wait, until GitHub reports
-it merged or closed.
+``pr_review`` applies ``state:implementation-go`` when the canonical review is
+published, no review thread is unresolved, and current content is covered.
+This stage arms GitHub native auto-merge for an open pull request
+that carries the label and the current content is covered, unless an agent
+already armed it. GitHub owns branch protection, the required checks, and any
+merge queue. A conflict or an origin advance returns the item to implementation
+for base synchronization. The stage compares no head and checks no
+required-status evidence. It polls the pull request, with a bounded wait, until
+GitHub reports it merged or closed.
 
 The implemented mini-state graph is:
 
@@ -31,6 +32,7 @@ from hephaestus.automation.issue_waves import (
     WaveLease,
 )
 from hephaestus.automation.learning_journal import LearningJournalStore
+from hephaestus.automation.observability import emit_coverage_uncovered
 
 from ...github_jobs import (
     GitHubJob,
@@ -204,6 +206,13 @@ class MergeWaitStage(Stage):
                 "routing back to review",
                 item.issue,
                 item.pr,
+            )
+            # Use the admission-specific reason. The gate's payload reason is
+            # gate-lifecycle text and belongs to the other site.
+            emit_coverage_uncovered(
+                ctx,
+                site="merge_admission",
+                reason="merge admission uncovered",
             )
             item.payload.pop(_AUTO_MERGE_ARMED, None)
             item.payload["review_coverage_uncovered"] = True

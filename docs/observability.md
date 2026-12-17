@@ -12,11 +12,12 @@ metric catalog, alert ownership, or SLOs.
 
 The metric and alert names below must stay in sync with the code by hand. Every
 `hephaestus_*` metric emitted by
-`hephaestus/automation/pipeline/coordinator_runtime.py` or
+`hephaestus/automation/pipeline/coordinator_runtime.py`,
+`hephaestus/automation/observability.py`, or
 `hephaestus/observability/metrics.py` and every alert rule defined in
 `hephaestus/observability/alerts.py` must appear here. The drift guard that once
 enforced this catalog was removed with the non-core-library test re-scope, so a
-reviewer must compare this catalog with those three modules when either changes.
+reviewer must compare this catalog with those modules when either changes.
 
 ## Enabling monitoring
 
@@ -185,7 +186,13 @@ state, payload-field, or configuration migration is required.
 
 All metrics are namespaced `hephaestus_`. Gauges reflect the latest tick's
 value; counters accumulate over the coordinator process lifetime. Source column
-points at the emission chokepoint in `coordinator_runtime.py`.
+points at the emission chokepoint in `coordinator_runtime.py`. Review-panel and
+review-coverage counters are emitted by `hephaestus/automation/observability.py`
+through the same registry when the stage context supplies a metrics accessor.
+Their labels carry only bounded stage, slot, decision, reason, outcome, site,
+result, and failure-class values. They never carry review text, prompts, thread
+bodies, diff content, tokens, or secrets. An invalid label value is ignored with
+a warning and does not stop a review round.
 
 | Metric | Type | Labels and allowed values | Series cap | Meaning |
 | --- | --- | --- | ---: | --- |
@@ -201,7 +208,43 @@ points at the emission chokepoint in `coordinator_runtime.py`.
 | `hephaestus_pipeline_jobs_total` | counter | `stage`: `repo`, `planning`, `plan_review`, `implementation`, `pr_review`, `merge_wait`, `learning`, `finished`; `outcome`: `ok`, `failed`, `interrupted` | 24 | Completed jobs by stage and outcome. |
 | `hephaestus_pipeline_agent_job_seconds_total` | counter | — | 1 | Cumulative agent-job wall-clock seconds (negative durations clamped to `0`). |
 | `hephaestus_pipeline_auxiliary_job_seconds_total` | counter | — | 1 | Cumulative host-learning and cleanup wall-clock seconds. |
+| `hephaestus_review_panel_round_start_total` | counter | `stage`: `plan-review`, `pr-review`; `source`: `fresh`, `resume` | 4 | Review-panel rounds started by stage and source. |
+| `hephaestus_review_panel_round_complete_total` | counter | `stage`: `plan-review`, `pr-review` | 2 | Completed review-panel rounds by stage. |
+| `hephaestus_review_panel_round_cancel_total` | counter | `stage`: `plan-review`, `pr-review` | 2 | Cancelled review-panel rounds by stage. |
+| `hephaestus_review_panel_participant_success_total` | counter | `stage`: `plan-review`, `pr-review`; `slot`: `slot-0`, `slot-1`, `slot-2`, `slot-3` | 8 | Successful reviewer slots by stage. |
+| `hephaestus_review_panel_participant_failure_total` | counter | `stage`: `plan-review`, `pr-review`; `slot`: `slot-0`, `slot-1`, `slot-2`, `slot-3`; `failure_class`: 12 bounded classes | 96 | Failed reviewer slots by stage, slot, and failure class. |
+| `hephaestus_review_panel_participant_retry_total` | counter | `stage`: `plan-review`, `pr-review`; `slot`: `slot-0`, `slot-1`, `slot-2`, `slot-3` | 8 | Authorized reviewer-slot retries by stage and slot. |
+| `hephaestus_review_panel_aggregation_success_total` | counter | `stage`: `plan-review`, `pr-review` | 2 | Successful aggregations by stage. |
+| `hephaestus_review_panel_aggregation_failure_total` | counter | `stage`: `plan-review`, `pr-review`; `failure_class`: 12 bounded classes | 24 | Failed aggregations by stage and failure class. |
+| `hephaestus_review_panel_deadline_expiry_total` | counter | `stage`: `plan-review`, `pr-review` | 2 | Expired review-panel round deadlines by stage. |
+| `hephaestus_review_panel_publication_total` | counter | `stage`: `plan-review`, `pr-review`; `result`: `ok`, `failed` | 4 | Host review publication results by stage. |
+| `hephaestus_review_coverage_decision_total` | counter | `decision`: `unchanged`, `delta`, `base_interaction`; `reason`: 4 reachable `(decision, reason)` pairs | 4 | Reuse-capable coverage decisions by kind and reason. |
+| `hephaestus_review_coverage_full_fallback_total` | counter | `reason`: 6 full-review reasons | 6 | Conservative full-review fallbacks by reason. |
+| `hephaestus_review_coverage_uncovered_total` | counter | `site`: `gate`, `merge_admission`; `reason`: 3 reachable `(site, reason)` pairs (2 gate fail-closed, 1 merge-admission) | 6 | Uncovered-content admission refusals without a coverage decision, or at merge admission, by site and reason. |
+| `hephaestus_review_recovery_total` | counter | `stage`: `plan-review`, `pr-review`; `outcome`: `compatible`, `incompatible` | 4 | Review-panel state recoveries by stage and outcome. |
 | `hephaestus_metrics_series_overflow_total` | counter | `family`: overflowing registered metric-family name | one per overflowing family | New metric-series updates discarded after a family cap. |
+
+The bounded review `failure_class` values are `agent_error`,
+`agent_job_failed`, `timeout`, `provider_unavailable`, `empty_output`,
+`empty_aggregate`, `invalid_request`, `aggregate_input_exceeded`,
+`aggregate_output_too_large`, `invalid_verdict`, `deadline_exceeded`, and
+`other`. The bounded coverage `reason` values are the six full-review reasons
+from `review_coverage.py`, its two unchanged reasons, its one base-interaction
+reason, its delta reason, the two gate fail-closed reasons, and the merge
+admission fallback reason: 13 values in total. An invalid review metric label
+is a warning no-op.
+
+Each review event counts once. A coverage decision counts in the decision or
+full-fallback family; the matching gate refusal counts as uncovered only when
+no decision exists (a missing snapshot or a failed evaluation). A deadline
+expiry also records a participant or aggregation failure with
+`failure_class="deadline_exceeded"`. A host publication counts one result: `ok`
+on success, or `failed` when its retry budget is exhausted. Dedup markers on
+the work item limit panel emissions for one round identity: one round start,
+one compatible recovery, one incompatible recovery per distinct cause, one
+cancellation, and one completion while the markers remain. Repeated resumes,
+identical incompatible retries, and re-entered completion or cancel paths do
+not increase those counters.
 
 Every metric family has a cap. The registry default is 100 series, while
 pipeline families above use the smaller explicit caps shown here. An admitted

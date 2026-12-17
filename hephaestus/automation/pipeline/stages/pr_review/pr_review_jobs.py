@@ -9,6 +9,14 @@ from hephaestus.agents.execution_policy import (
 )
 from hephaestus.agents.workspace import SourceLane
 from hephaestus.automation.artifact_store import StoredReview
+from hephaestus.automation.observability import (
+    STAGE_PR_REVIEW,
+    emit_panel_aggregation_failure,
+    emit_panel_deadline_expiry,
+    emit_panel_participant_failure,
+    emit_panel_round_cancel,
+    emit_panel_round_complete,
+)
 from hephaestus.automation.review_contracts import (
     AggregationRequest,
     ParticipantReviewRequest,
@@ -27,7 +35,10 @@ from ...diagnostics import redact_diagnostic_text
 from ...stage_base import _terminal_pr_outcome
 from ...summary import record_review_run
 from .pr_review_panel import (
+    PANEL_CANCEL_REPORTED_KEY,
+    PANEL_COMPLETE_REPORTED_KEY,
     PANEL_PENDING_KEY,
+    PANEL_ROUND_ID_KEY,
     PANEL_SCOPE_KEY,
     PANEL_SCOPE_REVIEW,
     PANEL_SCOPE_VALIDATION,
@@ -457,8 +468,7 @@ class PrReviewJobs(_PrReviewHost):
         """Submit the next panel job, or move on when the round completes."""
         scope = str(item.payload.get(PANEL_SCOPE_KEY) or "")
         if item.payload.get("review_panel_cancelled") or ctx.cancellation.is_set():
-            self._cancel_active_panel(item, ctx, scope)
-            return StageOutcome(Disposition.RETRY, "review_panel_cancelled")
+            return self._cancel_wait(item, ctx, scope)
         if scope not in {
             PANEL_SCOPE_REVIEW,
             PANEL_SCOPE_VALIDATION,
@@ -497,6 +507,7 @@ class PrReviewJobs(_PrReviewHost):
         try:
             job = session.panel.next_job(now_epoch_seconds=now)
         except ReviewPanelDeadlineError:
+            self._emit_panel_deadline(ctx, session)
             item.payload["review_audit_failure"] = True
             clear_panel(item, ctx)
             return Continue(next_state=EVAL)
@@ -522,6 +533,35 @@ class PrReviewJobs(_PrReviewHost):
         item.payload[PANEL_PENDING_KEY] = pending
         return JobRequest(agent_job, on_done_state=PANEL_WAIT)
 
+    @staticmethod
+    def _emit_panel_deadline(ctx: StageContext, session: PanelSession) -> None:
+        """Record one deadline expiry and its matching failure class."""
+        emit_panel_deadline_expiry(ctx, stage=STAGE_PR_REVIEW)
+        if session.panel.progress.phase == "reviewing":
+            slot_key = session.panel.progress.next_slot_key
+            if slot_key is not None:
+                emit_panel_participant_failure(
+                    ctx,
+                    stage=STAGE_PR_REVIEW,
+                    slot=slot_key,
+                    failure_class="deadline_exceeded",
+                )
+        else:
+            emit_panel_aggregation_failure(
+                ctx,
+                stage=STAGE_PR_REVIEW,
+                failure_class="deadline_exceeded",
+            )
+
+    def _cancel_wait(self, item: WorkItem, ctx: StageContext, scope: str) -> StageOutcome:
+        """Cancel the round, and count the cancellation once per round."""
+        round_id = str(item.payload.get(PANEL_ROUND_ID_KEY) or "")
+        self._cancel_active_panel(item, ctx, scope)
+        if round_id and item.payload.get(PANEL_CANCEL_REPORTED_KEY) != round_id:
+            item.payload[PANEL_CANCEL_REPORTED_KEY] = round_id
+            emit_panel_round_cancel(ctx, stage=STAGE_PR_REVIEW)
+        return StageOutcome(Disposition.RETRY, "review_panel_cancelled")
+
     def _complete_panel(
         self,
         item: WorkItem,
@@ -535,6 +575,10 @@ class PrReviewJobs(_PrReviewHost):
             item.payload["review_audit_failure"] = True
             clear_panel(item, ctx)
             return Continue(next_state=EVAL)
+        round_id = session.panel.round_id
+        if round_id and item.payload.get(PANEL_COMPLETE_REPORTED_KEY) != round_id:
+            item.payload[PANEL_COMPLETE_REPORTED_KEY] = round_id
+            emit_panel_round_complete(ctx, stage=STAGE_PR_REVIEW)
         item.payload.pop(PANEL_PENDING_KEY, None)
         if scope == PANEL_SCOPE_VALIDATION:
             item.payload["validation_result"] = review.body
@@ -661,7 +705,7 @@ class PrReviewJobs(_PrReviewHost):
             self._on_panel_job_done(item, result, ctx, pending)
             return
         if item.state == POST:
-            self._on_reconciliation_done(item, result)
+            self._on_reconciliation_done(item, result, ctx)
             return
         if self._consume_direct_worktree_result(item, result):
             return

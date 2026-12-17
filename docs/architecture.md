@@ -80,48 +80,94 @@ Repository and direct intake use the same row boundary. Intake does not write
  into the same queue and the loop reconverges
  ([`_park_resumable`](../hephaestus/automation/pipeline/coordinator.py),
  [`_finalize_resumable`](../hephaestus/automation/pipeline/coordinator.py)).
-- **Reviewed-head proof, then native auto-merge.** `state:implementation-go`
- is applied only by `pr_review._eval`, which is the sole stage authorized to
- write the label. Before the reviewer runs, `pr_review` snapshots the GitHub
- review inputs and its head SHA, then requires a clean local checkout at that
- exact SHA. The resulting in-memory proof is rechecked against a confirmed,
- unarmed live PR before the label is written.
- `merge_wait` requires that current-process reviewed-head proof and the
- exclusive `state:implementation-go` label, then enables GitHub native
- auto-merge once. It does not revalidate the head before that request, does not
- gate on required status evidence, and does not rebase first. GitHub applies
- branch protection, the required CI/CD checks, and any merge queue; those remain
- the merge contract. The stage rebases only when the merge reports a real
- conflict. A later readiness poll observes the pull request without enabling
- auto-merge again. The `--poll-max-wait` option bounds that wait; the default is
- 1,200 seconds (20 minutes). The merge budget (default: five) bounds actual
- requests and safe pre-dispatch retries, not readiness polling. A recovered
- proof from an earlier process cannot grant merge authority.
- No queue stage invokes `gh pr merge` or uses an administrator bypass
- ([`pr_review.py`](../hephaestus/automation/pipeline/stages/pr_review/pr_review.py),
- [`worker_pool.py`](../hephaestus/automation/pipeline/worker_pool.py),
- [`merge_wait.py`](../hephaestus/automation/pipeline/stages/merge_wait/merge_wait.py)).
-- **Panel review with one host publication.** `pr_review` captures one
- bounded source snapshot for a logical review round. The snapshot contains the
- base and head object IDs, the diff, the changed paths, the open-thread
- snapshot, and the PR metadata. Two or more read-only participant sessions
- assess the same snapshot, sequentially in v1.0.0. One aggregator starts only
- after every participant succeeds. Participant tools are `Read,Glob,Grep`; the
- prompts exclude publication, thread, label, merge, `Skill`, `Agent`, and shell
- actions. Only the aggregate becomes the canonical review.
- `review_panel_journal.py` stores the controller state and a pending
- publication below `<repo_state_root>/review-panels/`. A restart restores
- completed slots; a changed source, a changed policy, or an expired wall-clock
- deadline starts a fresh panel. A publication retry reuses the saved request
- and never reruns the reviewers. The host publishes exactly one review through
+- **Panel review with one host publication.** `pr_review` and the configured
+ plan-review panel use the same review-panel model. A panel has two to four
+ independent reviewer slots and one separate aggregation session. The default
+ panel has two reviewer slots and one aggregator derived from the resolved stage
+ selection. The reference composition runs the slots sequentially in v1.0.0.
+ Each reviewer slot and the aggregator use a separate session. The aggregator
+ starts only after every reviewer slot completes. One logical round produces
+ one completed aggregate. A full round costs at least three agent calls: two
+ reviewers and one aggregator. A failed reviewer slot retries that slot alone
+ within the panel bound. A failed aggregator retries aggregation without a
+ second reviewer pass. A failed slot cannot reduce the panel to one reviewer.
+ Only the aggregate becomes the canonical mono-review. The host owns
+ publication, labels, thread decisions, and merge control. Reviewer and
+ aggregator output is untrusted data. It cannot apply a label or resolve a
+ thread.
+
+ `pr_review` captures one bounded source snapshot for a logical review round.
+ The snapshot contains the base and head object IDs, the diff, the changed
+ paths, the open-thread snapshot, and the PR metadata. Participant tools are
+ `Read,Glob,Grep`; the prompts exclude publication, thread, label, merge,
+ `Skill`, `Agent`, and shell actions. `review_panel_journal.py` stores the
+ controller state and a pending publication below
+ `<repo_state_root>/review-panels/`. A restart restores compatible completed
+ slots and reuses a saved publication request without rerunning the reviewers.
+ A changed source, a changed policy, an expired wall-clock deadline, or a
+ missing or malformed record starts a fresh panel. A recovery never infers
+ approval. The host publishes exactly one review through
  `ReconcilePrReviewRequest` and `post_review`, with the bounded aggregate body
  and every finding. A finding whose inline anchor moved is demoted to the same
  review body; it is not dropped. `_eval` decides GO from the fresh unresolved
- thread snapshot and the body-only findings. It does not compare a reviewed
- head with the current head.
+ thread snapshot, the body-only findings, and content coverage. It does not
+ compare a reviewed head with the current head.
  ([`pr_review_panel.py`](../hephaestus/automation/pipeline/stages/pr_review/pr_review_panel.py),
  [`review_panel_journal.py`](../hephaestus/automation/review_panel_journal.py),
- [`review_panel.py`](../hephaestus/automation/review_panel.py)).
+ [`review_panel.py`](../hephaestus/automation/review_panel.py),
+ [`panels.py`](../hephaestus/automation/panels.py)).
+
+- **Content coverage, not merge proof.** `pr_review` keeps one private coverage
+ record for each pull request. The record holds the covered content digest, the
+ covered base-interaction digest, ordered changed paths, the canonical review
+ identity, and open finding identities. It holds no review body, prompt, patch
+ text, or secret. Before GO, PR review captures the current base, head, merge
+ base, head tree, ordered change records, and base-side change set. It
+ classifies current content as `unchanged`, `delta`, `base_interaction`, or
+ `full`. Only `unchanged` can approve without a new review. A `delta` or
+ `base_interaction` decision needs a completed review of the changed content.
+ Any missing, corrupt, or incompatible record, unreadable canonical review,
+ changed binary or submodule, ambiguous rename, or incomplete capture selects
+ the conservative `full` fallback. Uncertain coverage causes more review, never
+ approval. Coverage is private routing and recovery state. It is not an
+ attestation, a review proof, or a merge proof. There is no exact-head equality
+ gate for merge. A later commit does not merge under an earlier approval: an
+ uncovered content state returns to review and does not receive GO.
+ ([`review_coverage.py`](../hephaestus/automation/review_coverage.py),
+ [`review_source_capture.py`](../hephaestus/automation/review_source_capture.py),
+ [`pr_review_gate.py`](../hephaestus/automation/pipeline/stages/pr_review/pr_review_gate.py)).
+- **Native auto-merge after the host check.** `state:implementation-go` is
+ applied only by the host after the canonical review is published, no review
+ thread is unresolved, and current content is covered. `merge_wait` checks the
+ exclusive GO label and current content coverage on an open pull request, then
+ enables GitHub native auto-merge once. Uncovered content makes zero enablement
+ calls, disarms a host-armed request when possible, and returns to review. A
+ failed disarm stays retryable and fail-closed. GitHub owns branch protection,
+ the required CI/CD checks, any merge queue, and conflicts. A residual
+ auto-merge race remains after the host coverage check: a later commit is
+ subject to GitHub checks and branch protection. `merge_wait` does not compare a
+ head with the current head, and no exact-head merge gate exists. The merge
+ mutation uses `gh pr merge --squash --auto` only to arm native auto-merge. No
+ queue stage uses an administrator bypass. The `--poll-max-wait` option bounds
+ the readiness wait; the default is 1,200 seconds (20 minutes). The merge
+ budget (default: five) bounds actual requests and safe pre-dispatch retries,
+ not readiness polling.
+ ([`pr_review_gate.py`](../hephaestus/automation/pipeline/stages/pr_review/pr_review_gate.py),
+ [`merge_wait.py`](../hephaestus/automation/pipeline/stages/merge_wait/merge_wait.py),
+ [`pipeline_github_jobs.py`](../hephaestus/automation/pipeline_github_jobs.py)).
+- **External composition contract.** The current coordinator is the reference
+ composition. External compositions use the versioned contracts and narrow ports
+ in [`review_contracts.py`](../hephaestus/automation/review_contracts.py). The
+ port boundary keeps coordinator internals out of the contract. External
+ consumers do not import coordinator internals. Existing public constructors
+ and scalar stage flags stay valid. Panel flags are `--plan-review-panel`,
+ `--pr-review-panel`, `--plan-review-aggregator`, and
+ `--pr-review-aggregator`; the resolved panel values live in
+ `plan_review_panel` and `pr_review_panel`. The
+ `<agent>[:<model>[:<thinking>]]` grammar is unchanged. A session with a
+ different provider or model does not resume. The `[automation]` extra still
+ gates the product layer. See
+ [ADR-0079](adr/0079-review-panel-contracts-and-reference-composition.md).
 - **Globally bounded budgets.** Stages count retries on `_on_job_done` so
  `agent_error` retries consume the same per-item budget as ordinary
  attempts; cross-stage regression cycles terminate in finite steps
@@ -246,7 +292,8 @@ kwargs, `WorkItem`, stage callback, or shared service response crosses the worke
 boundary. Every Claude agent invocation
 routed through the worker pool binds to an explicit least-privilege
 `--allowedTools` scope. An explicit [`AgentJob.allowed_tools`](../hephaestus/automation/pipeline/jobs.py)
-grant wins (the `pr_review` job uses it for the reviewer skill); absent that,
+grant wins (the review-panel jobs use it for read-only participant and
+aggregation scopes); absent that,
 read-only sandbox jobs use [`DEFAULT_TOOL_SCOPE`](../hephaestus/automation/pipeline/tool_scopes.py),
 and all other jobs resolve through
 [`tool_scope_for(agent)`](../hephaestus/automation/pipeline/tool_scopes.py) from
@@ -764,35 +811,38 @@ implementation-go : 4
 state:skip : NO RANK (excluded from rank compare)
 ```
 
-A label alone never authorizes merge. The three independent admission facts
-are:
+A label alone never authorizes merge. The host checks the exclusive
+`state:implementation-go` label, an open pull request, and current content
+coverage before merge admission:
 
 ```text
-state:implementation-go ────────► automated eligibility
-                                 │
-                                 ▼
-                    gh pr merge --squash --auto
-                                 │
-                                 ▼
-          GitHub applies protection, checks, and merge queue
+covered current content + exclusive state:implementation-go
+                         │
+                         ▼
+        host enables GitHub native auto-merge once
+                         │
+                         ▼
+   GitHub applies protection, checks, and merge queue
 ```
 
 `merge_wait` runs for an open PR that carries `state:implementation-go`. It
-arms GitHub native auto-merge once and then waits for GitHub to merge. The
-approval label is the merge contract. The stage does not compare the head,
-read check runs, or evaluate merge policy. GitHub applies branch protection,
-the required checks, and any merge queue to whatever head is current. If the
-merge reports a real conflict, the agent rebases and continues. While the
-auto-merge is armed, a cycle that GitHub reports `BLOCKED` with open review
-threads routes the item back to `pr_review` and names the thread count in the
-run event, so the implementation agent answers and resolves those threads
-instead of the stage waiting for a merge that cannot happen. A cycle that
-GitHub reports `BLOCKED` with failing required checks routes the item back to
-`implementation` and names those checks, so the implementer agent repairs the
-tree and drives the checks green. When
-`state:implementation-no-go` is applied, Hephaestus runs
-`gh pr merge --disable-auto`
-([`merge_wait.py`](../hephaestus/automation/pipeline/stages/merge_wait/merge_wait.py)).
+checks current content coverage, arms GitHub native auto-merge once, and waits
+for GitHub to merge. It does not compare a head, read check runs, or evaluate
+merge policy. GitHub applies branch protection, the required checks, and any
+merge queue to whatever head is current. If the merge reports a real conflict,
+the agent rebases and continues. A residual auto-merge race remains after the
+host coverage check. While the auto-merge is armed, a cycle that GitHub reports
+`BLOCKED` with open review threads routes the item back to `pr_review` and names
+the thread count in the run event, so the implementation agent answers and
+resolves those threads instead of the stage waiting for a merge that cannot
+happen. A cycle that GitHub reports `BLOCKED` with failing required checks
+routes the item back to `implementation` and names those checks, so the
+implementer agent repairs the tree and drives the checks green. Uncovered
+content makes zero enablement calls, disarms a host-armed request when
+possible, and returns to review. When `state:implementation-no-go` is applied,
+Hephaestus disarms auto-merge with the containment mutation
+([`merge_wait.py`](../hephaestus/automation/pipeline/stages/merge_wait/merge_wait.py),
+[`pipeline_github_jobs.py`](../hephaestus/automation/pipeline_github_jobs.py)).
 
 The coordinator records the cycle outcome in the durable event journal:
 
@@ -852,7 +902,8 @@ flowchart LR
 GitHub facts reconstruct main workflow candidates after restart. Current
 learning records and issue-wave checkpoints retain their own obligations.
 Source and publication records preserve exact workspace and write identities.
-Recovered labels or audit receipts cannot restore current-process review proof.
+GitHub labels, review threads, and the private coverage record supply restart
+inputs. A recovery never infers approval.
 
 ### 5.1 Repo intake
 
@@ -1130,6 +1181,17 @@ comment. An alternate backend stores it through
 [`ArtifactStore`](../hephaestus/automation/artifact_store.py) without changing
 the GitHub label transition.
 
+When `plan_review_panel` is configured (the console default), plan review uses
+the review panel. The default panel has two reviewer slots and one separate
+aggregator derived from the resolved scalar selection. A panel has two to four
+reviewer slots, runs the slots sequentially in v1.0.0, and produces one
+canonical aggregate. The host applies the plan-state label and publishes the
+canonical review. A failed reviewer retries that slot alone; a failed
+aggregator retries aggregation without a second reviewer pass. A failed panel
+never reduces to one reviewer and never approves. A changed canonical plan
+rejects the round and starts a fresh panel. Existing public constructors and
+scalar stage flags stay valid.
+
 #### Boundary diagram
 
 ```mermaid
@@ -1362,7 +1424,7 @@ stateDiagram-v2
     DirtyTurn --> Failed: turn or tests fail; preserve writer
     DirtyPublish --> DirtyPR: signed commit and exact lease push succeed
     DirtyPublish --> Failed: publication fails; preserve writer
-    DirtyPR --> ReviewReady: strict create and exact head confirmed
+    DirtyPR --> ReviewReady: strict create and created head confirmed
     DirtyPR --> Failed: create is uncertain; preserve writer
     InspectPR --> Adopt: open PR exists
     InspectPR --> Complete: already merged
@@ -1420,7 +1482,7 @@ Architectural contract:
   in that order. It checks current plan and PR evidence before staging and
   push. It publishes only an exact scoped signed DCO commit with the original
   remote SHA as its lease. `PR_CREATE` uses strict creation and cannot adopt
-  a concurrent PR. Only confirmed creation with exact head readback clears
+  a concurrent PR. Only confirmed creation with created-head readback clears
   preservation. Failures retain the receipt, reservation, and deterministic
   path for terminal reporting. See [ADR-0045](adr/0045-one-use-dirty-direct-writer-continuation.md).
 - One issue maps to one active implementation pull request.
@@ -1509,23 +1571,45 @@ process or agent-session loss. The default store uses GitHub pull-request
 review comments. Filesystem and Discussion stores retain the same finding and
 resolution state without changing GitHub label, check, or merge authority.
 Native unresolved GitHub review threads, including human threads, remain gate
-inputs on every backend. The implementation stage owns each PR branch writer, including rebase
-and lease-publish. At entry, and again
-immediately before submitting a broad audit, PR review reads the complete
-open-finding set. In the automatic queue path, findings without a current-head
-implementation response go directly to writer remediation and do not create
-another broad review batch. A complete set of current-head responses creates a
-detached, disposable checkout for comment validation only; the reviewer
-resolves the validated findings or leaves corrective feedback. An explicit
-operator broad review is the only exception. It reconciles dependencies, verifies a detached
-checkout of head `H`, and submits a fresh source-anchored review before it
-routes all inherited and new open findings through validation, publication,
-and implementation remediation. A finding-free entry also creates a detached
-checkout of head `H`, verifies that checkout once, submits one batched
-source-anchored review for `H`, and removes the checkout before handoff. A
-later branch push does not invalidate that posted review; only the final
+inputs on every backend. The implementation stage owns each PR branch writer,
+including rebase and lease-publish. At entry, and before a new review round, PR
+review reads the complete open-finding set. In the automatic queue path,
+findings without a current-head implementation response go directly to writer
+remediation and do not create another review round. When every open finding has
+a current-head response, PR review runs a validation panel against the same
+fresh thread snapshot; the host applies validated resolutions or leaves
+corrective feedback. An explicit operator broad review is the only exception.
+It reconciles dependencies, verifies a detached checkout of the source head,
+and runs a broad review panel before it routes all inherited and new open
+findings through validation, publication, and implementation remediation. A
+finding-free entry also creates and verifies one detached checkout, runs one
+review panel round, and removes the checkout before handoff.
+
+#### Review panel
+
+The default panel has two independent reviewer slots and one separate
+aggregator session derived from the resolved stage selection. A panel has two
+to four reviewer slots. The reference composition runs the reviewer slots
+sequentially in v1.0.0. Each reviewer slot and the aggregator use a separate
+session with a stable session key. The aggregator starts only after every
+reviewer slot completes. The aggregator reconciles findings and keeps
+substantive dissent; it does not use majority voting, severity voting, or a
+count of reviewer verdicts. Only the aggregate becomes the canonical
+mono-review. One logical round produces one completed aggregate and one host
+publication. A full round costs at least three agent calls: two reviewers and
+one aggregator. A failed reviewer slot retries that slot alone within the panel
+bound. A failed aggregator retries aggregation without a second reviewer pass.
+A failed slot cannot reduce the panel to one reviewer. A round deadline bounds
+the complete panel.
+
+Reviewer and aggregator output is untrusted data. The host owns publication,
+labels, thread decisions, and merge control. Reviewer and aggregator text
+cannot apply a label or resolve a thread. The host publishes one canonical
+mono-review for each completed round and applies labels from the fresh GitHub
+unresolved-thread snapshot, body-only findings, and content coverage. A later
+branch push does not invalidate that posted review; only the final
 `state:implementation-go` transition requires the current content to be
-covered.
+covered. A missing, malformed, failed, or incomplete aggregate never approves.
 
 #### Content coverage
 
@@ -1545,7 +1629,8 @@ changed content. Any missing, corrupt, or incompatible record, unreadable
 canonical review, changed binary or submodule, ambiguous rename, or incomplete
 capture selects `full`. Uncertain coverage causes more review, never approval.
 A later commit does not merge under an earlier approval: an uncovered content
-state returns to review and does not receive GO.
+state returns to review and does not receive GO. There is no exact-head equality
+gate for merge.
 
 #### Artifact stores, finding identity, and resolution
 
@@ -1614,7 +1699,7 @@ never infers a verdict from warning text, and a missing or malformed reviewer
 verdict still invalidates the whole audit before any label write.
 
 Before a native GitHub review request, the host writes one actor-owned finding
-journal for the exact reviewed head. This first write marks each inline
+journal for the reviewed head. This first write marks each inline
 finding as pending, not published. After GitHub confirms the native review
 request, the host writes the published inline outcomes to the journal. The journal also records
 demoted and not-publishable outcomes, the original and final anchors, and the
@@ -1728,8 +1813,9 @@ For an execution result, a runner failure with the same source head and no
 source-head mismatch also preserves verdicts and blocks after checkout cleanup.
 
 Other source-validation or execution-evidence failures retain the existing
-NO-GO path. The host publishes their diagnostic only after exact-head NO-GO
-readback. A confirmed test or validation failure can return to implementation.
+NO-GO path. The host publishes their diagnostic only after confirmed NO-GO
+readback for the source head. A confirmed test or validation failure can return
+to implementation.
 Invalid execution evidence retains the failure and checkout cleanup path.
 
 The diagnostic comment uses the reviewed head and fixed verification ID, so
@@ -1792,7 +1878,7 @@ stateDiagram-v2
     Review --> Validate: review produced
     Review --> Implementation: invalid output requires fresh implementation context
     Validate --> Journal: valid findings partitioned; demoted and reported findings carried
-    Journal --> Post: exact-head finding record has exact readback
+    Journal --> Post: finding record has exact readback
     Journal --> Failed: finding record is not durable
     Post --> Implementation: any open finding, after durable no-go and checkout cleanup
     Post --> Evaluate: no open finding
@@ -1831,8 +1917,9 @@ Architectural contract:
 - A durable item that still holds the wait state of the removed anchor-repair
   review round reroutes to a fresh review step. The host records a warning and
   does not fail closed on a state it no longer owns.
-- The exact-head finding journal is durable before an inline review write. Its
-  first state does not claim that an unconfirmed inline finding is published.
+- The finding journal for the reviewed head is durable before an inline review
+  write. Its first state does not claim that an unconfirmed inline finding is
+  published.
   A confirmed review write promotes that finding to the published state. The
   journal keeps a bounded set of full records. It compacts the oldest terminal
   records into bounded identities and exact outcome counts when this set is
@@ -1865,12 +1952,12 @@ Architectural contract:
   `state:implementation-no-go`
   and is handed to implementation
   before another broad review in the automatic queue path. An explicit operator
-  broad review first uses the dependency, exact-head checkout, and complete
+  broad review first uses the dependency, reviewed-head checkout, and complete
   finding-read gates. It then preserves all inherited and new open findings for
   the validation, publication, and implementation-remediation lifecycle. A
   fresh broad audit with no open findings, or a fresh comment-validation pass
   that resolves every current finding, may produce
-  `state:implementation-go` only when its typed reviewer verdict is `GO`. The
+  `state:implementation-go` only when its typed aggregate verdict is `GO`. The
   parser treats a missing, malformed, `NOGO`, or `BLOCKED` verdict as a failed
   closed audit before any label write. The letter grade is audit metadata only.
 - The implementation agent returns backend-neutral `review_decisions` for stable
@@ -1910,7 +1997,7 @@ Architectural contract:
   fails before publication; a pushed branch cannot return to review without
   the valid mapping.
 - The automation loop rebases a writer only before the first implementation,
-  for an exact-head GO PR with a merge conflict, or after an explicit `--rebase`
+  for a GO PR with a merge conflict, or after an explicit `--rebase`
   request. It always fetches `origin/main` and uses the captured commit. A
   durable host record prevents another initial rebase after a restart. A new
   branch with no commits can need no replay. A dirty initial source waits until
@@ -1918,7 +2005,7 @@ Architectural contract:
   an explicit `--rebase` request. A restart can resume a dirty writer when the
   host confirms that its first start is complete. For a new direct issue, the
   host also advances its empty remote reservation to the prepared base with
-  an exact-head lease before the implementation agent starts.
+  an expected-head lease before the implementation agent starts.
 - A GO conflict starts a rebase agent. The host checks the current head, GO,
   and conflict state before replay. An agent can edit only the conflict paths;
   the host owns Git, signing, and publication. The host creates a versioned
@@ -1977,9 +2064,9 @@ Architectural contract:
   It does not create a dependency request for an older or unrelated head. If
   the expected head does not become visible within the bounded wait, the
   stage fails closed.
-- The reviewer validates each implementation reply against the current diff.
-  The host resolves validated findings or posts corrective feedback and leaves
-  them open through the selected review store.
+- The validation panel evaluates each implementation reply against the current
+  diff. The host applies validated thread decisions or posts corrective
+  feedback and leaves them open through the selected review store.
 - Validation stores an immutable fingerprint of every implementation reply
   receipt. If the current receipts differ at validation time, the stage returns
   to validation without reconciling; it never resolves based on a stale
@@ -2003,30 +2090,32 @@ Architectural contract:
 - Transient implementation-reply recovery records use the PR's issue-comment
   channel, never the linked issue. Human-facing implementation responses remain
   attached to their native PR review threads or alternate finding records.
-- The review decision proof is a fresh GitHub snapshot plus a clean checkout
-  at that snapshot's head. A GitHub marker can recover only a candidate reply
-  after restart; it is never a substitute for that fresh proof.
-- Review agents stay read-only. For an applicable Python change, the original
-  broad audit receives the host's fixed, repository-owned `uv` validation
-  receipts from the checkout-proven head. Comment validation instead evaluates
-  the complete current-head implementation-response receipts, thread history,
-  and checkout-bound diff; it does not create a second broad audit or demand
-  an independent rerun of an implementation claim. Tool/dependency
+- A review round captures one source snapshot and verifies one clean checkout.
+  The host binds the round to that snapshot digest. A GitHub marker can recover
+  only a candidate reply after restart; it never substitutes for a fresh review
+  round.
+- Review agents stay read-only. Panel participants and the aggregator use
+  `Read,Glob,Grep`. For an applicable Python change, the review receives the
+  host's fixed, repository-owned `uv` validation receipts from the
+  checkout-proven head. Comment validation instead evaluates the complete
+  current-head implementation-response receipts, thread history, and
+  checkout-bound diff; it does not create a second broad audit or demand an
+  independent rerun of an implementation claim. Tool/dependency
   configuration changes also select the host validation plan. If the running
   `uv` environment is inside the review checkout, the host first seals a
   verifier-owned copy outside every worktree; the untracked local environment
   is never accepted as evidence. The receipts are evidence only: they are
   cleared on a new head and cannot grant `state:implementation-go` without the
-  relevant fresh audit or comment-validation and GitHub checks.
-- Pending and public audit receipts support publication recovery only.
-  A recovered receipt cannot create current-process review proof, even when
-  its head and `GO` verdict match. A fresh audit must be the active in-memory
-  audit and must bind the reviewed head before publication can resume.
-  Same-process publication retries reuse that audit. Restart obtains fresh
-  source, verification, and review evidence.
-- A finding journal preserves review outcomes, but it does not restore review
-  authority. A new head keeps prior finding source heads as audit history. A
-  fresh review remains necessary for the current head.
+  relevant fresh review and GitHub checks.
+- The review-panel journal stores controller state and a pending publication
+  below `<repo_state_root>/review-panels/`. A restart restores compatible
+  completed slots and reuses a saved publication request without rerunning the
+  reviewers. A changed source, changed policy, expired deadline, or missing or
+  malformed record starts a fresh panel. One logical round has one completed
+  aggregate and one host publication. A recovery never infers approval.
+- A finding journal preserves review outcomes as audit history. It does not
+  restore review authority. Content coverage decides whether current content
+  is `unchanged`, `delta`, `base_interaction`, or `full`.
 - PR review owns reviewer compaction only. Implementation owns writer
   compaction, commit, push, and reply delivery. The removed writer wait states
   have no dispatch path in PR review.
@@ -2034,40 +2123,41 @@ Architectural contract:
   review. Completed, stale, and blocked settlements clear actionable retry
   state. Exhausted visibility retries retain the durable journal and stop the
   handoff; they do not reset the retry counter indefinitely.
-- No queue stage disables, adopts, or polls an auto-merge request that it did
-  not arm. `merge_wait` arms native auto-merge once for the reviewed GO head.
+- No queue stage adopts an auto-merge request that it did not arm.
+  `merge_wait` arms native auto-merge once after the GO label and coverage
+  admission. It disarms a host-armed request when content is uncovered or
+  approval is lost, and otherwise observes the pull request.
 
 ### 5.6 Merge wait
 
-Merge wait requires the exclusive implementation-GO label and coverage of the
-current pull-request content on an open pull request, then enables GitHub
-native auto-merge once. Before it enables or observes auto-merge, the closed
-GitHub worker captures the current content and checks the private coverage
-record again. Uncovered content makes zero enablement calls, disarms a
+Merge wait requires the exclusive `state:implementation-go` label and coverage
+of the current pull-request content on an open pull request, then enables
+GitHub native auto-merge once. Before it enables or observes auto-merge, the
+closed GitHub worker captures the current content and checks the private
+coverage record again. Uncovered content makes zero enablement calls, disarms a
 host-armed request when the host can still do so, and returns to review. A
 failed disarm stays retryable and fail-closed. GitHub owns the merge from
 there: branch protection, the required CI/CD checks, any merge queue, and a
 rebase when the merge reports a real conflict. Merge wait does not compare a
-reviewed head with the current head.
+reviewed head with the current head. No exact-head merge gate exists.
 
-A residual race remains after GitHub owns auto-merge. A commit that arrives
-after the final host coverage check is subject to GitHub checks and branch
-protection. Coverage is not an atomic merge proof. A
-read-only readiness wait may park for the `--poll-max-wait` period and observe
-the pull request without enabling auto-merge again; the default is 1,200
-seconds (20 minutes) for each reviewed head. The merge budget (default: five)
-bounds actual requests and safe pre-dispatch retries, not readiness polling. A
-proof recovered from an earlier process cannot grant merge authority: a restart
-needs a fresh review. Merge wait does not invoke `gh pr merge` and does not use
-an administrator bypass.
+A residual auto-merge race remains after the host coverage check. A commit
+that arrives after that check is subject to GitHub checks and branch
+protection. Coverage is private routing and recovery state; it is not an
+attestation, a review proof, or a merge proof. A readiness wait may park for
+the `--poll-max-wait` period and observe the pull request without enabling
+auto-merge again; the default is 1,200 seconds (20 minutes). The merge budget
+(default: five) bounds actual requests and safe pre-dispatch retries, not
+readiness polling. The merge mutation uses `gh pr merge --squash --auto` only
+to arm native auto-merge. No queue stage uses an administrator bypass.
 
 #### Boundary diagram
 
 ```mermaid
 flowchart LR
-    Approved["GO label + current-process reviewed-head proof"] --> Verify
+    Approved["Exclusive GO label + covered current content"] --> Verify
     Verify --> Merge["Enable native auto-merge once"]
-    Verify --> Review["Missing or recovered proof"]
+    Verify --> Review["Uncovered content or lost GO"]
     Merge --> Server["GitHub applies protection, checks, and merge queue"]
     Server --> Merged --> Learn["Optional learning"] --> Finished
 ```
@@ -2079,48 +2169,41 @@ stateDiagram-v2
     [*] --> Inspect
     Inspect --> Complete: already merged
     Inspect --> Failed: closed or unavailable
-    Inspect --> OperatorOwned: externally armed
-    Inspect --> PRReview: implementation proof missing
-    Inspect --> Verify: implementation proof present
-    Verify --> Merge: matching head and verified default branch, unarmed exclusive GO
-    Verify --> PRReview: missing or drifted proof
-    Verify --> OperatorOwned: externally armed or ownership ambiguous
-    Verify --> Failed: required status evidence missing or failed
+    Inspect --> PRReview: exclusive GO missing or link conflict
+    Inspect --> Verify: open pull request with exclusive GO label
+    Verify --> Merge: current content covered
+    Verify --> PRReview: uncovered content
     Verify --> Failed: incomplete or unavailable state
-    Merge --> Complete: 200 merged and lifecycle confirms
-    Merge --> QueueWait: exact-head queue admission succeeds
-    Merge --> QueueReconcile: typed exact already-enqueued rejection
-    QueueReconcile --> QueueWait: same open PR and exact-head entry
-    QueueReconcile --> Failed: canceled, late, unavailable, or mismatched readback
-    QueueWait --> Complete: server lifecycle confirms merged
-    QueueWait --> Retry: timer wait
-    Merge --> PRReview: 409 or ambiguous lifecycle head drift
-    Verify --> Retry: readiness pending
-    Merge --> Retry: 405 race or safe ambiguous retry
-    Retry --> Verify: timer (readiness deadline) or transport retry
+    Verify --> Retry: safe transport retry
+    Merge --> Complete: merged lifecycle confirms
+    Merge --> PRReview: unresolved review threads block merge
+    Merge --> Implementation: failing required checks block merge
+    Merge --> Implementation: merge conflict or base behind
+    Merge --> Poll: native auto-merge armed
+    Poll --> Complete: GitHub reports merged
+    Poll --> PRReview: unresolved review threads block merge
+    Poll --> Implementation: failing required checks block merge
+    Poll --> Implementation: merge conflict or base behind
+    Poll --> Retry: timer wait or transport retry
+    Retry --> Verify: timer or next cycle
     Learn --> Complete: disabled or recorded
     Learn --> Failed: durable outcome ambiguous
     Complete --> [*]
     PRReview --> [*]
-    OperatorOwned --> [*]
+    Implementation --> [*]
     Failed --> [*]
 ```
 
 Architectural contract:
 
-- A current-process review proof is bound to the reviewed head commit.
-- A retained rebase proof keeps that original review identity and binds a
-  separate resulting commit. The host compares the complete resulting tree
-  with the original reviewed change applied to the recorded new base.
-- Unverified rebase evidence stops the continuation. A rebase alone does not require another
-  source review. If conflict corrections prevent proof of the same change,
-  the host keeps the corrected source unpublished. A separate source decision
-  and fresh implementation review are required before merge.
-- Existing external merge ownership is preserved.
-- Missing ordinary review proof returns approval to PR review with zero label
-  writes. Invalid retained rebase evidence stops recovery without a review retry.
-- A matching eligibility label arms native auto-merge once. GitHub owns the
-  required checks, the merge queue, and conflicts.
+- The exclusive `state:implementation-go` label and the private coverage record
+  are the merge admission inputs. No reviewed-head equality check exists.
+- An uncovered content state returns to review with zero auto-merge enablement
+  calls. A failed disarm stays retryable and fail-closed.
+- A matching eligibility label and covered content arm native auto-merge once.
+  GitHub owns the required checks, the merge queue, and conflicts.
+- A residual auto-merge race remains after the host coverage check. GitHub
+  branch protection and required checks apply to any later commit.
 - Read-only readiness polling may wait for the `--poll-max-wait` period. Its
   default is 1,200 seconds (20 minutes). The wait does not authorize a merge.
 
@@ -2243,8 +2326,8 @@ per-item-lifetime and are never reset when an item re-enters a stage, so
 cross-stage regression cycles (e.g. pr_review → implementation) remain
 globally bounded. All counters live in
 [`WorkItem.attempts`](../hephaestus/automation/pipeline/work_item.py).
-Operational readiness waits use a separate monotonic deadline keyed to the
-current reviewed-head proof. The `--poll-max-wait` option controls the deadline,
+Operational readiness waits use a separate monotonic deadline for the
+merge-wait poll window. The `--poll-max-wait` option controls the deadline,
 and its default is 1,200 seconds (20 minutes).
 
 ---
@@ -2378,26 +2461,20 @@ continues.
 ### Merge-wait restart semantics
 
 The queue is in-memory. A restart re-seeds through the ordinary
-[`classifier`](../hephaestus/automation/pipeline/seeding.py). An actor-owned
-retained rebase record supplies recovery inputs, not a review proof. The host
-must authenticate the original published GO audit and verify the complete
-rebase tree again. Only the new host result can restore merge eligibility.
-The original reviewed commit stays unchanged in the restored record.
-Manual rebase requests must complete this recovery before they can change
-the branch. Each merge cycle checks the same record and audit again before
-its final head admission.
+[`classifier`](../hephaestus/automation/pipeline/seeding.py). The queue reads
+the live GitHub labels and review threads. Each merge cycle then rechecks the
+open pull request, the exclusive `state:implementation-go` label, and current
+content coverage against the private coverage record. An uncovered content
+state returns the item to PR review with zero auto-merge enablement calls. A
+failed disarm stays retryable and fail-closed.
 
-A fresh clean review for a different commit can supersede the old rebase
-record. This transition keeps both audit identities. The pending fresh review
-stays available until the durable transition completes. An explicitly revoked
-record cannot use this recovery path.
-
-Malformed, revoked, foreign, mismatched, or incomplete retained evidence stops
-recovery. It does not start another review. The implementation-GO label alone
-cannot restore authority. Without a retained rebase record, the existing
-review recovery rules remain applicable. Every merge still requires fresh
-head, label, thread, CI/CD, and repository-policy checks. Other-run auto-merge
-requests remain blocked without adoption or mutation.
+The implementation-GO label alone does not grant merge authority. A restart
+never infers approval. A missing or incompatible coverage record produces the
+full-review fallback and returns the item to review. A retained rebase record
+is implementation recovery input; it is not a review proof. Every merge cycle
+still checks the current content, label, and coverage state. A residual
+auto-merge race remains after the host coverage check: a later commit is
+subject to GitHub checks and branch protection.
 
 ---
 
@@ -2587,7 +2664,7 @@ The exhaustive classification is maintained in the
 - [`GitHubJob`](../hephaestus/automation/pipeline/github_jobs.py) — one frozen
  typed request. The request can recover a normal reply journal, recover a
  remediation-only format-three journal, append a prepared journal, deliver an
- exact reply handoff, reconcile one exact-head PR review, run one complete
+ exact reply handoff, reconcile one PR review, run one complete
  merge-wait cycle, create scope-expansion children, or reconcile their
  dependencies. Nested service data uses canonical JSON snapshots;
  each receipt contains its request and fresh decodes, so stage and worker never
@@ -3109,7 +3186,7 @@ without changing pipeline routing. It is not a queue snapshot or recovery
 journal. GitHub labels, comments, and PR state supply restart candidates.
 Current learning records, issue-wave checkpoints, source ownership, and
 publication records supply the other durable state listed above. They do not
-restore current-process review authority.
+create review authority.
 
 The loop runner owns event-log lifecycle outside the pure coordinator. The
 default root is a node-local runtime directory, not the home directory. It
@@ -3152,6 +3229,22 @@ the coordinator never imports the resilience capability directly
 A broken provider is swallowed by a `logger.exception` and treated as
 "no breakers known this tick" — observability must NEVER be able to
 terminate a production automation loop.
+
+### Review panel and coverage metrics
+
+[`hephaestus/automation/observability.py`](../hephaestus/automation/observability.py)
+emits 14 bounded counters through the same `MetricsRegistry`. The stage context
+supplies an optional zero-arg `metrics_registry` accessor; the coordinator
+wires it to `self._metrics_registry` in `_ctx_for_repo`. When metrics are
+disabled, every emission helper is a no-op. Labels carry only bounded stage,
+slot, decision, reason, outcome, site, result, and failure-class values. They
+never carry review text, prompts, thread bodies, diff content, tokens, or
+secrets. An invalid label value is a warning no-op so a malformed item cannot
+stop a round. The counters cover panel round start, completion, cancellation,
+participant success, failure, and retry, aggregation success and failure,
+deadline expiry, host publication result, coverage decision, full fallback,
+uncovered admission, and panel recovery. The full catalog and label domains are
+in [`observability.md`](observability.md#metrics).
 
 ### AlertTracker behavior
 
@@ -3361,15 +3454,14 @@ Exit-code priority is:
 - **At-or-past** — label-rank comparison that allows an item to
  short-circuit through earlier stages when it carries a later-stage
  label. Never equality.
-- **Head-bound** — an artifact or check whose correctness depends on
-  matching the live `headRefOid` of the PR. `pr_review` creates its
-  process-local proof only after a GitHub snapshot and a clean checkout agree
-  on that SHA; it rechecks the proof before writing the GO label. `merge_wait`
-  requires that proof and the GO label on an open pull request, then enables
-  GitHub native auto-merge once. GitHub applies branch protection, the required
+- **Content coverage** — private routing and recovery state that compares the
+  current pull request content with the reviewed content as `unchanged`,
+  `delta`, `base_interaction`, or `full`. It is not an attestation, a review
+  proof, or a merge proof. There is no exact-head merge gate. `merge_wait`
+  checks the exclusive GO label and current coverage before it enables GitHub
+  native auto-merge once. GitHub applies branch protection, the required
   checks, any merge queue, and a rebase when the merge reports a real conflict.
-  A later readiness poll observes the pull request and does not enable
-  auto-merge again.
+  A residual auto-merge race remains after the host coverage check.
 - **File-system loader** — the Jinja `FileSystemLoader` resolved from `__file__`-relative paths in [`prompts/catalog.py`](../hephaestus/prompts/catalog.py); deliberately NOT `PackageLoader` to avoid importlib editable-install staleness (#2308).
 - **Host advice and learning** — typed `AthenaSkillJob` operations executed
   by the Mnemosyne host boundary. Advice and learning do not invoke an agent

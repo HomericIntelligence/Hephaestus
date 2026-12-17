@@ -4,6 +4,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+from hephaestus.automation.observability import (
+    STAGE_PR_REVIEW,
+    emit_panel_publication,
+    emit_panel_round_cancel,
+)
 from hephaestus.automation.pipeline_github_reviews import (
     ReviewBodyOverflowError,
     render_review_body,
@@ -27,6 +32,8 @@ from ...stage_base import (
 )
 from ..durable_request import PENDING_GITHUB_REQUEST, pending_request
 from .pr_review_panel import (
+    PANEL_CANCEL_REPORTED_KEY,
+    PANEL_ROUND_ID_KEY,
     PANEL_SCOPE_KEY,
     PANEL_SCOPE_VALIDATION,
     clear_panel,
@@ -80,7 +87,11 @@ def _pre_publication_guard(item: WorkItem, ctx: StageContext) -> StepResult | No
     if item.pr is None:
         return StageOutcome(Disposition.FINISH_FAIL, "no_pr")
     if ctx.cancellation.is_set():
+        round_id = str(item.payload.get(PANEL_ROUND_ID_KEY) or "")
         _cancel_panel(item, ctx)
+        if round_id and item.payload.get(PANEL_CANCEL_REPORTED_KEY) != round_id:
+            item.payload[PANEL_CANCEL_REPORTED_KEY] = round_id
+            emit_panel_round_cancel(ctx, stage=STAGE_PR_REVIEW)
         return StageOutcome(Disposition.RETRY, "review_panel_cancelled")
     return None
 
@@ -301,7 +312,7 @@ class PrReviewPost(_PrReviewHost):
             item.payload["review_coverage_advance_failed"] = True
 
     @staticmethod
-    def _on_reconciliation_done(item: WorkItem, result: JobResult) -> None:
+    def _on_reconciliation_done(item: WorkItem, result: JobResult, ctx: StageContext) -> None:
         """Store the reconciliation receipt, or count the failure."""
         if not result.ok:
             exceeded = records_retry_exceeded_cap(
@@ -309,11 +320,20 @@ class PrReviewPost(_PrReviewHost):
             )
             logger.warning("pr_review:%s: posting the review failed: %s", item.issue, result.error)
             item.payload[_PR_REVIEW_RECEIPT_ERROR] = "failed" if exceeded else "retry"
+            if exceeded:
+                emit_panel_publication(ctx, stage=STAGE_PR_REVIEW, result="failed")
             return
         if isinstance(result.value, PrReviewReconciled):
             item.payload[_PR_REVIEW_RECEIPT] = result.value
+            emit_panel_publication(ctx, stage=STAGE_PR_REVIEW, result="ok")
         else:
-            item.payload[_PR_REVIEW_RECEIPT_ERROR] = "failed"
+            exceeded = records_retry_exceeded_cap(
+                item.payload, "pr_review_reconciliation_retries", REVIEW_ERROR_RETRY_CAP
+            )
+            logger.warning("pr_review:%s: reconciliation returned no receipt", item.issue)
+            item.payload[_PR_REVIEW_RECEIPT_ERROR] = "failed" if exceeded else "retry"
+            if exceeded:
+                emit_panel_publication(ctx, stage=STAGE_PR_REVIEW, result="failed")
 
     def _post_apply(self, item: WorkItem, ctx: StageContext) -> StepResult:
         """Route on what GitHub lists after the review was posted."""

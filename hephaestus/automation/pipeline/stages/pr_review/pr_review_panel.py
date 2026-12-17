@@ -22,6 +22,16 @@ from hephaestus.agents.execution_policy import (
 from hephaestus.agents.model_selection import normalize_model_reference
 from hephaestus.agents.selection import AgentSpec
 from hephaestus.agents.workspace import SourceLane
+from hephaestus.automation.observability import (
+    STAGE_PR_REVIEW,
+    emit_panel_aggregation_failure,
+    emit_panel_aggregation_success,
+    emit_panel_participant_failure,
+    emit_panel_participant_retry,
+    emit_panel_participant_success,
+    emit_panel_recovery,
+    emit_panel_round_start,
+)
 from hephaestus.automation.panels import default_panel
 from hephaestus.automation.prompts.pr_review import (
     _truncate_review_text,
@@ -80,6 +90,15 @@ PANEL_SCOPE_VALIDATION = "validation"
 PANEL_ROUND_ID_KEY = "review_panel_round_id"
 PANEL_SCOPE_KEY = "review_panel_scope"
 PANEL_PENDING_KEY = "review_panel_job_pending"
+# Last round whose start and recovery were counted. The dedup key stays when
+# the review round markers clear, so a journal resume never double counts.
+PANEL_ROUND_REPORTED_KEY = "review_panel_round_reported"
+# Last round whose cancellation was counted, so a latched cancel counts once.
+PANEL_CANCEL_REPORTED_KEY = "review_panel_cancel_reported"
+# Last round whose completion was counted, so re-entry counts once.
+PANEL_COMPLETE_REPORTED_KEY = "review_panel_complete_reported"
+# Last incompatible recovery cause counted, so a repeated mismatch counts once.
+PANEL_INCOMPATIBLE_REPORTED_KEY = "review_panel_incompatible_reported"
 
 _MAX_DIFF_CHARS = 120_000
 _MAX_THREADS_CHARS = 40_000
@@ -110,6 +129,37 @@ def panel_round_id(pr_number: int, head_object_id: str, scope: str) -> str:
     failure, so a new round never inherits a completed record.
     """
     return f"pr-{pr_number}-{head_object_id[:12]}-{scope}"
+
+
+def _emit_incompatible_once(
+    item: WorkItem,
+    ctx: StageContext,
+    *,
+    round_id: str,
+    policy: ReviewPanelPolicy,
+    snapshot: ReviewSourceSnapshot,
+    cause: str,
+) -> None:
+    """Emit an incompatible recovery once per round, source, policy, and cause."""
+    encoded = json.dumps(
+        {
+            "round_id": round_id,
+            "source_digest": snapshot.content_digest,
+            "policy": policy.to_dict(),
+            "cause": cause,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    marker = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
+    seen = item.payload.get(PANEL_INCOMPATIBLE_REPORTED_KEY)
+    if not isinstance(seen, set):
+        seen = set()
+        item.payload[PANEL_INCOMPATIBLE_REPORTED_KEY] = seen
+    if marker in seen:
+        return
+    seen.add(marker)
+    emit_panel_recovery(ctx, stage=STAGE_PR_REVIEW, outcome="incompatible")
 
 
 def panel_policy(ctx: StageContext) -> ReviewPanelPolicy:
@@ -341,6 +391,10 @@ def start_or_resume_panel(
             if resumed is not None:
                 item.payload[PANEL_ROUND_ID_KEY] = round_id
                 item.payload[PANEL_SCOPE_KEY] = scope
+                if item.payload.get(PANEL_ROUND_REPORTED_KEY) != round_id:
+                    emit_panel_round_start(ctx, stage=STAGE_PR_REVIEW, source="resume")
+                    emit_panel_recovery(ctx, stage=STAGE_PR_REVIEW, outcome="compatible")
+                    item.payload[PANEL_ROUND_REPORTED_KEY] = round_id
                 return PanelSession(panel=resumed, scope=scope, record=record)
         # The recorded round cannot continue. Keep its pending publication:
         # the panel wait publishes it without running the reviewers again.
@@ -357,6 +411,33 @@ def start_or_resume_panel(
             round_id,
             reason,
             "; keeping the pending publication" if pending is not None else "",
+        )
+        _emit_incompatible_once(
+            item,
+            ctx,
+            round_id=round_id,
+            policy=policy,
+            snapshot=snapshot,
+            cause=f"{reason}:{record.source_digest}",
+        )
+    elif record is not None:
+        logger.warning(
+            "pr_review:%s: replacing panel journal round %s (source digest mismatch)%s",
+            item.pr,
+            round_id,
+            (
+                "; dropping the old pending publication"
+                if record.pending_publication is not None
+                else ""
+            ),
+        )
+        _emit_incompatible_once(
+            item,
+            ctx,
+            round_id=round_id,
+            policy=policy,
+            snapshot=snapshot,
+            cause=f"source_digest_mismatch:{record.source_digest}",
         )
     panel = ReviewPanel.start(
         round_id=round_id,
@@ -375,6 +456,9 @@ def start_or_resume_panel(
     save_journal(updated, _state_root(ctx, item))
     item.payload[PANEL_ROUND_ID_KEY] = round_id
     item.payload[PANEL_SCOPE_KEY] = scope
+    if item.payload.get(PANEL_ROUND_REPORTED_KEY) != round_id:
+        emit_panel_round_start(ctx, stage=STAGE_PR_REVIEW, source="fresh")
+    item.payload[PANEL_ROUND_REPORTED_KEY] = round_id
     return PanelSession(panel=panel, scope=scope, record=updated)
 
 
@@ -536,7 +620,19 @@ def build_agent_job(
     )
 
 
-def record_job_result(
+def _bounded_failure_class(error: str | None) -> str:
+    """Return one bounded failure class for a failed panel job."""
+    text = (error or "").casefold()
+    if "timeout" in text or "timed out" in text:
+        return "timeout"
+    if "provider" in text or "unavailable" in text:
+        return "provider_unavailable"
+    if "session" in text:
+        return "agent_job_failed"
+    return "agent_error"
+
+
+def record_job_result(  # noqa: C901 - participant and aggregate branches share bounds
     item: WorkItem,
     ctx: StageContext,
     session: PanelSession,
@@ -551,7 +647,7 @@ def record_job_result(
     kind = str(pending.get("kind") or "")
     panel = session.panel
     if not ok:
-        failure = "agent_error"
+        failure = _bounded_failure_class(error)
         try:
             if kind == "participant":
                 slot_key = str(pending.get("slot_key") or "")
@@ -561,12 +657,21 @@ def record_job_result(
                     retryable=True,
                     now_epoch_seconds=now_epoch,
                 )
+                emit_panel_participant_failure(
+                    ctx,
+                    stage=STAGE_PR_REVIEW,
+                    slot=slot_key,
+                    failure_class=failure,
+                )
+                if panel.progress.phase == "reviewing":
+                    emit_panel_participant_retry(ctx, stage=STAGE_PR_REVIEW, slot=slot_key)
             else:
                 panel = panel.record_aggregator_failure(
                     failure_class=failure,
                     retryable=True,
                     now_epoch_seconds=now_epoch,
                 )
+                emit_panel_aggregation_failure(ctx, stage=STAGE_PR_REVIEW, failure_class=failure)
         except ReviewPanelError:
             updated = PanelSession(panel=panel, scope=session.scope, record=session.record)
             item.payload["review_audit_failure"] = True
@@ -583,6 +688,14 @@ def record_job_result(
                     retryable=True,
                     now_epoch_seconds=now_epoch,
                 )
+                emit_panel_participant_failure(
+                    ctx,
+                    stage=STAGE_PR_REVIEW,
+                    slot=slot_key,
+                    failure_class="empty_output",
+                )
+                if panel.progress.phase == "reviewing":
+                    emit_panel_participant_retry(ctx, stage=STAGE_PR_REVIEW, slot=slot_key)
             except ReviewPanelError:
                 item.payload["review_audit_failure"] = True
                 clear_panel(item, ctx)
@@ -598,6 +711,7 @@ def record_job_result(
                     completion_state="completed",
                 )
                 panel = panel.accept_participant(result)
+                emit_panel_participant_success(ctx, stage=STAGE_PR_REVIEW, slot=slot_key)
             except (ReviewPanelError, ValueError):
                 item.payload["review_audit_failure"] = True
                 clear_panel(item, ctx)
@@ -611,6 +725,9 @@ def record_job_result(
                     retryable=True,
                     now_epoch_seconds=now_epoch,
                 )
+                emit_panel_aggregation_failure(
+                    ctx, stage=STAGE_PR_REVIEW, failure_class="empty_aggregate"
+                )
             else:
                 review = CanonicalReview(
                     stage="pr_review",
@@ -620,6 +737,7 @@ def record_job_result(
                     body=text,
                 )
                 panel = panel.accept_aggregate(review)
+                emit_panel_aggregation_success(ctx, stage=STAGE_PR_REVIEW)
         except (ReviewPanelError, ValueError):
             item.payload["review_audit_failure"] = True
             clear_panel(item, ctx)
@@ -647,8 +765,12 @@ def panel_context_digest(session: PanelSession) -> str:
 
 
 __all__ = [
+    "PANEL_CANCEL_REPORTED_KEY",
+    "PANEL_COMPLETE_REPORTED_KEY",
+    "PANEL_INCOMPATIBLE_REPORTED_KEY",
     "PANEL_PENDING_KEY",
     "PANEL_ROUND_ID_KEY",
+    "PANEL_ROUND_REPORTED_KEY",
     "PANEL_SCOPE_KEY",
     "PANEL_SCOPE_REVIEW",
     "PANEL_SCOPE_VALIDATION",

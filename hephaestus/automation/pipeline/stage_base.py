@@ -228,6 +228,9 @@ class StageContext:
     # review gate and the head-agnostic merge admission keep their behavior.
     # The coordinator always supplies one, so production is fail-closed.
     review_coverage: Any = None
+    # Optional zero-arg accessor for the process metrics registry. When unset,
+    # review-panel and coverage metric emission is disabled.
+    metrics_registry: Callable[[], Any] | None = None
 
     @property
     def artifact_journal(self) -> ArtifactJournal | StageGitHub:

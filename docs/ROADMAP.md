@@ -14,9 +14,9 @@ at the maintenance triggers below.
 
 1. **Audit Remediation** — Address documentation currency, testability,
    security, and maintainability findings represented by open audit issues.
-2. **Automation Pipeline Hardening** — Improve queue convergence, recovery,
-   review gates, and merge-wait safety using the queue pipeline's source and
-   architecture contracts.
+2. **Automation Pipeline Hardening** — Improve queue convergence, review-panel
+   recovery, content coverage, review gates, and merge-wait safety using the
+   queue pipeline's source and architecture contracts.
 3. **CLI Inventory Parity** — Keep declared console scripts documented and
    tested from the `[project.scripts]` source of truth.
 4. **Coverage Hardening** — Reduce orchestration coverage omissions while
@@ -78,4 +78,4 @@ that is the release maintainer; there is no separate roadmap committee.
 PR editing it directly). The roadmap is refreshed to reflect current focus
 areas as Epics are created or priorities shift.
 
-Last updated: 2026-10-05
+Last updated: 2026-12-16

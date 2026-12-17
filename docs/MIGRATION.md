@@ -7,10 +7,12 @@
 The operational readiness wait described below is part of the released 0.10.2
 behavior.
 
-Before a request, `merge_wait` may wait for operational GitHub readiness without
-spending a merge attempt. The `--poll-max-wait` option controls this wait. Its
-default is 1,200 seconds (20 minutes). Readiness is not authorization, and the
-exact-head and label admission checks repeat before every request.
+Before a request, `merge_wait` checks the exclusive `state:implementation-go`
+label, open pull request state, and current content coverage. It arms GitHub
+native auto-merge once and waits for GitHub to merge. The `--poll-max-wait`
+option controls the readiness wait. Its default is 1,200 seconds (20 minutes).
+Readiness is not authorization. There is no exact-head merge gate. A residual
+auto-merge race remains after the host coverage check.
 
 ### Model effort selection
 
@@ -47,6 +49,50 @@ and PR-reviewer stage jobs. An explicit `--phase-timeout` still bounds each
 reviewer job below the default.
 
 ## 0.x → 1.0 (forthcoming — not yet released)
+
+### Review panels
+
+The v1.0 review path uses a review panel. A panel has two to four reviewer
+slots and one separate aggregator session. The default panel has two
+independent reviewer slots and one aggregator. The reference composition runs
+the slots sequentially. Each reviewer and the aggregator use a separate
+session. One logical round produces one completed aggregate and one canonical
+mono-review. A full round costs at least three agent calls: two reviewers and
+one aggregator. A failed reviewer retries that slot alone. A failed aggregator
+retries aggregation without a second reviewer pass. A failed slot cannot reduce
+the panel to one reviewer.
+
+Reviewer and aggregator output is untrusted data. The host owns publication,
+labels, thread decisions, and merge control. Reviewer or aggregator text cannot
+apply a label or resolve a thread. The host publishes one canonical mono-review
+for each completed round.
+
+Review coverage compares the current pull request content with the reviewed
+content. The decisions are `unchanged`, `delta`, `base_interaction`, and
+`full`. Only `unchanged` can approve without a new review. A `delta` or
+`base_interaction` decision needs a completed review of the changed content.
+Any missing, corrupt, or incompatible record selects the conservative `full`
+fallback. Coverage is private routing and recovery state. It is not an
+attestation, a review proof, or a merge proof. There is no exact-head merge
+gate. A residual auto-merge race remains after the host coverage check.
+
+Compatibility and configuration rules:
+
+- Existing public constructors and scalar stage flags remain valid.
+- The new panel flags are `--plan-review-panel` and `--pr-review-panel`
+  (repeat each for more members), plus `--plan-review-aggregator` and
+  `--pr-review-aggregator`.
+- The default panel derives two reviewer slots and one aggregator from the
+  resolved scalar selection.
+- The `<agent>[:<model>[:<thinking>]]` grammar is unchanged.
+- A session with a different provider or model does not resume.
+- The `[automation]` extra still gates the product layer.
+- The current coordinator is the reference composition. External consumers use
+  the versioned contracts in `hephaestus/automation/review_contracts.py` and the
+  narrow ports there, not coordinator internals.
+
+See [ADR-0079](adr/0079-review-panel-contracts-and-reference-composition.md)
+and the [review-panel recovery runbook](runbooks/automation-panel-recovery.md).
 
 ### Queue automation cutover
 

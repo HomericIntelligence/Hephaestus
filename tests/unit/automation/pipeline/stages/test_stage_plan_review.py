@@ -4058,10 +4058,13 @@ class TestPlanReviewPanelFollowups:
     def test_panel_recovers_completed_participant_stream(
         self, make_ctx: Any, make_work_item: Any, tmp_path: Path
     ) -> None:
+        from hephaestus.observability.metrics import MetricsRegistry
+
         github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
         _seed_canonical_plan(github, 714, "Plan v1")
         store = PlanReviewSessionStore(lambda: tmp_path)
-        ctx = _panel_ctx(make_ctx, github, store)
+        registry = MetricsRegistry()
+        ctx = replace(_panel_ctx(make_ctx, github, store), metrics_registry=lambda: registry)
         item = make_work_item(
             issue=714, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
         )
@@ -4086,14 +4089,21 @@ class TestPlanReviewPanelFollowups:
 
         assert isinstance(second, JobRequest)
         assert second.job.descr == "panel-participant-slot-1"
+        assert (
+            "hephaestus_review_panel_participant_success_total{"
+            'slot="slot-0",stage="plan-review"} 1\n' in registry.render_prometheus()
+        )
 
     def test_panel_recovers_completed_aggregate_stream(
         self, make_ctx: Any, make_work_item: Any, tmp_path: Path
     ) -> None:
+        from hephaestus.observability.metrics import MetricsRegistry
+
         github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
         _seed_canonical_plan(github, 715, "Plan v1")
         store = PlanReviewSessionStore(lambda: tmp_path)
-        ctx = _panel_ctx(make_ctx, github, store)
+        registry = MetricsRegistry()
+        ctx = replace(_panel_ctx(make_ctx, github, store), metrics_registry=lambda: registry)
         item = make_work_item(
             issue=715, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
         )
@@ -4115,6 +4125,48 @@ class TestPlanReviewPanelFollowups:
         recovered = stage.step(item, ctx)
 
         assert recovered == Continue(next_state="EVAL")
+        rendered = registry.render_prometheus()
+        assert (
+            'hephaestus_review_panel_aggregation_success_total{stage="plan-review"} 1\n' in rendered
+        )
+        assert 'hephaestus_review_panel_round_complete_total{stage="plan-review"} 1\n' in rendered
+
+    def test_panel_recovered_oversized_aggregate_emits_failure(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        from hephaestus.observability.metrics import MetricsRegistry
+
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 716, "Plan v1")
+        store = PlanReviewSessionStore(lambda: tmp_path)
+        registry = MetricsRegistry()
+        ctx = replace(_panel_ctx(make_ctx, github, store), metrics_registry=lambda: registry)
+        item = make_work_item(
+            issue=716, state="ENTER", payload={"issue_title": "T", "issue_body": "B"}
+        )
+        stage = PlanReviewStage()
+        assert stage.on_enter(item, ctx) is None
+        self._drive_to_aggregate(stage, item, ctx)
+        stream_key = f"plan-review:{item.payload['plan_review_cycle_id']}:round:1:aggregate"
+        store.bind_stream_session(stream_key, "agg")
+        oversized = "x" * (_panel_policy().aggregate_output_max_chars + 1)
+        store.append_stream_artifact(
+            stream_key,
+            kind="review",
+            content=oversized,
+            round_index=0,
+            plan_revision=1,
+            plan_fingerprint=plan_fingerprint("Plan v1"),
+        )
+        store.complete_stream(stream_key)
+
+        stage.step(item, ctx)
+
+        assert (
+            "hephaestus_review_panel_aggregation_failure_total{"
+            'failure_class="aggregate_output_too_large",stage="plan-review"} 1\n'
+            in registry.render_prometheus()
+        )
 
     def test_panel_recovery_nogo_sets_prior_review(
         self, make_ctx: Any, make_work_item: Any, tmp_path: Path
@@ -4560,3 +4612,26 @@ def test_empty_participant_output_retries_within_the_panel_budget(
 
     assert isinstance(outcome, StageOutcome)
     assert item.payload["review_round"] == 0
+
+
+def test_eval_go_emits_publication_ok_metric(make_ctx: Any, make_work_item: Any) -> None:
+    """A successful review publication emits one ok result."""
+    from hephaestus.observability.metrics import MetricsRegistry
+
+    stage = PlanReviewStage()
+    github = FakeStageGitHub()
+    registry = MetricsRegistry()
+    ctx = replace(
+        make_ctx(github=github, config_overrides={"enable_learn": False}),
+        metrics_registry=lambda: registry,
+    )
+    item = _review_item(make_work_item, github, issue=2, state="EVAL")
+    item.payload["review_verdict"] = _verdict("GO")
+
+    result = stage.step(item, ctx)
+
+    assert isinstance(result, StageOutcome)
+    assert (
+        'hephaestus_review_panel_publication_total{result="ok",stage="plan-review"} 1\n'
+        in registry.render_prometheus()
+    )
