@@ -55,9 +55,19 @@ class _ProviderHandler(http.server.BaseHTTPRequestHandler):
                 "authorization": self.headers.get("Authorization"),
                 "body": body,
                 "proxy_authorization": self.headers.get("Proxy-Authorization"),
+                "expect": self.headers.get("Expect"),
                 "x_test": self.headers.get("X-Test"),
             }
         )
+        if self.path == "/truncated":
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b"x" * 10)
+            self.wfile.flush()
+            # Close before the declared body completes: the provider truncates.
+            self.close_connection = True
+            return
         if self.path == "/stream":
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -391,6 +401,7 @@ def test_server_strips_hop_by_hop_headers(
             extra_headers=(
                 ("Proxy-Authorization", "Bearer guest-secret"),
                 ("Connection", "keep-alive"),
+                ("Expect", "100-continue"),
                 ("X-Test", "kept"),
             )
         ),
@@ -398,6 +409,7 @@ def test_server_strips_hop_by_hop_headers(
     assert status == 200
     record = provider[0].received[0]
     assert record["proxy_authorization"] is None
+    assert record["expect"] is None
     assert record["x_test"] == "kept"
 
 
@@ -443,6 +455,52 @@ def test_server_serves_concurrent_requests(
         thread.join(timeout=10)
     assert sorted(results) == [200, 200]
     assert len(provider[0].received) == 2
+
+
+def test_server_survives_a_truncated_provider_body(
+    running_server: tuple[RelayServer, Path],
+    provider: tuple[_Provider, threading.Thread, int],
+) -> None:
+    """A provider that closes mid-body truncates the response; the relay keeps serving."""
+    _, socket_path = running_server
+    status, _, body = _unix_exchange(socket_path, _raw_request(target="/truncated"))
+    assert status == 200
+    assert body == b"x" * 10
+    status, _, body = _unix_exchange(socket_path, _raw_request(body=b"{}"))
+    assert status == 200
+    assert json.loads(body)["path"] == "/v1/responses"
+
+
+def test_bind_replaces_a_stale_socket_file(
+    socket_dir: str, provider: tuple[_Provider, threading.Thread, int]
+) -> None:
+    """A socket file left by a crashed run is replaced on bind."""
+    socket_path = Path(socket_dir) / "relay.sock"
+    stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stale.bind(str(socket_path))
+    stale.close()
+    server = _make_server(str(socket_path), provider[2])
+    server.bind()
+    serve_thread = threading.Thread(target=server.serve, daemon=True)
+    serve_thread.start()
+    try:
+        status, _, _ = _unix_exchange(socket_path, _raw_request(body=b"{}"))
+        assert status == 200
+    finally:
+        server.stop()
+        server.close()
+        serve_thread.join(timeout=5)
+
+
+def test_bind_refuses_a_non_socket_file(socket_dir: str) -> None:
+    """A regular file at the socket path is refused, not replaced."""
+    socket_path = Path(socket_dir) / "relay.sock"
+    socket_path.write_bytes(b"not a socket")
+    server = _make_server(str(socket_path), 1)
+    with pytest.raises(RelayError) as excinfo:
+        server.bind()
+    assert excinfo.value.code == "relay_socket_path_invalid"
+    assert socket_path.read_bytes() == b"not a socket"
 
 
 @pytest.mark.parametrize(

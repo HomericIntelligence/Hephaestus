@@ -66,6 +66,7 @@ _VERSIONS = frozenset({"HTTP/1.1", "HTTP/1.0"})
 _HOP_BY_HOP = frozenset(
     {
         "connection",
+        "expect",
         "keep-alive",
         "proxy-authorization",
         "proxy-authenticate",
@@ -320,9 +321,10 @@ def _serve_connection(conn: socket.socket, relay: RelayServer) -> None:
         _forward(conn, relay, request, body, credential)
     except _RequestError as exc:
         _write_error(conn, exc.code)
-    except OSError:
-        # The guest vanished or a bounded wait expired. A response has
-        # nowhere to go, so the connection closes without a report.
+    except (OSError, http.client.HTTPException):
+        # The guest vanished, a bounded wait expired, or the provider body
+        # truncated. The response head may already be with the guest, so the
+        # connection closes without a second report.
         pass
     finally:
         with contextlib.suppress(OSError):
