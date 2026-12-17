@@ -207,13 +207,12 @@ class MergeWaitStage(Stage):
                 item.issue,
                 item.pr,
             )
-            reason = item.payload.get("review_coverage_uncovered_reason")
+            # Use the admission-specific reason. The gate's payload reason is
+            # gate-lifecycle text and belongs to the other site.
             emit_coverage_uncovered(
                 ctx,
                 site="merge_admission",
-                reason=reason
-                if isinstance(reason, str) and reason
-                else "merge admission uncovered",
+                reason="merge admission uncovered",
             )
             item.payload.pop(_AUTO_MERGE_ARMED, None)
             item.payload["review_coverage_uncovered"] = True

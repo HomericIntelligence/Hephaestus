@@ -795,6 +795,9 @@ def test_merge_admission_uncovered_metric(tmp_path: Path) -> None:
     )
     item.payload[PENDING_GITHUB_REQUEST] = request
     item.payload["merge_auto_merge_armed"] = True
+    # A gate-lifecycle reason from the earlier gate pass must not label the
+    # merge-admission series.
+    item.payload["review_coverage_uncovered_reason"] = "coverage evaluation failed"
     item.payload["_merge_wait_cycle_receipt"] = MergeWaitCycleCompleted(
         request=request,
         outcome="review_coverage_uncovered",

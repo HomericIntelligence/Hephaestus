@@ -1123,7 +1123,6 @@ def _clear_panel_round(item: WorkItem) -> None:
     for key in (
         _PANEL_STATE_KEY,
         _PANEL_ROUND_ID_KEY,
-        _PANEL_ROUND_REPORTED_KEY,
         _PANEL_CURRENT_KEY,
         _PANEL_RAW_KEY,
         _PANEL_FAILURE_KEY,
@@ -1764,12 +1763,13 @@ class PlanReviewStage(Stage):
             emit_panel_deadline_expiry(ctx, stage=STAGE_PLAN_REVIEW)
             if panel.progress.phase == "reviewing":
                 slot_key = panel.progress.next_slot_key or ""
-                emit_panel_participant_failure(
-                    ctx,
-                    stage=STAGE_PLAN_REVIEW,
-                    slot=slot_key,
-                    failure_class="deadline_exceeded",
-                )
+                if slot_key:
+                    emit_panel_participant_failure(
+                        ctx,
+                        stage=STAGE_PLAN_REVIEW,
+                        slot=slot_key,
+                        failure_class="deadline_exceeded",
+                    )
                 panel = panel.record_reviewer_failure(
                     slot_key=slot_key,
                     failure_class="deadline_exceeded",

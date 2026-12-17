@@ -537,12 +537,14 @@ class PrReviewJobs(_PrReviewHost):
         """Record one deadline expiry and its matching failure class."""
         emit_panel_deadline_expiry(ctx, stage=STAGE_PR_REVIEW)
         if session.panel.progress.phase == "reviewing":
-            emit_panel_participant_failure(
-                ctx,
-                stage=STAGE_PR_REVIEW,
-                slot=session.panel.progress.next_slot_key or "",
-                failure_class="deadline_exceeded",
-            )
+            slot_key = session.panel.progress.next_slot_key
+            if slot_key is not None:
+                emit_panel_participant_failure(
+                    ctx,
+                    stage=STAGE_PR_REVIEW,
+                    slot=slot_key,
+                    failure_class="deadline_exceeded",
+                )
         else:
             emit_panel_aggregation_failure(
                 ctx,

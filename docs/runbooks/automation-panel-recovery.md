@@ -102,9 +102,10 @@ uv run hephaestus-automation-loop --prs <N> \
 ```
 
 The host resumes the compatible round and keeps completed slots. Completed
-reviewer slots do not run again. The round emits
-`hephaestus_review_recovery_total{stage,outcome="compatible"}`. It does not
-infer approval. Wait for the aggregate and the host publication.
+reviewer slots do not run again. The first resume of the round in the process
+emits `hephaestus_review_recovery_total{stage,outcome="compatible"}` and a
+resume round start; repeated resumes of the same round emit nothing. It does
+not infer approval. Wait for the aggregate and the host publication.
 
 If the journal is missing, unreadable, expired, or bound to a different source
 or policy, the host starts a fresh panel. Do not reconstruct the missing slots
@@ -212,9 +213,13 @@ base-side change set. It compares that snapshot with the coverage record. The
 decisions are `unchanged`, `delta`, `base_interaction`, and `full`.
 
 Only `unchanged` approves without a new review. A `delta`, `base_interaction`,
-or `full` decision is uncovered at the GO gate. The host emits
-`hephaestus_review_coverage_uncovered_total{site="gate",reason}` and returns
-the item to review without a GO label.
+or `full` decision is uncovered at the GO gate, and the host returns the item
+to review without a GO label. The decision counts once:
+`hephaestus_review_coverage_decision_total{decision,reason}` for
+`unchanged`, `delta`, or `base_interaction`, or
+`hephaestus_review_coverage_full_fallback_total{reason}` for `full`. The host
+emits `hephaestus_review_coverage_uncovered_total{site="gate",reason}` only
+when no decision exists: a missing snapshot or a failed evaluation.
 
 At merge admission, the closed worker repeats the content and coverage check.
 Uncovered content emits

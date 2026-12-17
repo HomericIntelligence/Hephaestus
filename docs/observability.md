@@ -218,7 +218,7 @@ a warning and does not stop a review round.
 | `hephaestus_review_panel_aggregation_failure_total` | counter | `stage`: `plan-review`, `pr-review`; `failure_class`: 12 bounded classes | 24 | Failed aggregations by stage and failure class. |
 | `hephaestus_review_panel_deadline_expiry_total` | counter | `stage`: `plan-review`, `pr-review` | 2 | Expired review-panel round deadlines by stage. |
 | `hephaestus_review_panel_publication_total` | counter | `stage`: `plan-review`, `pr-review`; `result`: `ok`, `failed` | 4 | Host review publication results by stage. |
-| `hephaestus_review_coverage_decision_total` | counter | `decision`: `unchanged`, `delta`, `base_interaction`; `reason`: 13 bounded reasons | 4 | Reuse-capable coverage decisions by kind and reason. |
+| `hephaestus_review_coverage_decision_total` | counter | `decision`: `unchanged`, `delta`, `base_interaction`; `reason`: 4 reachable `(decision, reason)` pairs from the 13-value reason domain | 4 | Reuse-capable coverage decisions by kind and reason. |
 | `hephaestus_review_coverage_full_fallback_total` | counter | `reason`: 13 bounded reasons | 6 | Conservative full-review fallbacks by reason. |
 | `hephaestus_review_coverage_uncovered_total` | counter | `site`: `gate`, `merge_admission`; `reason`: 13 bounded reasons | 26 | Uncovered-content admission refusals without a coverage decision, or at merge admission, by site and reason. |
 | `hephaestus_review_recovery_total` | counter | `stage`: `plan-review`, `pr-review`; `outcome`: `compatible`, `incompatible` | 4 | Review-panel state recoveries by stage and outcome. |
