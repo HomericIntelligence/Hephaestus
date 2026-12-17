@@ -462,6 +462,7 @@ from .worker_pool_runtime_limits import (
 from .worker_pool_sealed_runtime import (
     _host_verification_command as _host_verification_command,
     _host_verification_profile as _host_verification_profile,
+    _linux_process_limit,
     _linux_resource_limited_command as _linux_resource_limited_command,
     _quota_backed_pi_smoke_logs as _quota_backed_pi_smoke_logs,
     _quota_backed_scratch as _quota_backed_scratch,
@@ -2372,6 +2373,12 @@ class WorkerPool:
                                 validation_argv = _repository_validation_argv(
                                     job.argv, repository_runtime
                                 )
+                                # The in-container prlimit runs after
+                                # `unshare --user --map-root-user`, but use the
+                                # same live-baseline rule as the outer wrapper so
+                                # the ceiling never falls below the host thread
+                                # count. Fail closed when the baseline is
+                                # unreadable.
                                 command = _build_pyxis_srun_command(
                                     image=staged_image,
                                     source=source,
@@ -2381,6 +2388,7 @@ class WorkerPool:
                                     argv=validation_argv,
                                     environment=environment,
                                     timeout_s=job.timeout_s,
+                                    process_limit=_linux_process_limit(),
                                     placement=self._host_verification_pyxis_placement,
                                 )
 

@@ -4315,13 +4315,25 @@ class TestWorkerPoolSubmitComplete:
             patch(f"{_WP}._prepare_host_output_aliases"),
             patch(f"{_WP}._build_pyxis_environment", return_value={"UV_OFFLINE": "1"}),
             patch(
+                "hephaestus.automation.pipeline.worker_pool_sealed_runtime._active_process_count",
+                return_value=500,
+            ),
+            patch(
                 f"{_WP}._build_pyxis_srun_command", return_value=("srun", "true")
             ) as build_command,
             patch(f"{_WP}._run_bounded_host_command", return_value=command_result) as run_command,
         ):
             result = pool._run_build_test(job)
 
+        from hephaestus.automation.pipeline.host_verification_pyxis import (
+            HOST_VERIFICATION_PROCESS_HEADROOM,
+        )
+
         assert build_command.call_args.kwargs["placement"] is placement
+        assert (
+            build_command.call_args.kwargs["process_limit"]
+            == 500 + HOST_VERIFICATION_PROCESS_HEADROOM
+        )
         assert result.ok is True
         assert result.value == {
             "container_image": str(image.resolve()),
@@ -4339,6 +4351,54 @@ class TestWorkerPoolSubmitComplete:
         immutable_source = extract_archive.call_args.args[1]
         assert immutable_source.parent == staging_root
         assert staging_root.parent == image.parent
+
+    def test_immutable_build_test_pyxis_baseline_failure_stops_before_launch(
+        self, pool: WorkerPool, tmp_path: Path
+    ) -> None:
+        """An unreadable /proc baseline fails Pyxis host verification closed."""
+        image = tmp_path / "host-verification.sqsh"
+        metadata = PyxisImageMetadata(
+            path=image.resolve(),
+            sha256="b" * 64,
+            launch_binding=MagicMock(),
+        )
+        pool._host_verification_pyxis_quota_root = tmp_path
+        job = BuildTestJob(
+            repo="test/repo",
+            cwd=tmp_path,
+            argv=("uv", "run", "pytest", "tests/unit"),
+            timeout_s=60,
+            expected_head_sha="a" * 40,
+            immutable_source=True,
+        )
+        with (
+            patch(f"{_WP}._checkout_matches_immutable_head", return_value=None),
+            patch(f"{_WP}.sys.platform", "linux"),
+            patch.object(pool, "_host_verification_pyxis_image", str(tmp_path / "image.sqsh")),
+            patch(f"{_WP}._pyxis_runtime_available", return_value=True),
+            patch(f"{_WP}._validate_pyxis_image", return_value=metadata),
+            patch(f"{_WP}._validate_pyxis_quota_root", return_value=tmp_path),
+            patch(
+                "hephaestus.agents.pyxis_artifact_io._require_trusted_ancestry",
+                side_effect=lambda _path: None,
+            ),
+            patch(f"{_WP}._stage_verified_pyxis_image", return_value=metadata),
+            patch(f"{_WP}._bounded_git_archive", return_value=(b"archive", "")),
+            patch(f"{_WP}._extract_immutable_archive"),
+            patch(f"{_WP}._prepare_immutable_git_metadata", return_value=tmp_path / "metadata"),
+            patch(f"{_WP}._prepare_host_output_aliases"),
+            patch(f"{_WP}._build_pyxis_environment", return_value={"UV_OFFLINE": "1"}),
+            patch(
+                "hephaestus.automation.pipeline.worker_pool_sealed_runtime._active_process_count",
+                side_effect=OSError("proc is hidden"),
+            ),
+            patch(f"{_WP}._run_bounded_host_command") as run_command,
+        ):
+            result = pool._run_build_test(job)
+
+        assert result.ok is False
+        assert result.error == "host_verification_process_baseline_unavailable"
+        run_command.assert_not_called()
 
     @pytest.mark.parametrize("replaced_path", ("image", "source", "git_metadata", "quota_root"))
     def test_linux_pyxis_revalidates_cross_node_paths_at_launch(
