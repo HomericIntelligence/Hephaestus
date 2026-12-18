@@ -178,15 +178,15 @@ def test_single_id_no_cgroup_profile_is_explicit_and_disables_budget_flags(
 
 def test_root_in_remapped_userns_uses_single_id_profile(monkeypatch) -> None:
     """A root-in-userns engine is rootful Podman, not a keep-id rootless engine."""
-    monkeypatch.setattr(podman.os, "getuid", lambda: 0)
-    monkeypatch.setattr(podman.Path, "read_text", lambda self: "0 1056 1\n")
-    monkeypatch.setattr(podman.os, "access", lambda path, mode: False)
+    monkeypatch.setattr(os, "getuid", lambda: 0)
+    monkeypatch.setattr(Path, "read_text", lambda self: "0 1056 1\n")
+    monkeypatch.setattr(os, "access", lambda path, mode: False)
     assert podman._subordinate_ids_available() is False
     assert podman._execution_profile() == "single-id-no-cgroups"
 
-    monkeypatch.setattr(podman.Path, "read_text", lambda self: "0 0 4294967295\n")
+    monkeypatch.setattr(Path, "read_text", lambda self: "0 0 4294967295\n")
     assert podman._subordinate_ids_available() is True
-    monkeypatch.setattr(podman.os, "access", lambda path, mode: True)
+    monkeypatch.setattr(os, "access", lambda path, mode: True)
     assert podman._execution_profile() == "keep-id-cgroups"
 
 
