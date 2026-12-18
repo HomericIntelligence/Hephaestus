@@ -46,7 +46,7 @@ AGENT_ISOLATION_V3_SCHEMA_VERSION = 3
 
 # The supported V3 provider relay token delivery: the per-run token travels
 # on the guest forwarder argv. The guest never sees the provider credential.
-RELAY_TOKEN_DELIVERY = "forwarder_argv"  # noqa: S105 - delivery mode name, not a secret
+RELAY_TOKEN_DELIVERY = "forwarder_argv"  # noqa: S105  # nosec B105 - delivery mode name, not a secret
 
 # The harness identifiers a V3 request may name. A new harness joins this set
 # together with its binding module; the neutral request never grows a
