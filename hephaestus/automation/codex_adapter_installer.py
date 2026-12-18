@@ -445,7 +445,13 @@ def _podman_run(args: tuple[str, ...], timeout: float) -> str:
     This is the subprocess seam: hermetic tests replace this function instead
     of spawning podman.
     """
-    completed = subprocess.run(["podman", *args], capture_output=True, check=True, timeout=timeout)
+    completed = subprocess.run(
+        ["podman", *args],
+        capture_output=True,
+        check=True,
+        timeout=timeout,
+        env=read_approved_parent_env(),
+    )
     return completed.stdout.decode("utf-8", errors="replace")
 
 
