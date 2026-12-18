@@ -1,0 +1,32 @@
+name: Linux x86-64 Packaging Dry-Run
+
+# Hephaestus' tag release remains release.yml: it runs the protected PyPI
+# trusted-publishing flow, docs-only recovery, and version verification with
+# hatch-vcs. This caller validates the shared Proteus packaging contract on
+# PR/main with publish disabled and performs an x86-64 install/import smoke.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: linux-x86-package-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  package-linux-x86:
+    name: package-linux-x86
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    uses: HomericIntelligence/Proteus/.github/workflows/linux-x86-release.yml@7d8f1dcb01a09c2deaf4a6e70ea2824fbf4c9f35
+    with:
+      tooling_ref: 7d8f1dcb01a09c2deaf4a6e70ea2824fbf4c9f35
+      config_path: .release/linux-x86.json
+      publish: false
