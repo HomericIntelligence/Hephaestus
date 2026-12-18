@@ -67,6 +67,52 @@ The pull uses the host's Podman authentication. For a private registry, run
 digest. If the image is removed from the host after install, re-run the
 installer to restore it.
 
+### Provider relay and forwarder
+
+When the release catalog configures the relay (`forwarder_image_ref`,
+`forwarder_image_digest`, `relay_endpoint`, `relay_max_body_bytes`), the
+installer pulls the digest-pinned forwarder image, verifies the local digest,
+extracts the static `relay-forwarder` binary into the install root
+(`forwarder/relay-forwarder`, mode 0755), and writes a version-3 deployment
+lock. A catalog without a configured forwarder keeps the version-2 lock and
+logs one warning.
+
+The host relay is a subprocess the worker spawns (`python -m
+agent_isolation_adapter.relay_server`); the worker wiring is the remaining
+increment-2 slice. The worker creates one owner-only (0700) node-local
+directory and passes the socket path and configuration in one JSON document
+on stdin. The relay binds the nonce-named unix socket with mode 0600, writes
+`ready` on stdout once the socket is bound, and reads the document from
+stdin. The provider credential stays in host memory: it travels only on
+stdin, is released only for the pinned endpoint and the armed nonce, and is
+wiped on every exit path.
+
+The guest container keeps `--network=none`. The adapter bind-mounts the relay
+socket and the forwarder binary read-only and sets the forwarder as the
+entrypoint with the fixed argv:
+
+```text
+relay-forwarder --listen <guest_listener_address> --socket <guest socket> \
+    --token <run token> [--bring-up-lo] -- <guest command...>
+```
+
+The token on the argv is the per-run token (`token_delivery` =
+`forwarder_argv`), never the provider credential. The forwarder listens on
+the request's `guest_listener_address` loopback address (default
+`127.0.0.1:8080`), replaces every guest `Authorization` header with
+`Authorization: Bearer <run token>`, and proxies to the socket. The relay
+rejects any other token before it contacts the provider, then sends
+`Authorization: Bearer <provider credential>` to the allowlisted endpoint.
+
+With `--bring-up-lo` the forwarder brings the loopback interface up before
+it serves. A failed bring-up is fatal: the forwarder exits non-zero and the
+guest command never starts. Without the flag the call is skipped; runtimes
+that pre-up `lo` (enroot `--net`) need nothing.
+
+Loopback reachability under `podman --network=none` is an open evidence
+item. The real-host loopback check is optional evidence and not an install
+gate.
+
 ## Diagnose
 
 ```python
