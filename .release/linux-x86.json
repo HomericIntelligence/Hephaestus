@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "repository": "HomericIntelligence/Hephaestus",
+  "description": "Hephaestus Python distribution packaging validation on Linux x86-64 (tag release retained in release.yml with protected PyPI/docs flow)",
+  "version": {
+    "tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$",
+    "sources": [
+      {
+        "type": "command_version",
+        "command": "git describe --tags --match 'v*' --always"
+      }
+    ]
+  },
+  "notes": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "name": "python-package",
+      "profile": "python",
+      "runner": "ubuntu-24.04",
+      "timeout_minutes": 30,
+      "python_version": "3.13",
+      "tools": [
+        "uv"
+      ],
+      "setup": "uv sync --locked",
+      "build": "uv build --out-dir dist",
+      "smoke": "set -euo pipefail; python3 -m venv /tmp/hephaestus-release-smoke; /tmp/hephaestus-release-smoke/bin/pip install --quiet dist/*.whl; /tmp/hephaestus-release-smoke/bin/python -c \"import hephaestus; print('Hephaestus import OK:', hephaestus.__version__)\"",
+      "artifacts": [
+        "dist/*.whl",
+        "dist/*.tar.gz"
+      ],
+      "sbom": true,
+      "sbom_path": "hephaestus",
+      "publish": [
+        "github"
+      ]
+    }
+  ]
+}
