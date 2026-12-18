@@ -10,11 +10,12 @@ import tempfile
 import threading
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
-from hephaestus.fleet import podman, runtime
+from hephaestus.fleet import podman, runtime, worker as worker_module
 from hephaestus.fleet.attachment import binding_digest
 from hephaestus.fleet.containment import (
     AGENT_ENVIRONMENT,
@@ -516,9 +517,10 @@ def test_provider_configuration_mounts_named_comet_dependencies_read_only(
 
 
 def test_provider_container_requires_the_active_lease_before_a_session(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The container provider is active before the first session is created."""
+    monkeypatch.setattr(worker_module, "sys", SimpleNamespace(platform="linux"))
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
     (tmp_path / "state").mkdir(mode=0o700, exist_ok=True)

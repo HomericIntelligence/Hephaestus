@@ -91,6 +91,18 @@ class RuntimeEngine:
     def attach(self, container_id: str) -> subprocess.Popen[bytes]:
         return self.children[container_id].attach(container_id)
 
+    def remove(self, container_id: str) -> None:
+        child = self.children[container_id]
+        assert container_id == cast(dict[str, Any], child.snapshot)["Id"]
+        if child.process is not None and child.process.poll() is None:
+            child.process.terminate()
+            child.process.wait(timeout=2)
+        child.present = False
+
+    def exists(self, container_id: str) -> bool:
+        child = self.children.get(container_id)
+        return bool(child is not None and child.present)
+
     def close(self) -> None:
         for child in self.children.values():
             if child.process is not None:
@@ -649,7 +661,6 @@ def test_contained_runtime_admits_one_fresh_session(contained_session) -> None:
     [
         ("macos", "native_macos_requires_isolated_linux_worker"),
         ("bare-linux", "linux_execution_requires_verified_boundary"),
-        ("capacity", "contained_execution_requires_capacity_one"),
         ("supervisor", "containment_supervisor_required"),
         ("assignment", "environment_not_owned"),
         ("owner", "environment_binding_mismatch"),
@@ -668,8 +679,6 @@ def test_contained_start_rejects_unverified_assignment(
         monkeypatch.setattr(worker_module, "sys", SimpleNamespace(platform="darwin"))
     elif failure == "bare-linux":
         worker.environment_registry = None
-    elif failure == "capacity":
-        worker.capacity = 2
     elif failure == "supervisor":
         worker.containment_supervisor = None
     elif failure == "assignment":
@@ -685,6 +694,222 @@ def test_contained_start_rejects_unverified_assignment(
     assert worker.handle(start) == result
     assert requests == [] and worker.inventory()["sessions"] == []
     assert worker.inventory()["activeReservations"] == 0
+
+
+@pytest.mark.parametrize("runtime_setup", [False], indirect=True, ids=["two-environments"])
+def test_multi_conversation_runtime_isolates_containers_and_disposes_only_the_cancelled_session(
+    runtime_setup: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run two logical agents in one shared provider with independent tool containers."""
+    from hephaestus.fleet.runtime import ContainedRuntime
+
+    root, config, path, _arguments, _engine, _providers = runtime_setup
+    assert config["schema"] == "hi/fleet/contained-runtime/v1"
+    assert [entry["environmentId"] for entry in config["environments"]] == [
+        "env-1",
+        "env-2",
+    ]
+    monkeypatch.setattr(worker_module, "sys", SimpleNamespace(platform="linux"))
+    original_request = CodexAppServer.request
+    requests: list[tuple[str, str]] = []
+    with ExitStack() as attachments:
+
+        def request(provider, method, params, *, timeout=None):
+            if method in {"thread/start", "turn/start"}:
+                selection = params["environments"]
+                assert len(selection) == 1
+                environment_id = selection[0]["environmentId"]
+                requests.append((method, environment_id))
+                if method == "thread/start":
+                    registry = tomllib.loads(
+                        (provider.codex_home / "environments.toml").read_text()
+                    )
+                    assert registry["include_local"] is False
+                    assert registry["default"] == "none"
+                    assert [item["id"] for item in registry["environments"]] == [
+                        "env-1",
+                        "env-2",
+                    ]
+                    environment = next(
+                        item for item in registry["environments"] if item["id"] == environment_id
+                    )
+                    args = environment["args"]
+                    values = dict(zip(args[2::2], args[3::2], strict=True))
+                    client = attachments.enter_context(
+                        socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    )
+                    client.settimeout(_ATTACHMENT_TIMEOUT_S)
+                    client.connect(values["--socket"])
+                    client.sendall(
+                        json.dumps(
+                            {
+                                "schema": "hi/fleet/attachment/v1",
+                                "leaseId": values["--lease-id"],
+                                "bindingDigest": values["--binding-digest"],
+                            }
+                        ).encode()
+                        + b"\n"
+                    )
+                    stream = attachments.enter_context(client.makefile("rb"))
+                    assert json.loads(stream.readline(1024)) == {"status": "attached"}
+                    marker = f"owned attachment marker {environment_id}\n".encode()
+                    client.sendall(marker)
+                    assert stream.readline(1024) == marker
+            return original_request(provider, method, params, timeout=timeout)
+
+        monkeypatch.setattr(CodexAppServer, "request", request)
+        worker_instance = worker.FleetWorker(
+            state_dir=root / "worker",
+            workspace_root=root / "work",
+            codex_home=root / "auth",
+            worker_id="worker-a",
+            pool_id="pool-a",
+            host_id="host-a",
+            generation=1,
+            capacity=2,
+        )
+        runtime = ContainedRuntime(worker_instance, path)
+        try:
+            runtime.start()
+            starts = [
+                command(
+                    "start",
+                    target="session-1",
+                    number=1,
+                    payload={
+                        "workspace": "1",
+                        "agentId": "agent-1",
+                        "taskId": "task-1",
+                        "executionId": "execution-1",
+                        "stage": "implementation",
+                        "issueRefs": ["HomericIntelligence/Hephaestus#1"],
+                    },
+                ),
+                command(
+                    "start",
+                    target="session-2",
+                    number=2,
+                    payload={
+                        "workspace": "2",
+                        "agentId": "agent-2",
+                        "taskId": "task-2",
+                        "executionId": "execution-2",
+                        "stage": "implementation",
+                        "issueRefs": ["HomericIntelligence/Hephaestus#2"],
+                    },
+                ),
+            ]
+            for start_command in starts:
+                result = worker_instance.handle(start_command)
+                assert result["status"] == "completed", result
+            assert requests == [("thread/start", "env-1"), ("thread/start", "env-2")]
+            sessions = {
+                session["sessionId"]: session for session in worker_instance.inventory()["sessions"]
+            }
+            assert set(sessions) == {"session-1", "session-2"}
+            assert (
+                sessions["session-1"]["providerThreadId"]
+                != sessions["session-2"]["providerThreadId"]
+            )
+            assert sessions["session-1"]["agentId"] == "agent-1"
+            assert sessions["session-2"]["agentId"] == "agent-2"
+            assert runtime.supervisor is not None
+            leases = {lease["spec"]["sessionId"]: lease for lease in runtime.supervisor.inventory()}
+            assert set(leases) == {"session-1", "session-2"}
+            assert {session_id: lease["phase"] for session_id, lease in leases.items()} == {
+                "session-1": "active",
+                "session-2": "active",
+            }
+            assert leases["session-1"]["containerId"] != leases["session-2"]["containerId"]
+            assert (
+                leases["session-1"]["spec"]["workspace"] != leases["session-2"]["spec"]["workspace"]
+            )
+            full = worker_instance.handle(
+                command(
+                    "start",
+                    target="session-3",
+                    number=90,
+                    payload={
+                        "workspace": "3",
+                        "agentId": "agent-3",
+                        "taskId": "task-3",
+                        "executionId": "execution-3",
+                        "stage": "implementation",
+                        "issueRefs": ["HomericIntelligence/Hephaestus#3"],
+                    },
+                )
+            )
+            assert full["status"] == "failed"
+            assert full["receipt"]["error"] == "worker_capacity"
+            for start_command in (
+                command("input", target="session-1", number=3, payload={"text": "tool"}),
+                command("input", target="session-2", number=4, payload={"text": "tool"}),
+            ):
+                result = worker_instance.handle(start_command)
+                assert result["status"] == "completed", result
+            assert requests == [
+                ("thread/start", "env-1"),
+                ("thread/start", "env-2"),
+                ("turn/start", "env-1"),
+                ("turn/start", "env-2"),
+            ]
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                sessions = {
+                    session["sessionId"]: session
+                    for session in worker_instance.inventory()["sessions"]
+                }
+                if all(
+                    sessions[session_id]["activity"] == "tool_running"
+                    for session_id in ("session-1", "session-2")
+                ):
+                    break
+                time.sleep(0.01)
+            else:
+                pytest.fail(f"tool activity did not converge: {sessions}")
+            cancelled = worker_instance.handle(command("cancel", target="session-1", number=5))
+            assert cancelled["status"] == "accepted"
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                sessions = {
+                    session["sessionId"]: session
+                    for session in worker_instance.inventory()["sessions"]
+                }
+                if (
+                    sessions["session-1"]["outcome"] == "cancelled"
+                    and sessions["session-1"]["released"] is True
+                ):
+                    break
+                time.sleep(0.01)
+            else:
+                pytest.fail(f"cancellation did not converge: {sessions}")
+            assert sessions["session-2"]["activity"] == "tool_running"
+            assert sessions["session-2"]["released"] is False
+            leases = {lease["spec"]["sessionId"]: lease for lease in runtime.supervisor.inventory()}
+            assert leases["session-1"]["phase"] == "disposed"
+            assert leases["session-2"]["phase"] == "active"
+            assert worker_instance.inventory()["activeReservations"] == 1
+            (root / "work" / "3").mkdir()
+            unregistered = worker_instance.handle(
+                command(
+                    "start",
+                    target="session-3",
+                    number=6,
+                    payload={
+                        "workspace": "3",
+                        "agentId": "agent-3",
+                        "taskId": "task-3",
+                        "executionId": "execution-3",
+                        "stage": "implementation",
+                        "issueRefs": ["HomericIntelligence/Hephaestus#3"],
+                    },
+                )
+            )
+            assert unregistered["status"] == "failed"
+            assert unregistered["receipt"]["error"] == "environment_not_owned"
+        finally:
+            attachments.close()
+            runtime.close()
 
 
 @pytest.mark.parametrize("runtime_setup", [True], indirect=True, ids=["private-storage"])

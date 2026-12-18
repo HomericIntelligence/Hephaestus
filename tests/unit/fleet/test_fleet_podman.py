@@ -176,6 +176,20 @@ def test_single_id_no_cgroup_profile_is_explicit_and_disables_budget_flags(
     assert engine.identity()["executionProfile"] == "single-id-no-cgroups"
 
 
+def test_root_in_remapped_userns_uses_single_id_profile(monkeypatch) -> None:
+    """A root-in-userns engine is rootful Podman, not a keep-id rootless engine."""
+    monkeypatch.setattr(os, "getuid", lambda: 0)
+    monkeypatch.setattr(Path, "read_text", lambda self: "0 1056 1\n")
+    monkeypatch.setattr(os, "access", lambda path, mode: False)
+    assert podman._subordinate_ids_available() is False
+    assert podman._execution_profile() == "single-id-no-cgroups"
+
+    monkeypatch.setattr(Path, "read_text", lambda self: "0 0 4294967295\n")
+    assert podman._subordinate_ids_available() is True
+    monkeypatch.setattr(os, "access", lambda path, mode: True)
+    assert podman._execution_profile() == "keep-id-cgroups"
+
+
 def _provider_spec(tmp_path: Path):
     """Use a per-agent state directory and selected read-only provider files."""
     from dataclasses import replace
@@ -580,3 +594,17 @@ def test_kernel_rejects_incomplete_or_different_enforcement(kernel_files, failur
         )
     with pytest.raises(ValueError, match="kernel_boundary_unconfirmed"):
         kernel.capture("b" * 64, snapshot, spec)
+
+
+def test_capture_process_skips_zombie_non_primary_process(monkeypatch, tmp_path: Path) -> None:
+    """A short-lived child that became a zombie cannot hold capabilities or escape."""
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    kernel = podman.LinuxKernel()
+    monkeypatch.setattr(podman, "_PROC", proc)
+    status = tmp_path / "status"
+    status.write_text("Name:\tgit\nState:\tZ (zombie)\nCapEff:\t0000000000000000\n")
+    monkeypatch.setattr(
+        podman, "_read", lambda path: status.read_text() if path.name == "status" else ""
+    )
+    assert kernel._capture_process(123, None, None, "single-id-no-cgroups", primary=False) is None

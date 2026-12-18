@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -47,10 +48,25 @@ def _selinux_enabled() -> bool:
     return True
 
 
+def _root_in_noninitial_userns() -> bool:
+    """Return whether uid 0 is confined to a non-initial user namespace."""
+    if os.getuid() != 0:
+        return False
+    try:
+        mapping = [
+            line.split()
+            for line in Path("/proc/self/uid_map").read_text().splitlines()
+            if line.strip()
+        ]
+    except OSError:
+        return True
+    return mapping != [["0", "0", "4294967295"]]
+
+
 def _subordinate_ids_available() -> bool:
     """Return whether this launcher can use keep-id without external setup."""
     if os.getuid() == 0:
-        return True
+        return not _root_in_noninitial_userns()
     if not Path("/usr/bin/newuidmap").is_file() or not Path("/usr/bin/newgidmap").is_file():
         return False
     names = {str(os.getuid()), pwd.getpwuid(os.getuid()).pw_name}
@@ -490,28 +506,49 @@ class LinuxKernel:
         return pids
 
     def _capture_process(
-        self, process_id: int, scope: Path | None, labels: tuple[str, str] | None, profile: str
-    ) -> dict[str, Any]:
+        self,
+        process_id: int,
+        scope: Path | None,
+        labels: tuple[str, str] | None,
+        profile: str,
+        *,
+        primary: bool = False,
+    ) -> dict[str, Any] | None:
         process = _PROC / str(process_id)
         _verify_process_selinux_label(process, labels)
         if scope is not None:
             group = _read(process / "cgroup").removeprefix("0::")
             if not (_CGROUP / group.lstrip("/")).is_relative_to(scope):
                 raise ValueError("kernel_boundary_unconfirmed")
-        status = dict(
-            line.split(":", 1) for line in _read(process / "status").splitlines() if ":" in line
-        )
+        try:
+            status_text = _read(process / "status")
+        except (FileNotFoundError, ProcessLookupError):
+            if primary:
+                raise
+            return None
+        status = dict(line.split(":", 1) for line in status_text.splitlines() if ":" in line)
+        # A process that exited during the namespace scan may briefly remain a
+        # zombie. It cannot execute; omit it from the live process inventory.
+        if not primary and status.get("State", "").split()[:1] in (["Z"], ["X"]):
+            return None
         expected_capabilities = (
             _SINGLE_ID_CAPABILITY_MASK if profile.startswith("single-id-") else 0
         )
         if (
             status.get("NoNewPrivs", "").strip() != "1"
-            or int(status["CapEff"], 16) != expected_capabilities
+            or "CapEff" not in status
+            or int(status["CapEff"], 16) & ~expected_capabilities
+            or (primary and int(status["CapEff"], 16) != expected_capabilities)
         ):
             raise ValueError("kernel_boundary_unconfirmed")
-        for name in ("pid", "mnt", "net", "ipc"):
-            if os.readlink(process / "ns" / name) == os.readlink(_PROC / "self/ns" / name):
-                raise ValueError("kernel_boundary_unconfirmed")
+        try:
+            for name in ("pid", "mnt", "net", "ipc"):
+                if os.readlink(process / "ns" / name) == os.readlink(_PROC / "self/ns" / name):
+                    raise ValueError("kernel_boundary_unconfirmed")
+        except (FileNotFoundError, ProcessLookupError):
+            if primary:
+                raise
+            return None
         return {"pid": process_id, "startTimeTicks": _start_time(process_id)}
 
     def _capture(
@@ -528,13 +565,38 @@ class LinuxKernel:
         pid = snapshot["State"]["Pid"]
         if type(pid) is not int or pid <= 0:
             raise ValueError("kernel_boundary_unconfirmed")
-        pids = self._namespace_pids(pid) if scope is None else self._cgroup_pids(scope, spec)
-        if pid not in pids or len(pids) > 4096:
+        processes: list[dict[str, Any]] = []
+        for _attempt in range(5):
+            pids = self._namespace_pids(pid) if scope is None else self._cgroup_pids(scope, spec)
+            if pid not in pids or len(pids) > 4096:
+                raise ValueError("kernel_boundary_unconfirmed")
+            captured: list[dict[str, Any]] = []
+            retry = False
+            for process_id in sorted(pids):
+                try:
+                    item = self._capture_process(
+                        process_id,
+                        scope,
+                        labels,
+                        execution_profile,
+                        primary=process_id == pid,
+                    )
+                except (FileNotFoundError, ProcessLookupError):
+                    if process_id == pid:
+                        raise
+                    retry = True
+                    break
+                if item is None:
+                    if process_id == pid:
+                        raise ValueError("kernel_boundary_unconfirmed")
+                    continue
+                captured.append(item)
+            if not retry:
+                processes = captured
+                break
+            time.sleep(0.01)
+        else:
             raise ValueError("kernel_boundary_unconfirmed")
-        processes = [
-            self._capture_process(process_id, scope, labels, execution_profile)
-            for process_id in sorted(pids)
-        ]
         observation: dict[str, Any] = {
             "bootId": _read(_PROC / "sys/kernel/random/boot_id"),
             "containerId": container_id,
