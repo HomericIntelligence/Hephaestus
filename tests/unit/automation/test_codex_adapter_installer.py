@@ -71,6 +71,10 @@ def _catalog(
     *,
     base_image_ref: str = "PLACEHOLDER/base-image",
     base_image_digest: str = "0" * 64,
+    forwarder_image_ref: str = "PLACEHOLDER/achaean-relay-forwarder",
+    forwarder_image_digest: str = "0" * 64,
+    relay_endpoint: str = "https://PLACEHOLDER.invalid",
+    relay_max_body_bytes: int = 1048576,
 ) -> Path:
     """Write a valid canonical catalog next to the tests."""
     import json
@@ -87,8 +91,10 @@ def _catalog(
         "base_image_ref": base_image_ref,
         "cpu_count": 2,
         "disk_gib": 20,
-        "forwarder_image_digest": "cd" * 32,
-        "forwarder_image_ref": "ghcr.io/example/achaean-relay-forwarder",
+        "forwarder_image_digest": forwarder_image_digest,
+        "forwarder_image_ref": forwarder_image_ref,
+        "relay_endpoint": relay_endpoint,
+        "relay_max_body_bytes": relay_max_body_bytes,
         "host_architecture": "x86_64",
         "host_operating_system": "linux",
         "host_provider": "podman",
@@ -134,12 +140,31 @@ _CONFIGURED_IMAGE_REF = "example.test/achaean-lifeboat"
 _CONFIGURED_IMAGE_DIGEST = "ab" * 32
 
 
+_CONFIGURED_FORWARDER_REF = "example.test/achaean-relay-forwarder"
+_CONFIGURED_FORWARDER_DIGEST = "ef" * 32
+_CONFIGURED_RELAY_ENDPOINT = "https://api.example.test"
+_CONFIGURED_RELAY_MAX_BODY_BYTES = 1048576
+
+
 def _configured_catalog(tmp_path: Path) -> Path:
     """Write a catalog whose guest base image is configured."""
     return _catalog(
         tmp_path,
         base_image_ref=_CONFIGURED_IMAGE_REF,
         base_image_digest=_CONFIGURED_IMAGE_DIGEST,
+    )
+
+
+def _v3_catalog(tmp_path: Path) -> Path:
+    """Write a catalog whose guest image, forwarder, and relay are configured."""
+    return _catalog(
+        tmp_path,
+        base_image_ref=_CONFIGURED_IMAGE_REF,
+        base_image_digest=_CONFIGURED_IMAGE_DIGEST,
+        forwarder_image_ref=_CONFIGURED_FORWARDER_REF,
+        forwarder_image_digest=_CONFIGURED_FORWARDER_DIGEST,
+        relay_endpoint=_CONFIGURED_RELAY_ENDPOINT,
+        relay_max_body_bytes=_CONFIGURED_RELAY_MAX_BODY_BYTES,
     )
 
 
@@ -651,3 +676,279 @@ def test_diagnose_install_reports_presence(monkeypatch, tmp_path: Path) -> None:
     diagnostic = diagnose_install(root)
     assert diagnostic.active_present is True
     assert diagnostic.degraded is False
+
+
+# ---------------------------------------------------------------------------
+# Relay forwarder staging and the V3 deployment lock (#3923 increment 2).
+# ---------------------------------------------------------------------------
+
+
+def _fake_forwarder_podman(monkeypatch, *, local_digest: str | None = None):
+    """Replace the podman seam for forwarder staging; return the call list."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    calls: list[tuple[str, ...]] = []
+    image = f"{_CONFIGURED_FORWARDER_REF}@sha256:{_CONFIGURED_FORWARDER_DIGEST}"
+
+    def _run(args, *, timeout):
+        calls.append(tuple(args))
+        if args[0] == "image" and args[1] == "inspect":
+            if local_digest is not None:
+                return local_digest
+            return image
+        if args[0] == "cp":
+            Path(args[2]).write_bytes(b"forwarder-binary")
+        return ""
+
+    monkeypatch.setattr(installer, "_podman_run", _run)
+    return calls
+
+
+def test_stage_forwarder_pulls_verifies_and_extracts(monkeypatch, tmp_path: Path) -> None:
+    """The forwarder image is pulled by digest and its binary is staged."""
+    import hashlib
+    import stat
+
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    calls = _fake_forwarder_podman(monkeypatch)
+    catalog, _, _ = installer.load_linux_release_catalog(_v3_catalog(tmp_path))
+    stage_root = tmp_path / "forwarder"
+
+    staged = installer.stage_forwarder(catalog, stage_root)
+
+    image = f"{_CONFIGURED_FORWARDER_REF}@sha256:{_CONFIGURED_FORWARDER_DIGEST}"
+    assert ("pull", image) in calls
+    assert ("image", "inspect", "--format", "{{index .RepoDigests 0}}", image) in calls
+    create = next(call for call in calls if call[0] == "create")
+    container = create[create.index("--name") + 1]
+    assert container.startswith("hephaestus-forwarder-")
+    assert create[-1] == image
+    assert ("cp", f"{container}:/relay-forwarder", str(stage_root / "relay-forwarder")) in calls
+    assert ("rm", "--force", container) in calls
+    path = Path(staged.path)
+    assert path == stage_root / "relay-forwarder"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o755
+    assert staged.sha256 == hashlib.sha256(b"forwarder-binary").hexdigest()
+    assert staged.size == len(b"forwarder-binary")
+
+
+def test_stage_forwarder_cleans_up_the_created_container_on_failure(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A failed copy still removes the temporary container."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    calls: list[tuple[str, ...]] = []
+
+    def _run(args, *, timeout):
+        calls.append(tuple(args))
+        if args[0] == "cp":
+            raise installer.subprocess.CalledProcessError(1, ("podman", *args))
+        if args[0] == "image":
+            return f"{_CONFIGURED_FORWARDER_REF}@sha256:{_CONFIGURED_FORWARDER_DIGEST}"
+        return ""
+
+    monkeypatch.setattr(installer, "_podman_run", _run)
+    catalog, _, _ = installer.load_linux_release_catalog(_v3_catalog(tmp_path))
+    with pytest.raises(LinuxAdapterInstallError, match="extraction failed"):
+        installer.stage_forwarder(catalog, tmp_path / "forwarder")
+    assert any(call[0] == "rm" for call in calls)
+
+
+def test_stage_forwarder_leaves_other_containers_alone_when_create_fails(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A failed container create never removes an existing container."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    calls: list[tuple[str, ...]] = []
+
+    def _run(args, *, timeout):
+        calls.append(tuple(args))
+        if args[0] == "create":
+            raise installer.subprocess.CalledProcessError(1, ("podman", *args))
+        if args[0] == "image":
+            return f"{_CONFIGURED_FORWARDER_REF}@sha256:{_CONFIGURED_FORWARDER_DIGEST}"
+        return ""
+
+    monkeypatch.setattr(installer, "_podman_run", _run)
+    catalog, _, _ = installer.load_linux_release_catalog(_v3_catalog(tmp_path))
+    with pytest.raises(LinuxAdapterInstallError, match="extraction failed"):
+        installer.stage_forwarder(catalog, tmp_path / "forwarder")
+    assert not any(call[0] == "rm" for call in calls)
+
+
+def test_stage_forwarder_refuses_an_existing_destination(monkeypatch, tmp_path: Path) -> None:
+    """A pre-existing destination object is never overwritten."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    calls = _fake_forwarder_podman(monkeypatch)
+    stage_root = tmp_path / "forwarder"
+    stage_root.mkdir(mode=0o700)
+    existing = stage_root / "relay-forwarder"
+    existing.write_bytes(b"old")
+    catalog, _, _ = installer.load_linux_release_catalog(_v3_catalog(tmp_path))
+    with pytest.raises(LinuxAdapterInstallError, match="already exists"):
+        installer.stage_forwarder(catalog, stage_root)
+    assert existing.read_bytes() == b"old"
+    assert not any(call[0] == "cp" for call in calls)
+
+
+def test_install_adapter_cleans_the_forwarder_staging_on_lock_failure(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A lock-build failure after forwarder staging removes every staged path."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    executable = _fake_executable(tmp_path)
+    _fake_host_codex(monkeypatch, executable)
+    _fake_stage_guest_image(monkeypatch)
+    _fake_forwarder_podman(monkeypatch)
+    wheel = _wheel_bytes(tmp_path)
+    root = tmp_path / "install-root"
+
+    def _failing_lock(**kwargs):
+        raise LinuxAdapterInstallError("deployment lock could not be built")
+
+    monkeypatch.setattr(installer, "build_deployment_lock", _failing_lock)
+    with pytest.raises(LinuxAdapterInstallError):
+        install_adapter(
+            wheel_path=wheel,
+            install_root=root,
+            catalog_path=_v3_catalog(tmp_path),
+            host_platform="linux",
+            host_machine="x86_64",
+            podman_available=True,
+        )
+    assert not (root / "forwarder").exists()
+    assert not (root / "extracted").exists()
+    assert not (root / "deployment-lock.json").exists()
+
+
+def test_stage_forwarder_rejects_an_unconfigured_catalog(monkeypatch, tmp_path: Path) -> None:
+    """A placeholder forwarder catalog fails before podman runs."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    calls: list[tuple[str, ...]] = []
+
+    def _run(args, *, timeout):
+        calls.append(tuple(args))
+        return ""
+
+    monkeypatch.setattr(installer, "_podman_run", _run)
+    catalog, _, _ = installer.load_linux_release_catalog(_configured_catalog(tmp_path))
+    with pytest.raises(LinuxAdapterInstallError, match="not configured"):
+        installer.stage_forwarder(catalog, tmp_path / "forwarder")
+    assert calls == []
+
+
+def test_stage_forwarder_rejects_a_digest_mismatch(monkeypatch, tmp_path: Path) -> None:
+    """A local forwarder image with another digest is refused."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    _fake_forwarder_podman(
+        monkeypatch,
+        local_digest=f"{_CONFIGURED_FORWARDER_REF}@sha256:" + "0" * 64,
+    )
+    catalog, _, _ = installer.load_linux_release_catalog(_v3_catalog(tmp_path))
+    with pytest.raises(LinuxAdapterInstallError, match="digest mismatch"):
+        installer.stage_forwarder(catalog, tmp_path / "forwarder")
+
+
+def test_install_adapter_writes_a_v3_lock_when_the_forwarder_is_configured(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A configured forwarder and relay produce the V3 deployment lock."""
+    import hashlib
+
+    from hephaestus.agents.codex_adapter_admission import CodexAdapterDeploymentLockV3
+
+    executable = _fake_executable(tmp_path)
+    _fake_host_codex(monkeypatch, executable)
+    _fake_stage_guest_image(monkeypatch)
+    calls = _fake_forwarder_podman(monkeypatch)
+    wheel = _wheel_bytes(tmp_path)
+    root = tmp_path / "install-root"
+
+    result = install_adapter(
+        wheel_path=wheel,
+        install_root=root,
+        catalog_path=_v3_catalog(tmp_path),
+        host_platform="linux",
+        host_machine="x86_64",
+        podman_available=True,
+    )
+
+    lock = result.lock
+    assert type(lock) is CodexAdapterDeploymentLockV3
+    assert lock.schema_version == 3
+    assert lock.deployment_lock_version == 3
+    assert lock.request_schema_version == 3
+    assert lock.guest_image_ref == _CONFIGURED_IMAGE_REF
+    assert lock.guest_image_sha256 == _CONFIGURED_IMAGE_DIGEST
+    assert lock.relay_endpoint == _CONFIGURED_RELAY_ENDPOINT
+    assert lock.relay_max_body_bytes == _CONFIGURED_RELAY_MAX_BODY_BYTES
+    forwarder_path = root / "forwarder" / "relay-forwarder"
+    assert lock.forwarder_path == str(forwarder_path)
+    assert lock.forwarder_sha256 == hashlib.sha256(b"forwarder-binary").hexdigest()
+    assert lock.forwarder_executable_size == len(b"forwarder-binary")
+    assert any(call[0] == "pull" for call in calls)
+    reloaded = CodexAdapterDeploymentLockV3.from_bytes((root / "deployment-lock.json").read_bytes())
+    assert reloaded.forwarder_path == str(forwarder_path)
+    assert reloaded.relay_endpoint == _CONFIGURED_RELAY_ENDPOINT
+
+
+def test_install_adapter_without_a_forwarder_keeps_a_v2_lock(monkeypatch, tmp_path: Path) -> None:
+    """A catalog without a configured forwarder writes the V2 lock."""
+    from hephaestus.agents.codex_adapter_admission import CodexAdapterDeploymentLockV2
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    executable = _fake_executable(tmp_path)
+    _fake_host_codex(monkeypatch, executable)
+    _fake_stage_guest_image(monkeypatch)
+    wheel = _wheel_bytes(tmp_path)
+    root = tmp_path / "install-root"
+
+    def _unexpected_stage(catalog, staging_root):
+        raise AssertionError("forwarder staging must not run for a placeholder catalog")
+
+    monkeypatch.setattr(installer, "stage_forwarder", _unexpected_stage)
+    result = install_adapter(
+        wheel_path=wheel,
+        install_root=root,
+        catalog_path=_configured_catalog(tmp_path),
+        host_platform="linux",
+        host_machine="x86_64",
+        podman_available=True,
+    )
+
+    assert type(result.lock) is CodexAdapterDeploymentLockV2
+    assert not (root / "forwarder").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("relay_endpoint", "http://api.example.test"),
+        ("relay_endpoint", "https://api.example.test/xhttps://y"),
+        ("relay_endpoint", "https://api.example.test:99999"),
+        ("relay_max_body_bytes", 0),
+        ("relay_max_body_bytes", 1048577),
+    ],
+    ids=("http", "two-schemes", "bad-port", "zero-cap", "over-cap"),
+)
+def test_load_linux_release_catalog_rejects_a_bad_relay_binding(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    """The relay endpoint and body cap are validated at the catalog boundary."""
+    path = _catalog(tmp_path)
+    import json
+
+    data = json.loads(path.read_bytes())
+    data[field] = value
+    path.write_bytes(
+        json.dumps(data, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    )
+    with pytest.raises(LinuxAdapterInstallError):
+        load_linux_release_catalog(path)

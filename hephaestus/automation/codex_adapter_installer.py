@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import platform
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -36,6 +38,7 @@ from typing import Any, ClassVar, Self, cast
 from hephaestus.agents.agent_isolation import AGENT_ISOLATION_ADAPTER_ENTRY_POINT_GROUP
 from hephaestus.agents.codex_adapter_admission import (
     CodexAdapterDeploymentLockV2,
+    CodexAdapterDeploymentLockV3,
     LockedTreeFileV1,
 )
 from hephaestus.agents.codex_isolation import parse_version_output
@@ -69,7 +72,11 @@ _MAX_CATALOG_BYTES = 64 * 1024
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _TEXT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
+_RELAY_ENDPOINT_RE = re.compile(r"https://[A-Za-z0-9.-]+(?::([1-9][0-9]{0,4}))?(?:/[^\s]*)?")
+_RELAY_ENDPOINT_MAX_LENGTH = 256
 _ARCHIVE_SUFFIX = ".whl"
+
+logger = logging.getLogger(__name__)
 
 
 class LinuxAdapterInstallError(RuntimeError):
@@ -102,6 +109,19 @@ def _ref_validator(value: object, label: str) -> str:
 
 def _digest_validator(value: object, label: str) -> str:
     if not isinstance(value, str) or _DIGEST_RE.fullmatch(value) is None:
+        raise LinuxAdapterInstallError(f"{label} is invalid")
+    return value
+
+
+def _relay_endpoint_validator(value: object, label: str) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) > _RELAY_ENDPOINT_MAX_LENGTH
+        or value.count("https://") != 1
+    ):
+        raise LinuxAdapterInstallError(f"{label} is invalid")
+    match = _RELAY_ENDPOINT_RE.fullmatch(value)
+    if match is None or (match.group(1) is not None and int(match.group(1)) > 65535):
         raise LinuxAdapterInstallError(f"{label} is invalid")
     return value
 
@@ -199,6 +219,8 @@ class LinuxReleaseCatalog(_StrictModel):
     base_image_digest: str
     forwarder_image_ref: str
     forwarder_image_digest: str
+    relay_endpoint: str
+    relay_max_body_bytes: int
     cpu_count: int
     memory_mib: int
     disk_gib: int
@@ -222,6 +244,8 @@ class LinuxReleaseCatalog(_StrictModel):
         "base_image_digest": _digest_validator,
         "forwarder_image_ref": _ref_validator,
         "forwarder_image_digest": _digest_validator,
+        "relay_endpoint": _relay_endpoint_validator,
+        "relay_max_body_bytes": _integer_validator(1, 1 << 20),
         "cpu_count": _integer_validator(1, 64),
         "memory_mib": _integer_validator(1024, 262144),
         "disk_gib": _integer_validator(1, 4096),
@@ -499,6 +523,141 @@ def stage_guest_image(catalog: LinuxReleaseCatalog) -> None:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class StagedForwarder:
+    """Bind the staged host forwarder executable."""
+
+    path: str
+    sha256: str
+    size: int
+
+
+_FORWARDER_IMAGE_BINARY = "/relay-forwarder"
+_FORWARDER_FILE_NAME = "relay-forwarder"
+_FORWARDER_PULL_TIMEOUT_SECONDS = 300.0
+_FORWARDER_INSPECT_TIMEOUT_SECONDS = 30.0
+_FORWARDER_EXTRACT_TIMEOUT_SECONDS = 60.0
+
+
+def _forwarder_configured(catalog: LinuxReleaseCatalog) -> bool:
+    return (
+        not catalog.forwarder_image_ref.startswith("PLACEHOLDER")
+        and catalog.forwarder_image_digest != _UNCONFIGURED_IMAGE_DIGEST
+    )
+
+
+def _pull_forwarder_image(image: str, digest: str) -> None:
+    """Pull one digest-pinned forwarder image and verify its local digest."""
+    try:
+        _podman_run(("pull", image), timeout=_FORWARDER_PULL_TIMEOUT_SECONDS)
+    except FileNotFoundError as exc:
+        raise LinuxAdapterInstallError(
+            "podman is unavailable on this host; install podman or correct the host check"
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        raise LinuxAdapterInstallError(
+            f"relay forwarder image pull failed for {image}; check registry "
+            "authentication (podman login) and network access"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise LinuxAdapterInstallError(f"relay forwarder image pull timed out for {image}") from exc
+    try:
+        local = _podman_run(
+            ("image", "inspect", "--format", "{{index .RepoDigests 0}}", image),
+            timeout=_FORWARDER_INSPECT_TIMEOUT_SECONDS,
+        ).strip()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise LinuxAdapterInstallError(
+            f"relay forwarder image verification failed for {image}"
+        ) from exc
+    if local != image and not local.endswith(f"@sha256:{digest}"):
+        raise LinuxAdapterInstallError(
+            f"relay forwarder image digest mismatch: catalog expects {digest}, "
+            f"local image reports {local or '<empty>'}"
+        )
+
+
+def _extract_forwarder_binary(image: str, digest: str, destination: Path) -> None:
+    """Copy the static forwarder binary out of one local image."""
+    container = f"hephaestus-forwarder-{digest[:16]}-{secrets.token_hex(4)}"
+    created = False
+    try:
+        _podman_run(
+            ("create", "--name", container, image),
+            timeout=_FORWARDER_EXTRACT_TIMEOUT_SECONDS,
+        )
+        created = True
+        _podman_run(
+            ("cp", f"{container}:{_FORWARDER_IMAGE_BINARY}", str(destination)),
+            timeout=_FORWARDER_EXTRACT_TIMEOUT_SECONDS,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise LinuxAdapterInstallError("relay forwarder extraction failed") from exc
+    finally:
+        if created:
+            try:
+                _podman_run(
+                    ("rm", "--force", container),
+                    timeout=_FORWARDER_EXTRACT_TIMEOUT_SECONDS,
+                )
+            except (
+                subprocess.CalledProcessError,
+                subprocess.TimeoutExpired,
+                FileNotFoundError,
+            ) as exc:
+                logger.warning(
+                    "could not remove temporary forwarder container %s (%s); "
+                    "remove it with: podman rm --force %s",
+                    container,
+                    exc,
+                    container,
+                )
+    if destination.is_symlink() or not destination.is_file():
+        raise LinuxAdapterInstallError("relay forwarder extraction failed")
+
+
+def stage_forwarder(catalog: LinuxReleaseCatalog, staging_root: Path) -> StagedForwarder:
+    """Pull, verify, and extract the host forwarder executable.
+
+    The forwarder image is digest-pinned in the catalog. Pull it by the exact
+    ref@digest, verify the local image digest, then extract the static binary
+    from the image into an owner-only staging directory and measure it. An
+    unconfigured catalog raises before the pull.
+    """
+    if not _forwarder_configured(catalog):
+        raise LinuxAdapterInstallError(
+            "relay forwarder image is not configured; set forwarder_image_ref and "
+            "forwarder_image_digest in the release catalog"
+        )
+    digest = catalog.forwarder_image_digest
+    image = f"{catalog.forwarder_image_ref}@sha256:{digest}"
+    _pull_forwarder_image(image, digest)
+    root = Path(staging_root)
+    if root.is_symlink():
+        raise LinuxAdapterInstallError("forwarder staging root is a symlink")
+    if root.exists() and not root.is_dir():
+        raise LinuxAdapterInstallError("forwarder staging root is not a directory")
+    if root.exists() and stat.S_IMODE(root.stat().st_mode) != _STATE_MODE:
+        raise LinuxAdapterInstallError("forwarder staging root must be mode 0700 (owner-only)")
+    if not root.exists():
+        root.mkdir(mode=_STATE_MODE)
+    destination = root / _FORWARDER_FILE_NAME
+    if destination.exists() or destination.is_symlink():
+        raise LinuxAdapterInstallError("relay forwarder destination already exists")
+    try:
+        _extract_forwarder_binary(image, digest, destination)
+        destination.chmod(0o755)
+        size = destination.stat().st_size
+    except LinuxAdapterInstallError:
+        if destination.exists() and not destination.is_symlink():
+            destination.unlink(missing_ok=True)
+        raise
+    if size <= 0:
+        destination.unlink(missing_ok=True)
+        raise LinuxAdapterInstallError("relay forwarder extraction failed")
+    return StagedForwarder(path=str(destination), sha256=_stream_digest(destination), size=size)
+
+
 def build_deployment_lock(
     *,
     catalog: LinuxReleaseCatalog,
@@ -509,8 +668,9 @@ def build_deployment_lock(
     manifest: tuple[LockedTreeFileV1, ...],
     tree_sha256: str,
     host_codex: HostCodexIdentity,
-) -> tuple[CodexAdapterDeploymentLockV2, bytes]:
-    """Build and validate one V2 deployment lock for the host Codex."""
+    forwarder: StagedForwarder | None = None,
+) -> tuple[CodexAdapterDeploymentLockV2 | CodexAdapterDeploymentLockV3, bytes]:
+    """Build and validate one deployment lock for the host Codex."""
     lock_value = {
         "schema_version": 2,
         "adapter_distribution": catalog.adapter_name,
@@ -541,6 +701,42 @@ def build_deployment_lock(
         "extracted_elf_path": host_codex.executable_path,
         "extracted_elf_sha256": host_codex.sha256,
     }
+    if _forwarder_configured(catalog):
+        if (
+            catalog.base_image_ref.startswith("PLACEHOLDER")
+            or catalog.base_image_digest == _UNCONFIGURED_IMAGE_DIGEST
+        ):
+            raise LinuxAdapterInstallError(
+                "guest base image is not configured; set base_image_ref and "
+                "base_image_digest in the release catalog"
+            )
+        if forwarder is None:
+            raise LinuxAdapterInstallError(
+                "relay forwarder is not staged; stage the forwarder image before the lock"
+            )
+        lock_value.update(
+            {
+                "schema_version": 3,
+                "deployment_lock_version": 3,
+                "request_schema_version": 3,
+                "guest_image_ref": catalog.base_image_ref,
+                "relay_endpoint": catalog.relay_endpoint,
+                "relay_max_body_bytes": catalog.relay_max_body_bytes,
+                "forwarder_path": forwarder.path,
+                "forwarder_sha256": forwarder.sha256,
+                "forwarder_executable_size": forwarder.size,
+            }
+        )
+        data = canonical_json(lock_value)
+        try:
+            return CodexAdapterDeploymentLockV3.from_bytes(data), data
+        except Exception as exc:
+            raise LinuxAdapterInstallError(f"deployment lock could not be built: {exc}") from exc
+    logger.warning(
+        "relay forwarder image is not configured; set forwarder_image_ref and "
+        "forwarder_image_digest in the release catalog; writing a version-2 "
+        "deployment lock without the provider relay"
+    )
     data = canonical_json(lock_value)
     try:
         return CodexAdapterDeploymentLockV2.from_bytes(data), data
@@ -559,7 +755,7 @@ class InstallResult:
     lock_path: str
     wheel_sha256: str
     record: InstallStateRecord
-    lock: CodexAdapterDeploymentLockV2
+    lock: CodexAdapterDeploymentLockV2 | CodexAdapterDeploymentLockV3
 
 
 def install_adapter(
@@ -606,6 +802,10 @@ def install_adapter(
             Path(wheel.path), tree_root, expected_tags=wheel.tags
         )
         stage_guest_image(catalog)
+        forwarder_root = root / "forwarder"
+        forwarder: StagedForwarder | None = None
+        if _forwarder_configured(catalog):
+            forwarder = stage_forwarder(catalog, forwarder_root)
         lock, lock_bytes = build_deployment_lock(
             catalog=catalog,
             wheel_path=Path(wheel.path),
@@ -615,6 +815,7 @@ def install_adapter(
             manifest=manifest,
             tree_sha256=tree_sha256,
             host_codex=host_codex,
+            forwarder=forwarder,
         )
         write_secure(lock_path, lock_bytes.decode("utf-8"), permissions=_STATE_FILE_MODE)
         lock_path_created = True
@@ -632,11 +833,13 @@ def install_adapter(
         store.write_active(record)
     except LinuxAdapterInstallError:
         shutil.rmtree(tree_root, ignore_errors=True)
+        shutil.rmtree(root / "forwarder", ignore_errors=True)
         if lock_path_created:
             lock_path.unlink()
         raise
     except Exception as exc:
         shutil.rmtree(tree_root, ignore_errors=True)
+        shutil.rmtree(root / "forwarder", ignore_errors=True)
         if lock_path_created:
             lock_path.unlink()
         raise LinuxAdapterInstallError(f"adapter installation failed: {exc}") from exc
