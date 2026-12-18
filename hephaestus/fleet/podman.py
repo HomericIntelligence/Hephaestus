@@ -47,10 +47,25 @@ def _selinux_enabled() -> bool:
     return True
 
 
+def _root_in_noninitial_userns() -> bool:
+    """Return whether uid 0 is confined to a non-initial user namespace."""
+    if os.getuid() != 0:
+        return False
+    try:
+        mapping = [
+            line.split()
+            for line in Path("/proc/self/uid_map").read_text().splitlines()
+            if line.strip()
+        ]
+    except OSError:
+        return True
+    return mapping != [["0", "0", "4294967295"]]
+
+
 def _subordinate_ids_available() -> bool:
     """Return whether this launcher can use keep-id without external setup."""
     if os.getuid() == 0:
-        return True
+        return not _root_in_noninitial_userns()
     if not Path("/usr/bin/newuidmap").is_file() or not Path("/usr/bin/newgidmap").is_file():
         return False
     names = {str(os.getuid()), pwd.getpwuid(os.getuid()).pw_name}
