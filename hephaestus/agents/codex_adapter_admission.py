@@ -30,7 +30,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
 
-from hephaestus.agents.agent_isolation import AGENT_ISOLATION_ADAPTER_ENTRY_POINT_GROUP
+from hephaestus.agents.agent_isolation import (
+    _REF_MAX_LENGTH,
+    _REF_RE,
+    AGENT_ISOLATION_ADAPTER_ENTRY_POINT_GROUP,
+)
 from hephaestus.agents.codex_isolation import (
     CODEX_LINUX_X86_64_TARGET,
     parse_release_tag,
@@ -53,6 +57,7 @@ _VIRTUALIZATION_FRAMEWORK = Path("/System/Library/Frameworks/Virtualization.fram
 _ENTRY_POINT_NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})?\Z")
 _PYTHON_NAME_RE = re.compile(r"[A-Za-z_]\w*\Z")
 _WHEEL_TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.]*\Z")
+_RELAY_ENDPOINT_RE = re.compile(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[^\s]*)?\Z")
 _ISOLATED_ADAPTER_STARTUP_SECONDS = 5.0
 _ISOLATED_ADAPTER_CONTROL_SECONDS = 5.0
 _ISOLATED_ADAPTER_CONTROL_FRAME_BYTES = 128 * 1024
@@ -271,89 +276,221 @@ class CodexAdapterDeploymentLockV2:
     @classmethod
     def from_bytes(cls, value: bytes) -> CodexAdapterDeploymentLockV2:
         """Parse only one canonical V2 lock with an exact field set."""
-        try:
-            decoded = json.loads(value)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise CodexAdapterAdmissionError("deployment lock schema is invalid") from exc
-        if not isinstance(decoded, dict) or set(decoded) != {field.name for field in fields(cls)}:
-            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
-        if value != _canonical_json(decoded):
-            raise CodexAdapterAdmissionError("deployment lock is not canonical")
-        converted = dict(decoded)
-        tags = converted["wheel_tags"]
-        manifest = converted["installed_tree_manifest"]
-        if not isinstance(tags, list) or not all(isinstance(tag, str) and tag for tag in tags):
-            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
-        if not isinstance(manifest, list):
-            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
-        converted["wheel_tags"] = tuple(tags)
-        converted["installed_tree_manifest"] = tuple(
-            LockedTreeFileV1.from_mapping(item) for item in manifest
-        )
-        lock = cls(**converted)
-        lock._validate_types()
-        paths = tuple(item.path for item in lock.installed_tree_manifest)
-        if paths != tuple(sorted(paths)) or len(paths) != len(set(paths)):
-            raise CodexAdapterAdmissionError("installed tree manifest must be sorted and unique")
-        return lock
+        return cast(CodexAdapterDeploymentLockV2, _parse_deployment_lock(cls, value))
 
     def _validate_types(self) -> None:
-        if type(self.schema_version) is not int or self.schema_version != 2:
-            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
-        integer_names = {
-            "deployment_lock_version",
-            "adapter_api_version",
-            "request_schema_version",
-            "prepared_schema_version",
-            "result_schema_version",
-        }
-        expected = {"deployment_lock_version": 2}
-        if any(
-            not isinstance(getattr(self, name), int)
-            or isinstance(getattr(self, name), bool)
-            or getattr(self, name) != expected.get(name, 1)
-            for name in integer_names
-        ):
-            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
-        if (
-            not isinstance(self.codex_executable_size, int)
-            or isinstance(self.codex_executable_size, bool)
-            or self.codex_executable_size <= 0
-        ):
-            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
-        tuple_names = {"wheel_tags", "installed_tree_manifest"}
-        for field in fields(self):
-            if field.name in integer_names | tuple_names | {
-                "schema_version",
-                "codex_executable_size",
-            }:
-                continue
-            if not isinstance(getattr(self, field.name), str) or not getattr(self, field.name):
-                raise CodexAdapterAdmissionError("deployment lock schema is invalid")
-        for name in (field.name for field in fields(self) if field.name.endswith("sha256")):
-            if not _is_digest(getattr(self, name)):
-                raise CodexAdapterAdmissionError("deployment lock schema is invalid")
-        if (
-            len(self.wheel_tags) != 3
-            or any(_WHEEL_TAG_RE.fullmatch(tag) is None for tag in self.wheel_tags)
-            or not Path(self.wheel_path).name.endswith(f"-{'-'.join(self.wheel_tags)}.whl")
-        ):
-            raise CodexAdapterAdmissionError("wheel tags do not match retained wheel")
-        if (
-            _ENTRY_POINT_NAME_RE.fullmatch(self.entry_point_name) is None
-            or any(
-                _PYTHON_NAME_RE.fullmatch(part) is None
-                for part in self.entry_point_module.split(".")
-            )
-            or _PYTHON_NAME_RE.fullmatch(self.entry_point_factory) is None
-        ):
-            raise CodexAdapterAdmissionError("installed adapter entry point is invalid")
+        _validate_lock_types(
+            self,
+            schema_version=2,
+            deployment_lock_version=2,
+            request_schema_version=1,
+            size_fields=("codex_executable_size",),
+            extra_integer_fields=(),
+        )
         # The executable target, guest image platform, version output and
         # entry-point group are checked again at admission time.
 
 
-def _validate_fixed_identity_v2(lock: CodexAdapterDeploymentLockV2) -> None:
-    """Validate the host Codex identity recorded by one V2 lock."""
+@dataclass(frozen=True, slots=True)
+class CodexAdapterDeploymentLockV3:
+    """Bind one verified Linux x86_64 host Codex deployment with the relay.
+
+    V3 keeps every V2 field and adds the provider relay binding: the guest
+    image reference, the relay endpoint and body cap, and the staged host
+    forwarder executable.
+    """
+
+    schema_version: int
+    adapter_distribution: str
+    adapter_version: str
+    deployment_lock_version: int
+    wheel_path: str
+    wheel_sha256: str
+    wheel_tags: tuple[str, ...]
+    installed_tree_root: str
+    installed_tree_manifest: tuple[LockedTreeFileV1, ...]
+    installed_tree_sha256: str
+    entry_point_group: str
+    entry_point_name: str
+    entry_point_module: str
+    entry_point_factory: str
+    adapter_api_version: int
+    request_schema_version: int
+    prepared_schema_version: int
+    result_schema_version: int
+    guest_image_ref: str
+    guest_image_sha256: str
+    guest_image_platform: str
+    relay_endpoint: str
+    relay_max_body_bytes: int
+    forwarder_path: str
+    forwarder_sha256: str
+    forwarder_executable_size: int
+    codex_target: str
+    codex_version_output: str
+    codex_executable_size: int
+    extracted_elf_path: str
+    extracted_elf_sha256: str
+
+    @classmethod
+    def from_bytes(cls, value: bytes) -> CodexAdapterDeploymentLockV3:
+        """Parse only one canonical V3 lock with an exact field set."""
+        return cast(CodexAdapterDeploymentLockV3, _parse_deployment_lock(cls, value))
+
+    def _validate_types(self) -> None:
+        _validate_lock_types(
+            self,
+            schema_version=3,
+            deployment_lock_version=3,
+            request_schema_version=3,
+            size_fields=("codex_executable_size", "forwarder_executable_size"),
+            extra_integer_fields=("relay_max_body_bytes",),
+        )
+
+
+def _parse_deployment_lock(
+    cls: type[CodexAdapterDeploymentLockV2] | type[CodexAdapterDeploymentLockV3],
+    value: bytes,
+) -> CodexAdapterDeploymentLockV2 | CodexAdapterDeploymentLockV3:
+    """Parse only one canonical deployment lock with an exact field set."""
+    try:
+        decoded = json.loads(value)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CodexAdapterAdmissionError("deployment lock schema is invalid") from exc
+    if not isinstance(decoded, dict) or set(decoded) != {field.name for field in fields(cls)}:
+        raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+    if value != _canonical_json(decoded):
+        raise CodexAdapterAdmissionError("deployment lock is not canonical")
+    converted = dict(decoded)
+    tags = converted["wheel_tags"]
+    manifest = converted["installed_tree_manifest"]
+    if not isinstance(tags, list) or not all(isinstance(tag, str) and tag for tag in tags):
+        raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+    if not isinstance(manifest, list):
+        raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+    converted["wheel_tags"] = tuple(tags)
+    converted["installed_tree_manifest"] = tuple(
+        LockedTreeFileV1.from_mapping(item) for item in manifest
+    )
+    lock = cls(**converted)
+    lock._validate_types()
+    paths = tuple(item.path for item in lock.installed_tree_manifest)
+    if paths != tuple(sorted(paths)) or len(paths) != len(set(paths)):
+        raise CodexAdapterAdmissionError("installed tree manifest must be sorted and unique")
+    return lock
+
+
+def _validate_lock_schema_fields(
+    lock: CodexAdapterDeploymentLockV2 | CodexAdapterDeploymentLockV3,
+    *,
+    schema_version: int,
+    deployment_lock_version: int,
+    request_schema_version: int,
+    size_fields: tuple[str, ...],
+    extra_integer_fields: tuple[str, ...],
+) -> None:
+    """Validate the schema version, integer, and size fields of one lock."""
+    if type(lock.schema_version) is not int or lock.schema_version != schema_version:
+        raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+    required_integers = {
+        "deployment_lock_version": deployment_lock_version,
+        "adapter_api_version": 1,
+        "request_schema_version": request_schema_version,
+        "prepared_schema_version": 1,
+        "result_schema_version": 1,
+    }
+    for name, required in required_integers.items():
+        value = getattr(lock, name)
+        if not isinstance(value, int) or isinstance(value, bool) or value != required:
+            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+    for name in extra_integer_fields:
+        if type(getattr(lock, name)) is not int:
+            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+    for name in size_fields:
+        value = getattr(lock, name)
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+
+
+def _validate_lock_text_fields(
+    lock: CodexAdapterDeploymentLockV2 | CodexAdapterDeploymentLockV3,
+    *,
+    checked_fields: set[str],
+) -> None:
+    """Validate the text and digest fields of one lock."""
+    for field in fields(lock):
+        if field.name in checked_fields:
+            continue
+        if not isinstance(getattr(lock, field.name), str) or not getattr(lock, field.name):
+            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+    for name in (field.name for field in fields(lock) if field.name.endswith("sha256")):
+        if not _is_digest(getattr(lock, name)):
+            raise CodexAdapterAdmissionError("deployment lock schema is invalid")
+
+
+def _validate_lock_entry_point(
+    lock: CodexAdapterDeploymentLockV2 | CodexAdapterDeploymentLockV3,
+) -> None:
+    """Validate the wheel tags and installed adapter entry point of one lock."""
+    if (
+        len(lock.wheel_tags) != 3
+        or any(_WHEEL_TAG_RE.fullmatch(tag) is None for tag in lock.wheel_tags)
+        or not Path(lock.wheel_path).name.endswith(f"-{'-'.join(lock.wheel_tags)}.whl")
+    ):
+        raise CodexAdapterAdmissionError("wheel tags do not match retained wheel")
+    if (
+        _ENTRY_POINT_NAME_RE.fullmatch(lock.entry_point_name) is None
+        or any(
+            _PYTHON_NAME_RE.fullmatch(part) is None for part in lock.entry_point_module.split(".")
+        )
+        or _PYTHON_NAME_RE.fullmatch(lock.entry_point_factory) is None
+    ):
+        raise CodexAdapterAdmissionError("installed adapter entry point is invalid")
+
+
+def _validate_lock_types(
+    lock: CodexAdapterDeploymentLockV2 | CodexAdapterDeploymentLockV3,
+    *,
+    schema_version: int,
+    deployment_lock_version: int,
+    request_schema_version: int,
+    size_fields: tuple[str, ...],
+    extra_integer_fields: tuple[str, ...],
+) -> None:
+    """Validate the field types shared by every Linux host-Codex lock."""
+    _validate_lock_schema_fields(
+        lock,
+        schema_version=schema_version,
+        deployment_lock_version=deployment_lock_version,
+        request_schema_version=request_schema_version,
+        size_fields=size_fields,
+        extra_integer_fields=extra_integer_fields,
+    )
+    checked = {
+        "schema_version",
+        "deployment_lock_version",
+        "adapter_api_version",
+        "request_schema_version",
+        "prepared_schema_version",
+        "result_schema_version",
+        "wheel_tags",
+        "installed_tree_manifest",
+        *size_fields,
+        *extra_integer_fields,
+    }
+    _validate_lock_text_fields(lock, checked_fields=checked)
+    _validate_lock_entry_point(lock)
+
+
+_AnyDeploymentLock = (
+    CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2 | CodexAdapterDeploymentLockV3
+)
+
+
+def _validate_host_codex_identity(
+    lock: CodexAdapterDeploymentLockV2 | CodexAdapterDeploymentLockV3,
+) -> None:
+    """Validate the host Codex fields shared by the V2 and V3 locks."""
     if (
         lock.entry_point_group != _ENTRY_POINT_GROUP
         or lock.codex_target != _LINUX_X86_64_TARGET
@@ -363,16 +500,38 @@ def _validate_fixed_identity_v2(lock: CodexAdapterDeploymentLockV2) -> None:
         raise CodexAdapterAdmissionError("adapter identity is invalid")
 
 
-def release_identity(lock: CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2) -> str:
+def _validate_fixed_identity_v2(lock: CodexAdapterDeploymentLockV2) -> None:
+    """Validate the host Codex identity recorded by one V2 lock."""
+    _validate_host_codex_identity(lock)
+
+
+def _is_relay_endpoint(value: str) -> bool:
+    """Return whether the relay endpoint is exactly one https:// URL."""
+    return value.count("https://") == 1 and _RELAY_ENDPOINT_RE.fullmatch(value) is not None
+
+
+def _validate_fixed_identity_v3(lock: CodexAdapterDeploymentLockV3) -> None:
+    """Validate the host Codex and relay identity recorded by one V3 lock."""
+    _validate_host_codex_identity(lock)
+    if (
+        len(lock.guest_image_ref) > _REF_MAX_LENGTH
+        or _REF_RE.fullmatch(lock.guest_image_ref) is None
+        or not _is_relay_endpoint(lock.relay_endpoint)
+        or not 1 <= lock.relay_max_body_bytes <= 1 << 20
+    ):
+        raise CodexAdapterAdmissionError("adapter identity is invalid")
+
+
+def release_identity(lock: _AnyDeploymentLock) -> str:
     """Return the release-or-measured identity recorded by the lock."""
-    if isinstance(lock, CodexAdapterDeploymentLockV2):
+    if isinstance(lock, (CodexAdapterDeploymentLockV2, CodexAdapterDeploymentLockV3)):
         return lock.codex_version_output
     return lock.codex_release_tag
 
 
-def asset_name(lock: CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2) -> str:
+def asset_name(lock: _AnyDeploymentLock) -> str:
     """Return the executable asset name matching the lock's staged binary."""
-    if isinstance(lock, CodexAdapterDeploymentLockV2):
+    if isinstance(lock, (CodexAdapterDeploymentLockV2, CodexAdapterDeploymentLockV3)):
         return f"codex-{lock.codex_target}"
     return lock.codex_archive_asset
 
@@ -381,7 +540,7 @@ def asset_name(lock: CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2
 class CodexAdapterAdmission:
     """Return the host-verified adapter identity and exact factory."""
 
-    lock: CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2
+    lock: _AnyDeploymentLock
     deployment_lock_sha256: str
     factory: object
 
@@ -574,6 +733,19 @@ def _require_artifact(path: str, expected: str, *, label: str) -> bytes:
     return data
 
 
+def _require_forwarder_artifact(lock: CodexAdapterDeploymentLockV3) -> None:
+    """Validate the locked host forwarder according to its digest, size, and mode."""
+    data = _require_artifact(lock.forwarder_path, lock.forwarder_sha256, label="host forwarder")
+    if len(data) != lock.forwarder_executable_size:
+        raise CodexAdapterAdmissionError("host forwarder size does not match deployment lock")
+    try:
+        metadata = os.lstat(lock.forwarder_path)
+    except OSError as exc:
+        raise CodexAdapterAdmissionError("host forwarder is unavailable") from exc
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o111 == 0:
+        raise CodexAdapterAdmissionError("host forwarder is not executable")
+
+
 def _workflow_identity(release_tag: str) -> str:
     return (
         "https://github.com/openai/codex/.github/workflows/rust-release.yml"
@@ -598,9 +770,7 @@ def _validate_fixed_identity(lock: CodexAdapterDeploymentLockV1) -> None:
         raise CodexAdapterAdmissionError("guest image platform is invalid")
 
 
-def _validate_installed_tree(
-    lock: CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2,
-) -> _VerifiedInstalledTree:
+def _validate_installed_tree(lock: _AnyDeploymentLock) -> _VerifiedInstalledTree:
     root = _validate_absolute_path(Path(lock.installed_tree_root), directory=True)
     expected = {entry.path: entry for entry in lock.installed_tree_manifest}
     if len(expected) != len(lock.installed_tree_manifest):
@@ -794,11 +964,9 @@ def _verify_retained_sigstore(
         raise CodexAdapterAdmissionError("offline Sigstore verification failed") from exc
 
 
-def _default_offline_verifier(
-    lock: CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2,
-) -> None:
+def _default_offline_verifier(lock: _AnyDeploymentLock) -> None:
     """Verify offline artifact evidence with locked Sigstore material."""
-    if isinstance(lock, CodexAdapterDeploymentLockV2):
+    if isinstance(lock, (CodexAdapterDeploymentLockV2, CodexAdapterDeploymentLockV3)):
         # Linux host Codex has no downloaded artifact to verify; the executable
         # is validated against the locked digest and ELF identity already.
         return
@@ -2069,7 +2237,9 @@ def decode(value, protocol):
         return {key: decode(item, protocol) for key, item in value["items"].items()}
     if value_type == "dataclass":
         name = value["name"]
-        if not name.startswith("Codex") or not name.endswith("V1"):
+        if name not in request_type_names and not (
+            name.startswith("Codex") and name.endswith("V1")
+        ):
             raise TypeError("adapter request type is invalid")
         cls = getattr(protocol, name)
         return cls(**{key: decode(item, protocol) for key, item in value["fields"].items()})
@@ -2079,6 +2249,7 @@ def decode(value, protocol):
 try:
     payload = json.loads(read_frame(sys.stdin.buffer, 128 * 1024 * 1024))
     startup_nonce = payload.pop("startup_nonce")
+    request_type_names = tuple(payload.get("request_type_names", ()))
     adapter_root = payload["module"].split(".", 1)[0]
     sources = {}
     for relative, encoded in payload["files"].items():
@@ -2370,13 +2541,18 @@ while True:
 """
 
 
+# The request records the isolated adapter bridge admits by exact type. The
+# Codex-layer *V1 rule below stays unchanged for prepared and result values.
+_ADAPTER_REQUEST_TYPES = frozenset({("hephaestus.agents.agent_isolation", "IsolationRequestV3")})
+
+
 def _encode_adapter_value(value: object) -> dict[str, object]:
     """Encode one version-1 protocol value for the isolated helper."""
     if is_dataclass(value) and not isinstance(value, type):
         value_type = type(value)
-        if (
-            value_type.__module__ != "hephaestus.agents.codex_isolation"
-            or not value_type.__name__.endswith("V1")
+        if (value_type.__module__, value_type.__name__) not in _ADAPTER_REQUEST_TYPES and not (
+            value_type.__module__ == "hephaestus.agents.codex_isolation"
+            and value_type.__name__.endswith("V1")
         ):
             raise CodexAdapterAdmissionError("isolated adapter value is invalid")
         return {
@@ -2543,6 +2719,7 @@ class _IsolatedAdapterProcess:
             },
             "protocol_source": base64.b64encode(protocol_source).decode("ascii"),
             "isolation_source": base64.b64encode(isolation_source).decode("ascii"),
+            "request_type_names": [name for _, name in sorted(_ADAPTER_REQUEST_TYPES)],
         }
         startup_deadline = time.monotonic() + _ISOLATED_ADAPTER_STARTUP_SECONDS
         try:
@@ -2995,17 +3172,19 @@ def _virtualization_framework_available() -> bool:
 
 
 def _admit_verified_lock(
-    lock: CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2,
+    lock: _AnyDeploymentLock,
     *,
     actual_lock_sha256: str,
     selected_entry_point: str,
-    offline_verifier: Callable[[CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2], None],
+    offline_verifier: Callable[[_AnyDeploymentLock], None],
     importer: Callable[..., object],
 ) -> CodexAdapterAdmission:
     """Complete admission while the caller holds the detached lock open."""
     if selected_entry_point != lock.entry_point_name:
         raise CodexAdapterAdmissionError("adapter selection does not match deployment lock")
-    if isinstance(lock, CodexAdapterDeploymentLockV2):
+    if isinstance(lock, CodexAdapterDeploymentLockV3):
+        _validate_fixed_identity_v3(lock)
+    elif isinstance(lock, CodexAdapterDeploymentLockV2):
         _validate_fixed_identity_v2(lock)
     else:
         _validate_fixed_identity(lock)
@@ -3041,6 +3220,8 @@ def _admit_verified_lock(
         label="locked Codex executable",
     )
     _validate_elf(elf, 183 if isinstance(lock, CodexAdapterDeploymentLockV1) else 62)
+    if isinstance(lock, CodexAdapterDeploymentLockV3):
+        _require_forwarder_artifact(lock)
     offline_verifier(lock)
     try:
         importer_root: str | _VerifiedInstalledTree = lock.installed_tree_root
@@ -3063,9 +3244,7 @@ def _admit_codex_adapter(  # noqa: C901 - one fail-closed admission transaction
     lock_path: Path,
     expected_sha256: str,
     selected_entry_point: str,
-    offline_verifier: (
-        Callable[[CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2], None] | None
-    ) = None,
+    offline_verifier: Callable[[_AnyDeploymentLock], None] | None = None,
     importer: Callable[..., object] | None = None,
     host_platform: str | None = None,
     host_machine: str | None = None,
@@ -3125,15 +3304,19 @@ def _admit_codex_adapter(  # noqa: C901 - one fail-closed admission transaction
                 raise CodexAdapterAdmissionError(
                     "Codex adapter host is not admitted for lock schema 1"
                 )
-            lock: CodexAdapterDeploymentLockV1 | CodexAdapterDeploymentLockV2 = (
-                CodexAdapterDeploymentLockV1.from_bytes(lock_bytes)
-            )
+            lock: _AnyDeploymentLock = CodexAdapterDeploymentLockV1.from_bytes(lock_bytes)
         elif schema_version == 2:
             if host_platform != "linux" or host_machine != "x86_64" or not podman_available:
                 raise CodexAdapterAdmissionError(
                     "Codex adapter host is not admitted for lock schema 2"
                 )
             lock = CodexAdapterDeploymentLockV2.from_bytes(lock_bytes)
+        elif schema_version == 3:
+            if host_platform != "linux" or host_machine != "x86_64" or not podman_available:
+                raise CodexAdapterAdmissionError(
+                    "Codex adapter host is not admitted for lock schema 3"
+                )
+            lock = CodexAdapterDeploymentLockV3.from_bytes(lock_bytes)
         else:
             raise CodexAdapterAdmissionError("deployment lock schema is invalid")
         return _admit_verified_lock(
