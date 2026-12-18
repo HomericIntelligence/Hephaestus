@@ -18,7 +18,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -2916,3 +2916,341 @@ def test_v1_release_identity_and_asset_name_are_unchanged(tmp_path: Path) -> Non
 
     assert module.release_identity(admitted.lock) == "rust-v0.153.4"
     assert module.asset_name(admitted.lock) == "codex-aarch64-unknown-linux-musl.zst"
+
+
+# ---------------------------------------------------------------------------
+# Version-3 deployment lock and the V3 request bridge (#3923 increment 2).
+# ---------------------------------------------------------------------------
+
+_V3_RELAY_ENDPOINT = "https://api.openai.com"
+_V3_GUEST_IMAGE_REF = "ghcr.io/homericintelligence/achaean-lifeboat"
+
+
+@dataclass(frozen=True, slots=True)
+class _ForeignRecord:
+    """One locally defined frozen dataclass the bridge must refuse."""
+
+    value: str = "foreign"
+
+
+def _v3_deployment(
+    tmp_path: Path,
+    *,
+    version_output: str = "codex-cli 0.172.0",
+) -> tuple[Path, str, dict[str, Any]]:
+    """Build one V3 Linux host-Codex deployment with a staged forwarder."""
+    lock, _digest, payload = _v2_deployment(tmp_path, version_output=version_output)
+    forwarder = lock.parent / "forwarder"
+    forwarder.write_bytes(b"\x7fELF\x02\x01" + b"\0" * 12 + b"\xb7\0" + b"\0" * 44)
+    forwarder.chmod(0o700)
+    payload = {
+        **payload,
+        "schema_version": 3,
+        "deployment_lock_version": 3,
+        "request_schema_version": 3,
+        "guest_image_ref": _V3_GUEST_IMAGE_REF,
+        "relay_endpoint": _V3_RELAY_ENDPOINT,
+        "relay_max_body_bytes": 1048576,
+        "forwarder_path": str(forwarder),
+        "forwarder_sha256": _sha256(forwarder),
+        "forwarder_executable_size": forwarder.stat().st_size,
+    }
+    lock.write_bytes(_canonical(payload))
+    return lock, _sha256(lock), payload
+
+
+def _v3_admit(module: Any, lock: Path, digest: str, **overrides: Any) -> Any:
+    return _v2_admit(module, lock, digest, **overrides)
+
+
+def test_production_admission_parses_the_version_3_lock(tmp_path: Path) -> None:
+    """Production admission returns the accepted Linux x86_64 V3 lock."""
+    lock, digest, _payload = _v3_deployment(tmp_path)
+    module = _module()
+
+    admitted = _v3_admit(module, lock, digest)
+
+    assert type(admitted.lock) is module.CodexAdapterDeploymentLockV3
+    assert admitted.lock.schema_version == 3
+    assert admitted.lock.deployment_lock_version == 3
+    assert admitted.lock.request_schema_version == 3
+    assert admitted.lock.guest_image_ref == _V3_GUEST_IMAGE_REF
+    assert admitted.lock.relay_endpoint == _V3_RELAY_ENDPOINT
+    assert admitted.lock.relay_max_body_bytes == 1048576
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {
+            "host_platform": "darwin",
+            "host_machine": "arm64",
+            "virtualization_available": True,
+            "podman_available": False,
+        },
+        {"host_machine": "aarch64"},
+        {"podman_available": False},
+    ],
+    ids=("darwin-host", "non-x86_64-machine", "no-podman"),
+)
+def test_v3_admission_rejects_an_unsupported_host(
+    tmp_path: Path, overrides: dict[str, Any]
+) -> None:
+    """A V3 lock is admitted on a linux x86_64 host with podman only."""
+    lock, digest, _payload = _v3_deployment(tmp_path)
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError):
+        _v3_admit(module, lock, digest, **overrides)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "guest_image_ref",
+        "relay_endpoint",
+        "relay_max_body_bytes",
+        "forwarder_path",
+        "forwarder_sha256",
+        "forwarder_executable_size",
+    ],
+)
+def test_v3_lock_requires_every_new_field(tmp_path: Path, field: str) -> None:
+    """The V3 lock has an exact field set, as V2 does."""
+    lock, _digest, payload = _v3_deployment(tmp_path)
+    payload.pop(field)
+    lock.write_bytes(_canonical(payload))
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError, match="schema is invalid"):
+        _v3_admit(module, lock, _sha256(lock))
+
+
+def test_v3_lock_rejects_a_request_schema_version_other_than_3(tmp_path: Path) -> None:
+    """A V3 lock binds request schema version 3 exactly."""
+    lock, _digest, payload = _v3_deployment(tmp_path)
+    payload["request_schema_version"] = 1
+    lock.write_bytes(_canonical(payload))
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError, match="schema is invalid"):
+        _v3_admit(module, lock, _sha256(lock))
+
+
+@pytest.mark.parametrize(
+    "ref",
+    ["", "Bad/Ref", "a//b", "a/../b", "../x", "a/", "a" * 257],
+    ids=(
+        "empty",
+        "uppercase",
+        "double-slash",
+        "parent",
+        "leading-parent",
+        "trailing-slash",
+        "too-long",
+    ),
+)
+def test_v3_lock_rejects_a_non_canonical_guest_image_ref(tmp_path: Path, ref: str) -> None:
+    """The V3 guest image reference must match the canonical grammar."""
+    lock, _digest, payload = _v3_deployment(tmp_path)
+    payload["guest_image_ref"] = ref
+    lock.write_bytes(_canonical(payload))
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError):
+        _v3_admit(module, lock, _sha256(lock))
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://api.openai.com",
+        "api.openai.com",
+        "https://",
+        "https://api.openai.com https://api.openai.com",
+        "https://api.openai.com/xhttps://y",
+        "https://api.openai.com/v1 ",
+    ],
+    ids=("http", "no-scheme", "empty-host", "two-endpoints", "embedded-scheme", "trailing-space"),
+)
+def test_v3_lock_rejects_a_bad_relay_endpoint(tmp_path: Path, endpoint: str) -> None:
+    """The relay endpoint is exactly one https:// URL."""
+    lock, _digest, payload = _v3_deployment(tmp_path)
+    payload["relay_endpoint"] = endpoint
+    lock.write_bytes(_canonical(payload))
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError):
+        _v3_admit(module, lock, _sha256(lock))
+
+
+@pytest.mark.parametrize(
+    "cap",
+    [0, -1, 1048577, True],
+    ids=("zero", "negative", "over-1mib", "bool"),
+)
+def test_v3_lock_rejects_an_out_of_range_relay_body_cap(tmp_path: Path, cap: Any) -> None:
+    """The relay body cap is an integer within the relay policy bounds."""
+    lock, _digest, payload = _v3_deployment(tmp_path)
+    payload["relay_max_body_bytes"] = cap
+    lock.write_bytes(_canonical(payload))
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError):
+        _v3_admit(module, lock, _sha256(lock))
+
+
+def test_v3_lock_rejects_a_forwarder_digest_mismatch(tmp_path: Path) -> None:
+    """The staged host forwarder must match its locked digest."""
+    lock, _digest, payload = _v3_deployment(tmp_path)
+    payload["forwarder_sha256"] = "0" * 64
+    lock.write_bytes(_canonical(payload))
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError, match="host forwarder"):
+        _v3_admit(module, lock, _sha256(lock))
+
+
+def test_v3_lock_rejects_a_forwarder_size_mismatch(tmp_path: Path) -> None:
+    """The staged host forwarder must match its locked size."""
+    lock, _digest, payload = _v3_deployment(tmp_path)
+    payload["forwarder_executable_size"] = int(payload["forwarder_executable_size"]) + 1
+    lock.write_bytes(_canonical(payload))
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError, match="host forwarder"):
+        _v3_admit(module, lock, _sha256(lock))
+
+
+def test_v3_lock_rejects_a_non_executable_forwarder(tmp_path: Path) -> None:
+    """The staged host forwarder must carry an executable mode."""
+    lock, _digest, payload = _v3_deployment(tmp_path)
+    Path(payload["forwarder_path"]).chmod(0o600)
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError, match="host forwarder"):
+        _v3_admit(module, lock, _sha256(lock))
+
+
+def test_v3_release_identity_and_asset_name_match_the_host_executable(tmp_path: Path) -> None:
+    """V3 helpers name the host-installed Codex executable, like V2."""
+    lock, digest, _payload = _v3_deployment(tmp_path)
+    module = _module()
+
+    admitted = _v3_admit(module, lock, digest)
+
+    assert module.release_identity(admitted.lock) == "codex-cli 0.172.0"
+    assert module.asset_name(admitted.lock) == "codex-x86_64-unknown-linux-musl"
+
+
+def test_bridge_admits_v3_request_with_nested_codex_records(tmp_path: Path) -> None:
+    """The isolated helper receives a V3 request with its nested Codex records."""
+    from tests.unit.agents import test_codex_isolation
+    from tests.unit.agents.test_agent_isolation import _v3_values
+
+    module = _module()
+    codex = importlib.import_module("hephaestus.agents.codex_isolation")
+    receipt = test_codex_isolation._git_receipt(tmp_path)
+    policy = codex.CodexExecutionPolicyV1(
+        schema_version=1,
+        read_only_mounts=("/work/tree",),
+        read_write_mounts=("/work/profile",),
+        protected_overlay_mounts=(),
+        provider_relay="forwarder_argv",
+        command_network="deny",
+        max_output_bytes=4096,
+        term_grace_seconds=5.0,
+        kill_grace_seconds=5.0,
+        pipe_close_grace_seconds=5.0,
+        inventory_quiescence_seconds=0.5,
+        total_deadline=1234.5,
+    )
+    request = codex.IsolationRequestV3(
+        **_v3_values(
+            policy=policy,
+            policy_digest=codex.canonical_sha256(policy),
+            git_receipt=receipt,
+            git_receipt_digest=codex.canonical_sha256(receipt),
+            monotonic_deadline=time.monotonic() + 60.0,
+        )
+    )
+    source = (
+        "class Adapter:\n"
+        "    adapter_distribution = 'example-adapter'\n"
+        "    adapter_version = '1.0.0'\n"
+        "    installed_tree_sha256 = 'a' * 64\n"
+        "    def prepare(self, request):\n"
+        "        return (\n"
+        "            request.worktree_identity,\n"
+        "            request.policy.max_output_bytes,\n"
+        "            request.policy.provider_relay,\n"
+        "            request.git_receipt.canonical_worktree,\n"
+        "            request.relay_socket_host_binding[1],\n"
+        "            request.lo_bringup,\n"
+        "        )\n"
+        "    def invoke(self, prepared, auth_path): return None\n"
+        "    def destroy(self, prepared): return None\n"
+        "def factory(): return Adapter()\n"
+    )
+    tree = module._VerifiedInstalledTree(
+        root=tmp_path,
+        files={"example_adapter/__init__.py": source.encode()},
+    )
+    factory = module._default_importer(tree, "example_adapter", "factory")
+    adapter = factory()
+    try:
+        received = adapter.prepare(request)
+    finally:
+        factory._close()
+
+    assert received == (
+        request.worktree_identity,
+        policy.max_output_bytes,
+        policy.provider_relay,
+        receipt.canonical_worktree,
+        request.relay_socket_host_binding[1],
+        True,
+    )
+
+
+def test_bridge_still_rejects_a_foreign_dataclass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A foreign dataclass fails on the host encode and in the isolated helper."""
+    module = _module()
+    with pytest.raises(
+        module.CodexAdapterAdmissionError, match="isolated adapter value is invalid"
+    ):
+        module._encode_adapter_value(_ForeignRecord())
+
+    source = (
+        "class Adapter:\n"
+        "    adapter_distribution = 'example-adapter'\n"
+        "    adapter_version = '1.0.0'\n"
+        "    installed_tree_sha256 = 'a' * 64\n"
+        "    def prepare(self, request): return 'prepared'\n"
+        "    def invoke(self, prepared, auth_path): return None\n"
+        "    def destroy(self, prepared): return None\n"
+        "def factory(): return Adapter()\n"
+    )
+    tree = module._VerifiedInstalledTree(
+        root=tmp_path,
+        files={"example_adapter/__init__.py": source.encode()},
+    )
+    factory = module._default_importer(tree, "example_adapter", "factory")
+    adapter = factory()
+    original = module._encode_adapter_value
+
+    def forged(value: object) -> dict[str, object]:
+        if isinstance(value, _ForeignRecord):
+            return {"type": "dataclass", "name": "ForeignRecord", "fields": {}}
+        return original(value)
+
+    monkeypatch.setattr(module, "_encode_adapter_value", forged)
+    try:
+        with pytest.raises(
+            module.CodexAdapterAdmissionError, match="isolated adapter operation failed"
+        ):
+            adapter.prepare(_ForeignRecord())
+    finally:
+        factory._close()
