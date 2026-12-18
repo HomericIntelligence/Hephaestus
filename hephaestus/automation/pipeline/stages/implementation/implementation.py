@@ -151,7 +151,6 @@ from ...direct_scope_keys import (
     DIRECT_SCOPE_RESERVATION_COLLISION_KEY,
     DIRECT_SCOPE_RESERVATION_KEY,
     DIRECT_SCOPE_STALE_STATE_KEY,
-    DIRECT_SCOPE_WORKTREE_NONCE_KEY,
     is_direct_scope_worktree_nonce,
     is_full_commit_sha,
 )
@@ -1590,7 +1589,6 @@ class ImplementationStage(Stage):
             and not item.payload.get("implementation_started")
         ):
             kwargs["record_initial_creation"] = True
-        direct_worktree_nonce = item.payload.get(DIRECT_SCOPE_WORKTREE_NONCE_KEY)
         direct_branch_prefix = f"{issue}-auto-impl-direct-"
         direct_branch_nonce = (
             item.branch.removeprefix(direct_branch_prefix)
@@ -1605,25 +1603,14 @@ class ImplementationStage(Stage):
                 "direct_scope_worktree_nonce_invalid",
             )
         if adopted and direct_branch_nonce is not None:
-            # A direct source receives a new cursor nonce on every invocation,
-            # but an already-open PR retains the nonce that identifies its
+            # An already-open PR retains the branch identity that names its
             # original managed writer. Recover that writer by the immutable
-            # branch identity, not by the new source cursor.
+            # branch identity.
             kwargs["direct_worktree_nonce"] = direct_branch_nonce
         elif initial_source and direct_base_sha is not None:
             kwargs["base_sha"] = direct_base_sha
             if direct_branch_nonce is not None:
-                if direct_worktree_nonce != direct_branch_nonce:
-                    return StageOutcome(
-                        Disposition.FINISH_FAIL,
-                        "direct_scope_worktree_nonce_invalid",
-                    )
                 kwargs["direct_worktree_nonce"] = direct_branch_nonce
-            elif direct_worktree_nonce is not None:
-                return StageOutcome(
-                    Disposition.FINISH_FAIL,
-                    "direct_scope_worktree_nonce_invalid",
-                )
         if adopted:
             adopted_head = self._fresh_adopted_pr_head(item, ctx)
             if adopted_head is None:

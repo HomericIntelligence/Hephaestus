@@ -51,7 +51,7 @@ def _flow(tmp_path, monkeypatch):
 
     monkeypatch.setattr(coordinator.pool, "submit", submit)
     try:
-        item = coordinator._prepare_direct_item(entry, "Athena", binding.revision, "e" * 32)
+        item = coordinator._prepare_direct_item(entry, "Athena", binding.revision)
         coordinator._push_item(item, item.stage, enter=True)
         for _ in range(3):
             coordinator._drain_queues()
@@ -189,7 +189,7 @@ def test_fleet_rejects_other_model_dispatch_branches_before_worker_submission(
     submit = Mock()
     monkeypatch.setattr(coordinator.pool, "submit", submit)
     try:
-        item = coordinator._prepare_direct_item(entry, "Athena", binding.revision, "e" * 32)
+        item = coordinator._prepare_direct_item(entry, "Athena", binding.revision)
         if operation == "test-fix":
             job = _job(binding, operation=AgentOperation.TEST_FIX)
         elif operation == "compact":

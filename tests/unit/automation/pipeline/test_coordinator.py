@@ -17,7 +17,6 @@ import stat
 import subprocess
 import sys
 import threading
-import uuid
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -514,7 +513,7 @@ class TestQuiescence:
     def test_direct_issue_reuses_one_stable_branch_across_source_runs(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Independent sessions select the same issue branch and no nonce payload."""
+        """Independent sessions select the same issue branch."""
         base_sha = "a" * 40
         config = PipelineConfig(
             org="org",
@@ -527,11 +526,6 @@ class TestQuiescence:
         monkeypatch.setattr(
             "hephaestus.automation.pipeline.admission._filter_open_issues",
             lambda _repo, issues, **_kwargs: list(issues),
-        )
-        nonces = iter((uuid.UUID(int=1), uuid.UUID(int=2)))
-        monkeypatch.setattr(
-            "hephaestus.automation.pipeline.coordinator_sources.uuid.uuid4",
-            lambda: next(nonces),
         )
         items = []
         for _ in range(2):
@@ -548,7 +542,6 @@ class TestQuiescence:
 
         assert [item.branch for item in items] == ["617-auto-impl", "617-auto-impl"]
         assert all(item.payload["_direct_scope_base_sha"] == base_sha for item in items)
-        assert all("_direct_scope_worktree_nonce" not in item.payload for item in items)
 
     def test_direct_issue_with_open_replacement_pr_does_not_allocate_a_fresh_branch(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -6150,7 +6143,6 @@ def test_watch_terminal_exclusion(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert list(source.issues) == [2]
     assert source.repo == "repo-a"
     assert source.base_sha == "b" * 40
-    assert len(source.run_nonce) == 32
     assert ("repo-a", 1) in coordinator._terminal_issue_keys
 
 

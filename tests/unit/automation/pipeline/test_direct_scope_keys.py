@@ -25,8 +25,8 @@ _NONCE_REJECTED = [
 
 
 @pytest.mark.parametrize("value", _NONCE_ACCEPTED)
-def test_direct_scope_worktree_nonce_accepts_one_uuid4_hex(value: str) -> None:
-    """The coordinator's UUID4 hex token is the only accepted shape."""
+def test_direct_scope_worktree_nonce_accepts_direct_branch_hex(value: str) -> None:
+    """A 32-character lowercase hex token is the accepted direct-branch shape."""
     assert direct_scope_keys.is_direct_scope_worktree_nonce(value) is True
 
 

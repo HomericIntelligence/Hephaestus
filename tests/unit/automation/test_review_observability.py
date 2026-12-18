@@ -44,6 +44,7 @@ from hephaestus.automation.pipeline.github_jobs import (
     RunMergeWaitCycleRequest,
 )
 from hephaestus.automation.pipeline.jobs import JobResult
+from hephaestus.automation.pipeline.panel_recovery import emit_panel_incompatible_once
 from hephaestus.automation.pipeline.routing import Disposition, StageName
 from hephaestus.automation.pipeline.stage_base import StageContext
 from hephaestus.automation.pipeline.stages import Continue, StageOutcome
@@ -1281,14 +1282,35 @@ def test_plan_review_incompatible_recovery_counts_each_cause_once(tmp_path: Path
     )
     policy = _policy()
 
-    plan_review_module._emit_panel_incompatible_once(
-        item, ctx, round_id="r-1", source_digest="d-1", policy=policy, cause="first"
+    emit_panel_incompatible_once(
+        item,
+        ctx,
+        stage=STAGE_PLAN_REVIEW,
+        marker_key=plan_review_module._PANEL_INCOMPATIBLE_REPORTED_KEY,
+        round_id="r-1",
+        source_digest="d-1",
+        policy=policy,
+        cause="first",
     )
-    plan_review_module._emit_panel_incompatible_once(
-        item, ctx, round_id="r-1", source_digest="d-1", policy=policy, cause="second"
+    emit_panel_incompatible_once(
+        item,
+        ctx,
+        stage=STAGE_PLAN_REVIEW,
+        marker_key=plan_review_module._PANEL_INCOMPATIBLE_REPORTED_KEY,
+        round_id="r-1",
+        source_digest="d-1",
+        policy=policy,
+        cause="second",
     )
-    plan_review_module._emit_panel_incompatible_once(
-        item, ctx, round_id="r-1", source_digest="d-1", policy=policy, cause="first"
+    emit_panel_incompatible_once(
+        item,
+        ctx,
+        stage=STAGE_PLAN_REVIEW,
+        marker_key=plan_review_module._PANEL_INCOMPATIBLE_REPORTED_KEY,
+        round_id="r-1",
+        source_digest="d-1",
+        policy=policy,
+        cause="first",
     )
 
     assert (

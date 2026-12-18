@@ -3608,21 +3608,16 @@ class TestWorktreeAndAdvise:
         assert item.worktree == "/tmp/lane"
         assert "git_error" not in item.payload
 
-    def test_direct_scope_worktree_forwards_the_coordinator_run_nonce(
+    def test_direct_scope_worktree_forwards_branch_nonce(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
-        """A restart-specific branch also receives a restart-specific worktree path."""
+        """A direct branch nonce also selects the matching worktree path."""
         stage = ImplementationStage()
         ctx = make_ctx()
         item = make_work_item(issue=1, state="WORKTREE_WAIT")
         run_nonce = "d" * 32
         item.branch = f"1-auto-impl-direct-{run_nonce}"
-        item.payload.update(
-            {
-                "_direct_scope_base_sha": "a" * 40,
-                "_direct_scope_worktree_nonce": run_nonce,
-            }
-        )
+        item.payload["_direct_scope_base_sha"] = "a" * 40
 
         result = _create_after_empty_probe(stage, item, ctx)
 
@@ -3639,14 +3634,7 @@ class TestWorktreeAndAdvise:
         item = make_work_item(issue=1, pr=1001, state="WORKTREE_WAIT")
         run_nonce = "d" * 32
         item.branch = f"1-auto-impl-direct-{run_nonce}"
-        item.payload.update(
-            {
-                "existing_pr": True,
-                # A new direct cursor has a different nonce, so recovery must
-                # derive the writer identity from the adopted PR branch.
-                "_direct_scope_worktree_nonce": "e" * 32,
-            }
-        )
+        item.payload["existing_pr"] = True
 
         result = stage.step(item, ctx)
 

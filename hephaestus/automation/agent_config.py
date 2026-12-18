@@ -183,13 +183,9 @@ def git_message_agent_timeout() -> int:
 # with the gh adapter; this alias preserves the legacy import path.
 from hephaestus.git.gh.client import gh_cli_timeout  # noqa: E402
 
-_AUTO_IMPL_BRANCH_SUFFIX = "-auto-impl"
-
-
-def issue_auto_impl_branch_name(issue_number: int | str) -> str:
-    """Return the canonical branch name for an issue implementation PR."""
-    return f"{issue_number}{_AUTO_IMPL_BRANCH_SUFFIX}"
-
+# Re-exported from hephaestus.git.git_utils so the branch naming rule has one
+# owner; this alias preserves the legacy import path.
+from hephaestus.git.git_utils import issue_auto_impl_branch_name  # noqa: E402
 
 __all__ = [
     # Session naming

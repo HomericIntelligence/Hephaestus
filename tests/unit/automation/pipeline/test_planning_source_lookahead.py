@@ -92,7 +92,6 @@ def _install_direct_source(
         repo="repo-a",
         issues=deque(issues),
         base_sha="a" * 40,
-        run_nonce="nonce",
     )
     coordinator._direct_issue_source = source
     classified: list[int] = []
@@ -268,7 +267,6 @@ def test_direct_deferred_overlap_skips_only_blocked_rows_then_admits_oldest(
         repo="repo-a",
         issues=deque([101, 102]),
         base_sha="a" * 40,
-        run_nonce="nonce",
     )
     coordinator._direct_issue_source = source
     classified: list[int] = []

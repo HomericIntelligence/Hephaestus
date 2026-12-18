@@ -76,12 +76,3 @@ class ReviewCoverageJournal:
         payload = json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":"))
         write_secure(path, payload + "\n")
         return path
-
-    def clear(self, *, org: str, repo: str, pr_number: int) -> bool:
-        """Remove one record and report whether a file was removed."""
-        path = self.path_for(org=org, repo=repo, pr_number=pr_number)
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            return False
-        return True
