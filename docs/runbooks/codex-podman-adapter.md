@@ -67,6 +67,48 @@ The pull uses the host's Podman authentication. For a private registry, run
 digest. If the image is removed from the host after install, re-run the
 installer to restore it.
 
+### Provider relay and forwarder
+
+When the release catalog configures the relay (`forwarder_image_ref`,
+`forwarder_image_digest`, `relay_endpoint`, `relay_max_body_bytes`), the
+installer pulls the digest-pinned forwarder image, verifies the local digest,
+extracts the static `relay-forwarder` binary into the install root
+(`forwarder/relay-forwarder`, mode 0755), and writes a version-3 deployment
+lock. A catalog without a configured forwarder keeps the version-2 lock and
+logs one warning.
+
+The host relay runs as a subprocess of the worker (`python -m
+agent_isolation_adapter.relay_server`). It binds a nonce-named unix socket
+under a node-local root (owner-only directory, socket mode 0600) and reads
+one JSON configuration document on stdin. The provider credential stays in
+host memory: it travels only on stdin, is released only for the pinned
+endpoint and the armed nonce, and is wiped on every exit path.
+
+The guest container keeps `--network=none`. The adapter bind-mounts the relay
+socket and the forwarder binary read-only and sets the forwarder as the
+entrypoint with the fixed argv:
+
+```text
+relay-forwarder --listen <guest_listener_address> --socket <guest socket> \
+    --token <run token> [--bring-up-lo] -- <guest command...>
+```
+
+The token on the argv is the per-run token (`token_delivery` =
+`forwarder_argv`), never the provider credential. The forwarder listens on
+`127.0.0.1:8080`, replaces every guest `Authorization` header with
+`Authorization: Bearer <run token>`, and proxies to the socket. The relay
+rejects any other token before it contacts the provider, then sends
+`Authorization: Bearer <provider credential>` to the allowlisted endpoint.
+
+With `--bring-up-lo` the forwarder brings the loopback interface up before
+it serves. A failed bring-up is fatal: the forwarder exits non-zero and the
+guest command never starts. Without the flag the call is skipped; runtimes
+that pre-up `lo` (enroot `--net`) need nothing.
+
+Loopback reachability under `podman --network=none` is an open evidence
+item. The real-host loopback check is optional evidence and not an install
+gate.
+
 ## Diagnose
 
 ```python
