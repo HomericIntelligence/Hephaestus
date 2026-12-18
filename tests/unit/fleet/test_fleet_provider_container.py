@@ -9,14 +9,13 @@ import sys
 import tempfile
 import threading
 from dataclasses import replace
-from types import SimpleNamespace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
-from hephaestus.fleet import podman, runtime
-from hephaestus.fleet import worker as worker_module
+from hephaestus.fleet import podman, runtime, worker as worker_module
 from hephaestus.fleet.attachment import binding_digest
 from hephaestus.fleet.containment import (
     AGENT_ENVIRONMENT,

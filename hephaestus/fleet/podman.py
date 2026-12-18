@@ -526,9 +526,7 @@ class LinuxKernel:
             if primary:
                 raise
             return None
-        status = dict(
-            line.split(":", 1) for line in status_text.splitlines() if ":" in line
-        )
+        status = dict(line.split(":", 1) for line in status_text.splitlines() if ":" in line)
         # A process that exited during the namespace scan may briefly remain a
         # zombie. It cannot execute; omit it from the live process inventory.
         if not primary and status.get("State", "").split()[:1] in (["Z"], ["X"]):

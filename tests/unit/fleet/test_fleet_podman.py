@@ -604,5 +604,7 @@ def test_capture_process_skips_zombie_non_primary_process(monkeypatch, tmp_path:
     monkeypatch.setattr(podman, "_PROC", proc)
     status = tmp_path / "status"
     status.write_text("Name:\tgit\nState:\tZ (zombie)\nCapEff:\t0000000000000000\n")
-    monkeypatch.setattr(podman, "_read", lambda path: status.read_text() if path.name == "status" else "")
+    monkeypatch.setattr(
+        podman, "_read", lambda path: status.read_text() if path.name == "status" else ""
+    )
     assert kernel._capture_process(123, None, None, "single-id-no-cgroups", primary=False) is None
