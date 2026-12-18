@@ -19,13 +19,13 @@ lock, and wheel are preserved as evidence.
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import logging
 import os
 import platform
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -579,12 +579,14 @@ def _pull_forwarder_image(image: str, digest: str) -> None:
 
 def _extract_forwarder_binary(image: str, digest: str, destination: Path) -> None:
     """Copy the static forwarder binary out of one local image."""
-    container = f"hephaestus-forwarder-{digest[:24]}"
+    container = f"hephaestus-forwarder-{digest[:16]}-{secrets.token_hex(4)}"
+    created = False
     try:
         _podman_run(
             ("create", "--name", container, image),
             timeout=_FORWARDER_EXTRACT_TIMEOUT_SECONDS,
         )
+        created = True
         _podman_run(
             ("cp", f"{container}:{_FORWARDER_IMAGE_BINARY}", str(destination)),
             timeout=_FORWARDER_EXTRACT_TIMEOUT_SECONDS,
@@ -592,10 +594,24 @@ def _extract_forwarder_binary(image: str, digest: str, destination: Path) -> Non
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise LinuxAdapterInstallError("relay forwarder extraction failed") from exc
     finally:
-        with contextlib.suppress(
-            subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError
-        ):
-            _podman_run(("rm", "--force", container), timeout=_FORWARDER_EXTRACT_TIMEOUT_SECONDS)
+        if created:
+            try:
+                _podman_run(
+                    ("rm", "--force", container),
+                    timeout=_FORWARDER_EXTRACT_TIMEOUT_SECONDS,
+                )
+            except (
+                subprocess.CalledProcessError,
+                subprocess.TimeoutExpired,
+                FileNotFoundError,
+            ) as exc:
+                logger.warning(
+                    "could not remove temporary forwarder container %s (%s); "
+                    "remove it with: podman rm --force %s",
+                    container,
+                    exc,
+                    container,
+                )
     if destination.is_symlink() or not destination.is_file():
         raise LinuxAdapterInstallError("relay forwarder extraction failed")
 
@@ -621,13 +637,23 @@ def stage_forwarder(catalog: LinuxReleaseCatalog, staging_root: Path) -> StagedF
         raise LinuxAdapterInstallError("forwarder staging root is a symlink")
     if root.exists() and not root.is_dir():
         raise LinuxAdapterInstallError("forwarder staging root is not a directory")
+    if root.exists() and stat.S_IMODE(root.stat().st_mode) != _STATE_MODE:
+        raise LinuxAdapterInstallError("forwarder staging root must be mode 0700 (owner-only)")
     if not root.exists():
         root.mkdir(mode=_STATE_MODE)
     destination = root / _FORWARDER_FILE_NAME
-    _extract_forwarder_binary(image, digest, destination)
-    destination.chmod(0o755)
-    size = destination.stat().st_size
+    if destination.exists() or destination.is_symlink():
+        raise LinuxAdapterInstallError("relay forwarder destination already exists")
+    try:
+        _extract_forwarder_binary(image, digest, destination)
+        destination.chmod(0o755)
+        size = destination.stat().st_size
+    except LinuxAdapterInstallError:
+        if destination.exists() and not destination.is_symlink():
+            destination.unlink(missing_ok=True)
+        raise
     if size <= 0:
+        destination.unlink(missing_ok=True)
         raise LinuxAdapterInstallError("relay forwarder extraction failed")
     return StagedForwarder(path=str(destination), sha256=_stream_digest(destination), size=size)
 
@@ -676,6 +702,14 @@ def build_deployment_lock(
         "extracted_elf_sha256": host_codex.sha256,
     }
     if _forwarder_configured(catalog):
+        if (
+            catalog.base_image_ref.startswith("PLACEHOLDER")
+            or catalog.base_image_digest == _UNCONFIGURED_IMAGE_DIGEST
+        ):
+            raise LinuxAdapterInstallError(
+                "guest base image is not configured; set base_image_ref and "
+                "base_image_digest in the release catalog"
+            )
         if forwarder is None:
             raise LinuxAdapterInstallError(
                 "relay forwarder is not staged; stage the forwarder image before the lock"

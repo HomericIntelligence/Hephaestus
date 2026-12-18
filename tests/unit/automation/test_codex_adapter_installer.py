@@ -718,10 +718,12 @@ def test_stage_forwarder_pulls_verifies_and_extracts(monkeypatch, tmp_path: Path
     staged = installer.stage_forwarder(catalog, stage_root)
 
     image = f"{_CONFIGURED_FORWARDER_REF}@sha256:{_CONFIGURED_FORWARDER_DIGEST}"
-    container = f"hephaestus-forwarder-{_CONFIGURED_FORWARDER_DIGEST[:24]}"
     assert ("pull", image) in calls
     assert ("image", "inspect", "--format", "{{index .RepoDigests 0}}", image) in calls
-    assert ("create", "--name", container, image) in calls
+    create = next(call for call in calls if call[0] == "create")
+    container = create[create.index("--name") + 1]
+    assert container.startswith("hephaestus-forwarder-")
+    assert create[-1] == image
     assert ("cp", f"{container}:/relay-forwarder", str(stage_root / "relay-forwarder")) in calls
     assert ("rm", "--force", container) in calls
     path = Path(staged.path)
@@ -752,6 +754,76 @@ def test_stage_forwarder_cleans_up_the_created_container_on_failure(
     with pytest.raises(LinuxAdapterInstallError, match="extraction failed"):
         installer.stage_forwarder(catalog, tmp_path / "forwarder")
     assert any(call[0] == "rm" for call in calls)
+
+
+def test_stage_forwarder_leaves_other_containers_alone_when_create_fails(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A failed container create never removes an existing container."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    calls: list[tuple[str, ...]] = []
+
+    def _run(args, *, timeout):
+        calls.append(tuple(args))
+        if args[0] == "create":
+            raise installer.subprocess.CalledProcessError(1, ("podman", *args))
+        if args[0] == "image":
+            return f"{_CONFIGURED_FORWARDER_REF}@sha256:{_CONFIGURED_FORWARDER_DIGEST}"
+        return ""
+
+    monkeypatch.setattr(installer, "_podman_run", _run)
+    catalog, _, _ = installer.load_linux_release_catalog(_v3_catalog(tmp_path))
+    with pytest.raises(LinuxAdapterInstallError, match="extraction failed"):
+        installer.stage_forwarder(catalog, tmp_path / "forwarder")
+    assert not any(call[0] == "rm" for call in calls)
+
+
+def test_stage_forwarder_refuses_an_existing_destination(monkeypatch, tmp_path: Path) -> None:
+    """A pre-existing destination object is never overwritten."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    calls = _fake_forwarder_podman(monkeypatch)
+    stage_root = tmp_path / "forwarder"
+    stage_root.mkdir(mode=0o700)
+    existing = stage_root / "relay-forwarder"
+    existing.write_bytes(b"old")
+    catalog, _, _ = installer.load_linux_release_catalog(_v3_catalog(tmp_path))
+    with pytest.raises(LinuxAdapterInstallError, match="already exists"):
+        installer.stage_forwarder(catalog, stage_root)
+    assert existing.read_bytes() == b"old"
+    assert not any(call[0] == "cp" for call in calls)
+
+
+def test_install_adapter_cleans_the_forwarder_staging_on_lock_failure(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A lock-build failure after forwarder staging removes every staged path."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    executable = _fake_executable(tmp_path)
+    _fake_host_codex(monkeypatch, executable)
+    _fake_stage_guest_image(monkeypatch)
+    _fake_forwarder_podman(monkeypatch)
+    wheel = _wheel_bytes(tmp_path)
+    root = tmp_path / "install-root"
+
+    def _failing_lock(**kwargs):
+        raise LinuxAdapterInstallError("deployment lock could not be built")
+
+    monkeypatch.setattr(installer, "build_deployment_lock", _failing_lock)
+    with pytest.raises(LinuxAdapterInstallError):
+        install_adapter(
+            wheel_path=wheel,
+            install_root=root,
+            catalog_path=_v3_catalog(tmp_path),
+            host_platform="linux",
+            host_machine="x86_64",
+            podman_available=True,
+        )
+    assert not (root / "forwarder").exists()
+    assert not (root / "extracted").exists()
+    assert not (root / "deployment-lock.json").exists()
 
 
 def test_stage_forwarder_rejects_an_unconfigured_catalog(monkeypatch, tmp_path: Path) -> None:
