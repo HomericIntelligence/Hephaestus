@@ -794,7 +794,7 @@ named permission profile with `":minimal" = "read"` in its filesystem table.
 The profile grants workspace writes
 and denies access to the authentication and receipt directories. Commands cannot
 supply arbitrary provider configuration. The configuration fields follow the
-[pinned Codex schema](https://github.com/openai/codex/blob/rust-v0.153.4/codex-rs/core/config.schema.json).
+[pinned Codex schema](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/config.schema.json).
 
 Protocol tests use a real deterministic fixture subprocess. They do not establish
 native authentication, actual sandbox enforcement, cluster connectivity, provider
@@ -812,8 +812,8 @@ session's actual boundary before startup and again before each execution effect.
 The platform name and a test report cannot enable execution. A shared container
 around 24 conversations does not establish separate tool boundaries.
 The worker does not expose a CLI bypass. See the pinned
-[process policy builder](https://github.com/openai/codex/blob/rust-v0.153.4/codex-rs/sandboxing/src/seatbelt.rs)
-and [shell environment defaults](https://github.com/openai/codex/blob/rust-v0.153.4/codex-rs/protocol/src/config_types.rs).
+[process policy builder](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/sandboxing/src/seatbelt.rs)
+and [shell environment defaults](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/protocol/src/config_types.rs).
 
 Provider `HOME`, XDG roots, and scratch live under its private
 `CODEX_HOME/fleet-runtime`. Tools inherit no provider environment: each session
@@ -889,7 +889,7 @@ explicit singleton `environments` array on every `thread/start` and `turn/start`
 It validates the retained binding before a turn steer. The installed provider
 can select every registered environment when a request omits its selection, so
 a default alone is insufficient. See the pinned
-[environment selector](https://github.com/openai/codex/blob/rust-v0.153.4/codex-rs/exec-server/src/environment.rs).
+[environment selector](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/exec-server/src/environment.rs).
 
 The pinned `thread/resume` schema has no environment override. Remote resume
 therefore fails with `environment_resume_requires_reconciliation` before a
@@ -950,8 +950,8 @@ The installed provider has a possible next adapter contract:
 "restricted"}`. This is a thread/turn policy, not an environment registration
 field. It can leave shell and patch containment to an external executor instead
 of starting another platform sandbox. See the pinned
-[permission profile](https://github.com/openai/codex/blob/rust-v0.153.4/codex-rs/protocol/src/models.rs)
-and [turn parameters](https://github.com/openai/codex/blob/rust-v0.153.4/codex-rs/app-server-protocol/src/protocol/v2/turn.rs).
+[permission profile](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/protocol/src/models.rs)
+and [turn parameters](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/turn.rs).
 This policy is not enabled here. A later adapter must verify the complete
 container boundary and singleton remote selection before it can use that policy.
 The external policy's restricted-network value relies on that boundary for
