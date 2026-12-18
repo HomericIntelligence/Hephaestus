@@ -513,7 +513,7 @@ class TestQuiescence:
     def test_direct_issue_reuses_one_stable_branch_across_source_runs(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Independent sessions select the same issue branch and no nonce payload."""
+        """Independent sessions select the same issue branch."""
         base_sha = "a" * 40
         config = PipelineConfig(
             org="org",
