@@ -594,3 +594,15 @@ def test_kernel_rejects_incomplete_or_different_enforcement(kernel_files, failur
         )
     with pytest.raises(ValueError, match="kernel_boundary_unconfirmed"):
         kernel.capture("b" * 64, snapshot, spec)
+
+
+def test_capture_process_skips_zombie_non_primary_process(monkeypatch, tmp_path: Path) -> None:
+    """A short-lived child that became a zombie cannot hold capabilities or escape."""
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    kernel = podman.LinuxKernel()
+    monkeypatch.setattr(podman, "_PROC", proc)
+    status = tmp_path / "status"
+    status.write_text("Name:\tgit\nState:\tZ (zombie)\nCapEff:\t0000000000000000\n")
+    monkeypatch.setattr(podman, "_read", lambda path: status.read_text() if path.name == "status" else "")
+    assert kernel._capture_process(123, None, None, "single-id-no-cgroups", primary=False) is None
