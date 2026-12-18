@@ -1074,6 +1074,14 @@ class TestCodexV3HarnessBinding:
             )
         assert excinfo.value.code == "agent_isolation_harness_binding_invalid"
 
+    def test_binding_rejects_an_asset_for_another_target(self) -> None:
+        """The asset must match the request executable target."""
+        with pytest.raises(_module().AgentIsolationError) as excinfo:
+            _module().validate_codex_harness_binding(
+                self._v3_request(harness_asset="codex-aarch64-unknown-linux-musl.zst")
+            )
+        assert excinfo.value.code == "agent_isolation_harness_binding_invalid"
+
     def test_codex_version_probe_names_the_executable_and_version_flag(self) -> None:
         """codex_version_probe builds the fixed version argv tuple."""
         iso = _module()
@@ -1095,12 +1103,28 @@ class TestCodexV3HarnessBinding:
         prepared = self._v3_prepared(request)
         _module().validate_prepared_v3(request, prepared)
 
-    def test_validate_prepared_v3_rejects_a_non_matching_version_output(self) -> None:
-        """A prepared version output outside the request pattern fails the record."""
+    def test_validate_prepared_v3_rejects_an_unbound_version_pattern(self) -> None:
+        """A request pattern other than the fixed Codex pattern never reaches the matcher."""
         request = self._v3_evidence_request(harness_version_output_pattern=r"codex-cli 9\..*")
         prepared = self._v3_prepared(request)
-        with pytest.raises(_module().CodexIsolationError):
+        with pytest.raises(_module().CodexIsolationError) as excinfo:
             _module().validate_prepared_v3(request, prepared)
+        assert excinfo.value.code == "codex_adapter_protocol_mismatch"
+
+    def test_validate_prepared_v3_rejects_a_non_codex_policy(self) -> None:
+        """A V3 request without the Codex policy record is refused."""
+        request = self._v3_request()
+        prepared = self._v3_prepared(request)
+        with pytest.raises(_module().CodexIsolationError) as excinfo:
+            _module().validate_prepared_v3(request, prepared)
+        assert excinfo.value.code == "codex_adapter_protocol_mismatch"
+
+    def test_validate_prepared_v3_rejects_a_protocol_mismatch(self) -> None:
+        """A prepared value that is not a prepared record is refused."""
+        request = self._v3_evidence_request()
+        with pytest.raises(_module().CodexIsolationError) as excinfo:
+            _module().validate_prepared_v3(request, request)
+        assert excinfo.value.code == "codex_adapter_protocol_mismatch"
 
     def test_validate_result_evidence_v3_accepts_bound_evidence(self) -> None:
         """A V3 request with V1 prepared and result evidence validates."""
@@ -1125,5 +1149,20 @@ class TestCodexV3HarnessBinding:
             session_identity_digest="f" * 64,
             inventories=(_inventory(1, 12.0), _inventory(2, 12.6)),
         )
-        with pytest.raises(iso.CodexIsolationError):
+        with pytest.raises(iso.CodexIsolationError) as excinfo:
             iso.validate_result_evidence_v3(request, prepared, result)
+        assert excinfo.value.code == "codex_adapter_request_mismatch"
+
+    def test_validate_result_evidence_v3_rejects_a_non_codex_policy(self) -> None:
+        """A V3 request without the Codex policy record is refused."""
+        iso = _module()
+        request = self._v3_request()
+        prepared = self._v3_prepared(request)
+        result = _result(
+            request,
+            prepared,
+            inventories=(_inventory(1, 12.0), _inventory(2, 12.6)),
+        )
+        with pytest.raises(iso.CodexIsolationError) as excinfo:
+            iso.validate_result_evidence_v3(request, prepared, result)
+        assert excinfo.value.code == "codex_adapter_protocol_mismatch"

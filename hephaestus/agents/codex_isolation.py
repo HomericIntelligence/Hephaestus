@@ -1230,19 +1230,14 @@ def close_staged_linux_executable(staged: StagedLinuxExecutable) -> None:
 
 CODEX_HARNESS_ID = "codex"
 CODEX_V3_ROLES = frozenset({"implementer"})
-_CODEX_V3_ASSETS = frozenset(
-    f"codex-{target}{suffix}"
-    for target in (LINUX_ARM64_MUSL_TARGET, LINUX_X86_64_MUSL_TARGET)
-    for suffix in ("", ".zst")
-)
 
 
 def validate_codex_harness_binding(request: IsolationRequestV3) -> None:
     """Validate the Codex binding of a version-3 request.
 
-    The binding checks the harness identity, the release asset name, the
-    release version, the role, the version probe, and the version output
-    pattern. It raises AgentIsolationError with
+    The binding checks the harness identity, the release asset name for the
+    executable target, the release version, the role, the version probe, and
+    the version output pattern. It raises AgentIsolationError with
     agent_isolation_harness_binding_invalid when any of them does not bind
     to the codex harness.
     """
@@ -1252,7 +1247,10 @@ def validate_codex_harness_binding(request: IsolationRequestV3) -> None:
 
     if request.harness_id != CODEX_HARNESS_ID:
         _invalid()
-    if request.harness_asset not in _CODEX_V3_ASSETS:
+    if request.harness_asset not in {
+        f"codex-{request.executable_target}.zst",
+        f"codex-{request.executable_target}",
+    }:
         _invalid()
     if (
         parse_release_tag(request.harness_version) is None
@@ -1274,6 +1272,12 @@ def validate_prepared_v3(
     """Validate one version-1 prepared record against a version-3 request."""
     if type(request) is not IsolationRequestV3 or type(prepared) is not CodexIsolationPreparedV1:
         _fail("codex_adapter_protocol_mismatch")
+    if type(request.policy) is not CodexExecutionPolicyV1:
+        _fail("codex_adapter_protocol_mismatch")
+    # Only the fixed Codex pattern reaches the matcher: an unbound request
+    # pattern (for example a pathological regex) is refused before evaluation.
+    if request.harness_version_output_pattern != CODEX_VERSION_OUTPUT_PATTERN:
+        _fail("codex_adapter_protocol_mismatch")
     expected = (
         (prepared.request_nonce, request.run_nonce),
         (prepared.request_digest, canonical_sha256(request)),
@@ -1288,7 +1292,7 @@ def validate_prepared_v3(
         _fail("codex_adapter_request_mismatch")
     if prepared.preparation_deadline > request.monotonic_deadline:
         _fail("codex_adapter_request_mismatch")
-    if re.fullmatch(request.harness_version_output_pattern, prepared.version_output) is None:
+    if re.fullmatch(CODEX_VERSION_OUTPUT_PATTERN, prepared.version_output) is None:
         _fail("codex_adapter_request_mismatch")
 
 
@@ -1305,7 +1309,7 @@ def validate_result_evidence_v3(  # noqa: C901 - preserve the accepted version-1
     ):
         _fail("codex_adapter_protocol_mismatch")
     policy = request.policy
-    if not isinstance(policy, CodexExecutionPolicyV1):
+    if type(policy) is not CodexExecutionPolicyV1:
         _fail("codex_adapter_protocol_mismatch")
     expected = (
         (result.adapter_identity, request.entry_point_name),

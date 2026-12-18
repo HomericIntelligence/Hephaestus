@@ -326,7 +326,7 @@ def test_v3_request_rejects_an_empty_probe() -> None:
         agent_isolation.IsolationRequestV3(**_v3_values(harness_version_probe=()))
 
 
-@pytest.mark.parametrize("pattern", ["", "("])
+@pytest.mark.parametrize("pattern", ["", "(", "a{99999999999999999999}"])
 def test_v3_request_rejects_an_invalid_version_pattern(pattern: str) -> None:
     """The harness version output pattern must be non-empty and compile."""
     with pytest.raises((TypeError, ValueError)):
@@ -339,11 +339,53 @@ def test_v3_request_rejects_a_long_version_pattern() -> None:
         agent_isolation.IsolationRequestV3(**_v3_values(harness_version_output_pattern="a" * 257))
 
 
-@pytest.mark.parametrize("ref", ["", "bad ref", "-leading", "/" * 130])
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "",
+        "bad ref",
+        "-leading",
+        "/" * 130,
+        "a/",
+        "a//b",
+        "a/../b",
+        "UPPER/repo",
+        "a..b",
+        "a" * 257,
+    ],
+    ids=(
+        "empty",
+        "space",
+        "leading-dash",
+        "slashes",
+        "trailing-slash",
+        "double-slash",
+        "parent-segment",
+        "uppercase",
+        "double-dot",
+        "too-long",
+    ),
+)
 def test_v3_request_rejects_a_bad_guest_image_ref(ref: str) -> None:
-    """The guest image reference has the catalog ref shape."""
+    """The guest image reference must be canonical and bounded."""
     with pytest.raises((TypeError, ValueError)):
         agent_isolation.IsolationRequestV3(**_v3_values(guest_image_ref=ref))
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "ghcr.io/homericintelligence/achaean-lifeboat",
+        "localhost:5000/team/agent:trace-1",
+        "registry.test/agent@sha256:" + "a" * 64,
+        "a" * 256,
+    ],
+    ids=("registry-path", "port-and-tag", "digest", "length-limit"),
+)
+def test_v3_request_accepts_a_canonical_guest_image_ref(ref: str) -> None:
+    """Canonical image references, including the length limit, are accepted."""
+    request = agent_isolation.IsolationRequestV3(**_v3_values(guest_image_ref=ref))
+    assert request.guest_image_ref == ref
 
 
 def test_v3_request_rejects_a_non_digest_guest_image_digest() -> None:

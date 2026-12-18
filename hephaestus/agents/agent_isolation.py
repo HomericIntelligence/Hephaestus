@@ -65,7 +65,15 @@ _EXECUTABLE_COPY_CHUNK_SIZE = 1024 * 1024
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _ENTRY_POINT_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})?\Z")
 _LOOPBACK_RE = re.compile(r"127\.0\.0\.1:([1-9][0-9]{0,4})\Z")
-_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
+# Canonical image reference: lowercase registry/name segments joined by single
+# slashes, an optional registry port, an optional tag, and an optional
+# sha256 digest. Empty segments, dot segments, and uppercase never match.
+_REF_RE = re.compile(
+    r"(?:[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]{1,5})?/)?"
+    r"[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,126})?(?:@sha256:[0-9a-f]{64})?\Z"
+)
+_REF_MAX_LENGTH = 256
 _VERSION_PATTERN_MAX_LENGTH = 256
 
 _FILE_IDENTITY_LENGTH = 6
@@ -227,7 +235,7 @@ def _require_frozen_record(value: object, field_name: str) -> None:
 
 
 def _require_ref(value: object, field_name: str) -> None:
-    if type(value) is not str or _REF_RE.fullmatch(value) is None:
+    if type(value) is not str or len(value) > _REF_MAX_LENGTH or _REF_RE.fullmatch(value) is None:
         raise ValueError(f"{field_name} must be a canonical image reference")
 
 
@@ -243,7 +251,7 @@ def _require_version_pattern(value: object) -> None:
         raise ValueError("harness_version_output_pattern is too long")
     try:
         re.compile(pattern)
-    except re.error as exc:
+    except (re.error, OverflowError) as exc:
         raise ValueError("harness_version_output_pattern does not compile") from exc
 
 
