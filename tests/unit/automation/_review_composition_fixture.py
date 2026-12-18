@@ -35,6 +35,7 @@ from hephaestus.automation.review_types import ReviewVerdict
 
 RoundIdFactory = Callable[[ReviewSourceSnapshot], str]
 PlanVerdictParser = Callable[[str], ReviewVerdict]
+CONFORMANCE_SESSION_EPOCH = "0" * 32
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _TEST_MODULE_DIR = Path(__file__).resolve().parent
@@ -363,6 +364,7 @@ class ExternalCompositionDriver:
             source=source,
             context=context,
             now_epoch_seconds=self.clock.now_epoch_seconds(),
+            session_epoch=CONFORMANCE_SESSION_EPOCH,
         )
         while True:
             job = panel.next_job(now_epoch_seconds=self.clock.now_epoch_seconds())

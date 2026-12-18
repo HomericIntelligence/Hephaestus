@@ -28,6 +28,7 @@ from hephaestus.automation.review_contracts import (
 from hephaestus.automation.review_panel import ReviewPanel
 from hephaestus.automation.review_types import ReviewVerdict
 from tests.unit.automation._review_composition_fixture import (
+    CONFORMANCE_SESSION_EPOCH,
     FakeAgentExecutor,
     FakeClock,
     Transcript,
@@ -142,6 +143,7 @@ def reference_transcript(
         source=source,
         context=context,
         now_epoch_seconds=clock.now_epoch_seconds(),
+        session_epoch=CONFORMANCE_SESSION_EPOCH,
     )
     stage = PlanReviewStage()
     item: SimpleNamespace = SimpleNamespace(payload={}, issue=None)
