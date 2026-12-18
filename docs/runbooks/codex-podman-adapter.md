@@ -77,12 +77,15 @@ extracts the static `relay-forwarder` binary into the install root
 lock. A catalog without a configured forwarder keeps the version-2 lock and
 logs one warning.
 
-The host relay runs as a subprocess of the worker (`python -m
-agent_isolation_adapter.relay_server`). It binds a nonce-named unix socket
-under a node-local root (owner-only directory, socket mode 0600) and reads
-one JSON configuration document on stdin. The provider credential stays in
-host memory: it travels only on stdin, is released only for the pinned
-endpoint and the armed nonce, and is wiped on every exit path.
+The host relay is a subprocess the worker spawns (`python -m
+agent_isolation_adapter.relay_server`); the worker wiring is the remaining
+increment-2 slice. The worker creates one owner-only (0700) node-local
+directory and passes the socket path and configuration in one JSON document
+on stdin. The relay binds the nonce-named unix socket with mode 0600, writes
+`ready` on stdout once the socket is bound, and reads the document from
+stdin. The provider credential stays in host memory: it travels only on
+stdin, is released only for the pinned endpoint and the armed nonce, and is
+wiped on every exit path.
 
 The guest container keeps `--network=none`. The adapter bind-mounts the relay
 socket and the forwarder binary read-only and sets the forwarder as the
@@ -95,7 +98,8 @@ relay-forwarder --listen <guest_listener_address> --socket <guest socket> \
 
 The token on the argv is the per-run token (`token_delivery` =
 `forwarder_argv`), never the provider credential. The forwarder listens on
-`127.0.0.1:8080`, replaces every guest `Authorization` header with
+the request's `guest_listener_address` loopback address (default
+`127.0.0.1:8080`), replaces every guest `Authorization` header with
 `Authorization: Bearer <run token>`, and proxies to the socket. The relay
 rejects any other token before it contacts the provider, then sends
 `Authorization: Bearer <provider credential>` to the allowlisted endpoint.
