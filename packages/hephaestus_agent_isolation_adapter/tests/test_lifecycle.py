@@ -440,6 +440,21 @@ def test_prepare_v3_refuses_a_foreign_token_delivery(tmp_path, monkeypatch) -> N
         PodmanIsolationAdapter().prepare(request)
 
 
+@pytest.mark.parametrize("case", ["foreign-probe", "foreign-pattern"])
+def test_prepare_v3_refuses_an_unbound_probe_or_pattern(tmp_path, monkeypatch, case) -> None:
+    """The probe argv and output pattern must be the fixed Codex binding."""
+    base = _v3_request(tmp_path)
+    if case == "foreign-probe":
+        request = replace(base, harness_version_probe=(base.executable_path, "--help"))
+    else:
+        request = replace(base, harness_version_output_pattern="codex-cli .*")
+    calls = []
+    monkeypatch.setattr(lifecycle_module, "subprocess", _capturing_fake(calls))
+    with pytest.raises(AdapterError):
+        PodmanIsolationAdapter().prepare(request)
+    assert calls == []
+
+
 def test_invoke_v3_creates_the_forwarder_guest_container(tmp_path, monkeypatch) -> None:
     calls = []
     monkeypatch.setattr(lifecycle_module, "subprocess", _capturing_fake(calls))
@@ -511,11 +526,58 @@ def test_invoke_v3_refuses_a_local_image_digest_mismatch(tmp_path, monkeypatch) 
 
 
 def test_invoke_v3_refuses_a_non_empty_auth_path(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(lifecycle_module, "subprocess", _fake_subprocess())
+    calls = []
+    monkeypatch.setattr(lifecycle_module, "subprocess", _capturing_fake(calls))
+    request = _v3_request(tmp_path)
+    adapter = PodmanIsolationAdapter()
+    prepared = adapter.prepare(request)
+    calls.clear()
+
+    result = adapter.invoke(prepared, str(tmp_path / "profile" / "auth.json"))
+
+    assert result.error_code == "codex_adapter_launch_failed"
+    assert not any(len(call) > 1 and call[1] in {"image", "create"} for call in calls)
+
+
+def test_invoke_v3_refuses_an_image_inspect_failure(tmp_path, monkeypatch) -> None:
+    fake = _fake_subprocess()
+    original = fake.run
+
+    def run(args, **kwargs):
+        argv = list(args)
+        if len(argv) > 1 and argv[1] == "image":
+            return subprocess.CompletedProcess(argv, 1, b"", b"")
+        return original(args, **kwargs)
+
+    fake.run = run
+    monkeypatch.setattr(lifecycle_module, "subprocess", fake)
     request = _v3_request(tmp_path)
     adapter = PodmanIsolationAdapter()
     prepared = adapter.prepare(request)
 
-    result = adapter.invoke(prepared, str(tmp_path / "profile" / "auth.json"))
+    result = adapter.invoke(prepared, "")
+
+    assert result.error_code == "codex_adapter_launch_failed"
+
+
+def test_invoke_v3_refuses_a_non_codex_policy(tmp_path, monkeypatch) -> None:
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True, slots=True)
+    class _OtherPolicy:
+        marker: str = "other"
+
+    monkeypatch.setattr(lifecycle_module, "subprocess", _fake_subprocess())
+    request = _v3_request(tmp_path)
+    other_policy = _OtherPolicy()
+    request = replace(
+        request,
+        policy=other_policy,
+        policy_digest=iso.canonical_sha256(other_policy),
+    )
+    adapter = PodmanIsolationAdapter()
+    prepared = adapter.prepare(request)
+
+    result = adapter.invoke(prepared, "")
 
     assert result.error_code == "codex_adapter_launch_failed"

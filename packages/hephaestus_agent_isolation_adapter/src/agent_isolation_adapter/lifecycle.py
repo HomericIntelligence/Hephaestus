@@ -10,12 +10,14 @@ import time
 
 from hephaestus.agents.agent_isolation import RELAY_TOKEN_DELIVERY, IsolationRequestV3
 from hephaestus.agents.codex_isolation import (
+    CODEX_VERSION_OUTPUT_PATTERN,
     CodexDescendantInventoryV1,
     CodexExecutionPolicyV1,
     CodexIsolationPreparedV1,
     CodexIsolationRequestV1,
     CodexIsolationResultV1,
     canonical_sha256,
+    codex_version_probe,
     parse_version_output,
 )
 
@@ -89,9 +91,10 @@ class PodmanIsolationAdapter:
         """Prepare one bounded container for the locked request."""
         if request is None:
             raise AdapterError("request_mismatch")
-        if (
-            isinstance(request, IsolationRequestV3)
-            and request.token_delivery != RELAY_TOKEN_DELIVERY
+        if isinstance(request, IsolationRequestV3) and (
+            request.token_delivery != RELAY_TOKEN_DELIVERY
+            or request.harness_version_probe != codex_version_probe(request.executable_path)
+            or request.harness_version_output_pattern != CODEX_VERSION_OUTPUT_PATTERN
         ):
             raise AdapterError("request_mismatch")
         self._request = request
