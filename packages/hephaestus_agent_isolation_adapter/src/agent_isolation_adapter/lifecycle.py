@@ -2,11 +2,13 @@
 
 import contextlib
 import os
+import re
 import secrets
 import shutil
 import subprocess
 import time
 
+from hephaestus.agents.agent_isolation import RELAY_TOKEN_DELIVERY, IsolationRequestV3
 from hephaestus.agents.codex_isolation import (
     CodexDescendantInventoryV1,
     CodexExecutionPolicyV1,
@@ -37,7 +39,7 @@ class AdapterError(RuntimeError):
         self.code = code
 
 
-def _container_name(request: CodexIsolationRequestV1) -> str:
+def _container_name(request: CodexIsolationRequestV1 | IsolationRequestV3) -> str:
     """Return the container name for one request."""
     return f"{_CONTAINER_NAME_PREFIX}{request.run_nonce[:24]}"
 
@@ -74,21 +76,34 @@ class PodmanIsolationAdapter:
     adapter_distribution = _ADAPTER_DISTRIBUTION
     adapter_version = _ADAPTER_VERSION
     installed_tree_sha256 = "0" * 64
+    ACCEPTED_REQUEST_SCHEMA_VERSIONS = (1, 3)
 
     def __init__(self) -> None:
         """Initialize the adapter with no runtime state."""
-        self._request: CodexIsolationRequestV1 | None = None
+        self._request: CodexIsolationRequestV1 | IsolationRequestV3 | None = None
         self._guest_boot_nonce: str | None = None
 
-    def prepare(self, request: CodexIsolationRequestV1) -> CodexIsolationPreparedV1:
+    def prepare(
+        self, request: CodexIsolationRequestV1 | IsolationRequestV3
+    ) -> CodexIsolationPreparedV1:
         """Prepare one bounded container for the locked request."""
         if request is None:
             raise AdapterError("request_mismatch")
+        if (
+            isinstance(request, IsolationRequestV3)
+            and request.token_delivery != RELAY_TOKEN_DELIVERY
+        ):
+            raise AdapterError("request_mismatch")
         self._request = request
         try:
-            version_output = self._measure_version(request.executable_path)
-            if parse_version_output(version_output) is None:
-                raise AdapterError("request_mismatch")
+            if isinstance(request, IsolationRequestV3):
+                version_output = self._measure_version(request.harness_version_probe)
+                if re.fullmatch(request.harness_version_output_pattern, version_output) is None:
+                    raise AdapterError("request_mismatch")
+            else:
+                version_output = self._measure_version((request.executable_path, "--version"))
+                if parse_version_output(version_output) is None:
+                    raise AdapterError("request_mismatch")
             self._guest_boot_nonce = secrets.token_hex(32)
             invocation_token = secrets.token_hex(32)
             return CodexIsolationPreparedV1(
@@ -111,11 +126,11 @@ class PodmanIsolationAdapter:
         except Exception as exc:
             raise AdapterError("initialization_failed") from exc
 
-    def _measure_version(self, executable_path: str) -> str:
-        """Run the locked executable's --version and return the first line."""
+    def _measure_version(self, argv: tuple[str, ...]) -> str:
+        """Run the locked version probe argv and return the first non-empty line."""
         try:
             result = subprocess.run(  # noqa: UP022 - the isolated helper requires explicit pipes
-                [executable_path, "--version"],
+                list(argv),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -146,7 +161,12 @@ class PodmanIsolationAdapter:
         deadline = request.monotonic_deadline
         started = time.monotonic()
         try:
-            self._create(request, name)
+            if isinstance(request, IsolationRequestV3):
+                if auth_path:
+                    raise AdapterError("request_mismatch")
+                self._create_v3(request, name)
+            else:
+                self._create(request, name)
         except AdapterError as exc:
             self._cleanup(name)
             return self._failure_result(
@@ -204,7 +224,7 @@ class PodmanIsolationAdapter:
 
     def _result(
         self,
-        request: CodexIsolationRequestV1,
+        request: CodexIsolationRequestV1 | IsolationRequestV3,
         prepared: CodexIsolationPreparedV1,
         output: str,
         exit_status: int,
@@ -244,7 +264,7 @@ class PodmanIsolationAdapter:
 
     def _failure_result(
         self,
-        request: CodexIsolationRequestV1,
+        request: CodexIsolationRequestV1 | IsolationRequestV3,
         prepared: CodexIsolationPreparedV1,
         started: float,
         code: str,
@@ -317,6 +337,109 @@ class PodmanIsolationAdapter:
             *mount_args,
             request.guest_image_digest,
             *request.command[1:],
+        ]
+        result = subprocess.run(  # noqa: UP022 - the isolated helper requires explicit pipes
+            [_podman_executable(), *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10.0,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise AdapterError("launch_failed")
+
+    def _verify_local_guest_image(self, request: IsolationRequestV3) -> None:
+        """Require the locked guest image ref@digest in local storage."""
+        image = f"{request.guest_image_ref}@sha256:{request.guest_image_digest}"
+        try:
+            result = subprocess.run(  # noqa: UP022 - the isolated helper requires explicit pipes
+                [
+                    _podman_executable(),
+                    "image",
+                    "inspect",
+                    "--format",
+                    "{{index .RepoDigests 0}}",
+                    image,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10.0,
+                check=False,
+            )
+        except Exception as exc:
+            raise AdapterError("launch_failed") from exc
+        if result.returncode != 0:
+            raise AdapterError("launch_failed")
+        reported = result.stdout.decode("utf-8", "replace").strip()
+        if not reported.endswith(f"@sha256:{request.guest_image_digest}"):
+            raise AdapterError("launch_failed")
+
+    def _create_v3(self, request: IsolationRequestV3, name: str) -> None:
+        """Create the forwarder-entrypoint guest container for one V3 request."""
+        self._verify_local_guest_image(request)
+        policy = request.policy
+        if not isinstance(policy, CodexExecutionPolicyV1):
+            raise AdapterError("request_mismatch")
+        mount_args: list[str] = []
+        mount_args.extend(_mount_args(policy.read_only_mounts, False))
+        mount_args.extend(_mount_args(policy.read_write_mounts, True))
+        mount_args.extend(_mount_args(policy.protected_overlay_mounts, False))
+        mount_args.extend(
+            (
+                "--mount",
+                f"type=bind,source={request.forwarder_executable_path},"
+                f"destination={request.forwarder_executable_path},ro",
+                "--mount",
+                f"type=bind,source={request.relay_socket_host_binding[0]},"
+                f"destination={request.relay_socket_guest_path},ro",
+            )
+        )
+        forwarder_argv = [
+            "--listen",
+            request.guest_listener_address,
+            "--socket",
+            request.relay_socket_guest_path,
+            "--token",
+            request.relay_socket_host_binding[1],
+        ]
+        if request.lo_bringup:
+            forwarder_argv.append("--bring-up-lo")
+        forwarder_argv.append("--")
+        forwarder_argv.extend(request.command)
+        args = [
+            "create",
+            "--pull=never",
+            "--name",
+            name,
+            "--hostname",
+            name,
+            "--interactive",
+            "--user",
+            f"{os.geteuid()}:{os.getegid()}",
+            "--userns=keep-id",
+            "--read-only",
+            "--read-only-tmpfs=false",
+            "--network=none",
+            "--pid=private",
+            "--ipc=private",
+            "--cgroupns=private",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--restart=no",
+            "--pids-limit=128",
+            "--http-proxy=false",
+            "--unsetenv-all",
+            "--tmpfs",
+            _TMPFS,
+            "--workdir",
+            request.worktree_path,
+            "--entrypoint",
+            request.forwarder_executable_path,
+            *mount_args,
+            f"{request.guest_image_ref}@sha256:{request.guest_image_digest}",
+            *forwarder_argv,
         ]
         result = subprocess.run(  # noqa: UP022 - the isolated helper requires explicit pipes
             [_podman_executable(), *args],
