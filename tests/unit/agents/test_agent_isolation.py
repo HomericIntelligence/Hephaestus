@@ -429,6 +429,11 @@ def test_v3_request_rejects_invalid_identity_fields(field: str, value: object) -
         agent_isolation.IsolationRequestV3(**_v3_values(**{field: value}))
 
 
+def test_relay_token_delivery_mode_is_the_forwarder_argv() -> None:
+    """The single supported V3 token delivery mode is the forwarder argv."""
+    assert agent_isolation.RELAY_TOKEN_DELIVERY == "forwarder_argv"  # noqa: S105 - mode name
+
+
 def test_require_adapter_request_schema_accepts_a_declaring_adapter() -> None:
     """An adapter that declares the schema version passes the gate."""
 

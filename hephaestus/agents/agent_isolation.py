@@ -44,6 +44,10 @@ AGENT_ISOLATION_API_VERSION = 1
 # contract (#3923 increment 3). V1 and V2 stay frozen.
 AGENT_ISOLATION_V3_SCHEMA_VERSION = 3
 
+# The supported V3 provider relay token delivery: the per-run token travels
+# on the guest forwarder argv. The guest never sees the provider credential.
+RELAY_TOKEN_DELIVERY = "forwarder_argv"  # noqa: S105  # nosec B105 - delivery mode name, not a secret
+
 # The harness identifiers a V3 request may name. A new harness joins this set
 # together with its binding module; the neutral request never grows a
 # harness-specific field.
@@ -501,6 +505,7 @@ __all__ = [
     "AGENT_ISOLATION_V3_SCHEMA_VERSION",
     "LINUX_ARM64_MUSL_TARGET",
     "LINUX_X86_64_MUSL_TARGET",
+    "RELAY_TOKEN_DELIVERY",
     "REQUEST_SCHEMA_VERSIONS_ATTRIBUTE",
     "AgentIsolationError",
     "FileIdentity",
