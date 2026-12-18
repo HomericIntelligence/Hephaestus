@@ -157,6 +157,9 @@ from ...stage_base import (
 
 logger = logging.getLogger(__name__)
 
+_CLOSED_ISSUE_DISCOVERY_RETRY_CAP = 3
+_TRANSIENT_LOCK_RETRY_BUDGET = 6
+
 PLAN_AGENT_ERROR_RETRY_CAP = 2
 PRE_AGENT_FAILURE_RETRY_CAP = 2
 # Terminal worker outcomes that end one immutable planning intent.
@@ -182,10 +185,28 @@ def _closed_issue_snapshot_outcome(
         return None
     merged_pr = ctx.github.find_merged_pr_for_issue(cast(int, item.issue))
     if merged_pr is None:
-        logger.error("planning:%d: closed without an exact merged closing PR", item.issue)
+        retries = int(item.payload.get("_closed_issue_discovery_retries", 0))
+        if retries < _CLOSED_ISSUE_DISCOVERY_RETRY_CAP:
+            item.payload["_closed_issue_discovery_retries"] = retries + 1
+            item.payload["retry_delay_s"] = 5.0
+            logger.info(
+                "planning:%d: closed issue has no exact merged closing PR yet; "
+                "retrying discovery (%d/%d)",
+                item.issue,
+                retries + 1,
+                _CLOSED_ISSUE_DISCOVERY_RETRY_CAP,
+            )
+            return StageOutcome(
+                Disposition.RETRY,
+                "closed issue has no exact merged closing PR yet; retrying discovery",
+            )
+        logger.warning(
+            "planning:%d: closed issue has no exact merged closing PR; treating as complete",
+            item.issue,
+        )
         return StageOutcome(
-            Disposition.FINISH_FAIL,
-            "closed issue has no exact merged closing PR",
+            Disposition.FINISH_PASS,
+            "closed issue has no exact merged closing PR; treating as complete",
         )
     logger.info("planning:%d: closed by merged PR #%d; finishing", item.issue, merged_pr)
     return StageOutcome(Disposition.FINISH_PASS, f"closed by merged PR #{merged_pr}")
@@ -956,8 +977,17 @@ def _source_workspace_preparation_failure(
     assert item.issue is not None  # noqa: S101 - caller validates this
     attempt = item.attempts.get("source_workspace", 0) + 1
     item.attempts["source_workspace"] = attempt
-    budget = ctx.budget("source_workspace")
     cause = error.cause.value
+    # The transient Git metadata lock is held only for a short time by a
+    # sibling worker. A short 1-2 s backoff against a two-attempt budget fails
+    # the item even when the contention is brief, so give this cause more
+    # attempts and longer exponential backoff (bounded at 32 s).
+    transient_lock = cause == "git_metadata_lock_unavailable"
+    budget = (
+        max(ctx.budget("source_workspace"), _TRANSIENT_LOCK_RETRY_BUDGET)
+        if transient_lock
+        else ctx.budget("source_workspace")
+    )
     reason = f"source workspace preparation failed: {cause}"
     logger.warning(
         "planning:%d: %s (attempt %d/%d)",
@@ -967,7 +997,8 @@ def _source_workspace_preparation_failure(
         budget,
     )
     if attempt < budget:
-        item.payload["retry_delay_s"] = float(2 ** (attempt - 1))
+        backoff = min(2**attempt, 32.0) if transient_lock else float(2 ** (attempt - 1))
+        item.payload["retry_delay_s"] = backoff
         return StageOutcome(
             Disposition.RETRY,
             f"{reason}; retry {attempt}/{budget}",

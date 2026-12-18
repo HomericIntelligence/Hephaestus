@@ -166,6 +166,7 @@ from hephaestus.automation.state_labels import (
     enter_planning_transition,
     is_exclusive_plan_state,
 )
+from hephaestus.git.source_worktree import SourceWorkspacePreparationError
 from hephaestus.prompts import PromptCatalog
 
 from ...coordinator_sessions import agent_session_lifecycle
@@ -238,6 +239,9 @@ def _review_job_cwd(
 ) -> Path:
     """Return the prepared lane, or the configured checkout for a preview."""
     return workspace.cwd if workspace is not None else _worktree_path(item, ctx)
+
+
+_TRANSIENT_LOCK_RETRY_BUDGET = 6
 
 
 _MODEL_SELECTION_FORMAT = 1
@@ -2457,6 +2461,44 @@ class PlanReviewStage(Stage):
         )
         return Continue(next_state="EVAL")
 
+    def _review_workspace_wait(
+        self, item: WorkItem, ctx: StageContext
+    ) -> WorkspaceBinding | StageOutcome | None:
+        """Prepare the review workspace with a bounded, observable retry.
+
+        Returns the WorkspaceBinding, or a StageOutcome (RETRY/FINISH_FAIL).
+        Mirrors the planning stage's bounded source-workspace retry so a
+        transient Git metadata lock no longer poisons the item.
+        """
+        try:
+            return planning_source_workspace_binding(item, ctx)
+        except SourceWorkspacePreparationError as exc:
+            cause = exc.cause.value
+            transient_lock = cause == "git_metadata_lock_unavailable"
+            attempt = item.attempts.get("source_workspace", 0) + 1
+            item.attempts["source_workspace"] = attempt
+            budget = (
+                max(ctx.budget("source_workspace"), _TRANSIENT_LOCK_RETRY_BUDGET)
+                if transient_lock
+                else ctx.budget("source_workspace")
+            )
+            reason = f"review source workspace preparation failed: {cause}"
+            logger.warning(
+                "plan_review:%d: %s (attempt %d/%d)",
+                item.issue,
+                reason,
+                attempt,
+                budget,
+            )
+            if attempt < budget:
+                backoff = min(2**attempt, 32.0) if transient_lock else float(2 ** (attempt - 1))
+                item.payload["retry_delay_s"] = backoff
+                return StageOutcome(Disposition.RETRY, f"{reason}; retry {attempt}/{budget}")
+            return StageOutcome(
+                Disposition.FINISH_FAIL,
+                f"{reason}; exhausted after {budget} attempts",
+            )
+
     def _review_wait_step(self, item: WorkItem, ctx: StageContext) -> StepResult:
         """Own the REVIEW_WAIT submission path and its restart reconciliation."""
         if (
@@ -2514,7 +2556,10 @@ class PlanReviewStage(Stage):
             round_index,
             item.payload.get("plan_revision", 1),
         )
-        workspace = planning_source_workspace_binding(item, ctx)
+        prepared = self._review_workspace_wait(item, ctx)
+        if isinstance(prepared, StageOutcome):
+            return prepared
+        workspace = prepared
         verdict_followup = bool(item.payload.pop("review_verdict_followup_pending", False))
         clarification_attempt = (
             int(item.payload.get(_REVIEW_VERDICT_CLARIFICATION_KEY, 0) or 0)
