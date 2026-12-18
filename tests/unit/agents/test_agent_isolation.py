@@ -139,15 +139,20 @@ def _v3_values(**changes: Any) -> dict[str, Any]:
     environment = (("LANG", "C"),)
     prompt = "do the work"
     policy = _V3Policy()
-    receipt = _V3Receipt()
+    git_receipt = _V3Receipt()
+    model = "gpt-5"
+    session = '{"allowed_tools":[],"operation":"implement","session_id":"s"}'
     values: dict[str, Any] = {
         "schema_version": 3,
         "run_nonce": _V3_NONCE,
+        "entry_point_name": "podman-linux",
         "adapter_api_version": 1,
         "package_version": "1.0.0",
         "deployment_lock_digest": _V3_DIGEST,
         "wheel_digest": _V3_DIGEST,
         "installed_tree_digest": _V3_DIGEST,
+        "guest_image_ref": "ghcr.io/homericintelligence/achaean-lifeboat",
+        "guest_image_digest": _V3_DIGEST,
         "repository": "HomericIntelligence/Hephaestus",
         "issue": 3923,
         "role": "implementer",
@@ -164,25 +169,40 @@ def _v3_values(**changes: Any) -> dict[str, Any]:
         "harness_id": "codex",
         "harness_version": "rust-v1.2.3",
         "harness_asset": "codex-x86_64-unknown-linux-musl.zst",
+        "harness_version_probe": ("/opt/codex/bin/codex", "--version"),
+        "harness_version_output_pattern": "codex-cli [0-9.]+",
         "harness_config_overrides": (
             ("model_providers.custom.base_url", "http://127.0.0.1:8080/v1"),
         ),
+        "executable_platform": "linux",
+        "executable_target": "x86_64-unknown-linux-musl",
         "executable_path": "/opt/codex/bin/codex",
         "executable_digest": _V3_DIGEST,
         "executable_file_identity": (1, 2, 3, 4, 5, 6),
+        "model": model,
+        "session": session,
         "relay_socket_guest_path": "/run/relay/socket",
         "relay_socket_host_binding": ("/run/host/relay.socket", _V3_NONCE),
         "forwarder_executable_path": "/opt/relay/forwarder",
         "forwarder_executable_digest": _V3_DIGEST,
         "forwarder_file_identity": (6, 5, 4, 3, 2, 1),
         "guest_listener_address": "127.0.0.1:8080",
-        "token_delivery": "relay-channel",
+        "token_delivery": "forwarder_argv",
         "policy": policy,
         "policy_digest": agent_isolation.canonical_sha256(policy),
-        "receipt": receipt,
-        "receipt_digest": agent_isolation.canonical_sha256(receipt),
+        "git_receipt": git_receipt,
+        "git_receipt_digest": agent_isolation.canonical_sha256(git_receipt),
     }
     values.update(changes)
+    identity = (
+        values["repository"],
+        values["issue"],
+        values["role"],
+        values["worktree_identity"],
+        values["model"],
+        values["session"],
+    )
+    values.setdefault("session_identity_digest", agent_isolation.canonical_sha256(identity))
     return values
 
 
@@ -267,6 +287,175 @@ def test_v3_request_rejects_digest_mismatch() -> None:
     """A command_digest that does not match the command fails the request."""
     with pytest.raises(ValueError):
         agent_isolation.IsolationRequestV3(**_v3_values(command_digest="c" * 64))
+
+
+def test_v3_request_accepts_a_probe_argument_that_is_not_a_path() -> None:
+    """Probe arguments after the executable are not paths; --version is accepted."""
+    request = agent_isolation.IsolationRequestV3(
+        **_v3_values(harness_version_probe=("/opt/codex/bin/codex", "--version"))
+    )
+    assert request.harness_version_probe == ("/opt/codex/bin/codex", "--version")
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        ("codex", "--version"),
+        ("/opt/codex/bin/../bin/codex", "--version"),
+        ("", "--version"),
+    ],
+    ids=("relative", "non-canonical", "empty-element"),
+)
+def test_v3_request_rejects_a_non_absolute_probe_path(probe: tuple[str, ...]) -> None:
+    """The probe executable element must be a canonical absolute path."""
+    with pytest.raises((TypeError, ValueError)):
+        agent_isolation.IsolationRequestV3(**_v3_values(harness_version_probe=probe))
+
+
+def test_v3_request_rejects_a_probe_for_another_executable() -> None:
+    """The probe executable must be executable_path."""
+    with pytest.raises(ValueError):
+        agent_isolation.IsolationRequestV3(
+            **_v3_values(harness_version_probe=("/opt/other/codex", "--version"))
+        )
+
+
+def test_v3_request_rejects_an_empty_probe() -> None:
+    """A probe must name at least the executable."""
+    with pytest.raises(ValueError):
+        agent_isolation.IsolationRequestV3(**_v3_values(harness_version_probe=()))
+
+
+@pytest.mark.parametrize("pattern", ["", "(", "a{99999999999999999999}"])
+def test_v3_request_rejects_an_invalid_version_pattern(pattern: str) -> None:
+    """The harness version output pattern must be non-empty and compile."""
+    with pytest.raises((TypeError, ValueError)):
+        agent_isolation.IsolationRequestV3(**_v3_values(harness_version_output_pattern=pattern))
+
+
+def test_v3_request_rejects_a_long_version_pattern() -> None:
+    """The harness version output pattern is bounded like token_delivery."""
+    with pytest.raises(ValueError):
+        agent_isolation.IsolationRequestV3(**_v3_values(harness_version_output_pattern="a" * 257))
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "",
+        "bad ref",
+        "-leading",
+        "/" * 130,
+        "a/",
+        "a//b",
+        "a/../b",
+        "UPPER/repo",
+        "a..b",
+        "a" * 257,
+    ],
+    ids=(
+        "empty",
+        "space",
+        "leading-dash",
+        "slashes",
+        "trailing-slash",
+        "double-slash",
+        "parent-segment",
+        "uppercase",
+        "double-dot",
+        "too-long",
+    ),
+)
+def test_v3_request_rejects_a_bad_guest_image_ref(ref: str) -> None:
+    """The guest image reference must be canonical and bounded."""
+    with pytest.raises((TypeError, ValueError)):
+        agent_isolation.IsolationRequestV3(**_v3_values(guest_image_ref=ref))
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "ghcr.io/homericintelligence/achaean-lifeboat",
+        "localhost:5000/team/agent:trace-1",
+        "registry.test/agent@sha256:" + "a" * 64,
+        "a" * 256,
+    ],
+    ids=("registry-path", "port-and-tag", "digest", "length-limit"),
+)
+def test_v3_request_accepts_a_canonical_guest_image_ref(ref: str) -> None:
+    """Canonical image references, including the length limit, are accepted."""
+    request = agent_isolation.IsolationRequestV3(**_v3_values(guest_image_ref=ref))
+    assert request.guest_image_ref == ref
+
+
+def test_v3_request_rejects_a_non_digest_guest_image_digest() -> None:
+    """The guest image digest is a lowercase SHA-256 digest."""
+    with pytest.raises(TypeError):
+        agent_isolation.IsolationRequestV3(**_v3_values(guest_image_digest="not-a-digest"))
+
+
+@pytest.mark.parametrize("platform", ["darwin", ""])
+def test_v3_request_rejects_unsupported_executable_platform(platform: str) -> None:
+    """V3 accepts the linux executable platform only."""
+    with pytest.raises(ValueError):
+        agent_isolation.IsolationRequestV3(**_v3_values(executable_platform=platform))
+
+
+@pytest.mark.parametrize("target", ["x86_64-unknown-linux-gnu", ""])
+def test_v3_request_rejects_unsupported_executable_target(target: str) -> None:
+    """V3 accepts the two supported Linux musl targets only."""
+    with pytest.raises(ValueError):
+        agent_isolation.IsolationRequestV3(**_v3_values(executable_target=target))
+
+
+def test_v3_request_rejects_session_identity_mismatch() -> None:
+    """session_identity_digest binds the request identity tuple, as V1 required."""
+    with pytest.raises(ValueError):
+        agent_isolation.IsolationRequestV3(**_v3_values(session_identity_digest="c" * 64))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("model", 7),
+        ("session", ""),
+        ("entry_point_name", "bad name"),
+        ("git_receipt", "not-a-record"),
+    ],
+)
+def test_v3_request_rejects_invalid_identity_fields(field: str, value: object) -> None:
+    """Model, session, entry point, and the Git receipt are validated."""
+    with pytest.raises((TypeError, ValueError)):
+        agent_isolation.IsolationRequestV3(**_v3_values(**{field: value}))
+
+
+def test_require_adapter_request_schema_accepts_a_declaring_adapter() -> None:
+    """An adapter that declares the schema version passes the gate."""
+
+    class _Adapter:
+        ACCEPTED_REQUEST_SCHEMA_VERSIONS = (1, 3)
+
+    agent_isolation.require_adapter_request_schema(_Adapter(), 3)
+
+
+@pytest.mark.parametrize(
+    "declared",
+    [None, (1,), "3", (3, "3")],
+    ids=("missing", "not-declared", "not-a-tuple", "malformed-entry"),
+)
+def test_require_adapter_request_schema_rejects_a_non_declaring_adapter(
+    declared: object,
+) -> None:
+    """A missing or malformed declaration fails closed with the stable code."""
+
+    class _Adapter:
+        pass
+
+    if declared is not None:
+        _Adapter.ACCEPTED_REQUEST_SCHEMA_VERSIONS = declared  # type: ignore[attr-defined]
+    with pytest.raises(agent_isolation.AgentIsolationError) as excinfo:
+        agent_isolation.require_adapter_request_schema(_Adapter(), 3)
+    assert excinfo.value.code == "agent_isolation_unsupported_schema"
 
 
 def test_v3_request_rejects_non_frozen_policy() -> None:
