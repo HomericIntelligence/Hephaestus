@@ -25,8 +25,9 @@ run owns.
   limit, nonce, credential). The server binds the nonce-named unix socket
   with mode 0600, writes `ready` on stdout once the socket is bound, and
   stops on SIGTERM or SIGINT after wiping the credential and unlinking the
-  socket. The worker wiring that spawns and stops the server is the remaining
-  increment-2 slice.
+  socket. The helper `hephaestus.agents.agent_isolation_relay` starts the
+  server for each V3 run, waits for `ready`, sends SIGTERM on teardown, and
+  removes the per-run socket directory.
 - **Guest forwarder.** The `achaean-relay-forwarder` image
   (AchaeanFleet #850, #854) carries a static Go binary that is the guest
   container entrypoint. It listens on the request's loopback address
@@ -161,8 +162,6 @@ request does not change.
 
 - Loopback reachability under `podman --network=none` stays an open
   evidence item; the real-host check is optional evidence.
-- The worker wiring that spawns the relay server is the remaining
-  increment-2 slice.
 
 ## References
 

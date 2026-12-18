@@ -48,6 +48,12 @@ AGENT_ISOLATION_V3_SCHEMA_VERSION = 3
 # on the guest forwarder argv. The guest never sees the provider credential.
 RELAY_TOKEN_DELIVERY = "forwarder_argv"  # noqa: S105  # nosec B105 - delivery mode name, not a secret
 
+# The guest-side relay contract values a V3 request carries: the unix socket
+# path the adapter bind-mounts into the guest and the fixed loopback listener
+# address the guest forwarder serves.
+ISOLATION_RELAY_GUEST_SOCKET = "/run/relay/relay.sock"
+ISOLATION_RELAY_GUEST_LISTENER = "127.0.0.1:8080"
+
 # The harness identifiers a V3 request may name. A new harness joins this set
 # together with its binding module; the neutral request never grows a
 # harness-specific field.
@@ -503,6 +509,8 @@ __all__ = [
     "AGENT_ISOLATION_API_VERSION",
     "AGENT_ISOLATION_STABLE_ERROR_CODES",
     "AGENT_ISOLATION_V3_SCHEMA_VERSION",
+    "ISOLATION_RELAY_GUEST_LISTENER",
+    "ISOLATION_RELAY_GUEST_SOCKET",
     "LINUX_ARM64_MUSL_TARGET",
     "LINUX_X86_64_MUSL_TARGET",
     "RELAY_TOKEN_DELIVERY",

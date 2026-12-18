@@ -30,6 +30,7 @@ from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
+from hephaestus.agents.agent_isolation_relay import IsolationRelayServer
 from hephaestus.agents.catalog import (
     AGENT_CAPABILITIES as AGENT_CAPABILITIES,
     DEFAULT_EFFORT_SENTINEL,
@@ -43,15 +44,20 @@ from hephaestus.agents.catalog import (
     harness_record,
 )
 from hephaestus.agents.codex_isolation import (
+    CodexExecutionPolicyV1,
     CodexIsolationAdapterV1,
     CodexIsolationError,
     CodexIsolationPreparedV1,
     CodexIsolationRequestV1,
     CodexIsolationResultV1,
+    IsolationRequestV3,
     _CodexPrepareCleanupError,
     validate_adapter,
+    validate_codex_harness_binding,
     validate_prepared,
+    validate_prepared_v3,
     validate_result_evidence,
+    validate_result_evidence_v3,
 )
 from hephaestus.agents.execution_policy import (
     AgentOperation,
@@ -2097,13 +2103,14 @@ def _wait_for_codex_adapter_call(call: _CodexAdapterCall, deadline: float) -> bo
     return call.completed.wait(max(0.0, deadline - time.monotonic()))
 
 
-def _codex_control_deadline(request: CodexIsolationRequestV1) -> float:
+def _codex_control_deadline(request: CodexIsolationRequestV1 | IsolationRequestV3) -> float:
     """Return the bounded deadline for one adapter cleanup control."""
+    policy = cast(CodexExecutionPolicyV1, request.policy)
     cleanup_budget = (
-        request.policy.term_grace_seconds
-        + request.policy.kill_grace_seconds
-        + request.policy.pipe_close_grace_seconds
-        + 2 * request.policy.inventory_quiescence_seconds
+        policy.term_grace_seconds
+        + policy.kill_grace_seconds
+        + policy.pipe_close_grace_seconds
+        + 2 * policy.inventory_quiescence_seconds
     )
     return min(
         request.monotonic_deadline + cleanup_budget,
@@ -2113,7 +2120,7 @@ def _codex_control_deadline(request: CodexIsolationRequestV1) -> float:
 
 def _destroy_codex_prepared(
     adapter: CodexIsolationAdapterV1,
-    request: CodexIsolationRequestV1,
+    request: CodexIsolationRequestV1 | IsolationRequestV3,
     prepared: CodexIsolationPreparedV1,
     *,
     call_returned_at: float,
@@ -2153,7 +2160,7 @@ _CODEX_OPERATION_TOOLS = {
 
 
 def _codex_session_authority(
-    request: CodexIsolationRequestV1,
+    request: CodexIsolationRequestV1 | IsolationRequestV3,
 ) -> tuple[str, str | None, str, tuple[str, ...]]:
     """Read the complete operation authority from one bound V1 session field."""
     try:
@@ -2210,7 +2217,7 @@ def _codex_implementation_config_arguments(command: tuple[str, ...]) -> tuple[st
 
 
 def _validate_codex_session_authority(
-    request: CodexIsolationRequestV1,
+    request: CodexIsolationRequestV1 | IsolationRequestV3,
     execution_request: ExecutionRequest,
 ) -> str | None:
     """Require exact agreement between host authority and the frozen V1 request."""
@@ -2249,7 +2256,7 @@ def _validate_codex_session_authority(
 def _complete_timed_out_codex_call(
     *,
     adapter: CodexIsolationAdapterV1,
-    request: CodexIsolationRequestV1,
+    request: CodexIsolationRequestV1 | IsolationRequestV3,
     active_call: _CodexAdapterCall,
     prepared: CodexIsolationPreparedV1 | None,
 ) -> _CodexTerminalReceipt | None:
@@ -2319,7 +2326,7 @@ def _complete_opaque_prepare_cleanup(
 
 def _destroy_late_codex_prepare(
     adapter: CodexIsolationAdapterV1,
-    request: CodexIsolationRequestV1,
+    request: CodexIsolationRequestV1 | IsolationRequestV3,
     late_prepared: CodexIsolationPreparedV1,
     *,
     call_returned_at: float,
@@ -2327,7 +2334,10 @@ def _destroy_late_codex_prepare(
     """Destroy a late prepared guest before the host accepts its record."""
     validation_failed = False
     try:
-        validate_prepared(request, late_prepared)
+        if isinstance(request, IsolationRequestV3):
+            validate_prepared_v3(request, late_prepared)
+        else:
+            validate_prepared(request, late_prepared)
     except BaseException:
         validation_failed = True
     try:
@@ -2695,7 +2705,7 @@ def _codex_active_receipt_path(profile: Path) -> Path:
 
 
 def _codex_active_receipt_payload(
-    request: CodexIsolationRequestV1,
+    request: CodexIsolationRequestV1 | IsolationRequestV3,
     *,
     status: str = "active",
 ) -> bytes:
@@ -2716,7 +2726,7 @@ def _codex_active_receipt_payload(
 
 
 def _create_codex_active_receipt(
-    request: CodexIsolationRequestV1,
+    request: CodexIsolationRequestV1 | IsolationRequestV3,
 ) -> tuple[Path, tuple[int, int, int, int, int, int]]:
     """Create one durable host-only receipt before adapter preparation."""
     path = _codex_active_receipt_path(Path(request.private_profile_path))
@@ -2778,7 +2788,7 @@ def _create_codex_active_receipt(
 
 
 def _clear_codex_active_receipt(
-    request: CodexIsolationRequestV1,
+    request: CodexIsolationRequestV1 | IsolationRequestV3,
     path: Path,
     identity: tuple[int, int, int, int, int, int],
 ) -> None:
@@ -2800,7 +2810,7 @@ def _clear_codex_active_receipt(
 
 
 def _quarantine_codex_active_receipt(
-    request: CodexIsolationRequestV1,
+    request: CodexIsolationRequestV1 | IsolationRequestV3,
     path: Path,
     identity: tuple[int, int, int, int, int, int],
 ) -> Path:
@@ -2846,26 +2856,30 @@ def _quarantine_codex_active_receipt(
 def _codex_profile_policy_paths(
     profile: Path,
     run_nonce: str,
+    *,
+    include_auth: bool = True,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Return the exact read-only and writable profile capability paths."""
-    read_only = (
+    read_only = [
         str(profile / "config.toml"),
         str(profile / CODEX_ATHENA_CACHE_RELATIVE_PATH / CODEX_ATHENA_VERSION),
-        str(_codex_authentication_path(profile, run_nonce)),
-    )
+    ]
+    if include_auth:
+        read_only.append(str(_codex_authentication_path(profile, run_nonce)))
     read_write = (str(profile),)
-    return read_only, read_write
+    return tuple(read_only), read_write
 
 
-def _validate_codex_profile_policy(request: CodexIsolationRequestV1) -> Path:
+def _validate_codex_profile_policy(request: CodexIsolationRequestV1 | IsolationRequestV3) -> Path:
     """Require the exact non-overlapping private profile policy."""
     profile = Path(request.private_profile_path)
+    policy = cast(CodexExecutionPolicyV1, request.policy)
     expected_read_only, expected_read_write = _codex_profile_policy_paths(
         profile,
         request.run_nonce,
     )
-    actual_read_only = set(request.policy.read_only_mounts)
-    actual_read_write = set(request.policy.read_write_mounts)
+    actual_read_only = set(policy.read_only_mounts)
+    actual_read_write = set(policy.read_write_mounts)
     protected_profile_paths = tuple(Path(path) for path in expected_read_only)
     if (
         not set(expected_read_only).issubset(actual_read_only)
@@ -2891,19 +2905,71 @@ def _validate_codex_profile_policy(request: CodexIsolationRequestV1) -> Path:
     return _codex_authentication_path(profile, request.run_nonce)
 
 
+def _validate_codex_profile_policy_v3(request: IsolationRequestV3) -> None:
+    """Require the exact V3 profile policy without the transient auth path."""
+    profile = Path(request.private_profile_path)
+    policy = cast(CodexExecutionPolicyV1, request.policy)
+    expected_read_only, expected_read_write = _codex_profile_policy_paths(
+        profile,
+        request.run_nonce,
+        include_auth=False,
+    )
+    actual_read_only = set(policy.read_only_mounts)
+    actual_read_write = set(policy.read_write_mounts)
+    protected_profile_paths = tuple(Path(path) for path in expected_read_only)
+    if (
+        not set(expected_read_only).issubset(actual_read_only)
+        or not set(expected_read_write).issubset(actual_read_write)
+        or set(expected_read_only) & actual_read_write
+        or set(expected_read_write) & actual_read_only
+    ):
+        raise CodexIsolationError("codex_adapter_request_mismatch")
+    for writable in map(Path, actual_read_write):
+        if any(
+            (
+                writable == protected
+                or writable in protected.parents
+                or protected in writable.parents
+            )
+            and not (writable == profile and protected.is_relative_to(profile))
+            for protected in protected_profile_paths
+        ):
+            raise CodexIsolationError("codex_adapter_request_mismatch")
+    profile_write_paths = {path for path in actual_read_write if Path(path).is_relative_to(profile)}
+    if profile_write_paths != set(expected_read_write):
+        raise CodexIsolationError("codex_adapter_request_mismatch")
+    auth_path = _codex_authentication_path(profile, request.run_nonce)
+    if (
+        str(auth_path) in actual_read_only
+        or str(auth_path) in actual_read_write
+        or auth_path.exists()
+        or auth_path.is_symlink()
+    ):
+        raise CodexIsolationError("codex_adapter_request_mismatch")
+
+
 def _run_admitted_codex_implementation_session(  # noqa: C901
     *,
     adapter: CodexIsolationAdapterV1,
-    request: CodexIsolationRequestV1,
+    request: CodexIsolationRequestV1 | IsolationRequestV3,
     execution_request: ExecutionRequest,
     executable_descriptor: int,
     auth_source: Path | None = None,
     terminal_reaper: Callable[[], None] | None = None,
+    relay: IsolationRelayServer | None = None,
 ) -> AgentRunResult:
     """Run one automation-admitted Codex implementation request."""
     validate_adapter(adapter)
+    is_v3 = isinstance(request, IsolationRequestV3)
+    if is_v3:
+        validate_codex_harness_binding(cast(IsolationRequestV3, request))
     expected_session_id = _validate_codex_session_authority(request, execution_request)
-    expected_auth_path = _validate_codex_profile_policy(request)
+    expected_auth_path: Path | None
+    if is_v3:
+        _validate_codex_profile_policy_v3(cast(IsolationRequestV3, request))
+        expected_auth_path = None
+    else:
+        expected_auth_path = _validate_codex_profile_policy(request)
     if time.monotonic() >= request.monotonic_deadline:
         raise CodexIsolationError("codex_adapter_timeout")
     _verify_codex_implementation_executable(request, executable_descriptor)
@@ -2940,6 +3006,7 @@ def _run_admitted_codex_implementation_session(  # noqa: C901
     auth_path: Path | None = None
     auth_bridge: _CodexAuthenticationBridge | None = None
     authentication = ""
+    credential = ""
     provider_session_id: str | None = None
     profile: Path | None = None
     protected_snapshot: tuple[
@@ -2948,7 +3015,10 @@ def _run_admitted_codex_implementation_session(  # noqa: C901
     preserved_baseline: _CodexPreservedBaseline | None = None
     pre_auth_cleanup_failure: BaseException | None = None
     try:
-        validate_prepared(request, prepared)
+        if is_v3:
+            validate_prepared_v3(cast(IsolationRequestV3, request), prepared)
+        else:
+            validate_prepared(cast(CodexIsolationRequestV1, request), prepared)
         if time.monotonic() >= min(request.monotonic_deadline, prepared.preparation_deadline):
             raise CodexIsolationError("codex_adapter_timeout")
         _verify_codex_implementation_executable(request, executable_descriptor)
@@ -2962,24 +3032,37 @@ def _run_admitted_codex_implementation_session(  # noqa: C901
         protected_snapshot = _codex_protected_profile_snapshot(profile)
         preserved_baseline = _capture_codex_preserved_state(request)
         source = auth_source or Path(_codex_child_env()["CODEX_HOME"]) / "auth.json"
-        auth_path = expected_auth_path
         try:
-            authentication = _read_codex_authentication(source)
-            auth_bridge = _create_codex_authentication_bridge(auth_path, authentication)
+            if is_v3:
+                credential = _extract_codex_bearer_token(source)
+                if relay is None:
+                    raise CodexIsolationError("codex_adapter_request_mismatch")
+                try:
+                    relay.start(credential)
+                except BaseException:
+                    raise CodexIsolationError("codex_adapter_initialization_failed") from None
+            else:
+                auth_path = expected_auth_path
+                if auth_path is None:
+                    raise CodexIsolationError("codex_adapter_request_mismatch")
+                authentication = _read_codex_authentication(source)
+                auth_bridge = _create_codex_authentication_bridge(auth_path, authentication)
         except CodexIsolationError:
-            try:
-                transient_root = auth_path.parents[1]
-                if transient_root.exists() or transient_root.is_symlink():
-                    _discard_codex_profile(transient_root)
-            except BaseException as exc:
-                pre_auth_cleanup_failure = exc
+            if auth_path is not None:
+                try:
+                    transient_root = auth_path.parents[1]
+                    if transient_root.exists() or transient_root.is_symlink():
+                        _discard_codex_profile(transient_root)
+                except BaseException as exc:
+                    pre_auth_cleanup_failure = exc
             raise
         except BaseException:
             raise CodexIsolationError("codex_adapter_initialization_failed") from None
         if time.monotonic() >= min(request.monotonic_deadline, prepared.preparation_deadline):
             raise CodexIsolationError("codex_adapter_timeout")
         _verify_codex_implementation_executable(request, executable_descriptor)
-        invoke_call = _start_codex_adapter_call(lambda: adapter.invoke(prepared, str(auth_path)))
+        invoke_auth_path = "" if is_v3 else str(auth_path)
+        invoke_call = _start_codex_adapter_call(lambda: adapter.invoke(prepared, invoke_auth_path))
         if not _wait_for_codex_adapter_call(invoke_call, request.monotonic_deadline):
             destroy_started = True
             try:
@@ -2998,9 +3081,25 @@ def _run_admitted_codex_implementation_session(  # noqa: C901
         if not invoked_ok:
             raise CodexIsolationError("codex_adapter_launch_failed") from None
         result = cast(CodexIsolationResultV1, result_or_error)
-        validate_result_evidence(request, prepared, result)
+        if is_v3:
+            validate_result_evidence_v3(cast(IsolationRequestV3, request), prepared, result)
+        else:
+            validate_result_evidence(cast(CodexIsolationRequestV1, request), prepared, result)
         _validate_codex_result_window(result, invoke_call)
-        _validate_codex_authentication_output(result.output, authentication, auth_path)
+        if is_v3:
+            relay_socket_path, relay_nonce = cast(
+                IsolationRequestV3, request
+            ).relay_socket_host_binding
+            _validate_relay_output(
+                result.output,
+                credential=credential,
+                relay_nonce=relay_nonce,
+                host_socket_path=relay_socket_path,
+            )
+        else:
+            if auth_path is None:
+                raise CodexIsolationError("codex_adapter_request_mismatch")
+            _validate_codex_authentication_output(result.output, authentication, auth_path)
         _verify_codex_implementation_executable(request, executable_descriptor)
         destroy_started = True
         try:
@@ -3047,6 +3146,12 @@ def _run_admitted_codex_implementation_session(  # noqa: C901
             except BaseException as exc:
                 destroy_failure = exc
         cleanup_failure: BaseException | None = pre_auth_cleanup_failure
+        if relay is not None:
+            try:
+                relay.close()
+            except BaseException as exc:
+                if cleanup_failure is None:
+                    cleanup_failure = exc
         fallback_auth_descriptor = -1
         if auth_path is not None and auth_bridge is not None:
             try:
@@ -3071,13 +3176,14 @@ def _run_admitted_codex_implementation_session(  # noqa: C901
                 if fallback_auth_descriptor >= 0:
                     os.close(fallback_auth_descriptor)
         state_failure: BaseException | None = None
-        if terminal_proved and profile is not None and auth_bridge is not None:
+        if terminal_proved and profile is not None and (is_v3 or auth_bridge is not None):
+            bridge = None if is_v3 else auth_bridge
             try:
                 _validate_codex_preserved_state(
                     request,
                     protected_snapshot=protected_snapshot,
-                    authentication_identity=auth_bridge.auth_identity,
-                    authentication=authentication,
+                    authentication_identity=None if bridge is None else bridge.auth_identity,
+                    authentication=None if bridge is None else authentication,
                     baseline=preserved_baseline,
                 )
             except BaseException as exc:
@@ -3104,7 +3210,7 @@ def _run_admitted_codex_implementation_session(  # noqa: C901
             and cleanup_failure is None
             and destroy_failure is None
             and profile is not None
-            and auth_bridge is not None
+            and (is_v3 or auth_bridge is not None)
         ):
             try:
                 if provider_session_id is not None:
@@ -3149,7 +3255,7 @@ def _run_admitted_codex_implementation_session(  # noqa: C901
 
 
 def _verify_codex_implementation_executable(
-    request: CodexIsolationRequestV1,
+    request: CodexIsolationRequestV1 | IsolationRequestV3,
     executable_descriptor: int,
 ) -> None:
     """Verify the staged executable identity and digest at the host boundary."""
@@ -3176,7 +3282,7 @@ def _verify_codex_implementation_executable(
 
 
 def _populate_codex_implementation_profile(  # noqa: C901
-    request: CodexIsolationRequestV1,
+    request: CodexIsolationRequestV1 | IsolationRequestV3,
 ) -> Path:
     """Create the private profile after the adapter prepares its guest."""
     profile = Path(request.private_profile_path)
@@ -3527,6 +3633,47 @@ def _validate_codex_authentication_output(
     patterns = (*_codex_authentication_patterns(authentication), *private_paths)
     if any(value in encoded for value in patterns):
         raise CodexIsolationError("codex_adapter_result_invalid")
+
+
+def _extract_codex_bearer_token(source: Path) -> str:
+    """Return the provider bearer credential from one trusted auth.json file."""
+    authentication = _read_codex_authentication(source)
+    try:
+        document = json.loads(authentication)
+    except json.JSONDecodeError:
+        raise CodexIsolationError("codex_adapter_initialization_failed") from None
+    if type(document) is not dict:
+        raise CodexIsolationError("codex_adapter_initialization_failed")
+    credential: object = None
+    tokens = document.get("tokens")
+    if type(tokens) is dict:
+        credential = tokens.get("access_token")
+    if credential is None:
+        credential = document.get("OPENAI_API_KEY")
+    if (
+        type(credential) is not str
+        or not credential
+        or any(
+            character.isspace() or ord(character) < 0x20 or ord(character) == 0x7F
+            for character in credential
+        )
+    ):
+        raise CodexIsolationError("codex_adapter_initialization_failed")
+    return credential
+
+
+def _validate_relay_output(
+    output: str,
+    *,
+    credential: str,
+    relay_nonce: str,
+    host_socket_path: str,
+) -> None:
+    """Reject output that retains the credential, relay nonce, or socket path."""
+    encoded = output.encode("utf-8")
+    for value in (credential, relay_nonce, host_socket_path):
+        if value and value.encode("utf-8") in encoded:
+            raise CodexIsolationError("codex_adapter_result_invalid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -4218,10 +4365,16 @@ def _capture_codex_preserved_directory(
     return captured
 
 
-def _capture_codex_preserved_state(request: CodexIsolationRequestV1) -> _CodexPreservedBaseline:
+def _capture_codex_preserved_state(
+    request: CodexIsolationRequestV1 | IsolationRequestV3,
+) -> _CodexPreservedBaseline:
     """Capture all persisted metadata before authentication becomes visible."""
     profile = Path(request.private_profile_path)
-    _read_only, mutable = _codex_profile_policy_paths(profile, request.run_nonce)
+    _read_only, mutable = _codex_profile_policy_paths(
+        profile,
+        request.run_nonce,
+        include_auth=isinstance(request, CodexIsolationRequestV1),
+    )
     roots = [Path(request.worktree_path), *map(Path, mutable)]
     baseline: _CodexPreservedBaseline = {}
     budget = _CodexStateScanBudget()
@@ -4263,7 +4416,7 @@ def _capture_codex_preserved_state(request: CodexIsolationRequestV1) -> _CodexPr
 def _scan_codex_preserved_directory(  # noqa: C901
     descriptor: int,
     *,
-    authentication_identity: tuple[int, int],
+    authentication_identity: tuple[int, int] | None,
     patterns: tuple[bytes, ...],
     budget: _CodexStateScanBudget,
     remove_contamination: bool,
@@ -4374,36 +4527,37 @@ def _scan_codex_preserved_directory(  # noqa: C901
                     continue
                 raise CodexIsolationError("codex_adapter_result_invalid")
             contaminated = (
-                status.st_dev,
-                status.st_ino,
-            ) == authentication_identity or metadata_contaminated
+                authentication_identity is not None
+                and (status.st_dev, status.st_ino) == authentication_identity
+            ) or metadata_contaminated
             if not changed and not contaminated:
                 continue
-            budget.bytes += status.st_size
-            if budget.bytes > CODEX_PRESERVED_STATE_MAX_BYTES:
-                raise CodexIsolationError("codex_adapter_result_invalid")
-            child = os.open(
-                entry.name,
-                os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
-                dir_fd=descriptor,
-            )
-            try:
-                opened = os.fstat(child)
-                if _codex_file_fingerprint(opened) != _codex_file_fingerprint(status):
+            if patterns:
+                budget.bytes += status.st_size
+                if budget.bytes > CODEX_PRESERVED_STATE_MAX_BYTES:
                     raise CodexIsolationError("codex_adapter_result_invalid")
-                overlap = max((len(pattern) for pattern in patterns), default=1) - 1
-                tail = b""
-                offset = 0
-                while chunk := os.pread(child, 1024 * 1024, offset):
-                    candidate = tail + chunk
-                    if any(pattern in candidate for pattern in patterns):
-                        contaminated = True
-                    tail = candidate[-overlap:] if overlap else b""
-                    offset += len(chunk)
-                if _codex_file_fingerprint(os.fstat(child)) != _codex_file_fingerprint(opened):
-                    raise CodexIsolationError("codex_adapter_result_invalid")
-            finally:
-                os.close(child)
+                child = os.open(
+                    entry.name,
+                    os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=descriptor,
+                )
+                try:
+                    opened = os.fstat(child)
+                    if _codex_file_fingerprint(opened) != _codex_file_fingerprint(status):
+                        raise CodexIsolationError("codex_adapter_result_invalid")
+                    overlap = max((len(pattern) for pattern in patterns), default=1) - 1
+                    tail = b""
+                    offset = 0
+                    while chunk := os.pread(child, 1024 * 1024, offset):
+                        candidate = tail + chunk
+                        if any(pattern in candidate for pattern in patterns):
+                            contaminated = True
+                        tail = candidate[-overlap:] if overlap else b""
+                        offset += len(chunk)
+                    if _codex_file_fingerprint(os.fstat(child)) != _codex_file_fingerprint(opened):
+                        raise CodexIsolationError("codex_adapter_result_invalid")
+                finally:
+                    os.close(child)
             if contaminated:
                 if not remove_contamination:
                     raise CodexIsolationError("codex_adapter_result_invalid")
@@ -4424,22 +4578,26 @@ def _scan_codex_preserved_directory(  # noqa: C901
 
 
 def _validate_codex_preserved_state(
-    request: CodexIsolationRequestV1,
+    request: CodexIsolationRequestV1 | IsolationRequestV3,
     *,
     protected_snapshot: tuple[
         tuple[str, tuple[int, int, int, int, int, int, int, int], str | None], ...
     ],
-    authentication_identity: tuple[int, int, int, int, int, int],
-    authentication: str,
+    authentication_identity: tuple[int, int, int, int, int, int] | None,
+    authentication: str | None,
     baseline: _CodexPreservedBaseline | None = None,
 ) -> None:
     """Prove that protected and retained state contains no authentication."""
     profile = Path(request.private_profile_path)
     try:
-        _read_only, mutable = _codex_profile_policy_paths(profile, request.run_nonce)
+        _read_only, mutable = _codex_profile_policy_paths(
+            profile,
+            request.run_nonce,
+            include_auth=isinstance(request, CodexIsolationRequestV1),
+        )
         worktree = Path(request.worktree_path)
         roots = [(worktree, True), *[(Path(path), False) for path in mutable]]
-        patterns = _codex_authentication_patterns(authentication)
+        patterns = () if authentication is None else _codex_authentication_patterns(authentication)
         budget = _CodexStateScanBudget()
         contamination_removed = False
         for root, remove_contamination in roots:
@@ -4480,7 +4638,9 @@ def _validate_codex_preserved_state(
                 contamination_removed = (
                     _scan_codex_preserved_directory(
                         descriptor,
-                        authentication_identity=authentication_identity[:2],
+                        authentication_identity=(
+                            None if authentication_identity is None else authentication_identity[:2]
+                        ),
                         patterns=patterns,
                         budget=budget,
                         remove_contamination=remove_contamination,

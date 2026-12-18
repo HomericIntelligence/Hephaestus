@@ -2433,19 +2433,21 @@ def handle(request):
                 callable(getattr(adapter, name, None))
                 for name in ("prepare", "invoke", "destroy")
             ):
+                identity = {
+                    name: getattr(adapter, name, None)
+                    for name in (
+                        "adapter_distribution",
+                        "adapter_version",
+                        "installed_tree_sha256",
+                    )
+                }
+                schema_versions = getattr(adapter, "ACCEPTED_REQUEST_SCHEMA_VERSIONS", None)
+                if type(schema_versions) is tuple and all(
+                    type(item) is int for item in schema_versions
+                ):
+                    identity["accepted_request_schema_versions"] = list(schema_versions)
                 send(
-                    {
-                        "ok": True,
-                        "kind": "adapter",
-                        "identity": {
-                            name: getattr(adapter, name, None)
-                            for name in (
-                                "adapter_distribution",
-                                "adapter_version",
-                                "installed_tree_sha256",
-                            )
-                        },
-                    },
+                    {"ok": True, "kind": "adapter", "identity": identity},
                     nonce,
                     reply_limit,
                 )
@@ -2998,11 +3000,15 @@ class _IsolatedAdapter:
         adapter_distribution: str,
         adapter_version: str,
         installed_tree_sha256: str,
+        accepted_request_schema_versions: tuple[int, ...] | None = None,
     ) -> None:
         self._process = process
         self.adapter_distribution = adapter_distribution
         self.adapter_version = adapter_version
         self.installed_tree_sha256 = installed_tree_sha256
+        self.ACCEPTED_REQUEST_SCHEMA_VERSIONS: tuple[int, ...] | None = (
+            accepted_request_schema_versions
+        )
         self._prepared_lock = threading.Lock()
         self._prepared_handles: dict[int, tuple[object, str, int, float]] = {}
 
@@ -3035,7 +3041,9 @@ class _IsolatedAdapter:
     def prepare(self, request: object) -> object:
         """Prepare one isolated adapter request."""
         from hephaestus.agents.codex_isolation import (
+            CodexExecutionPolicyV1,
             CodexIsolationRequestV1,
+            IsolationRequestV3,
             _CodexPrepareCleanupError,
         )
 
@@ -3046,13 +3054,16 @@ class _IsolatedAdapter:
         if not isinstance(request_deadline, (int, float)):
             request_deadline = time.monotonic() + _ISOLATED_ADAPTER_CONTROL_SECONDS
         transport_deadline = float(request_deadline)
-        if type(request) is CodexIsolationRequestV1:
+        grace_policy: CodexExecutionPolicyV1 | None = None
+        if type(request) is CodexIsolationRequestV1 or type(request) is IsolationRequestV3:
+            grace_policy = cast(CodexExecutionPolicyV1, request.policy)
+        if grace_policy is not None:
             # Keep terminal control available after the unchanged execution deadline.
             transport_deadline += (
-                request.policy.term_grace_seconds
-                + request.policy.kill_grace_seconds
-                + request.policy.pipe_close_grace_seconds
-                + 2 * request.policy.inventory_quiescence_seconds
+                grace_policy.term_grace_seconds
+                + grace_policy.kill_grace_seconds
+                + grace_policy.pipe_close_grace_seconds
+                + 2 * grace_policy.inventory_quiescence_seconds
             )
         reply = self._process.request("prepare", request, deadline=transport_deadline)
         cleanup_handle = reply.get("cleanup_handle")
@@ -3131,11 +3142,19 @@ class _IsolatedFactory:
             ):
                 self._process.close()
                 raise CodexAdapterAdmissionError("isolated adapter identity is invalid")
+            schema_versions = identity.get("accepted_request_schema_versions")
+            if isinstance(schema_versions, list) and all(
+                type(item) is int for item in schema_versions
+            ):
+                accepted_versions: tuple[int, ...] | None = tuple(schema_versions)
+            else:
+                accepted_versions = None
             adapter = _IsolatedAdapter(
                 self._process,
                 adapter_distribution=cast(str, identity["adapter_distribution"]),
                 adapter_version=cast(str, identity["adapter_version"]),
                 installed_tree_sha256=cast(str, identity["installed_tree_sha256"]),
+                accepted_request_schema_versions=accepted_versions,
             )
             self._owns_process = False
             return adapter
