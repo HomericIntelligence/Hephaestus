@@ -53,6 +53,7 @@ from hephaestus.agents.agent_isolation import (
     canonical_bytes,
     canonical_sha256,
     new_run_nonce,
+    require_adapter_request_schema,
 )
 
 # Compatibility aliases: the historical Codex-era constant names keep their
@@ -89,6 +90,16 @@ _RELEASE_TAG_RE = re.compile(rf"rust-v{_NUM}\.{_NUM}\.{_NUM}\Z")
 _VERSION_OUTPUT_RE = re.compile(
     rf"codex-cli {_NUM}\.{_NUM}\.{_NUM}(?:-[A-Za-z0-9][A-Za-z0-9._-]*)?\Z"
 )
+# The exact version-output pattern the Codex parser fullmatches. A V3 request
+# carries this pattern so the adapter can validate the prepared version line
+# without a Codex parser import on the neutral path.
+CODEX_VERSION_OUTPUT_PATTERN = _VERSION_OUTPUT_RE.pattern
+CODEX_VERSION_PROBE_ARGS: tuple[str, ...] = ("--version",)
+
+
+def codex_version_probe(executable_path: str) -> tuple[str, ...]:
+    """Return the fixed Codex version probe argv for one executable path."""
+    return (executable_path, *CODEX_VERSION_PROBE_ARGS)
 
 
 def _parse_version(text: str, pattern: re.Pattern[str]) -> tuple[int, int, int] | None:
@@ -1230,7 +1241,8 @@ def validate_codex_harness_binding(request: IsolationRequestV3) -> None:
     """Validate the Codex binding of a version-3 request.
 
     The binding checks the harness identity, the release asset name, the
-    release version, and the role. It raises AgentIsolationError with
+    release version, the role, the version probe, and the version output
+    pattern. It raises AgentIsolationError with
     agent_isolation_harness_binding_invalid when any of them does not bind
     to the codex harness.
     """
@@ -1249,6 +1261,95 @@ def validate_codex_harness_binding(request: IsolationRequestV3) -> None:
         _invalid()
     if request.role not in CODEX_V3_ROLES:
         _invalid()
+    if request.harness_version_probe != codex_version_probe(request.executable_path):
+        _invalid()
+    if request.harness_version_output_pattern != CODEX_VERSION_OUTPUT_PATTERN:
+        _invalid()
+
+
+def validate_prepared_v3(
+    request: IsolationRequestV3,
+    prepared: CodexIsolationPreparedV1,
+) -> None:
+    """Validate one version-1 prepared record against a version-3 request."""
+    if type(request) is not IsolationRequestV3 or type(prepared) is not CodexIsolationPreparedV1:
+        _fail("codex_adapter_protocol_mismatch")
+    expected = (
+        (prepared.request_nonce, request.run_nonce),
+        (prepared.request_digest, canonical_sha256(request)),
+        (prepared.guest_image_digest, request.guest_image_digest),
+        (prepared.adapter_package_digest, request.installed_tree_digest),
+        (prepared.executable_digest, request.executable_digest),
+        (prepared.elf_platform, request.executable_platform),
+        (prepared.elf_target, request.executable_target),
+        (prepared.guest_file_identity, request.executable_file_identity),
+    )
+    if any(actual != required for actual, required in expected):
+        _fail("codex_adapter_request_mismatch")
+    if prepared.preparation_deadline > request.monotonic_deadline:
+        _fail("codex_adapter_request_mismatch")
+    if re.fullmatch(request.harness_version_output_pattern, prepared.version_output) is None:
+        _fail("codex_adapter_request_mismatch")
+
+
+def validate_result_evidence_v3(  # noqa: C901 - preserve the accepted version-1 validator
+    request: IsolationRequestV3,
+    prepared: CodexIsolationPreparedV1,
+    result: CodexIsolationResultV1,
+) -> None:
+    """Validate isolation evidence for a version-3 request."""
+    if (
+        type(request) is not IsolationRequestV3
+        or type(prepared) is not CodexIsolationPreparedV1
+        or type(result) is not CodexIsolationResultV1
+    ):
+        _fail("codex_adapter_protocol_mismatch")
+    policy = request.policy
+    if not isinstance(policy, CodexExecutionPolicyV1):
+        _fail("codex_adapter_protocol_mismatch")
+    expected = (
+        (result.adapter_identity, request.entry_point_name),
+        (result.adapter_version, request.package_version),
+        (result.request_nonce, request.run_nonce),
+        (result.request_digest, canonical_sha256(request)),
+        (result.guest_boot_nonce, prepared.guest_boot_nonce),
+        (result.prepared_record_digest, canonical_sha256(prepared)),
+        (result.policy_digest, request.policy_digest),
+        (result.executable_digest, request.executable_digest),
+        (result.git_receipt_digest, request.git_receipt_digest),
+        (result.session_identity_digest, request.session_identity_digest),
+    )
+    if any(actual != required for actual, required in expected):
+        _fail("codex_adapter_request_mismatch")
+    if len(result.output.encode("utf-8")) > policy.max_output_bytes:
+        _fail("codex_adapter_result_invalid")
+    if request.prompt and request.prompt in result.output:
+        _fail("codex_adapter_result_invalid")
+    if request.private_profile_path in result.output:
+        _fail("codex_adapter_result_invalid")
+    if not result.pipes_closed:
+        _fail("codex_adapter_pipe_cleanup_failed")
+    if result.kill_sent and not result.term_sent:
+        _fail("codex_adapter_result_invalid")
+    if result.kill_sent and (
+        result.kill_timestamp - result.term_timestamp > policy.term_grace_seconds
+    ):
+        _fail("codex_adapter_timeout")
+    if result.term_sent:
+        cleanup_start = result.kill_timestamp if result.kill_sent else result.term_timestamp
+        signal_grace = policy.kill_grace_seconds if result.kill_sent else policy.term_grace_seconds
+        if (
+            result.pipe_close_timestamp - cleanup_start
+            > signal_grace + policy.pipe_close_grace_seconds
+        ):
+            _fail("codex_adapter_pipe_cleanup_failed")
+    if result.pipe_close_timestamp > request.monotonic_deadline or any(
+        item.monotonic_timestamp > request.monotonic_deadline for item in result.inventories
+    ):
+        _fail("codex_adapter_timeout")
+    _validate_inventories_v1(result.inventories, policy.inventory_quiescence_seconds)
+    if result.error_code is not None:
+        _fail(result.error_code)
 
 
 __all__ = [
@@ -1261,6 +1362,8 @@ __all__ = [
     "CODEX_LINUX_X86_64_TARGET",
     "CODEX_MACOS_V2_HOST",
     "CODEX_V3_ROLES",
+    "CODEX_VERSION_OUTPUT_PATTERN",
+    "CODEX_VERSION_PROBE_ARGS",
     "REQUEST_SCHEMA_VERSIONS_ATTRIBUTE",
     "STABLE_ERROR_CODES",
     "AgentIsolationError",
@@ -1281,16 +1384,20 @@ __all__ = [
     "canonical_bytes",
     "canonical_sha256",
     "close_staged_linux_executable",
+    "codex_version_probe",
     "is_supported_codex_version_output",
     "new_run_nonce",
     "parse_release_tag",
     "parse_version_output",
+    "require_adapter_request_schema",
     "stage_linux_executable",
     "validate_adapter",
     "validate_codex_harness_binding",
     "validate_prepared",
     "validate_prepared_v2",
+    "validate_prepared_v3",
     "validate_result",
     "validate_result_evidence",
+    "validate_result_evidence_v3",
     "validate_result_v2",
 ]

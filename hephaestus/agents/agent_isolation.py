@@ -65,6 +65,8 @@ _EXECUTABLE_COPY_CHUNK_SIZE = 1024 * 1024
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _ENTRY_POINT_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})?\Z")
 _LOOPBACK_RE = re.compile(r"127\.0\.0\.1:([1-9][0-9]{0,4})\Z")
+_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
+_VERSION_PATTERN_MAX_LENGTH = 256
 
 _FILE_IDENTITY_LENGTH = 6
 FileIdentity = tuple[int, int, int, int, int, int]
@@ -224,6 +226,27 @@ def _require_frozen_record(value: object, field_name: str) -> None:
         raise TypeError(f"{field_name} must be frozen")
 
 
+def _require_ref(value: object, field_name: str) -> None:
+    if type(value) is not str or _REF_RE.fullmatch(value) is None:
+        raise ValueError(f"{field_name} must be a canonical image reference")
+
+
+def _require_entry_point_name(value: object) -> None:
+    if type(value) is not str or _ENTRY_POINT_RE.fullmatch(value) is None:
+        raise TypeError("entry_point_name must be a valid entry point name")
+
+
+def _require_version_pattern(value: object) -> None:
+    _require_string(value, "harness_version_output_pattern")
+    pattern = cast(str, value)
+    if len(pattern) > _VERSION_PATTERN_MAX_LENGTH:
+        raise ValueError("harness_version_output_pattern is too long")
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        raise ValueError("harness_version_output_pattern does not compile") from exc
+
+
 def _canonical_value(value: object) -> object:
     if is_dataclass(value) and not isinstance(value, type):
         parameters = getattr(type(value), "__dataclass_params__", None)
@@ -306,6 +329,12 @@ def adapter_accepts_request_schema(adapter: object, version: int) -> bool:
     return _is_exact_int(version) and version in declared
 
 
+def require_adapter_request_schema(adapter: object, version: int) -> None:
+    """Raise AgentIsolationError when the adapter does not declare *version*."""
+    if not adapter_accepts_request_schema(adapter, version):
+        raise AgentIsolationError("agent_isolation_unsupported_schema")
+
+
 @dataclass(frozen=True, slots=True)
 class IsolationRequestV3:
     """Bind the accepted version-3 harness-agnostic request field set.
@@ -318,11 +347,14 @@ class IsolationRequestV3:
 
     schema_version: int
     run_nonce: str
+    entry_point_name: str
     adapter_api_version: int
     package_version: str
     deployment_lock_digest: str
     wheel_digest: str
     installed_tree_digest: str
+    guest_image_ref: str
+    guest_image_digest: str
     repository: str
     issue: int
     role: str
@@ -339,10 +371,17 @@ class IsolationRequestV3:
     harness_id: str
     harness_version: str
     harness_asset: str
+    harness_version_probe: tuple[str, ...]
+    harness_version_output_pattern: str
     harness_config_overrides: tuple[tuple[str, str], ...]
+    executable_platform: str
+    executable_target: str
     executable_path: str
     executable_digest: str
     executable_file_identity: FileIdentity
+    model: str
+    session: str
+    session_identity_digest: str
     relay_socket_guest_path: str
     relay_socket_host_binding: tuple[str, str]
     forwarder_executable_path: str
@@ -352,14 +391,15 @@ class IsolationRequestV3:
     token_delivery: str
     policy: object
     policy_digest: str
-    receipt: object
-    receipt_digest: str
+    git_receipt: object
+    git_receipt_digest: str
     lo_bringup: bool = True
 
     def __post_init__(self) -> None:  # noqa: C901 - one flat validation pass
         """Validate the accepted version-3 request."""
         _require_schema_version_v3(self.schema_version)
         _require_nonce(self.run_nonce, "run_nonce")
+        _require_entry_point_name(self.entry_point_name)
         if not _is_exact_int(self.adapter_api_version) or self.adapter_api_version != 1:
             raise TypeError("adapter_api_version must be integer 1")
         _require_string(self.package_version, "package_version")
@@ -367,15 +407,18 @@ class IsolationRequestV3:
             "deployment_lock_digest",
             "wheel_digest",
             "installed_tree_digest",
+            "guest_image_digest",
             "command_digest",
             "environment_digest",
             "prompt_digest",
             "executable_digest",
             "forwarder_executable_digest",
+            "session_identity_digest",
             "policy_digest",
-            "receipt_digest",
+            "git_receipt_digest",
         ):
             _require_digest(getattr(self, name), name)
+        _require_ref(self.guest_image_ref, "guest_image_ref")
         _require_string(self.repository, "repository")
         if not _is_exact_int(self.issue) or self.issue <= 0:
             raise TypeError("issue must be a positive integer")
@@ -399,9 +442,32 @@ class IsolationRequestV3:
         _require_harness_id(self.harness_id)
         _require_string(self.harness_version, "harness_version")
         _require_string(self.harness_asset, "harness_asset")
+        _require_string_tuple(self.harness_version_probe, "harness_version_probe")
+        if not self.harness_version_probe:
+            raise ValueError("harness_version_probe must not be empty")
+        _require_absolute_path(self.harness_version_probe[0], "harness_version_probe")
+        _require_version_pattern(self.harness_version_output_pattern)
         _require_ordered_pairs(self.harness_config_overrides, "harness_config_overrides")
+        if self.executable_platform != "linux":
+            raise ValueError("executable_platform must be linux")
+        if self.executable_target not in _ELF_E_MACHINE_BY_TARGET:
+            raise ValueError("executable_target is not supported")
         _require_absolute_path(self.executable_path, "executable_path")
+        if self.harness_version_probe[0] != self.executable_path:
+            raise ValueError("harness_version_probe must start with executable_path")
         _require_file_identity(self.executable_file_identity, "executable_file_identity")
+        _require_string(self.model, "model", allow_empty=True)
+        _require_string(self.session, "session")
+        identity = (
+            self.repository,
+            self.issue,
+            self.role,
+            self.worktree_identity,
+            self.model,
+            self.session,
+        )
+        if canonical_sha256(identity) != self.session_identity_digest:
+            raise ValueError("session_identity_digest does not match the bound identity")
         _require_absolute_path(self.relay_socket_guest_path, "relay_socket_guest_path")
         _require_relay_socket_binding(self.relay_socket_host_binding, "relay_socket_host_binding")
         _require_absolute_path(self.forwarder_executable_path, "forwarder_executable_path")
@@ -411,9 +477,9 @@ class IsolationRequestV3:
         _require_frozen_record(self.policy, "policy")
         if canonical_sha256(self.policy) != self.policy_digest:
             raise ValueError("policy_digest does not match policy")
-        _require_frozen_record(self.receipt, "receipt")
-        if canonical_sha256(self.receipt) != self.receipt_digest:
-            raise ValueError("receipt_digest does not match receipt")
+        _require_frozen_record(self.git_receipt, "git_receipt")
+        if canonical_sha256(self.git_receipt) != self.git_receipt_digest:
+            raise ValueError("git_receipt_digest does not match git_receipt")
         if self.worktree_path != self.worktree_identity:
             raise ValueError("worktree_path must equal worktree_identity")
         if type(self.lo_bringup) is not bool:
@@ -437,4 +503,5 @@ __all__ = [
     "canonical_bytes",
     "canonical_sha256",
     "new_run_nonce",
+    "require_adapter_request_schema",
 ]
