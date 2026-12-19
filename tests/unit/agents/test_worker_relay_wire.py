@@ -696,6 +696,34 @@ def test_relay_launcher_rejects_empty_credential_and_restart(relay_root: Path) -
     assert not socket_path.parent.exists()
 
 
+def test_forwarder_measurement_stops_hashing_an_oversized_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An oversized replacement forwarder is not hashed past the locked size."""
+    forwarder = tmp_path / "forwarder-oversized"
+    prefix = b"a" * 64
+    forwarder.write_bytes(prefix + b"b" * (1024 * 1024))
+    forwarder.chmod(0o700)
+    reads: list[int] = []
+    real_pread = os.pread
+
+    def observe(descriptor: int, size: int, offset: int) -> bytes:
+        reads.append(size)
+        return real_pread(descriptor, size, offset)
+
+    monkeypatch.setattr(os, "pread", observe)
+
+    with pytest.raises(CodexIsolationError, match="codex_adapter_request_mismatch"):
+        worker_codex._measure_forwarder_identity(
+            str(forwarder),
+            expected_digest=hashlib.sha256(prefix).hexdigest(),
+            expected_size=len(prefix),
+        )
+
+    assert sum(reads) <= len(prefix) + 1
+
+
 def test_forwarder_measurement_rejects_a_symlink(tmp_path: Path) -> None:
     """The staged forwarder is measured through a no-follow descriptor."""
     target = tmp_path / "forwarder-target"
