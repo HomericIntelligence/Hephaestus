@@ -666,6 +666,27 @@ def test_v3_preserved_state_scan_runs_without_authentication_patterns(
     assert (Path(request.worktree_path) / "note.txt").read_text(encoding="utf-8") == "clean state\n"
 
 
+@dataclass(frozen=True, slots=True)
+class _ForeignV3Policy:
+    """One frozen policy record that is not a Codex execution policy."""
+
+    read_only_mounts: tuple[str, ...] = ()
+
+
+def test_v3_profile_policy_rejects_a_non_codex_policy_type(tmp_path: Path) -> None:
+    """A V3 request with a foreign frozen policy fails with a stable code."""
+    request, _executable = _v3_request(tmp_path)
+    foreign = _ForeignV3Policy()
+    request = replace(
+        request,
+        policy=foreign,
+        policy_digest=canonical_sha256(foreign),
+    )
+
+    with pytest.raises(CodexIsolationError, match="codex_adapter_protocol_mismatch"):
+        agent_runtime._validate_codex_profile_policy_v3(request)
+
+
 def test_v3_profile_policy_rejects_a_transient_auth_mount(tmp_path: Path) -> None:
     """The V3 policy cannot mount a transient authentication path."""
     request, _executable = _v3_request(tmp_path)

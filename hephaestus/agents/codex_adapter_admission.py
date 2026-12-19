@@ -3055,7 +3055,9 @@ class _IsolatedAdapter:
             request_deadline = time.monotonic() + _ISOLATED_ADAPTER_CONTROL_SECONDS
         transport_deadline = float(request_deadline)
         grace_policy: CodexExecutionPolicyV1 | None = None
-        if type(request) is CodexIsolationRequestV1 or type(request) is IsolationRequestV3:
+        if type(request) is CodexIsolationRequestV1 or (
+            type(request) is IsolationRequestV3 and type(request.policy) is CodexExecutionPolicyV1
+        ):
             grace_policy = cast(CodexExecutionPolicyV1, request.policy)
         if grace_policy is not None:
             # Keep terminal control available after the unchanged execution deadline.

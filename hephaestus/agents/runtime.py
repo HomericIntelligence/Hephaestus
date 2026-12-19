@@ -2908,7 +2908,10 @@ def _validate_codex_profile_policy(request: CodexIsolationRequestV1 | IsolationR
 def _validate_codex_profile_policy_v3(request: IsolationRequestV3) -> None:
     """Require the exact V3 profile policy without the transient auth path."""
     profile = Path(request.private_profile_path)
-    policy = cast(CodexExecutionPolicyV1, request.policy)
+    policy_object = request.policy
+    if type(policy_object) is not CodexExecutionPolicyV1:
+        raise CodexIsolationError("codex_adapter_protocol_mismatch")
+    policy = policy_object
     expected_read_only, expected_read_write = _codex_profile_policy_paths(
         profile,
         request.run_nonce,

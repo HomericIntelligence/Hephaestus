@@ -16,7 +16,11 @@ import hephaestus.agents.codex_adapter_admission as codex_adapter_admission
 import hephaestus.agents.runtime as agent_runtime
 import hephaestus.automation.pipeline.codex_worktree_boundary as codex_worktree_boundary
 from hephaestus.agents.agent_isolation import AgentIsolationError
-from hephaestus.agents.agent_isolation_relay import IsolationRelayServer, RelayServerBinding
+from hephaestus.agents.agent_isolation_relay import (
+    RELAY_SOCKET_PATH_MAX_BYTES,
+    IsolationRelayServer,
+    RelayServerBinding,
+)
 from hephaestus.agents.codex_isolation import (
     CODEX_HARNESS_ID,
     CODEX_VERSION_OUTPUT_PATTERN,
@@ -62,9 +66,6 @@ _CODEX_IMPLEMENTATION_INVENTORY_QUIESCENCE_SECONDS = 1.0
 
 _CODEX_IMPLEMENTATION_PROVIDER_RELAY = "vsock://2:443"
 
-# Bound from the relay server contract (`relay_server.py`).
-_RELAY_SOCKET_PATH_MAX_BYTES = 100
-
 # The V3 execution policy marker for the host-mounted relay. The adapter does
 # not read this value; the V3 request carries the relay binding instead.
 _CODEX_V3_PROVIDER_RELAY_MARKER = "host-relay"
@@ -95,8 +96,13 @@ def _relay_runtime_root() -> str:
     raise CodexIsolationError("codex_adapter_initialization_failed")
 
 
-def _measure_forwarder_identity(path: str) -> tuple[int, int, int, int, int, int]:
-    """Measure one staged forwarder through a held no-follow descriptor."""
+def _measure_forwarder_identity(
+    path: str,
+    *,
+    expected_digest: str,
+    expected_size: int,
+) -> tuple[int, int, int, int, int, int]:
+    """Measure and verify one staged forwarder through a no-follow descriptor."""
     if not os.path.isabs(path):
         raise CodexIsolationError("codex_adapter_initialization_failed")
     descriptor = -1
@@ -106,9 +112,22 @@ def _measure_forwarder_identity(path: str) -> tuple[int, int, int, int, int, int
             os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
         )
         status = os.fstat(descriptor)
-        if not stat.S_ISREG(status.st_mode):
+        if not stat.S_ISREG(status.st_mode) or status.st_mode & 0o111 == 0:
             raise CodexIsolationError("codex_adapter_initialization_failed")
-        return agent_runtime._codex_file_fingerprint(status)
+        fingerprint = agent_runtime._codex_file_fingerprint(status)
+        digest = hashlib.sha256()
+        offset = 0
+        while chunk := os.pread(descriptor, 1024 * 1024, offset):
+            digest.update(chunk)
+            offset += len(chunk)
+        opened = os.fstat(descriptor)
+        if (
+            agent_runtime._codex_file_fingerprint(opened) != fingerprint
+            or opened.st_size != expected_size
+            or digest.hexdigest() != expected_digest
+        ):
+            raise CodexIsolationError("codex_adapter_request_mismatch")
+        return fingerprint
     except CodexIsolationError:
         raise
     except OSError:
@@ -558,9 +577,13 @@ def _codex_implementation_request(
     monotonic_deadline = time.monotonic() + job.timeout_s if deadline_s is None else deadline_s
     if isinstance(lock, codex_adapter_admission.CodexAdapterDeploymentLockV3):
         relay_token = new_run_nonce()
-        forwarder_identity = _measure_forwarder_identity(lock.forwarder_path)
+        forwarder_identity = _measure_forwarder_identity(
+            lock.forwarder_path,
+            expected_digest=lock.forwarder_sha256,
+            expected_size=lock.forwarder_executable_size,
+        )
         relay_socket = f"{_relay_runtime_root()}/hephaestus-relay-{relay_token[:24]}/relay.sock"
-        if len(relay_socket.encode("utf-8")) > _RELAY_SOCKET_PATH_MAX_BYTES:
+        if len(relay_socket.encode("utf-8")) > RELAY_SOCKET_PATH_MAX_BYTES:
             raise CodexIsolationError("codex_adapter_initialization_failed")
         return IsolationRequestV3(
             schema_version=3,

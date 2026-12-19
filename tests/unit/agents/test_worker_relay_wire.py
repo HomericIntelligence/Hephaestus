@@ -695,11 +695,72 @@ def test_forwarder_measurement_rejects_a_symlink(tmp_path: Path) -> None:
     """The staged forwarder is measured through a no-follow descriptor."""
     target = tmp_path / "forwarder-target"
     target.write_bytes(b"forwarder")
+    target.chmod(0o700)
     link = tmp_path / "forwarder-link"
     link.symlink_to(target)
 
     with pytest.raises(CodexIsolationError, match="codex_adapter_initialization_failed"):
-        worker_codex._measure_forwarder_identity(str(link))
+        worker_codex._measure_forwarder_identity(
+            str(link),
+            expected_digest=hashlib.sha256(target.read_bytes()).hexdigest(),
+            expected_size=target.stat().st_size,
+        )
+
+
+def test_forwarder_measurement_checks_lock_digest_and_size(tmp_path: Path) -> None:
+    """The staged forwarder must still match the locked digest and size."""
+    forwarder = tmp_path / "forwarder"
+    forwarder.write_bytes(b"forwarder-bytes")
+    forwarder.chmod(0o700)
+    digest = hashlib.sha256(forwarder.read_bytes()).hexdigest()
+    size = forwarder.stat().st_size
+
+    identity = worker_codex._measure_forwarder_identity(
+        str(forwarder),
+        expected_digest=digest,
+        expected_size=size,
+    )
+    status = forwarder.stat()
+    assert identity == (
+        status.st_dev,
+        status.st_ino,
+        status.st_mode,
+        status.st_uid,
+        status.st_size,
+        status.st_mtime_ns,
+    )
+    with pytest.raises(CodexIsolationError, match="codex_adapter_request_mismatch"):
+        worker_codex._measure_forwarder_identity(
+            str(forwarder),
+            expected_digest="0" * 64,
+            expected_size=size,
+        )
+    with pytest.raises(CodexIsolationError, match="codex_adapter_request_mismatch"):
+        worker_codex._measure_forwarder_identity(
+            str(forwarder),
+            expected_digest=digest,
+            expected_size=size + 1,
+        )
+
+
+def test_relay_close_before_start_does_not_touch_the_socket_path(relay_root: Path) -> None:
+    """A relay that never started does not remove files at the bound path."""
+    socket_path = relay_root / "existing" / "relay.sock"
+    socket_path.parent.mkdir(mode=0o700)
+    socket_path.write_text("keep", encoding="utf-8")
+    relay = IsolationRelayServer(
+        RelayServerBinding(
+            socket_path=str(socket_path),
+            nonce="a" * 64,
+            endpoint="https://api.openai.com",
+            max_body_bytes=1024,
+        )
+    )
+
+    relay.close()
+
+    assert socket_path.read_text(encoding="utf-8") == "keep"
+    assert socket_path.parent.is_dir()
 
 
 def test_relay_launcher_rejects_an_overlong_socket_path(tmp_path: Path) -> None:

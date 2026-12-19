@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import select
 import stat
@@ -19,6 +20,8 @@ import sys
 import time
 from dataclasses import dataclass
 from typing import IO, cast
+
+logger = logging.getLogger(__name__)
 
 _START_TIMEOUT_SECONDS = 10.0
 _STOP_TIMEOUT_SECONDS = 5.0
@@ -89,6 +92,8 @@ class IsolationRelayServer:
         self._start_timeout = start_timeout
         self._stop_timeout = stop_timeout
         self._process: subprocess.Popen[bytes] | None = None
+        self._spawned = False
+        self._owned_directory = False
         environment = {"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
         if installed_tree_root is not None:
             environment["PYTHONPATH"] = installed_tree_root
@@ -123,6 +128,7 @@ class IsolationRelayServer:
         except OSError as exc:
             self._cleanup_directory()
             raise RelayServerError("relay_spawn_failed") from exc
+        self._spawned = True
         stdin = cast(IO[bytes], process.stdin)
         stdout = cast(IO[bytes], process.stdout)
         try:
@@ -142,12 +148,13 @@ class IsolationRelayServer:
         self._process = process
 
     def close(self) -> None:
-        """Stop the server and remove the socket directory it used."""
+        """Stop the server and remove the socket path and per-run directory."""
         process = self._process
         self._process = None
         if process is not None:
             self._terminate(process)
-        self._cleanup_directory()
+        if self._spawned or self._owned_directory:
+            self._cleanup_directory()
 
     def _prepare_directory(self) -> None:
         parent = os.path.dirname(self._binding.socket_path)
@@ -162,6 +169,7 @@ class IsolationRelayServer:
                     raise RelayServerError("relay_socket_directory_invalid")
             else:
                 os.mkdir(parent, 0o700)
+                self._owned_directory = True
         except OSError as exc:
             raise RelayServerError("relay_socket_directory_invalid") from exc
 
@@ -197,8 +205,22 @@ class IsolationRelayServer:
                     stream.close()
 
     def _cleanup_directory(self) -> None:
-        with contextlib.suppress(OSError):
-            if os.path.lexists(self._binding.socket_path):
-                os.unlink(self._binding.socket_path)
-        with contextlib.suppress(OSError):
-            os.rmdir(os.path.dirname(self._binding.socket_path))
+        socket_path = self._binding.socket_path
+        parent = os.path.dirname(socket_path)
+        spawned = self._spawned
+        owned = self._owned_directory
+        self._spawned = False
+        self._owned_directory = False
+        if spawned:
+            try:
+                if os.path.lexists(socket_path):
+                    os.unlink(socket_path)
+            except OSError as exc:
+                logger.warning("could not remove relay socket %s: %s", socket_path, exc)
+        if owned or spawned:
+            try:
+                os.rmdir(parent)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("could not remove relay socket directory %s: %s", parent, exc)
