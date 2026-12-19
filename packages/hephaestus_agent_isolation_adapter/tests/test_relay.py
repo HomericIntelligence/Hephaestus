@@ -72,7 +72,8 @@ def test_relay_clears_the_credential_on_failure() -> None:
         "https://provider.example.invalid:99999/v1/messages",
         "https://provider.example.invalid/" + "a" * 300,
         "https://PLACEHOLDER.invalid/provider",
-        "https://provider.example.invalid/" + "é" * 230,
+        "https://provider.example.invalid/"
+        + "é" * (256 - len("https://provider.example.invalid/")),
     ],
     ids=(
         "port-zero",
