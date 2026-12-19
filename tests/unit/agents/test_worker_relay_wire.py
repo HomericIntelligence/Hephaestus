@@ -18,13 +18,12 @@ from typing import Any, cast
 
 import pytest
 
-import hephaestus.agents.agent_isolation as agent_isolation_module
-import hephaestus.agents.codex_adapter_admission as admission_module
 from hephaestus.agents import agent_isolation_relay as relay_module, runtime as agent_runtime
 from hephaestus.agents.agent_isolation import (
     ISOLATION_RELAY_GUEST_LISTENER,
     ISOLATION_RELAY_GUEST_SOCKET,
     RELAY_TOKEN_DELIVERY,
+    adapter_accepts_request_schema,
 )
 from hephaestus.agents.agent_isolation_relay import (
     IsolationRelayServer,
@@ -34,6 +33,8 @@ from hephaestus.agents.agent_isolation_relay import (
 from hephaestus.agents.codex_adapter_admission import (
     CodexAdapterAdmission,
     CodexAdapterDeploymentLockV3,
+    _default_importer,
+    _VerifiedInstalledTree,
 )
 from hephaestus.agents.codex_isolation import (
     CODEX_VERSION_OUTPUT_PATTERN,
@@ -882,15 +883,13 @@ def test_isolated_bridge_exposes_accepted_schema_versions(
         "    def destroy(self, prepared): return None\n"
         "def factory(): return Adapter()\n"
     )
-    tree = admission_module._VerifiedInstalledTree(
+    tree = _VerifiedInstalledTree(
         root=tmp_path,
         files={"example_adapter/__init__.py": source.encode()},
     )
-    factory = cast(Any, admission_module._default_importer(tree, "example_adapter", "factory"))
+    factory = cast(Any, _default_importer(tree, "example_adapter", "factory"))
     adapter = factory()
 
     assert getattr(adapter, "ACCEPTED_REQUEST_SCHEMA_VERSIONS", None) == expected
-    assert agent_isolation_module.adapter_accepts_request_schema(adapter, 3) is (
-        expected is not None and 3 in expected
-    )
+    assert adapter_accepts_request_schema(adapter, 3) is (expected is not None and 3 in expected)
     assert relay_module.RELAY_SOCKET_PATH_MAX_BYTES == 100
