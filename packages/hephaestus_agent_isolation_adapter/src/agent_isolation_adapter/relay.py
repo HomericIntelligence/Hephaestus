@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from typing import Self
 
 _NONCE_RE = re.compile(r"[0-9a-f]{32,128}\Z")
-_URL_RE = re.compile(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[^\s]*)?\Z")
+_URL_MAX_LENGTH = 256
+_URL_RE = re.compile(r"https://([A-Za-z0-9.-]+)(?::([1-9][0-9]{0,4}))?(?:/[^\s]*)?\Z")
 _MAX_BODY_BYTES = 1024 * 1024
 
 
@@ -32,7 +33,14 @@ class RelayPolicy:
         if not self.allowed_endpoints:
             raise RelayError("relay_allowlist_empty")
         for endpoint in self.allowed_endpoints:
-            if not isinstance(endpoint, str) or _URL_RE.fullmatch(endpoint) is None:
+            if (
+                not isinstance(endpoint, str)
+                or len(endpoint) > _URL_MAX_LENGTH
+                or endpoint.count("https://") != 1
+            ):
+                raise RelayError("relay_endpoint_invalid")
+            match = _URL_RE.fullmatch(endpoint)
+            if match is None or (match.group(2) is not None and int(match.group(2)) > 65535):
                 raise RelayError("relay_endpoint_invalid")
         if not isinstance(self.max_body_bytes, int) or isinstance(self.max_body_bytes, bool):
             raise RelayError("relay_body_limit_invalid")

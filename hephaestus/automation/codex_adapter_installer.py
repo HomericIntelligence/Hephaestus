@@ -72,7 +72,7 @@ _MAX_CATALOG_BYTES = 64 * 1024
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _TEXT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
-_RELAY_ENDPOINT_RE = re.compile(r"https://[A-Za-z0-9.-]+(?::([1-9][0-9]{0,4}))?(?:/[^\s]*)?")
+_RELAY_ENDPOINT_RE = re.compile(r"https://([A-Za-z0-9.-]+)(?::([1-9][0-9]{0,4}))?(?:/[^\s]*)?")
 _RELAY_ENDPOINT_MAX_LENGTH = 256
 _ARCHIVE_SUFFIX = ".whl"
 
@@ -121,7 +121,11 @@ def _relay_endpoint_validator(value: object, label: str) -> str:
     ):
         raise LinuxAdapterInstallError(f"{label} is invalid")
     match = _RELAY_ENDPOINT_RE.fullmatch(value)
-    if match is None or (match.group(1) is not None and int(match.group(1)) > 65535):
+    if (
+        match is None
+        or match.group(1).lower().startswith("placeholder")
+        or (match.group(2) is not None and int(match.group(2)) > 65535)
+    ):
         raise LinuxAdapterInstallError(f"{label} is invalid")
     return value
 
@@ -649,8 +653,15 @@ def stage_forwarder(catalog: LinuxReleaseCatalog, staging_root: Path) -> StagedF
         destination.chmod(0o755)
         size = destination.stat().st_size
     except LinuxAdapterInstallError:
-        if destination.exists() and not destination.is_symlink():
-            destination.unlink(missing_ok=True)
+        if destination.is_symlink() or destination.exists():
+            try:
+                destination.unlink()
+            except OSError as exc:
+                logger.warning(
+                    "could not remove the failed forwarder extraction at %s: %s",
+                    destination,
+                    exc,
+                )
         raise
     if size <= 0:
         destination.unlink(missing_ok=True)

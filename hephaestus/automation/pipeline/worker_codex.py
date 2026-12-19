@@ -117,13 +117,18 @@ def _measure_forwarder_identity(
         fingerprint = agent_runtime._codex_file_fingerprint(status)
         digest = hashlib.sha256()
         offset = 0
-        while chunk := os.pread(descriptor, 1024 * 1024, offset):
+        while offset <= expected_size:
+            remaining = expected_size + 1 - offset
+            chunk = os.pread(descriptor, min(1024 * 1024, remaining), offset)
+            if not chunk:
+                break
             digest.update(chunk)
             offset += len(chunk)
         opened = os.fstat(descriptor)
         if (
             agent_runtime._codex_file_fingerprint(opened) != fingerprint
             or opened.st_size != expected_size
+            or offset != expected_size
             or digest.hexdigest() != expected_digest
         ):
             raise CodexIsolationError("codex_adapter_request_mismatch")

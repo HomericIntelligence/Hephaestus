@@ -381,10 +381,10 @@ class PodmanIsolationAdapter:
 
     def _create_v3(self, request: IsolationRequestV3, name: str) -> None:
         """Create the forwarder-entrypoint guest container for one V3 request."""
-        self._verify_local_guest_image(request)
         policy = request.policy
         if not isinstance(policy, CodexExecutionPolicyV1):
             raise AdapterError("request_mismatch")
+        self._verify_local_guest_image(request)
         mount_args: list[str] = []
         mount_args.extend(_mount_args(policy.read_only_mounts, False))
         mount_args.extend(_mount_args(policy.read_write_mounts, True))

@@ -567,7 +567,8 @@ def test_invoke_v3_refuses_a_non_codex_policy(tmp_path, monkeypatch) -> None:
     class _OtherPolicy:
         marker: str = "other"
 
-    monkeypatch.setattr(lifecycle_module, "subprocess", _fake_subprocess())
+    calls = []
+    monkeypatch.setattr(lifecycle_module, "subprocess", _capturing_fake(calls))
     request = _v3_request(tmp_path)
     other_policy = _OtherPolicy()
     request = replace(
@@ -581,3 +582,6 @@ def test_invoke_v3_refuses_a_non_codex_policy(tmp_path, monkeypatch) -> None:
     result = adapter.invoke(prepared, "")
 
     assert result.error_code == "codex_adapter_launch_failed"
+    assert calls[0] == [request.executable_path, "--version"]
+    assert not any("image" in call for call in calls)
+    assert not any("create" in call for call in calls)

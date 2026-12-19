@@ -18,7 +18,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, make_dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -2937,9 +2937,14 @@ def _v3_deployment(
     tmp_path: Path,
     *,
     version_output: str = "codex-cli 0.172.0",
+    executable_bytes: bytes | None = None,
 ) -> tuple[Path, str, dict[str, Any]]:
     """Build one V3 Linux host-Codex deployment with a staged forwarder."""
-    lock, _digest, payload = _v2_deployment(tmp_path, version_output=version_output)
+    lock, _digest, payload = _v2_deployment(
+        tmp_path,
+        version_output=version_output,
+        executable_bytes=executable_bytes,
+    )
     forwarder = lock.parent / "forwarder"
     forwarder.write_bytes(b"\x7fELF\x02\x01" + b"\0" * 12 + b"\xb7\0" + b"\0" * 44)
     forwarder.chmod(0o700)
@@ -3070,8 +3075,25 @@ def test_v3_lock_rejects_a_non_canonical_guest_image_ref(tmp_path: Path, ref: st
         "https://api.openai.com https://api.openai.com",
         "https://api.openai.com/xhttps://y",
         "https://api.openai.com/v1 ",
+        "https://api.openai.com:0",
+        "https://api.openai.com:65536",
+        "https://api.openai.com:99999",
+        "https://PLACEHOLDER.invalid",
+        "https://api.openai.com/" + "a" * 300,
     ],
-    ids=("http", "no-scheme", "empty-host", "two-endpoints", "embedded-scheme", "trailing-space"),
+    ids=(
+        "http",
+        "no-scheme",
+        "empty-host",
+        "two-endpoints",
+        "embedded-scheme",
+        "trailing-space",
+        "port-zero",
+        "port-over-65535",
+        "port-five-digits",
+        "placeholder-host",
+        "over-length",
+    ),
 )
 def test_v3_lock_rejects_a_bad_relay_endpoint(tmp_path: Path, endpoint: str) -> None:
     """The relay endpoint is exactly one https:// URL."""
@@ -3130,6 +3152,63 @@ def test_v3_lock_rejects_a_non_executable_forwarder(tmp_path: Path) -> None:
 
     with pytest.raises(module.CodexAdapterAdmissionError, match="host forwarder"):
         _v3_admit(module, lock, _sha256(lock))
+
+
+def test_v3_admission_rejects_a_staging_elf_from_a_different_arch(tmp_path: Path) -> None:
+    """A Linux V3 lock refuses an AArch64 ELF executable."""
+    lock, digest, _payload = _v3_deployment(
+        tmp_path,
+        executable_bytes=b"\x7fELF\x02\x01" + b"\0" * 12 + b"\xb7\0" + b"\0" * 44,
+    )
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError, match="not a valid ELF"):
+        _v3_admit(module, lock, digest)
+
+
+def test_v3_admission_rejects_a_symlinked_forwarder(tmp_path: Path) -> None:
+    """A V3 lock rejects a host forwarder path that is a symbolic link."""
+    lock, _digest, payload = _v3_deployment(tmp_path)
+    forwarder = Path(payload["forwarder_path"])
+    link = forwarder.with_name("forwarder-link")
+    link.symlink_to(forwarder)
+    payload["forwarder_path"] = str(link)
+    lock.write_bytes(_canonical(payload))
+    module = _module()
+
+    with pytest.raises(module.CodexAdapterAdmissionError):
+        _v3_admit(module, lock, _sha256(lock))
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "cap"),
+    [
+        pytest.param("https://api.openai.com", 1, id="cap-one"),
+        pytest.param("https://api.openai.com/v1/responses", 1048576, id="cap-one-mib"),
+        pytest.param("https://api.openai.com:65535/v1", 1024, id="max-port"),
+        pytest.param(
+            "https://api.openai.com/" + "a" * (256 - len("https://api.openai.com/")),
+            1024,
+            id="max-length",
+        ),
+    ],
+)
+def test_v3_lock_accepts_relay_endpoint_and_cap_boundaries(
+    tmp_path: Path,
+    endpoint: str,
+    cap: int,
+) -> None:
+    """The relay endpoint and body cap accept their documented bounds."""
+    lock, _digest, payload = _v3_deployment(tmp_path)
+    payload["relay_endpoint"] = endpoint
+    payload["relay_max_body_bytes"] = cap
+    lock.write_bytes(_canonical(payload))
+    module = _module()
+
+    admitted = _v3_admit(module, lock, _sha256(lock))
+
+    assert admitted.lock.relay_endpoint == endpoint
+    assert admitted.lock.relay_max_body_bytes == cap
 
 
 def test_v3_release_identity_and_asset_name_match_the_host_executable(tmp_path: Path) -> None:
@@ -3211,6 +3290,18 @@ def test_bridge_admits_v3_request_with_nested_codex_records(tmp_path: Path) -> N
         request.relay_socket_host_binding[1],
         True,
     )
+
+
+def test_bridge_rejects_a_foreign_class_named_isolation_request_v3() -> None:
+    """A foreign dataclass with the accepted name is not encoded as a V3 request."""
+    module = _module()
+    foreign = make_dataclass("IsolationRequestV3", [], frozen=True)
+    foreign.__module__ = "example_adapter"
+
+    with pytest.raises(
+        module.CodexAdapterAdmissionError, match="isolated adapter value is invalid"
+    ):
+        module._encode_adapter_value(foreign())
 
 
 def test_bridge_still_rejects_a_foreign_dataclass(

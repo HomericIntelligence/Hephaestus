@@ -73,7 +73,7 @@ def _catalog(
     base_image_digest: str = "0" * 64,
     forwarder_image_ref: str = "PLACEHOLDER/achaean-relay-forwarder",
     forwarder_image_digest: str = "0" * 64,
-    relay_endpoint: str = "https://PLACEHOLDER.invalid",
+    relay_endpoint: str = "https://api.example.test",
     relay_max_body_bytes: int = 1048576,
 ) -> Path:
     """Write a valid canonical catalog next to the tests."""
@@ -779,6 +779,33 @@ def test_stage_forwarder_leaves_other_containers_alone_when_create_fails(
     assert not any(call[0] == "rm" for call in calls)
 
 
+def test_stage_forwarder_removes_a_dangling_symlink_after_copy_failure(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A failed copy that leaves a symbolic link removes the link before raising."""
+    from hephaestus.automation import codex_adapter_installer as installer
+
+    calls: list[tuple[str, ...]] = []
+
+    def _run(args, *, timeout):
+        calls.append(tuple(args))
+        if args[0] == "image":
+            return f"{_CONFIGURED_FORWARDER_REF}@sha256:{_CONFIGURED_FORWARDER_DIGEST}"
+        if args[0] == "cp":
+            Path(args[2]).symlink_to(tmp_path / "missing-forwarder-target")
+            return ""
+        return ""
+
+    monkeypatch.setattr(installer, "_podman_run", _run)
+    catalog, _, _ = installer.load_linux_release_catalog(_v3_catalog(tmp_path))
+    stage_root = tmp_path / "forwarder"
+    with pytest.raises(LinuxAdapterInstallError, match="extraction failed"):
+        installer.stage_forwarder(catalog, stage_root)
+    assert not (stage_root / "relay-forwarder").exists()
+    assert not (stage_root / "relay-forwarder").is_symlink()
+    assert any(call[0] == "rm" for call in calls)
+
+
 def test_stage_forwarder_refuses_an_existing_destination(monkeypatch, tmp_path: Path) -> None:
     """A pre-existing destination object is never overwritten."""
     from hephaestus.automation import codex_adapter_installer as installer
@@ -933,10 +960,11 @@ def test_install_adapter_without_a_forwarder_keeps_a_v2_lock(monkeypatch, tmp_pa
         ("relay_endpoint", "http://api.example.test"),
         ("relay_endpoint", "https://api.example.test/xhttps://y"),
         ("relay_endpoint", "https://api.example.test:99999"),
+        ("relay_endpoint", "https://PLACEHOLDER.invalid"),
         ("relay_max_body_bytes", 0),
         ("relay_max_body_bytes", 1048577),
     ],
-    ids=("http", "two-schemes", "bad-port", "zero-cap", "over-cap"),
+    ids=("http", "two-schemes", "bad-port", "placeholder-host", "zero-cap", "over-cap"),
 )
 def test_load_linux_release_catalog_rejects_a_bad_relay_binding(
     tmp_path: Path, field: str, value: object

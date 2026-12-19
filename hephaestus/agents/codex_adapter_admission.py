@@ -57,7 +57,8 @@ _VIRTUALIZATION_FRAMEWORK = Path("/System/Library/Frameworks/Virtualization.fram
 _ENTRY_POINT_NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})?\Z")
 _PYTHON_NAME_RE = re.compile(r"[A-Za-z_]\w*\Z")
 _WHEEL_TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.]*\Z")
-_RELAY_ENDPOINT_RE = re.compile(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[^\s]*)?\Z")
+_RELAY_ENDPOINT_MAX_LENGTH = 256
+_RELAY_ENDPOINT_RE = re.compile(r"https://([A-Za-z0-9.-]+)(?::([1-9][0-9]{0,4}))?(?:/[^\s]*)?")
 _ISOLATED_ADAPTER_STARTUP_SECONDS = 5.0
 _ISOLATED_ADAPTER_CONTROL_SECONDS = 5.0
 _ISOLATED_ADAPTER_CONTROL_FRAME_BYTES = 128 * 1024
@@ -506,8 +507,14 @@ def _validate_fixed_identity_v2(lock: CodexAdapterDeploymentLockV2) -> None:
 
 
 def _is_relay_endpoint(value: str) -> bool:
-    """Return whether the relay endpoint is exactly one https:// URL."""
-    return value.count("https://") == 1 and _RELAY_ENDPOINT_RE.fullmatch(value) is not None
+    """Return whether the relay endpoint is one bounded https:// URL."""
+    if len(value) > _RELAY_ENDPOINT_MAX_LENGTH or value.count("https://") != 1:
+        return False
+    match = _RELAY_ENDPOINT_RE.fullmatch(value)
+    if match is None or match.group(1).lower().startswith("placeholder"):
+        return False
+    port = match.group(2)
+    return port is None or int(port) <= 65535
 
 
 def _validate_fixed_identity_v3(lock: CodexAdapterDeploymentLockV3) -> None:
@@ -711,7 +718,11 @@ def _read_descriptor(descriptor: int, *, label: str) -> tuple[bytes, str]:
     return bytes(data), hashlib.sha256(data).hexdigest()
 
 
-def _read_locked_file(path: Path, *, label: str) -> tuple[bytes, str]:
+def _read_locked_file_with_metadata(
+    path: Path,
+    *,
+    label: str,
+) -> tuple[bytes, str, os.stat_result]:
     try:
         descriptor = _open_absolute_path(path, directory=False)
     except OSError as exc:
@@ -721,9 +732,30 @@ def _read_locked_file(path: Path, *, label: str) -> tuple[bytes, str]:
         current = os.stat(path, follow_symlinks=False)
         if (identity.st_dev, identity.st_ino) != (current.st_dev, current.st_ino):
             raise CodexAdapterAdmissionError(f"{label} identity changed")
-        return _read_descriptor(descriptor, label=label)
+        data, digest = _read_descriptor(descriptor, label=label)
+        opened = os.fstat(descriptor)
+        if (
+            opened.st_dev,
+            opened.st_ino,
+            opened.st_mode,
+            opened.st_size,
+            opened.st_mtime_ns,
+        ) != (
+            identity.st_dev,
+            identity.st_ino,
+            identity.st_mode,
+            identity.st_size,
+            identity.st_mtime_ns,
+        ):
+            raise CodexAdapterAdmissionError(f"{label} identity changed")
+        return data, digest, opened
     finally:
         os.close(descriptor)
+
+
+def _read_locked_file(path: Path, *, label: str) -> tuple[bytes, str]:
+    data, digest, _metadata = _read_locked_file_with_metadata(path, label=label)
+    return data, digest
 
 
 def _require_artifact(path: str, expected: str, *, label: str) -> bytes:
@@ -735,13 +767,14 @@ def _require_artifact(path: str, expected: str, *, label: str) -> bytes:
 
 def _require_forwarder_artifact(lock: CodexAdapterDeploymentLockV3) -> None:
     """Validate the locked host forwarder according to its digest, size, and mode."""
-    data = _require_artifact(lock.forwarder_path, lock.forwarder_sha256, label="host forwarder")
+    data, actual, metadata = _read_locked_file_with_metadata(
+        Path(lock.forwarder_path),
+        label="host forwarder",
+    )
+    if actual != lock.forwarder_sha256:
+        raise CodexAdapterAdmissionError("host forwarder digest does not match deployment lock")
     if len(data) != lock.forwarder_executable_size:
         raise CodexAdapterAdmissionError("host forwarder size does not match deployment lock")
-    try:
-        metadata = os.lstat(lock.forwarder_path)
-    except OSError as exc:
-        raise CodexAdapterAdmissionError("host forwarder is unavailable") from exc
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o111 == 0:
         raise CodexAdapterAdmissionError("host forwarder is not executable")
 
