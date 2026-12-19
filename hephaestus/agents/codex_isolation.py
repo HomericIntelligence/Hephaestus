@@ -29,6 +29,8 @@ from hephaestus.agents.agent_isolation import (
     AGENT_ISOLATION_API_VERSION,
     AGENT_ISOLATION_STABLE_ERROR_CODES,
     AGENT_ISOLATION_V3_SCHEMA_VERSION,
+    ISOLATION_RELAY_GUEST_LISTENER,
+    ISOLATION_RELAY_GUEST_SOCKET,
     LINUX_ARM64_MUSL_TARGET,
     LINUX_X86_64_MUSL_TARGET,
     RELAY_TOKEN_DELIVERY,
@@ -495,7 +497,9 @@ class CodexIsolationResultV1:
 class CodexIsolationAdapterV1(Protocol):
     """Supply the accepted version-1 adapter lifecycle."""
 
-    def prepare(self, request: CodexIsolationRequestV1) -> CodexIsolationPreparedV1:
+    def prepare(
+        self, request: CodexIsolationRequestV1 | IsolationRequestV3
+    ) -> CodexIsolationPreparedV1:
         """Prepare one credential-free guest."""
 
     def invoke(self, prepared: CodexIsolationPreparedV1, auth_path: str) -> CodexIsolationResultV1:
@@ -1369,6 +1373,8 @@ __all__ = [
     "CODEX_V3_ROLES",
     "CODEX_VERSION_OUTPUT_PATTERN",
     "CODEX_VERSION_PROBE_ARGS",
+    "ISOLATION_RELAY_GUEST_LISTENER",
+    "ISOLATION_RELAY_GUEST_SOCKET",
     "RELAY_TOKEN_DELIVERY",
     "REQUEST_SCHEMA_VERSIONS_ATTRIBUTE",
     "STABLE_ERROR_CODES",

@@ -78,10 +78,11 @@ lock. A catalog without a configured forwarder keeps the version-2 lock and
 logs one warning.
 
 The host relay is a subprocess the worker spawns (`python -m
-agent_isolation_adapter.relay_server`); the worker wiring is the remaining
-increment-2 slice. The worker creates one owner-only (0700) node-local
-directory and passes the socket path and configuration in one JSON document
-on stdin. The relay binds the nonce-named unix socket with mode 0600, writes
+agent_isolation_adapter.relay_server`). The worker starts it for each V3
+attempt and removes the per-run socket directory on teardown. The worker
+creates one owner-only (0700) node-local directory and passes the socket path
+and configuration in one JSON document on stdin. The relay binds the
+nonce-named unix socket with mode 0600, writes
 `ready` on stdout once the socket is bound, and reads the document from
 stdin. The provider credential stays in host memory: it travels only on
 stdin, is released only for the pinned endpoint and the armed nonce, and is

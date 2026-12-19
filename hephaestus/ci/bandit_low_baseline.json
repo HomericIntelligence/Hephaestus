@@ -1,5 +1,5 @@
 {
-  "generated_by": "PR #3936",
+  "generated_by": "issue #3996",
   "severity": "LOW",
   "counts": {
     "B101": 57,
@@ -8,11 +8,13 @@
     "B112": 1,
     "B311": 1,
     "B403": 3,
-    "B404": 100,
-    "B603": 65,
+    "B404": 101,
+    "B603": 66,
     "B607": 20
   },
   "files": {
+    "hephaestus/agents/agent_isolation_relay.py::B404": 1,
+    "hephaestus/agents/agent_isolation_relay.py::B603": 1,
     "hephaestus/agents/claude_invoke.py::B404": 1,
     "hephaestus/agents/claude_invoke.py::B603": 1,
     "hephaestus/agents/codex_adapter_admission.py::B404": 1,

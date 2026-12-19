@@ -200,6 +200,7 @@ from hephaestus.automation.pipeline.worker_codex import (
     _codex_git_boundary as _codex_git_boundary,
     _codex_implementation_command as _codex_implementation_command,
     _codex_implementation_grants as _codex_implementation_grants,
+    _codex_implementation_relay as _codex_implementation_relay,
     _codex_implementation_request as _codex_implementation_request,
     _codex_private_profile as _codex_private_profile,
     _initialize_codex_adapter as _initialize_codex_adapter,
@@ -1445,12 +1446,14 @@ class WorkerPool:
                                 terminal_reaper = getattr(adapter, "_close", None)
                                 if not callable(terminal_reaper):
                                     raise CodexIsolationError("codex_adapter_protocol_mismatch")
+                                relay = _codex_implementation_relay(request, admission.lock)
                                 return agent_runtime._run_admitted_codex_implementation_session(
                                     adapter=adapter,
                                     request=request,
                                     execution_request=execution_request,
                                     executable_descriptor=executable.descriptor,
                                     terminal_reaper=cast(Callable[[], None], terminal_reaper),
+                                    relay=relay,
                                 )
                             finally:
                                 try:

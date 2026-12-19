@@ -15,15 +15,29 @@ from typing import TYPE_CHECKING, cast
 import hephaestus.agents.codex_adapter_admission as codex_adapter_admission
 import hephaestus.agents.runtime as agent_runtime
 import hephaestus.automation.pipeline.codex_worktree_boundary as codex_worktree_boundary
+from hephaestus.agents.agent_isolation import AgentIsolationError
+from hephaestus.agents.agent_isolation_relay import (
+    RELAY_SOCKET_PATH_MAX_BYTES,
+    IsolationRelayServer,
+    RelayServerBinding,
+)
 from hephaestus.agents.codex_isolation import (
+    CODEX_HARNESS_ID,
+    CODEX_VERSION_OUTPUT_PATTERN,
+    ISOLATION_RELAY_GUEST_LISTENER,
+    ISOLATION_RELAY_GUEST_SOCKET,
+    RELAY_TOKEN_DELIVERY,
     CodexExecutionPolicyV1,
     CodexGitReceiptV1,
     CodexIsolationAdapterV1,
     CodexIsolationError,
     CodexIsolationRequestV1,
+    IsolationRequestV3,
     StagedLinuxExecutable,
     canonical_sha256,
+    codex_version_probe,
     new_run_nonce,
+    require_adapter_request_schema,
 )
 from hephaestus.agents.execution_policy import (
     AgentOperation,
@@ -35,6 +49,7 @@ from hephaestus.agents.execution_policy import (
 )
 from hephaestus.agents.model_selection import AgentModelSelection, resolve_codex_model_selection
 from hephaestus.config.child_environments import build_codex_implementation_child_env
+from hephaestus.git.gh.rate_limit import node_local_runtime_candidates
 
 if TYPE_CHECKING:
     from hephaestus.automation.pipeline.jobs import AgentJob
@@ -50,6 +65,76 @@ _CODEX_IMPLEMENTATION_INVENTORY_QUIESCENCE_SECONDS = 1.0
 
 
 _CODEX_IMPLEMENTATION_PROVIDER_RELAY = "vsock://2:443"
+
+# The V3 execution policy marker for the host-mounted relay. The adapter does
+# not read this value; the V3 request carries the relay binding instead.
+_CODEX_V3_PROVIDER_RELAY_MARKER = "host-relay"
+
+# The Codex configuration overrides that point the guest CLI at the relay
+# forwarder. The Authorization header is a fixed non-secret placeholder:
+# the forwarder replaces it with the per-run token on every request.
+_V3_HARNESS_CONFIG_OVERRIDES = (
+    ("model_provider", '"hephaestus-relay"'),
+    ("model_providers.hephaestus-relay.name", '"hephaestus-relay"'),
+    (
+        "model_providers.hephaestus-relay.base_url",
+        f'"http://{ISOLATION_RELAY_GUEST_LISTENER}/v1"',
+    ),
+    ("model_providers.hephaestus-relay.wire_api", '"responses"'),
+    (
+        "model_providers.hephaestus-relay.http_headers.Authorization",
+        '"Bearer relay-forwarder"',
+    ),
+)
+
+
+def _relay_runtime_root() -> str:
+    """Return the first existing node-local runtime directory."""
+    for candidate in node_local_runtime_candidates():
+        if candidate.is_dir():
+            return str(candidate)
+    raise CodexIsolationError("codex_adapter_initialization_failed")
+
+
+def _measure_forwarder_identity(
+    path: str,
+    *,
+    expected_digest: str,
+    expected_size: int,
+) -> tuple[int, int, int, int, int, int]:
+    """Measure and verify one staged forwarder through a no-follow descriptor."""
+    if not os.path.isabs(path):
+        raise CodexIsolationError("codex_adapter_initialization_failed")
+    descriptor = -1
+    try:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+        )
+        status = os.fstat(descriptor)
+        if not stat.S_ISREG(status.st_mode) or status.st_mode & 0o111 == 0:
+            raise CodexIsolationError("codex_adapter_initialization_failed")
+        fingerprint = agent_runtime._codex_file_fingerprint(status)
+        digest = hashlib.sha256()
+        offset = 0
+        while chunk := os.pread(descriptor, 1024 * 1024, offset):
+            digest.update(chunk)
+            offset += len(chunk)
+        opened = os.fstat(descriptor)
+        if (
+            agent_runtime._codex_file_fingerprint(opened) != fingerprint
+            or opened.st_size != expected_size
+            or digest.hexdigest() != expected_digest
+        ):
+            raise CodexIsolationError("codex_adapter_request_mismatch")
+        return fingerprint
+    except CodexIsolationError:
+        raise
+    except OSError:
+        raise CodexIsolationError("codex_adapter_initialization_failed") from None
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
 
 
 def _uses_codex_implementation_adapter(job: AgentJob) -> bool:
@@ -89,6 +174,7 @@ def _codex_implementation_command(
     sandbox: str,
     operation: AgentOperation,
     allowed_tools: tuple[str, ...],
+    config_overrides: tuple[tuple[str, str], ...] = (),
 ) -> tuple[str, ...]:
     """Build one exact guest command from frozen worker inputs."""
     command = [str(executable), "exec"]
@@ -126,10 +212,11 @@ def _codex_implementation_command(
             "-c",
             "hephaestus_automation.allowed_tools="
             + json.dumps(list(allowed_tools), separators=(",", ":")),
-            "--json",
-            "-",
         )
     )
+    for key, value in config_overrides:
+        command.extend(("-c", f"{key}={value}"))
+    command.extend(("--json", "-"))
     return tuple(command)
 
 
@@ -271,6 +358,28 @@ def _codex_private_profile(job: AgentJob, build_root: Path) -> Path:
     return profile
 
 
+def _codex_implementation_relay(
+    request: CodexIsolationRequestV1 | IsolationRequestV3,
+    lock: codex_adapter_admission.CodexAdapterDeploymentLockV1
+    | codex_adapter_admission.CodexAdapterDeploymentLockV2
+    | codex_adapter_admission.CodexAdapterDeploymentLockV3,
+) -> IsolationRelayServer | None:
+    """Return the host relay server bound to one V3 request and lock."""
+    if not isinstance(request, IsolationRequestV3) or not isinstance(
+        lock, codex_adapter_admission.CodexAdapterDeploymentLockV3
+    ):
+        return None
+    return IsolationRelayServer(
+        RelayServerBinding(
+            socket_path=request.relay_socket_host_binding[0],
+            nonce=request.relay_socket_host_binding[1],
+            endpoint=lock.relay_endpoint,
+            max_body_bytes=lock.relay_max_body_bytes,
+        ),
+        installed_tree_root=lock.installed_tree_root,
+    )
+
+
 def _initialize_codex_adapter(
     admission: codex_adapter_admission.CodexAdapterAdmission,
 ) -> CodexIsolationAdapterV1:
@@ -288,6 +397,11 @@ def _initialize_codex_adapter(
         raise
     except BaseException:
         raise CodexIsolationError("codex_adapter_initialization_failed") from None
+    if admission.lock.request_schema_version == 3:
+        try:
+            require_adapter_request_schema(adapter, 3)
+        except AgentIsolationError:
+            raise CodexIsolationError("codex_adapter_protocol_mismatch") from None
     return cast(CodexIsolationAdapterV1, adapter)
 
 
@@ -367,7 +481,7 @@ def _codex_implementation_request(
     executable: StagedLinuxExecutable,
     model_reference: str | None = None,
     deadline_s: float | None = None,
-) -> CodexIsolationRequestV1:
+) -> CodexIsolationRequestV1 | IsolationRequestV3:
     """Build the complete frozen request for one admitted adapter."""
     lock = admission.lock
     execution = job.execution_request
@@ -407,6 +521,7 @@ def _codex_implementation_request(
         sort_keys=True,
         separators=(",", ":"),
     )
+    is_v3 = isinstance(lock, codex_adapter_admission.CodexAdapterDeploymentLockV3)
     command = _codex_implementation_command(
         executable=executable.path,
         worktree=worktree,
@@ -415,10 +530,12 @@ def _codex_implementation_request(
         sandbox=sandbox,
         operation=execution.operation,
         allowed_tools=allowed_tools,
+        config_overrides=_V3_HARNESS_CONFIG_OVERRIDES if is_v3 else (),
     )
     profile_read_only, profile_read_write = agent_runtime._codex_profile_policy_paths(
         ephemeral_profile,
         run_nonce,
+        include_auth=not is_v3,
     )
     read_only_mounts = {
         *git_receipt.read_only_paths,
@@ -435,7 +552,9 @@ def _codex_implementation_request(
         read_only_mounts=tuple(sorted(read_only_mounts)),
         read_write_mounts=tuple(sorted(read_write_mounts)),
         protected_overlay_mounts=tuple(sorted(git_receipt.protected_paths)),
-        provider_relay=_CODEX_IMPLEMENTATION_PROVIDER_RELAY,
+        provider_relay=(
+            _CODEX_V3_PROVIDER_RELAY_MARKER if is_v3 else _CODEX_IMPLEMENTATION_PROVIDER_RELAY
+        ),
         command_network="deny",
         max_output_bytes=_CODEX_IMPLEMENTATION_OUTPUT_MAX_BYTES,
         term_grace_seconds=_CODEX_IMPLEMENTATION_GRACE_SECONDS,
@@ -455,6 +574,68 @@ def _codex_implementation_request(
         model,
         session,
     )
+    monotonic_deadline = time.monotonic() + job.timeout_s if deadline_s is None else deadline_s
+    if isinstance(lock, codex_adapter_admission.CodexAdapterDeploymentLockV3):
+        relay_token = new_run_nonce()
+        forwarder_identity = _measure_forwarder_identity(
+            lock.forwarder_path,
+            expected_digest=lock.forwarder_sha256,
+            expected_size=lock.forwarder_executable_size,
+        )
+        relay_socket = f"{_relay_runtime_root()}/hephaestus-relay-{relay_token[:24]}/relay.sock"
+        if len(relay_socket.encode("utf-8")) > RELAY_SOCKET_PATH_MAX_BYTES:
+            raise CodexIsolationError("codex_adapter_initialization_failed")
+        return IsolationRequestV3(
+            schema_version=3,
+            run_nonce=run_nonce,
+            entry_point_name=lock.entry_point_name,
+            adapter_api_version=lock.adapter_api_version,
+            package_version=lock.adapter_version,
+            deployment_lock_digest=admission.deployment_lock_sha256,
+            wheel_digest=lock.wheel_sha256,
+            installed_tree_digest=lock.installed_tree_sha256,
+            guest_image_ref=lock.guest_image_ref,
+            guest_image_digest=lock.guest_image_sha256,
+            repository=job.repo,
+            issue=issue,
+            role="implementer",
+            worktree_path=worktree_identity,
+            worktree_identity=worktree_identity,
+            private_profile_path=str(ephemeral_profile),
+            command=command,
+            command_digest=canonical_sha256(command),
+            environment=environment,
+            environment_digest=canonical_sha256(environment),
+            prompt=prompt,
+            prompt_digest=canonical_sha256(prompt),
+            monotonic_deadline=monotonic_deadline,
+            harness_id=CODEX_HARNESS_ID,
+            harness_version=codex_adapter_admission.release_identity(lock),
+            harness_asset=codex_adapter_admission.asset_name(lock),
+            harness_version_probe=codex_version_probe(str(executable.path)),
+            harness_version_output_pattern=CODEX_VERSION_OUTPUT_PATTERN,
+            harness_config_overrides=_V3_HARNESS_CONFIG_OVERRIDES,
+            executable_platform="linux",
+            executable_target=lock.codex_target,
+            executable_path=str(executable.path),
+            executable_digest=executable.digest,
+            executable_file_identity=executable.file_identity,
+            model=model,
+            session=session,
+            session_identity_digest=canonical_sha256(session_identity),
+            relay_socket_guest_path=ISOLATION_RELAY_GUEST_SOCKET,
+            relay_socket_host_binding=(relay_socket, relay_token),
+            forwarder_executable_path=lock.forwarder_path,
+            forwarder_executable_digest=lock.forwarder_sha256,
+            forwarder_file_identity=forwarder_identity,
+            guest_listener_address=ISOLATION_RELAY_GUEST_LISTENER,
+            token_delivery=RELAY_TOKEN_DELIVERY,
+            lo_bringup=True,
+            policy=policy,
+            policy_digest=canonical_sha256(policy),
+            git_receipt=git_receipt,
+            git_receipt_digest=canonical_sha256(git_receipt),
+        )
     return CodexIsolationRequestV1(
         schema_version=1,
         run_nonce=run_nonce,
@@ -491,5 +672,5 @@ def _codex_implementation_request(
         model=model,
         session=session,
         session_identity_digest=canonical_sha256(session_identity),
-        monotonic_deadline=(time.monotonic() + job.timeout_s if deadline_s is None else deadline_s),
+        monotonic_deadline=monotonic_deadline,
     )
