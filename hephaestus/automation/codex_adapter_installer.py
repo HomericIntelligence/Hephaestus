@@ -116,7 +116,7 @@ def _digest_validator(value: object, label: str) -> str:
 def _relay_endpoint_validator(value: object, label: str) -> str:
     if (
         not isinstance(value, str)
-        or len(value) > _RELAY_ENDPOINT_MAX_LENGTH
+        or len(value.encode("utf-8")) > _RELAY_ENDPOINT_MAX_LENGTH
         or value.count("https://") != 1
     ):
         raise LinuxAdapterInstallError(f"{label} is invalid")

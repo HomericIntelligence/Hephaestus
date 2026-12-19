@@ -71,8 +71,17 @@ def test_relay_clears_the_credential_on_failure() -> None:
         "https://provider.example.invalid:65536/v1/messages",
         "https://provider.example.invalid:99999/v1/messages",
         "https://provider.example.invalid/" + "a" * 300,
+        "https://PLACEHOLDER.invalid/provider",
+        "https://provider.example.invalid/" + "é" * 230,
     ],
-    ids=("port-zero", "port-over-65535", "port-five-digits", "over-length"),
+    ids=(
+        "port-zero",
+        "port-over-65535",
+        "port-five-digits",
+        "over-length",
+        "placeholder-host",
+        "multibyte-over-byte-bound",
+    ),
 )
 def test_relay_policy_rejects_an_out_of_bounds_endpoint(endpoint: str) -> None:
     """The relay policy bounds the endpoint port and total length."""

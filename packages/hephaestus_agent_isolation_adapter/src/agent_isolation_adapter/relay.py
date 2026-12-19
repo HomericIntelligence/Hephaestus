@@ -35,12 +35,16 @@ class RelayPolicy:
         for endpoint in self.allowed_endpoints:
             if (
                 not isinstance(endpoint, str)
-                or len(endpoint) > _URL_MAX_LENGTH
+                or len(endpoint.encode("utf-8")) > _URL_MAX_LENGTH
                 or endpoint.count("https://") != 1
             ):
                 raise RelayError("relay_endpoint_invalid")
             match = _URL_RE.fullmatch(endpoint)
-            if match is None or (match.group(2) is not None and int(match.group(2)) > 65535):
+            if (
+                match is None
+                or match.group(1).lower().startswith("placeholder")
+                or (match.group(2) is not None and int(match.group(2)) > 65535)
+            ):
                 raise RelayError("relay_endpoint_invalid")
         if not isinstance(self.max_body_bytes, int) or isinstance(self.max_body_bytes, bool):
             raise RelayError("relay_body_limit_invalid")

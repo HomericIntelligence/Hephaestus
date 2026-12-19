@@ -508,7 +508,7 @@ def _validate_fixed_identity_v2(lock: CodexAdapterDeploymentLockV2) -> None:
 
 def _is_relay_endpoint(value: str) -> bool:
     """Return whether the relay endpoint is one bounded https:// URL."""
-    if len(value) > _RELAY_ENDPOINT_MAX_LENGTH or value.count("https://") != 1:
+    if len(value.encode("utf-8")) > _RELAY_ENDPOINT_MAX_LENGTH or value.count("https://") != 1:
         return False
     match = _RELAY_ENDPOINT_RE.fullmatch(value)
     if match is None or match.group(1).lower().startswith("placeholder"):

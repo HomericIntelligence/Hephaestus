@@ -3080,6 +3080,7 @@ def test_v3_lock_rejects_a_non_canonical_guest_image_ref(tmp_path: Path, ref: st
         "https://api.openai.com:99999",
         "https://PLACEHOLDER.invalid",
         "https://api.openai.com/" + "a" * 300,
+        "https://api.openai.com/" + "é" * (256 - len("https://api.openai.com/")),
     ],
     ids=(
         "http",
@@ -3093,6 +3094,7 @@ def test_v3_lock_rejects_a_non_canonical_guest_image_ref(tmp_path: Path, ref: st
         "port-five-digits",
         "placeholder-host",
         "over-length",
+        "multibyte-over-byte-bound",
     ),
 )
 def test_v3_lock_rejects_a_bad_relay_endpoint(tmp_path: Path, endpoint: str) -> None:

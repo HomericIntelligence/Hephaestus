@@ -961,10 +961,19 @@ def test_install_adapter_without_a_forwarder_keeps_a_v2_lock(monkeypatch, tmp_pa
         ("relay_endpoint", "https://api.example.test/xhttps://y"),
         ("relay_endpoint", "https://api.example.test:99999"),
         ("relay_endpoint", "https://PLACEHOLDER.invalid"),
+        ("relay_endpoint", "https://api.example.test/" + "é" * 240),
         ("relay_max_body_bytes", 0),
         ("relay_max_body_bytes", 1048577),
     ],
-    ids=("http", "two-schemes", "bad-port", "placeholder-host", "zero-cap", "over-cap"),
+    ids=(
+        "http",
+        "two-schemes",
+        "bad-port",
+        "placeholder-host",
+        "multibyte-over-byte-bound",
+        "zero-cap",
+        "over-cap",
+    ),
 )
 def test_load_linux_release_catalog_rejects_a_bad_relay_binding(
     tmp_path: Path, field: str, value: object
