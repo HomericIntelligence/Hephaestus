@@ -18,6 +18,8 @@ from typing import Any, cast
 
 import pytest
 
+import hephaestus.agents.agent_isolation as agent_isolation_module
+import hephaestus.agents.codex_adapter_admission as admission_module
 from hephaestus.agents import agent_isolation_relay as relay_module, runtime as agent_runtime
 from hephaestus.agents.agent_isolation import (
     ISOLATION_RELAY_GUEST_LISTENER,
@@ -163,10 +165,9 @@ def _build_wire(
     staged_path.chmod(0o500)
     status = staged_path.stat()
     digest = hashlib.sha256(staged_bytes).hexdigest()
-    descriptor = os.open(staged_path, os.O_RDONLY | os.O_NOFOLLOW)
     executable = StagedLinuxExecutable(
         path=staged_path,
-        descriptor=descriptor,
+        descriptor=-1,
         digest=digest,
         file_identity=(
             status.st_dev,
@@ -528,14 +529,15 @@ def test_v3_worker_wire_spawns_relay_with_stdin_credential_and_cleans_up(
     )
     auth_source.chmod(0o600)
 
-    result = agent_runtime._run_admitted_codex_implementation_session(
-        adapter=cast(Any, adapter),
-        request=request,
-        execution_request=wire.execution_request,
-        executable_descriptor=wire.executable.descriptor,
-        auth_source=auth_source,
-        relay=relay,
-    )
+    with open(wire.executable.path, "rb") as executable_stream:
+        result = agent_runtime._run_admitted_codex_implementation_session(
+            adapter=cast(Any, adapter),
+            request=request,
+            execution_request=wire.execution_request,
+            executable_descriptor=executable_stream.fileno(),
+            auth_source=auth_source,
+            relay=relay,
+        )
 
     assert result.session_id == "provider-v3"
     assert adapter.auth_paths == [""]
@@ -600,15 +602,16 @@ def test_ready_gate_failure_is_closed(
     )
     auth_source.chmod(0o600)
 
-    with pytest.raises(CodexIsolationError, match="codex_adapter_initialization_failed"):
-        agent_runtime._run_admitted_codex_implementation_session(
-            adapter=cast(Any, adapter),
-            request=request,
-            execution_request=wire.execution_request,
-            executable_descriptor=wire.executable.descriptor,
-            auth_source=auth_source,
-            relay=relay,
-        )
+    with open(wire.executable.path, "rb") as executable_stream:
+        with pytest.raises(CodexIsolationError, match="codex_adapter_initialization_failed"):
+            agent_runtime._run_admitted_codex_implementation_session(
+                adapter=cast(Any, adapter),
+                request=request,
+                execution_request=wire.execution_request,
+                executable_descriptor=executable_stream.fileno(),
+                auth_source=auth_source,
+                relay=relay,
+            )
 
     assert not Path(socket_path).exists()
     assert not Path(socket_path).parent.exists()
@@ -646,15 +649,16 @@ def test_relay_exit_before_ready_is_closed(
     )
     auth_source.chmod(0o600)
 
-    with pytest.raises(CodexIsolationError, match="codex_adapter_initialization_failed"):
-        agent_runtime._run_admitted_codex_implementation_session(
-            adapter=cast(Any, adapter),
-            request=request,
-            execution_request=wire.execution_request,
-            executable_descriptor=wire.executable.descriptor,
-            auth_source=auth_source,
-            relay=relay,
-        )
+    with open(wire.executable.path, "rb") as executable_stream:
+        with pytest.raises(CodexIsolationError, match="codex_adapter_initialization_failed"):
+            agent_runtime._run_admitted_codex_implementation_session(
+                adapter=cast(Any, adapter),
+                request=request,
+                execution_request=wire.execution_request,
+                executable_descriptor=executable_stream.fileno(),
+                auth_source=auth_source,
+                relay=relay,
+            )
 
     assert not Path(socket_path).exists()
     assert not Path(socket_path).parent.exists()
@@ -867,9 +871,6 @@ def test_isolated_bridge_exposes_accepted_schema_versions(
     expected: tuple[int, ...] | None,
 ) -> None:
     """The isolated adapter bridge re-exposes the helper's schema declaration."""
-    import hephaestus.agents.agent_isolation as agent_isolation
-    import hephaestus.agents.codex_adapter_admission as admission_module
-
     source = (
         "class Adapter:\n"
         "    adapter_distribution = 'example-adapter'\n"
@@ -889,7 +890,7 @@ def test_isolated_bridge_exposes_accepted_schema_versions(
     adapter = factory()
 
     assert getattr(adapter, "ACCEPTED_REQUEST_SCHEMA_VERSIONS", None) == expected
-    assert agent_isolation.adapter_accepts_request_schema(adapter, 3) is (
+    assert agent_isolation_module.adapter_accepts_request_schema(adapter, 3) is (
         expected is not None and 3 in expected
     )
     assert relay_module.RELAY_SOCKET_PATH_MAX_BYTES == 100

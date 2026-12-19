@@ -3100,9 +3100,11 @@ def _run_admitted_codex_implementation_session(  # noqa: C901
                 host_socket_path=relay_socket_path,
             )
         else:
-            if auth_path is None:
-                raise CodexIsolationError("codex_adapter_request_mismatch")
-            _validate_codex_authentication_output(result.output, authentication, auth_path)
+            _validate_codex_authentication_output(
+                result.output,
+                authentication,
+                cast(Path, auth_path),
+            )
         _verify_codex_implementation_executable(request, executable_descriptor)
         destroy_started = True
         try:

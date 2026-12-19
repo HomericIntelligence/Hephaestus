@@ -221,6 +221,7 @@ class IsolationRelayServer:
             try:
                 os.rmdir(parent)
             except FileNotFoundError:
+                # The directory is already gone; cleanup is complete.
                 pass
             except OSError as exc:
                 logger.warning("could not remove relay socket directory %s: %s", parent, exc)
