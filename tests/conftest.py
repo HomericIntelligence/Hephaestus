@@ -117,15 +117,6 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
-def pytest_configure(config: pytest.Config) -> None:
-    """Register the opt-in real-host marker for strict-marker runs."""
-    config.addinivalue_line(
-        "markers",
-        "codex_podman_host: requires a clean bare-metal Apple Silicon host and "
-        "--require-codex-podman-host",
-    )
-
-
 def _git_supports_path_format() -> bool:
     """Return True when host git understands ``rev-parse --path-format``.
 
