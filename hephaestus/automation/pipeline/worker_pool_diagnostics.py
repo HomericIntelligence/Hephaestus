@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import cast
 
 import hephaestus.agents.claude_invoke as claude_invoke
+import hephaestus.agents.codex_adapter_admission as codex_adapter_admission
 import hephaestus.git.git_utils as git_utils
 from hephaestus.agents.execution_policy import (
     AgentOperation,
@@ -24,6 +25,7 @@ from hephaestus.agents.execution_policy import (
     SessionLifecycle,
 )
 from hephaestus.agents.runtime import (
+    requires_codex_implementation_isolation,
     run_agent_text,
     uses_direct_agent_runner,
 )
@@ -100,6 +102,16 @@ def _invoke_claude_commit_message(
         return min(timeout, int(remaining_s))
 
     timeout = remaining_timeout()
+    if (
+        requires_codex_implementation_isolation(agent)
+        and codex_adapter_admission.host_requires_codex_isolation()
+    ):
+        # Commit-message turns have no adapter operation. On supported hosts,
+        # do not start native Codex against shared host state. The commit
+        # helper logs this failure and uses its deterministic fallback.
+        raise RuntimeError(
+            "Codex commit-message generation uses the deterministic fallback on supported hosts"
+        )
     if uses_direct_agent_runner(agent):
         result = run_agent_text(
             agent,

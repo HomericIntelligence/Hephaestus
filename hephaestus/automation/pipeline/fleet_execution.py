@@ -1875,10 +1875,15 @@ def validate_fleet_config(config: PipelineConfig, executor: FleetExecutor | None
         and config.codex_isolation_deployment_lock is not None
         and config.codex_isolation_deployment_lock_sha256 is not None
     )
+    codex_selection_present = (
+        bool(config.codex_isolation_adapter)
+        or config.codex_isolation_deployment_lock is not None
+        or config.codex_isolation_deployment_lock_sha256 is not None
+    )
     provider_scope_valid = (
         codex_adapter_selected
         if codex_adapter_admission.host_requires_codex_isolation()
-        else not config.codex_isolation_adapter
+        else not codex_selection_present
     )
     _require(
         requires_codex_implementation_isolation(config.agent)

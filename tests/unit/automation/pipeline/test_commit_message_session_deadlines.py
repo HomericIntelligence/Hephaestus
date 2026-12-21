@@ -101,3 +101,61 @@ def test_commit_message_discovery_uses_the_remaining_git_operation_time(
     assert message == "message"
     assert git_timeouts == [3, 2]
     assert provider.call_args.kwargs["timeout"] == 2
+
+
+def test_codex_commit_message_supported_host_uses_deterministic_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A supported host never starts native Codex for commit-message text."""
+    from hephaestus.git import commit_runtime
+
+    monkeypatch.setattr(
+        "hephaestus.agents.codex_adapter_admission.host_requires_codex_isolation",
+        lambda *_args, **_kwargs: True,
+    )
+    monkeypatch.setattr(
+        commit_runtime,
+        "_staged_change_context",
+        lambda *args, **kwargs: ("tracked.txt", "one change"),
+    )
+    monkeypatch.setattr(commit_runtime, "_agentic_commit_email", lambda: "test@example.invalid")
+    provider = Mock(return_value=subprocess.CompletedProcess(["codex"], 0, "{}", ""))
+
+    with patch("hephaestus.automation.pipeline.worker_pool_diagnostics.run_agent_text", provider):
+        message = commit_runtime._generate_commit_message(
+            commit_runtime.CommitIssueMetadata(7, "Keep commit metadata closed", "Reviewed body"),
+            tmp_path,
+            "codex",
+            git_message_timeout=10,
+            git_timeout=10,
+            agent_model=None,
+            pi_dir=None,
+            git_env=None,
+            claude_message_agent=worker_pool._invoke_claude_commit_message,
+        )
+
+    provider.assert_not_called()
+    assert message.startswith("feat: Implement #7\n\nKeep commit metadata closed\n")
+    assert "Co-Authored-By: Codex <test@example.invalid>" in message
+
+
+def test_codex_commit_message_unsupported_host_uses_native_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unsupported host keeps the native Codex commit-message provider."""
+    monkeypatch.setattr(
+        "hephaestus.agents.codex_adapter_admission.host_requires_codex_isolation",
+        lambda *_args, **_kwargs: False,
+    )
+    provider = Mock(return_value=subprocess.CompletedProcess(["codex"], 0, "message", ""))
+
+    with patch("hephaestus.automation.pipeline.worker_pool_diagnostics.run_agent_text", provider):
+        message = worker_pool._invoke_claude_commit_message(
+            7, "Write the commit message.", tmp_path, "codex", 10, "sol:medium", None
+        )
+
+    assert message == "message"
+    provider.assert_called_once()
+    assert provider.call_args.args == ("codex", "Write the commit message.")
+    assert provider.call_args.kwargs["model"] == "sol:medium"
+    assert provider.call_args.kwargs["execution_request"].operation.value == "git_message"

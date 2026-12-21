@@ -1296,36 +1296,39 @@ _CODEX_ADAPTER_SELECTION = {
     "codex_isolation_deployment_lock_sha256": "a" * 64,
 }
 
+_INCOMPLETE_CODEX_SELECTIONS = [
+    {},
+    {"codex_isolation_adapter": "podman-linux"},
+    {"codex_isolation_deployment_lock": Path("/deployment/lock.json")},
+    {"codex_isolation_deployment_lock_sha256": "a" * 64},
+    {
+        "codex_isolation_adapter": "podman-linux",
+        "codex_isolation_deployment_lock": Path("/deployment/lock.json"),
+    },
+    {
+        "codex_isolation_adapter": "podman-linux",
+        "codex_isolation_deployment_lock_sha256": "a" * 64,
+    },
+    {
+        "codex_isolation_deployment_lock": Path("/deployment/lock.json"),
+        "codex_isolation_deployment_lock_sha256": "a" * 64,
+    },
+]
+_INCOMPLETE_CODEX_SELECTION_IDS = [
+    "no-selection",
+    "adapter-only",
+    "lock-only",
+    "sha-only",
+    "missing-sha",
+    "missing-lock",
+    "missing-adapter",
+]
+
 
 @pytest.mark.parametrize(
     "selection",
-    [
-        {},
-        {"codex_isolation_adapter": "podman-linux"},
-        {"codex_isolation_deployment_lock": Path("/deployment/lock.json")},
-        {"codex_isolation_deployment_lock_sha256": "a" * 64},
-        {
-            "codex_isolation_adapter": "podman-linux",
-            "codex_isolation_deployment_lock": Path("/deployment/lock.json"),
-        },
-        {
-            "codex_isolation_adapter": "podman-linux",
-            "codex_isolation_deployment_lock_sha256": "a" * 64,
-        },
-        {
-            "codex_isolation_deployment_lock": Path("/deployment/lock.json"),
-            "codex_isolation_deployment_lock_sha256": "a" * 64,
-        },
-    ],
-    ids=[
-        "no-selection",
-        "adapter-only",
-        "lock-only",
-        "sha-only",
-        "missing-sha",
-        "missing-lock",
-        "missing-adapter",
-    ],
+    _INCOMPLETE_CODEX_SELECTIONS,
+    ids=_INCOMPLETE_CODEX_SELECTION_IDS,
 )
 def test_supported_fleet_host_rejects_incomplete_codex_selection(tmp_path, selection):
     """A supported Fleet host requires the complete Codex adapter selection."""
@@ -1351,12 +1354,17 @@ def test_supported_fleet_host_accepts_complete_codex_selection(tmp_path):
         loop.close()
 
 
-def test_unsupported_fleet_host_rejects_codex_adapter_selection(tmp_path):
+@pytest.mark.parametrize(
+    "selection",
+    [*_INCOMPLETE_CODEX_SELECTIONS[1:], _CODEX_ADAPTER_SELECTION],
+    ids=[*_INCOMPLETE_CODEX_SELECTION_IDS[1:], "complete"],
+)
+def test_unsupported_fleet_host_rejects_codex_selection(tmp_path, selection):
     """An unsupported Fleet host keeps the native-only provider rule."""
     with pytest.raises(ValueError, match="fleet_pipeline_provider_configuration_invalid"):
         _fleet_coordinator(
             tmp_path,
-            config_overrides=_CODEX_ADAPTER_SELECTION,
+            config_overrides=selection,
             host_requires_isolation=False,
         )
 

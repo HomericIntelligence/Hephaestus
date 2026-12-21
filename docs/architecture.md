@@ -3115,9 +3115,12 @@ deployment-lock path, and the expected SHA-256. A missing or partial selection
 fails closed with `codex_adapter_not_selected`. A selected adapter supplies
 omitted model and effort defaults and does not import ambient Codex
 configuration. On other hosts, Codex implementation keeps the native runner
-and its configured defaults. Supply model and effort explicitly when both
-paths must use the same selection. The Fleet pipeline validates the same
-complete selection on supported hosts. See
+and its configured defaults when no complete adapter selection is supplied.
+Commit-message generation has no adapter operation; on supported hosts it uses
+the deterministic commit-message fallback and does not start native Codex.
+Supply model and effort explicitly when both paths must use the same selection.
+The Fleet pipeline requires the complete selection on supported hosts and
+rejects any configured Codex adapter selection on unsupported hosts. See
 [ADR-0042](adr/0042-codex-implementation-process-boundary.md),
 [ADR-0043](adr/0043-optional-codex-adapter-until-production-ready.md), and
 [ADR-0086](adr/0086-mandatory-codex-isolation-enforcement.md). The
