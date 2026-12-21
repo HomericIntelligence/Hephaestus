@@ -23,7 +23,6 @@ _ADAPTER_DISTRIBUTION = "hephaestus-agent-isolation-adapter"
 _ADAPTER_VERSION = "1.0.0"
 _ENTRY_POINT = "podman-applehv"
 _OUTPUT_LIMIT_BYTES = 256 * 1024
-_IMAGE = "registry.invalid/adapter@sha256:"
 _DEFAULT_RELAY_ENDPOINT = "https://relay.invalid/provider"
 
 
@@ -134,12 +133,15 @@ class AppleHvIsolationAdapter:
     def _names(self, role: str) -> str:
         return f"codex-{role}-{self._require_request().run_nonce[:24]}"
 
+    def _podman(self, *args: str) -> tuple[str, ...]:
+        """Target the release-owned Podman machine, never the default connection."""
+        machine = self._require_request().machine_identity
+        return ("podman", "--connection", machine, *args)
+
     def _run_args(self, role: str) -> tuple[str, ...]:
         request = self._require_request()
         args = [
-            "podman",
-            "run",
-            "-d",
+            *self._podman("run", "-d"),
             "--read-only",
             "--pull=never",
             "--cap-drop=ALL",
@@ -165,7 +167,7 @@ class AppleHvIsolationAdapter:
                 "/workspace",
                 "--mount",
                 f"type=bind,source={self._guest},destination=/workspace,ro=true",
-                f"{_IMAGE}{request.oci_archive_digest}",
+                f"sha256:{request.oci_archive_digest}",
                 role,
             )
         )
@@ -182,8 +184,8 @@ class AppleHvIsolationAdapter:
         self._internal = f"codex-internal-{nonce[:24]}"
         self._egress = f"codex-egress-{nonce[:24]}"
         try:
-            self._run(("podman", "network", "create", "--internal", self._internal))
-            self._run(("podman", "network", "create", self._egress))
+            self._run(self._podman("network", "create", "--internal", self._internal))
+            self._run(self._podman("network", "create", self._egress))
             self._write_guest(self._guest)
             for role in ("relay", "runtime"):
                 self._run(self._run_args(role))
@@ -209,7 +211,7 @@ class AppleHvIsolationAdapter:
         descendants: list[int] = []
         try:
             result = self._runner(
-                ("podman", "top", self._names("runtime"), "-o", "pid"), timeout=5.0
+                self._podman("top", self._names("runtime"), "-o", "pid"), timeout=5.0
             )
             for line in result.stdout.decode("utf-8", "replace").splitlines():
                 value = line.strip()
@@ -224,11 +226,11 @@ class AppleHvIsolationAdapter:
         term_sent = False
         kill_sent = False
         with contextlib.suppress(Exception):
-            self._runner(("podman", "stop", "--time", "5", self._names("runtime")), timeout=30.0)
+            self._runner(self._podman("stop", "--time", "5", self._names("runtime")), timeout=30.0)
             term_sent = True
         with contextlib.suppress(Exception):
             self._runner(
-                ("podman", "kill", "--signal", "KILL", self._names("runtime")), timeout=5.0
+                self._podman("kill", "--signal", "KILL", self._names("runtime")), timeout=5.0
             )
             kill_sent = True
         return term_sent, kill_sent
@@ -252,13 +254,13 @@ class AppleHvIsolationAdapter:
             relay.arm(prepared.invocation_token, credential)
             bound_credential = relay.token_for(self._relay_endpoints[0], prepared.invocation_token)
             self._run(
-                ("podman", "exec", "-i", self._names("relay"), "relay", "--receive-auth"),
+                self._podman("exec", "-i", self._names("relay"), "relay", "--receive-auth"),
                 timeout=5.0,
                 stdin_data=bound_credential.encode("utf-8"),
             )
             try:
                 result = self._run(
-                    ("podman", "exec", self._names("runtime"), *request.command),
+                    self._podman("exec", self._names("runtime"), *request.command),
                     timeout=max(0.1, prepared.preparation_deadline - self._clock()),
                 )
                 raw = result.stdout[:_OUTPUT_LIMIT_BYTES]
@@ -304,13 +306,13 @@ class AppleHvIsolationAdapter:
 
     def _cleanup(self) -> None:
         for role in ("runtime", "relay"):
-            self._best_effort(("podman", "rm", "-f", self._names(role)))
+            self._best_effort(self._podman("rm", "-f", self._names(role)))
         if self._guest and not self._guest_removed:
             self._remove_guest(self._guest)
             self._guest_removed = True
         for network in (self._internal, self._egress):
             if network:
-                self._best_effort(("podman", "network", "rm", network))
+                self._best_effort(self._podman("network", "rm", network))
 
     def destroy(self, prepared: CodexIsolationPreparedV2) -> None:
         """Remove adapter-owned resources; repeated destruction is a no-op."""
