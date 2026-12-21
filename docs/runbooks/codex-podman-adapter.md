@@ -19,7 +19,7 @@ harness-neutral; this deployment stages the host Codex executable.
   adapter selection. Issue closure alone does not activate the gate; ADR-0086
   activates it on the supported set.
 - The adapter selection is mandatory on Linux `x86_64`. Other platforms keep
-  the native Codex runner.
+  the native Codex runner when no complete adapter selection is supplied.
 
 ## Migration
 
@@ -41,10 +41,14 @@ the installer after any change to the adapter wheel or the guest image. Do not
 copy a lock from a different host.
 
 On other hosts, including `darwin/arm64`, Codex implementation keeps the
-native runner and its configured defaults. On supported hosts, the Fleet
-pipeline validates the same complete selection before it starts. The macOS
-adapter track is #3802. The version 1 macOS deployment path and its admission
-gate stay unchanged.
+native runner and its configured defaults when no complete adapter selection
+is supplied. A complete selection still uses the adapter path. On supported
+hosts, the Fleet pipeline validates the same complete selection before it
+starts. On unsupported hosts, the Fleet pipeline rejects any configured Codex
+adapter selection. Commit-message generation on supported hosts uses the
+deterministic commit-message fallback and does not start native Codex. The
+macOS adapter track is #3802. The version 1 macOS deployment path and its
+admission gate stay unchanged.
 
 ## Layout
 

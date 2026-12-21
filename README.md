@@ -323,12 +323,17 @@ The 61 console scripts are declared in `[project.scripts]` in
 
 ### Automation
 
-Codex implementation uses the native direct runner when no isolation adapter
-is selected. This temporary path uses shared host state in `HOME/.codex`.
-An explicit adapter selection still requires complete, valid deployment
-evidence and never falls back after failure. See
-[ADR-0043](docs/adr/0043-optional-codex-adapter-until-production-ready.md) and
-[the production adapter issue](https://github.com/HomericIntelligence/Hephaestus/issues/3062).
+On `linux` hosts with machine `x86_64`, Codex implementation requires the
+complete isolation adapter selection: the adapter entry point, the absolute
+deployment-lock path, and the expected SHA-256. A missing or partial selection
+fails closed with `codex_adapter_not_selected` and does not use the native
+runner. A selected adapter requires complete, valid deployment evidence and
+never falls back after failure. On other hosts, Codex implementation keeps the
+native direct runner when no complete adapter selection is supplied. The
+native path uses shared host state in `HOME/.codex`. See
+[ADR-0086](docs/adr/0086-mandatory-codex-isolation-enforcement.md),
+[ADR-0042](docs/adr/0042-codex-implementation-process-boundary.md), and
+[the Codex Podman adapter runbook](docs/runbooks/codex-podman-adapter.md).
 
 The six queue commands in this table need the `[automation]` extra:
 

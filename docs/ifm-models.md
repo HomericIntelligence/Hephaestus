@@ -45,7 +45,8 @@ complete isolation adapter selection. See
 [ADR-0086](adr/0086-mandatory-codex-isolation-enforcement.md). A selected
 adapter uses private tool configuration. Omitted model and effort settings
 use its defaults, without reading ambient Codex configuration. On other hosts,
-the native runner uses its configured defaults. Set model and effort
+the native runner uses its configured defaults when no complete adapter
+selection is supplied. Set model and effort
 explicitly when both paths must use the same selection. See
 [ADR-0042](adr/0042-codex-implementation-process-boundary.md) for isolation,
 [ADR-0043](adr/0043-optional-codex-adapter-until-production-ready.md) for the
