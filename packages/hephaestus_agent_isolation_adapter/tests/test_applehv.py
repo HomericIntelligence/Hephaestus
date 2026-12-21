@@ -13,6 +13,8 @@ from agent_isolation_adapter.applehv import (
 )
 
 _NONCE = "a" * 64
+_MACHINE = "hephaestus-isolation-1111"
+_PODMAN_PREFIX = ("podman", "--connection", _MACHINE)
 
 
 def _request(tmp_path: Path) -> Any:
@@ -87,9 +89,9 @@ class FakeSeams:
 
         self.commands.append(args)
         self.stdin_frames.append(stdin_data)
-        if self._fail_network_creates and args[:3] == ("podman", "network", "create"):
+        if self._fail_network_creates and args[3:5] == ("network", "create"):
             return SimpleNamespace(returncode=125, stdout=b"", stderr=b"network failed")
-        if args[:3] == ("podman", "top", "runtime") or "top" in args:
+        if "top" in args:
             return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
         return SimpleNamespace(returncode=0, stdout=b"completed output", stderr=b"")
 
@@ -123,13 +125,17 @@ def test_prepare_uses_two_networks_nonce_ownership_and_no_host_mounts(
 
     prepared = _adapter(seams).prepare(request)
 
-    networks = [c for c in seams.commands if c[:3] == ("podman", "network", "create")]
+    networks = [c for c in seams.commands if c[3:5] == ("network", "create")]
     assert networks == [
-        ("podman", "network", "create", "--internal", f"codex-internal-{_NONCE[:24]}"),
-        ("podman", "network", "create", f"codex-egress-{_NONCE[:24]}"),
+        (*_PODMAN_PREFIX, "network", "create", "--internal", f"codex-internal-{_NONCE[:24]}"),
+        (*_PODMAN_PREFIX, "network", "create", f"codex-egress-{_NONCE[:24]}"),
     ]
-    runtime = next(c for c in seams.commands if c[:3] == ("podman", "run", "-d") and "runtime" in c)
-    relay = next(c for c in seams.commands if c[:3] == ("podman", "run", "-d") and "relay" in c)
+    runtime = next(
+        c for c in seams.commands if c[:5] == (*_PODMAN_PREFIX, "run", "-d") and "runtime" in c
+    )
+    relay = next(
+        c for c in seams.commands if c[:5] == (*_PODMAN_PREFIX, "run", "-d") and "relay" in c
+    )
     network_index = runtime.index("--network")
     assert runtime[network_index : network_index + 2] == (
         "--network",
@@ -139,15 +145,19 @@ def test_prepare_uses_two_networks_nonce_ownership_and_no_host_mounts(
     assert f"codex-egress-{_NONCE[:24]}" in relay
     assert "--cap-drop=ALL" in runtime
     assert "--security-opt=no-new-privileges" in runtime
+    assert f"sha256:{request.oci_archive_digest}" in runtime
+    assert f"sha256:{request.oci_archive_digest}" in relay
+    assert all(c[:3] == _PODMAN_PREFIX for c in seams.commands)
     for command in seams.commands:
         joined = " ".join(command)
         assert "--privileged" not in joined
         assert "--cap-add" not in joined
         assert str(tmp_path) not in joined
+        assert "registry.invalid" not in joined
     for command in seams.commands:
-        if command[:3] == ("podman", "run", "-d"):
+        if command[:5] == (*_PODMAN_PREFIX, "run", "-d"):
             assert "--workdir /workspace" in " ".join(command)
-    assert all(_NONCE[:24] in " ".join(c) for c in seams.commands if c[1] == "run")
+    assert all(_NONCE[:24] in " ".join(c) for c in seams.commands if "run" in c)
     assert seams.written == [f"/tmp/hephaestus-isolation-{_NONCE[:24]}"]
     assert prepared.machine_identity == request.machine_identity
     assert prepared.machine_image_digest == request.machine_image_digest
@@ -167,10 +177,9 @@ def test_prepare_failure_cleans_up_containers_and_networks(tmp_path: Path) -> No
     with pytest.raises(AppleHvAdapterError):
         adapter.prepare(_request(tmp_path))
 
-    destroyed = [
-        c for c in seams.commands if c[1:3] == ("rm", "-f") or c[:3] == ("podman", "network", "rm")
-    ]
+    destroyed = [c for c in seams.commands if c[3:5] in {("rm", "-f"), ("network", "rm")}]
     assert any(f"codex-internal-{_NONCE[:24]}" in c for c in destroyed)
+    assert all(c[:3] == _PODMAN_PREFIX for c in seams.commands)
     assert seams.written == []
 
 
@@ -188,11 +197,12 @@ def test_invoke_transfers_auth_to_relay_only_and_returns_v2_evidence(
 
     assert seams.auth_reads == ["/auth/temporary.json"]
     relay_exec = seams.commands.index(
-        ("podman", "exec", "-i", f"codex-relay-{_NONCE[:24]}", "relay", "--receive-auth")
+        (*_PODMAN_PREFIX, "exec", "-i", f"codex-relay-{_NONCE[:24]}", "relay", "--receive-auth")
     )
     assert seams.stdin_frames[relay_exec] == b"not-a-real-credential"
-    runtime_exec = next(c for c in seams.commands if c[:2] == ("podman", "exec") and "-i" not in c)
+    runtime_exec = next(c for c in seams.commands if c[3] == "exec" and "-i" not in c)
     assert runtime_exec[-1] == "bound prompt"
+    assert all(c[:3] == _PODMAN_PREFIX for c in seams.commands)
     assert "not-a-real-credential" not in " ".join(" ".join(c) for c in seams.commands)
     api_v2.validate_result_v2(request, prepared, result)
     assert result.output == "completed output"
@@ -214,7 +224,8 @@ def test_destroy_is_idempotent_and_removes_guest_directory(tmp_path: Path) -> No
     adapter.destroy(prepared)
 
     assert seams.removed == [f"/tmp/hephaestus-isolation-{_NONCE[:24]}"]
-    assert len([c for c in seams.commands if c[:3] == ("podman", "network", "rm")]) == 4
+    assert len([c for c in seams.commands if c[3:5] == ("network", "rm")]) == 4
+    assert all(c[:3] == _PODMAN_PREFIX for c in seams.commands)
 
 
 def test_invoke_caps_output_and_terminates_on_timeout(tmp_path: Path) -> None:
@@ -224,7 +235,7 @@ def test_invoke_caps_output_and_terminates_on_timeout(tmp_path: Path) -> None:
     def timeout_run(
         args: tuple[str, ...], *, timeout: float, stdin_data: bytes | None = None
     ) -> Any:
-        if args[:2] == ("podman", "exec") and "-i" not in args:
+        if args[3] == "exec" and "-i" not in args:
             raise subprocess.TimeoutExpired(args, 1.0)
         return seams.run(args, timeout=timeout)
 
