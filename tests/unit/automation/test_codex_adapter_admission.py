@@ -3347,3 +3347,37 @@ def test_bridge_still_rejects_a_foreign_dataclass(
             adapter.prepare(_ForeignRecord())
     finally:
         factory._close()
+
+
+@pytest.mark.parametrize(
+    ("host_platform", "host_machine", "expected"),
+    [
+        ("linux", "x86_64", True),
+        ("linux", "aarch64", False),
+        ("darwin", "arm64", False),
+        ("darwin", "x86_64", False),
+    ],
+)
+def test_host_requires_codex_isolation_supported_set(
+    host_platform: str, host_machine: str, expected: bool
+) -> None:
+    """Only linux x86_64 requires the Codex isolation adapter."""
+    module = _module()
+    assert (
+        module.host_requires_codex_isolation(host_platform=host_platform, host_machine=host_machine)
+        is expected
+    )
+
+
+def test_host_requires_codex_isolation_defaults_to_runtime_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The default reads the runtime platform and machine."""
+    module = _module()
+    monkeypatch.setattr(module.sys, "platform", "linux")
+    monkeypatch.setattr(module.platform, "machine", lambda: "x86_64")
+    assert module.host_requires_codex_isolation() is True
+
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    monkeypatch.setattr(module.platform, "machine", lambda: "arm64")
+    assert module.host_requires_codex_isolation() is False

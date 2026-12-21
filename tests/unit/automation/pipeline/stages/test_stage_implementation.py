@@ -4695,9 +4695,13 @@ class TestImplementBudget:
         assert result.job.codex_isolation_request is None
 
     def test_codex_gate_keeps_plan_scope_without_adapter(
-        self, make_ctx: Any, make_work_item: Any
+        self, make_ctx: Any, make_work_item: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A native Codex job must keep its approved publication scope."""
+        """Native Codex on an unsupported platform keeps its approved publication scope."""
+        monkeypatch.setattr(
+            "hephaestus.agents.codex_adapter_admission.host_requires_codex_isolation",
+            lambda *_args, **_kwargs: False,
+        )
 
         class PlannedGitHub(FakeStageGitHub):
             def discover_plan(self, issue_number: int) -> Any:

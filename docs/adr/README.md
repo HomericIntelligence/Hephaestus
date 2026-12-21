@@ -55,8 +55,8 @@ confirm all three.
 | [0039](0039-policy-selected-server-merge-route.md) | Policy-selected server merge route | Accepted |
 | [0040](0040-detached-default-branch-planning-source.md) | Detached default-branch source for planning | Accepted |
 | [0041](0041-versioned-recovery-comment-identity.md) | Versioned recovery-comment identity | Accepted |
-| [0042](0042-codex-implementation-process-boundary.md) | Fail-closed Codex implementation adapter | Mandatory selection superseded by 0043; guest topology and release-acceptance clause superseded in part by 0075 |
-| [0043](0043-optional-codex-adapter-until-production-ready.md) | Optional Codex adapter until production readiness | Accepted |
+| [0042](0042-codex-implementation-process-boundary.md) | Fail-closed Codex implementation adapter | Mandatory selection superseded by 0043 and restored on linux x86_64 by 0086; guest topology and release-acceptance clause superseded in part by 0075 |
+| [0043](0043-optional-codex-adapter-until-production-ready.md) | Optional Codex adapter until production readiness | Superseded by 0086 |
 | [0044](0044-independent-tool-model-selection.md) | Independent tool and model selection | Accepted |
 | [0045](0045-one-use-dirty-direct-writer-continuation.md) | One-use dirty direct-writer continuation | Draft |
 | [0046](0046-review-host-verification-bootstrap.md) | Target-specific source-review bootstrap | Superseded by 0050 (historical) |
@@ -89,7 +89,7 @@ confirm all three.
 | [0073](0073-github-throttle-waits-on-the-reported-budget.md) | The GitHub throttle waits on the reported budget | Accepted |
 | [0074](0074-worker-pool-leaves-own-patch-seams.md) | Worker pool leaves own patch seams and one-way dependencies | Accepted |
 | [0075](0075-podman-codex-isolation-backend.md) | Podman codex isolation backend | Accepted |
-| [0076](0076-linux-podman-codex-adapter.md) | Linux x86_64 Podman Codex adapter | Accepted |
+| [0076](0076-linux-podman-codex-adapter.md) | Linux x86_64 Podman Codex adapter | Accepted (optional-by-default stance superseded by 0086) |
 | [0077](0077-review-exchange-carrier-reconciliation-retired.md) | Review-exchange carrier reconciliation is retired | Accepted |
 | [0078](0078-worker-owned-stage-execution.md) | A Fleet stage belongs to the worker that runs it | Proposed |
 | [0079](0079-review-panel-contracts-and-reference-composition.md) | Review panels use versioned contracts across compositions | Accepted |
@@ -97,5 +97,6 @@ confirm all three.
 | [0081](0081-bounded-planning-reserve-and-fair-lookahead.md) | Bounded planning reserve and fair source lookahead | Accepted |
 | [0082](0082-event-log-diagnostics-are-node-local.md) | Event-log diagnostics and run claims are node local | Proposed |
 | [0083](0083-durable-two-host-stage-transport.md) | Durable private transport connects control and worker stage owners | Proposed |
-| [0084](0084-neutral-isolation-adapter-package.md) | Neutral isolation contract module and adapter package identity | Accepted |
+| [0084](0084-neutral-isolation-adapter-package.md) | Neutral isolation contract module and adapter package identity | Accepted (optional stance superseded on linux x86_64 by 0086) |
 | [0085](0085-host-mounted-isolation-relay.md) | Host-mounted isolation relay for the Linux Podman guest | Accepted |
+| [0086](0086-mandatory-codex-isolation-enforcement.md) | Mandatory Codex isolation enforcement on linux x86_64 | Accepted |

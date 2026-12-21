@@ -1111,6 +1111,7 @@ def _fleet_coordinator(
     config_overrides=None,
     plan="Synthetic authenticated finalized plan.",
     source_repository="HomericIntelligence/Athena",
+    host_requires_isolation=False,
 ):
     """Construct the normal coordinator and worker lanes with one admitted attempt."""
     from hephaestus.automation.pipeline.coordinator import Coordinator
@@ -1148,12 +1149,16 @@ def _fleet_coordinator(
         plan_reader=Mock(),
     )
     try:
-        coordinator = Coordinator(
-            config,
-            github=FakeStageGitHub(),
-            fleet_executor=executor,
-            install_signals=False,
-        )
+        with patch(
+            "hephaestus.agents.codex_adapter_admission.host_requires_codex_isolation",
+            return_value=host_requires_isolation,
+        ):
+            coordinator = Coordinator(
+                config,
+                github=FakeStageGitHub(),
+                fleet_executor=executor,
+                install_signals=False,
+            )
     except Exception:
         loop.close()
         raise
@@ -1285,12 +1290,87 @@ def test_fleet_coordinator_rejects_unadmitted_work_configuration(tmp_path, overr
             loop.close()
 
 
+_CODEX_ADAPTER_SELECTION = {
+    "codex_isolation_adapter": "podman-linux",
+    "codex_isolation_deployment_lock": Path("/deployment/lock.json"),
+    "codex_isolation_deployment_lock_sha256": "a" * 64,
+}
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        {},
+        {"codex_isolation_adapter": "podman-linux"},
+        {"codex_isolation_deployment_lock": Path("/deployment/lock.json")},
+        {"codex_isolation_deployment_lock_sha256": "a" * 64},
+        {
+            "codex_isolation_adapter": "podman-linux",
+            "codex_isolation_deployment_lock": Path("/deployment/lock.json"),
+        },
+        {
+            "codex_isolation_adapter": "podman-linux",
+            "codex_isolation_deployment_lock_sha256": "a" * 64,
+        },
+        {
+            "codex_isolation_deployment_lock": Path("/deployment/lock.json"),
+            "codex_isolation_deployment_lock_sha256": "a" * 64,
+        },
+    ],
+    ids=[
+        "no-selection",
+        "adapter-only",
+        "lock-only",
+        "sha-only",
+        "missing-sha",
+        "missing-lock",
+        "missing-adapter",
+    ],
+)
+def test_supported_fleet_host_rejects_incomplete_codex_selection(tmp_path, selection):
+    """A supported Fleet host requires the complete Codex adapter selection."""
+    with pytest.raises(ValueError, match="fleet_pipeline_provider_configuration_invalid"):
+        _fleet_coordinator(
+            tmp_path,
+            config_overrides=selection,
+            host_requires_isolation=True,
+        )
+
+
+def test_supported_fleet_host_accepts_complete_codex_selection(tmp_path):
+    """A supported Fleet host accepts the complete Codex adapter selection."""
+    coordinator, _, _, _, loop = _fleet_coordinator(
+        tmp_path,
+        config_overrides=_CODEX_ADAPTER_SELECTION,
+        host_requires_isolation=True,
+    )
+    try:
+        assert coordinator.config.codex_isolation_adapter == "podman-linux"
+    finally:
+        coordinator._shutdown_pool()
+        loop.close()
+
+
+def test_unsupported_fleet_host_rejects_codex_adapter_selection(tmp_path):
+    """An unsupported Fleet host keeps the native-only provider rule."""
+    with pytest.raises(ValueError, match="fleet_pipeline_provider_configuration_invalid"):
+        _fleet_coordinator(
+            tmp_path,
+            config_overrides=_CODEX_ADAPTER_SELECTION,
+            host_requires_isolation=False,
+        )
+
+
 def _public_route_setup(tmp_path, monkeypatch):
     """Supply a sealed plan through the existing GitHub read interface."""
     from hephaestus.automation.pipeline_github import PipelineGitHub
     from hephaestus.automation.state_labels import STATE_PLAN_GO
     from tests.unit.automation.test_finalized_plan_scope import _finalized_body
 
+    monkeypatch.setattr(
+        "hephaestus.agents.codex_adapter_admission.host_requires_codex_isolation",
+        lambda *_args, **_kwargs: False,
+    )
     route = getattr(fleet_pipeline_runner, "run_fleet_pipeline", None)
     assert callable(route), "Fleet needs a public async entry through the normal Coordinator"
     body = _finalized_body("## Files to Modify\n- `tracked.txt`")

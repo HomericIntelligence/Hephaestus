@@ -6,19 +6,45 @@ harness-neutral; this deployment stages the host Codex executable.
 
 ## Before you start
 
-- Read [ADR-0076](../adr/0076-linux-podman-codex-adapter.md) and
-  [ADR-0075](../adr/0075-podman-codex-isolation-backend.md) for context. ADR-0076
-  covers the Linux adapter. ADR-0075 covers the macOS adapter and is a
-  separate track.
+- Read [ADR-0076](../adr/0076-linux-podman-codex-adapter.md),
+  [ADR-0075](../adr/0075-podman-codex-isolation-backend.md), and
+  [ADR-0086](../adr/0086-mandatory-codex-isolation-enforcement.md) for
+  context. ADR-0076 covers the Linux adapter. ADR-0075 covers the macOS
+  adapter and is a separate track.
 - Confirm that the host is bare-metal Linux `x86_64` with Podman available.
   The installed host `codex` binary is the source of truth. There is no pinned
   Codex version.
-- The real container lifecycle — guest image load, container create, start,
-  attach, and destroy — is **not yet verified** on this host. Until the
-  Slice D real-host e2e lands, do not advertise the adapter as real-host
-  verified. Do not use the adapter for mandatory enforcement.
-- The adapter stays optional. An operator selects it by explicit
-  configuration. A stock installation stays closed.
+- Issue #3062 supplies the accepted real-host lifecycle and clean-install
+  evidence. On Linux `x86_64`, Codex implementation jobs require the complete
+  adapter selection. Issue closure alone does not activate the gate; ADR-0086
+  activates it on the supported set.
+- The adapter selection is mandatory on Linux `x86_64`. Other platforms keep
+  the native Codex runner.
+
+## Migration
+
+On a `linux` host with machine `x86_64`, Codex implementation jobs require
+the complete adapter selection:
+
+- `codex_isolation_adapter` (`--codex-isolation-adapter`): the installed
+  adapter entry point name (`podman-linux` for this adapter).
+- `codex_isolation_deployment_lock` (`--codex-isolation-deployment-lock`):
+  the absolute path to the deployment lock.
+- `codex_isolation_deployment_lock_sha256`
+  (`--codex-isolation-deployment-lock-sha256`): the expected lowercase
+  SHA-256 of that lock.
+
+A Codex implementation job with no selection or an incomplete selection fails
+with `codex_adapter_not_selected`. It does not fall back to the native runner.
+To migrate, install the released adapter and set these three values. Re-run
+the installer after any change to the adapter wheel or the guest image. Do not
+copy a lock from a different host.
+
+On other hosts, including `darwin/arm64`, Codex implementation keeps the
+native runner and its configured defaults. On supported hosts, the Fleet
+pipeline validates the same complete selection before it starts. The macOS
+adapter track is #3802. The version 1 macOS deployment path and its admission
+gate stay unchanged.
 
 ## Layout
 
@@ -163,8 +189,9 @@ the contents of the installed-tree manifest.
 ## Bare-metal Apple Silicon macOS adapter — release evidence lane
 
 This section covers the AppleHV adapter on a clean bare-metal `darwin/arm64`
-host. It is separate from the Linux adapter section above. The adapter stays
-optional. Make the adapter mandatory only in a separate reviewed change.
+host. It is separate from the Linux adapter section above. The Linux
+supported-set gate does not apply to this macOS track. Make the macOS adapter
+mandatory only in a separate reviewed change for #3802.
 
 ### Clean-host prerequisites
 

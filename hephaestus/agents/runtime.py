@@ -982,8 +982,7 @@ def is_codex(agent: str) -> bool:
 def requires_codex_implementation_isolation(agent: str) -> bool:
     """Return true when Codex implementation needs its publication scope checks.
 
-    External adapter selection is optional. A selected adapter must satisfy
-    the full isolation contract.
+    The dispatch layer enforces complete adapter selection on supported hosts.
     """
     return is_codex(agent)
 

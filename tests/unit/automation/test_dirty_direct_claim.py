@@ -1110,6 +1110,10 @@ def test_native_dirty_codex_turn_keeps_one_use_claim(tmp_path: Path, outcome: st
     module = "hephaestus.automation.pipeline.worker_pool"
     try:
         with (
+            patch(
+                "hephaestus.agents.codex_adapter_admission.host_requires_codex_isolation",
+                return_value=False,
+            ),
             patch(f"{module}.resolve_agent", return_value="codex"),
             patch(f"{module}.run_agent_session", side_effect=native) as start,
             patch(f"{module}.resume_agent_session", side_effect=native) as resume,

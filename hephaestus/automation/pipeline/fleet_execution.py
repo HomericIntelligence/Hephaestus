@@ -16,6 +16,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
+import hephaestus.agents.codex_adapter_admission as codex_adapter_admission
 from hephaestus.agents.execution_policy import AgentOperation, AgentRole, SessionLifecycle
 from hephaestus.agents.runtime import requires_codex_implementation_isolation
 from hephaestus.agents.workspace import SourceLane, WorkspaceBinding, WorkspaceKind
@@ -1869,6 +1870,16 @@ def validate_fleet_config(config: PipelineConfig, executor: FleetExecutor | None
         ),
         "fleet_pipeline_work_configuration_invalid",
     )
+    codex_adapter_selected = (
+        bool(config.codex_isolation_adapter)
+        and config.codex_isolation_deployment_lock is not None
+        and config.codex_isolation_deployment_lock_sha256 is not None
+    )
+    provider_scope_valid = (
+        codex_adapter_selected
+        if codex_adapter_admission.host_requires_codex_isolation()
+        else not config.codex_isolation_adapter
+    )
     _require(
         requires_codex_implementation_isolation(config.agent)
         and config.implementer_spec.agent in {"", config.agent}
@@ -1884,6 +1895,6 @@ def validate_fleet_config(config: PipelineConfig, executor: FleetExecutor | None
                 config.drive_green_spec.model or config.drive_green_spec.thinking,
             )
         )
-        and not config.codex_isolation_adapter,
+        and provider_scope_valid,
         "fleet_pipeline_provider_configuration_invalid",
     )
