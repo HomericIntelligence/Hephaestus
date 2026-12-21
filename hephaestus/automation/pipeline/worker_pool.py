@@ -44,6 +44,7 @@ from hephaestus.agents.codex_isolation import (
     stage_linux_executable,
 )
 from hephaestus.agents.execution_policy import (
+    AgentRole,
     resolve_policy,
 )
 from hephaestus.agents.pi_session import AgentSessionBinding
@@ -1640,6 +1641,13 @@ class WorkerPool:
                 session_binding=agent_result.session_binding,
                 observed_skill_invocations=agent_result.observed_skill_invocations,
             )
+        if (
+            agent_runtime.requires_codex_implementation_isolation(job.agent)
+            and job.execution_request is not None
+            and job.execution_request.role is AgentRole.IMPLEMENTER
+            and codex_adapter_admission.host_requires_codex_isolation()
+        ):
+            raise CodexIsolationError("codex_adapter_not_selected")
         agent = resolve_agent(
             job.agent,
             cwd=cwd,

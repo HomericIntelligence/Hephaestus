@@ -1186,7 +1186,7 @@ def _agent_job(model: str = "opus-4-8", **overrides: object) -> AgentJob:
 def test_codex_implementation_without_adapter_uses_native_session(
     pool: WorkerPool, tmp_path: Path, resume_session_id: str | None
 ) -> None:
-    """A native job returns and checkpoints its provider session."""
+    """An unsupported host keeps the native runner and checkpoints its session."""
     checkpoint = MagicMock()
     job = _agent_job(
         agent="codex",
@@ -1200,6 +1200,10 @@ def test_codex_implementation_without_adapter_uses_native_session(
         ),
     )
     with (
+        patch(
+            "hephaestus.agents.codex_adapter_admission.host_requires_codex_isolation",
+            return_value=False,
+        ),
         patch(f"{_WP}.resolve_agent", return_value="codex"),
         patch(
             f"{_WP}.run_agent_session", return_value=AgentRunResult("done", "", "session-3059")
@@ -1217,6 +1221,106 @@ def test_codex_implementation_without_adapter_uses_native_session(
     checkpoint.assert_called_once_with("session-3059", None)
     (resume if resume_session_id else start).assert_called_once()
     (start if resume_session_id else resume).assert_not_called()
+    isolated.assert_not_called()
+
+
+def test_codex_implementation_without_adapter_fails_closed_on_supported_host(
+    pool: WorkerPool, tmp_path: Path
+) -> None:
+    """A supported host rejects an unselected Codex implementation job."""
+    job = _agent_job(
+        agent="codex",
+        cwd=tmp_path,
+        execution_request=ExecutionRequest(
+            AgentRole.IMPLEMENTER, AgentOperation.IMPLEMENT, SessionLifecycle.START_NEW
+        ),
+    )
+    with (
+        patch(
+            "hephaestus.agents.codex_adapter_admission.host_requires_codex_isolation",
+            return_value=True,
+        ),
+        patch(f"{_WP}.resolve_agent") as resolve,
+        patch(f"{_WP}.run_agent_session") as native,
+        patch(f"{_WP}.WorkerPool._run_codex_implementation") as isolated,
+    ):
+        result = pool._run_agent(job)
+
+    assert result.ok is False
+    assert result.error == "codex_adapter_not_selected"
+    resolve.assert_not_called()
+    native.assert_not_called()
+    isolated.assert_not_called()
+
+
+def test_codex_complete_selection_uses_adapter_on_supported_host(
+    pool: WorkerPool, tmp_path: Path
+) -> None:
+    """A supported host with complete selection runs the adapter path."""
+    job = _agent_job(
+        agent="codex",
+        cwd=tmp_path,
+        execution_request=ExecutionRequest(
+            AgentRole.IMPLEMENTER, AgentOperation.IMPLEMENT, SessionLifecycle.START_NEW
+        ),
+        codex_isolation_adapter="podman-linux",
+        codex_isolation_deployment_lock=tmp_path / "deployment-lock.json",
+        codex_isolation_deployment_lock_sha256="a" * 64,
+    )
+    with (
+        patch(
+            "hephaestus.agents.codex_adapter_admission.host_requires_codex_isolation",
+            return_value=True,
+        ),
+        patch.object(
+            pool,
+            "_run_codex_implementation",
+            return_value=AgentRunResult("done", "", "session-3059"),
+        ) as isolated,
+        patch(f"{_WP}.resolve_agent") as resolve,
+        patch(f"{_WP}.run_agent_session") as native,
+    ):
+        result = pool._run_agent(job)
+
+    assert result.ok is True
+    assert result.value == "done"
+    isolated.assert_called_once()
+    resolve.assert_not_called()
+    native.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "execution_request",
+    [
+        None,
+        ExecutionRequest(AgentRole.PLANNER, AgentOperation.PLAN, SessionLifecycle.START_NEW),
+        ExecutionRequest(
+            AgentRole.PR_REVIEWER, AgentOperation.PR_REVIEW, SessionLifecycle.ONE_SHOT
+        ),
+    ],
+    ids=["no-request", "planner", "pr-reviewer"],
+)
+def test_non_implementer_codex_job_keeps_native_runner_on_supported_host(
+    pool: WorkerPool, tmp_path: Path, execution_request: ExecutionRequest | None
+) -> None:
+    """Only implementation roles require the Codex isolation adapter."""
+    job = _agent_job(agent="codex", cwd=tmp_path, execution_request=execution_request)
+    with (
+        patch(
+            "hephaestus.agents.codex_adapter_admission.host_requires_codex_isolation",
+            return_value=True,
+        ),
+        patch(f"{_WP}.resolve_agent", return_value="codex"),
+        patch(
+            f"{_WP}.run_agent_session", return_value=AgentRunResult("done", "", "session-3059")
+        ) as native,
+        patch(f"{_WP}.WorkerPool._run_codex_implementation") as isolated,
+    ):
+        result = pool._run_agent(job)
+
+    assert result.ok is True
+    assert result.value == "done"
+    native.assert_called_once()
     isolated.assert_not_called()
 
 

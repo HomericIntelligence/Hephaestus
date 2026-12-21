@@ -3109,12 +3109,20 @@ default model and a measured plan exceeded the 1800 s budget, including the
 1.5x adaptive retry. The shared default is `AGENT_PLAN_TIMEOUT` in
 [`constants.py`](../hephaestus/constants.py).
 
-When a Codex implementation adapter is selected, its private configuration
-supplies omitted model and effort defaults. It does not import ambient Codex
-configuration. Without an adapter, the native runner uses its configured
-defaults. Supply model and effort explicitly when both paths must use the same
-selection. See [ADR-0042](adr/0042-codex-implementation-process-boundary.md) and
-[ADR-0043](adr/0043-optional-codex-adapter-until-production-ready.md).
+On `linux` hosts with machine `x86_64`, Codex implementation jobs require the
+complete isolation adapter selection: the adapter entry point, the absolute
+deployment-lock path, and the expected SHA-256. A missing or partial selection
+fails closed with `codex_adapter_not_selected`. A selected adapter supplies
+omitted model and effort defaults and does not import ambient Codex
+configuration. On other hosts, Codex implementation keeps the native runner
+and its configured defaults. Supply model and effort explicitly when both
+paths must use the same selection. The Fleet pipeline validates the same
+complete selection on supported hosts. See
+[ADR-0042](adr/0042-codex-implementation-process-boundary.md),
+[ADR-0043](adr/0043-optional-codex-adapter-until-production-ready.md), and
+[ADR-0086](adr/0086-mandatory-codex-isolation-enforcement.md). The
+[Codex Podman adapter runbook](runbooks/codex-podman-adapter.md) gives the
+migration steps.
 
 The default pipeline accepts `--loops`, `--parallel-repos`, and the staged
 `--issue-limit` selector, which advances 1 → 2 → 4 → 8 → all only after the

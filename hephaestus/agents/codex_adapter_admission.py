@@ -3293,6 +3293,27 @@ def _admit_verified_lock(
     )
 
 
+def host_requires_codex_isolation(
+    host_platform: str | None = None,
+    host_machine: str | None = None,
+) -> bool:
+    """Return true when the host must enforce mandatory Codex isolation.
+
+    Args:
+        host_platform: Host platform name; defaults to ``sys.platform``.
+        host_machine: Host machine name; defaults to ``platform.machine()``.
+
+    Returns:
+        True only for ``linux`` on ``x86_64``; False for every other host.
+
+    """
+    if host_platform is None:
+        host_platform = sys.platform
+    if host_machine is None:
+        host_machine = platform.machine()
+    return host_platform == "linux" and host_machine == "x86_64"
+
+
 def _admit_codex_adapter(  # noqa: C901 - one fail-closed admission transaction
     *,
     lock_path: Path,
@@ -3647,6 +3668,7 @@ __all__ = [
     "MacosV2Evidence",
     "admit_codex_adapter",
     "asset_name",
+    "host_requires_codex_isolation",
     "release_identity",
     "validate_macos_v2_admission",
 ]

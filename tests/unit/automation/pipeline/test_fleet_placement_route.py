@@ -17,6 +17,7 @@ import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from hephaestus.automation.current_plan import read_current_plan
 from hephaestus.automation.pipeline.coordinator import Coordinator
@@ -322,12 +323,16 @@ def _deployment(tmp_path: Path, github: FakeStageGitHub):
         repo_roots={"Athena": tmp_path},
         projects_dir=tmp_path,
     )
-    coordinator = Coordinator(
-        config,
-        github=github,
-        fleet_executor=executor,
-        install_signals=False,
-    )
+    with patch(
+        "hephaestus.agents.codex_adapter_admission.host_requires_codex_isolation",
+        return_value=False,
+    ):
+        coordinator = Coordinator(
+            config,
+            github=github,
+            fleet_executor=executor,
+            install_signals=False,
+        )
     return coordinator, executor, client, channel, reader, loop, attempt
 
 
