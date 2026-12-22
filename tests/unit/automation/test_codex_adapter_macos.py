@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -15,6 +17,8 @@ from hephaestus.automation.codex_adapter_distribution import (
 )
 from hephaestus.automation.codex_adapter_macos import (
     MacosAdapterEvidenceError,
+    MacosV2Deployment,
+    build_macos_v2_request,
     load_macos_v2_deployment,
 )
 from tests.unit.automation.test_codex_adapter_distribution import (
@@ -28,11 +32,21 @@ _ENTRY_POINTS = (
     "podman-applehv = agent_isolation_adapter.applehv:factory\n"
     "podman-linux = agent_isolation_adapter.lifecycle:factory\n"
 )
+_ARTIFACTS = {
+    "podman": b"podman-executable",
+    "machine": b"machine-image",
+    "archive": b"oci-archive",
+    "wheel": b"adapter-wheel",
+}
 
 
-def _fixture(tmp_path: Path) -> tuple[Path, str, str, dict[str, str]]:
-    raw_catalog = _catalog_dict()
+def _fixture(tmp_path: Path) -> tuple[MacosV2Deployment, str, dict[str, str]]:
+    raw_catalog: dict[str, Any] = _catalog_dict()
+    raw_catalog["machine_image"]["sha256"] = hashlib.sha256(_ARTIFACTS["machine"]).hexdigest()
+    raw_catalog["oci"]["archive_sha256"] = hashlib.sha256(_ARTIFACTS["archive"]).hexdigest()
     raw_manifest = _manifest_dict(raw_catalog)
+    raw_manifest["release_id"] = "codex-adapter-test"
+    raw_manifest["adapter_wheel_sha256"] = hashlib.sha256(_ARTIFACTS["wheel"]).hexdigest()
     release_id = raw_manifest["release_id"]
     root = tmp_path / "install-root"
     root.mkdir(mode=0o700)
@@ -41,34 +55,28 @@ def _fixture(tmp_path: Path) -> tuple[Path, str, str, dict[str, str]]:
     store.initialize()
     release_root = root / "releases" / release_id
     release_root.mkdir(parents=True, mode=0o700)
-    catalog_bytes = canonical_json(raw_catalog)
-    manifest_bytes = canonical_json(raw_manifest)
-    (release_root / "release-catalog.json").write_bytes(catalog_bytes)
-    (release_root / "release-manifest.json").write_bytes(manifest_bytes)
-    artifacts = {
-        "podman": b"podman-executable",
-        "machine": b"machine-image",
-        "archive": b"oci-archive",
-        "wheel": b"adapter-wheel",
-    }
+    (release_root / "release-catalog.json").write_bytes(canonical_json(raw_catalog))
+    (release_root / "release-manifest.json").write_bytes(canonical_json(raw_manifest))
     podman_path = root / "bin" / "podman"
     podman_path.parent.mkdir(parents=True)
-    podman_path.write_bytes(artifacts["podman"])
+    podman_path.write_bytes(_ARTIFACTS["podman"])
     machine_path = root / "images" / raw_catalog["machine_image"]["asset"]
     machine_path.parent.mkdir(parents=True)
-    machine_path.write_bytes(artifacts["machine"])
+    machine_path.write_bytes(_ARTIFACTS["machine"])
     archive_path = release_root / raw_manifest["oci_archive_asset"]
-    archive_path.write_bytes(artifacts["archive"])
+    archive_path.write_bytes(_ARTIFACTS["archive"])
     wheel_path = release_root / raw_manifest["adapter_wheel_asset"]
-    wheel_path.write_bytes(artifacts["wheel"])
+    wheel_path.write_bytes(_ARTIFACTS["wheel"])
     raw_lock = _lock_dict(raw_catalog, raw_manifest)
+    archive_digest = hashlib.sha256(_ARTIFACTS["archive"]).hexdigest()
     raw_lock.update(
         {
             "podman_executable_path": str(podman_path),
-            "podman_executable_sha256": hashlib.sha256(artifacts["podman"]).hexdigest(),
+            "podman_executable_sha256": hashlib.sha256(_ARTIFACTS["podman"]).hexdigest(),
             "install_state_path": str(root / "state" / "active.json"),
             "install_root": str(release_root),
             "oci_archive_path": str(archive_path),
+            "oci_loaded_digest": archive_digest,
             "adapter_wheel_path": str(wheel_path),
         }
     )
@@ -87,30 +95,35 @@ def _fixture(tmp_path: Path) -> tuple[Path, str, str, dict[str, str]]:
     site_packages = release_root / "venv" / "lib" / "python3.13" / "site-packages"
     package = site_packages / "agent_isolation_adapter"
     package.mkdir(parents=True)
-    (package / "__init__.py").write_text("# test package\n", encoding="utf-8")
-    (package / "applehv.py").write_text("# applehv\n", encoding="utf-8")
+    source_root = (
+        Path(__file__).resolve().parents[3]
+        / "packages"
+        / "hephaestus_agent_isolation_adapter"
+        / "src"
+        / "agent_isolation_adapter"
+    )
+    for source in sorted(source_root.glob("*.py")):
+        (package / source.name).write_bytes(source.read_bytes())
     dist_info = site_packages / "hephaestus_agent_isolation_adapter-1.0.0.dist-info"
     dist_info.mkdir()
     (dist_info / "entry_points.txt").write_text(_ENTRY_POINTS, encoding="utf-8")
-    hashes = {
-        "podman": hashlib.sha256(artifacts["podman"]).hexdigest(),
-        "machine": hashlib.sha256(artifacts["machine"]).hexdigest(),
-        "archive": hashlib.sha256(artifacts["archive"]).hexdigest(),
-        "wheel": hashlib.sha256(artifacts["wheel"]).hexdigest(),
-    }
-    return lock_path, hashlib.sha256(lock_bytes).hexdigest(), release_id, hashes
+    hashes = {name: hashlib.sha256(data).hexdigest() for name, data in _ARTIFACTS.items()}
+    deployment = load_macos_v2_deployment(
+        lock_path,
+        hashlib.sha256(lock_bytes).hexdigest(),
+        "podman-applehv",
+    )
+    return deployment, hashlib.sha256(lock_bytes).hexdigest(), hashes
 
 
 def test_load_macos_v2_deployment_reconstructs_host_evidence(tmp_path: Path) -> None:
     """The loader binds the installed metadata, artifacts, and entry point."""
-    lock_path, lock_digest, release_id, hashes = _fixture(tmp_path)
-
-    deployment = load_macos_v2_deployment(lock_path, lock_digest, "podman-applehv")
-
-    assert deployment.lock_path == lock_path
-    assert deployment.lock.release_id == release_id
-    assert deployment.install_state.release_id == release_id
+    deployment, _, hashes = _fixture(tmp_path)
     evidence = deployment.evidence
+
+    assert deployment.lock.release_id == "codex-adapter-test"
+    assert deployment.install_state.release_id == "codex-adapter-test"
+    assert deployment.package_version == "1.0.0"
     assert evidence.entry_point_name == "podman-applehv"
     assert evidence.entry_point_module == "agent_isolation_adapter.applehv"
     assert evidence.entry_point_factory == "factory"
@@ -124,20 +137,66 @@ def test_load_macos_v2_deployment_reconstructs_host_evidence(tmp_path: Path) -> 
         "adapter_wheel": hashes["wheel"],
     }
     assert evidence.installed_tree_digest == deployment.lock.adapter_wheel_sha256
-    assert set(evidence.installed_tree.files) == {
-        "agent_isolation_adapter/__init__.py",
-        "agent_isolation_adapter/applehv.py",
-    }
+    assert "agent_isolation_adapter/applehv.py" in evidence.installed_tree.files
+    assert "agent_isolation_adapter/lifecycle.py" in evidence.installed_tree.files
 
 
 def test_load_macos_v2_deployment_rejects_digest_or_metadata_errors(tmp_path: Path) -> None:
     """A digest mismatch or missing entry point fails closed."""
-    lock_path, lock_digest, _, _ = _fixture(tmp_path)
+    deployment, lock_digest, _ = _fixture(tmp_path)
 
     with pytest.raises(MacosAdapterEvidenceError, match="digest"):
-        load_macos_v2_deployment(lock_path, "f" * 64, "podman-applehv")
+        load_macos_v2_deployment(deployment.lock_path, "f" * 64, "podman-applehv")
     with pytest.raises(MacosAdapterEvidenceError, match="entry point"):
-        load_macos_v2_deployment(lock_path, lock_digest, "podman-unknown")
-    lock_path.unlink()
+        load_macos_v2_deployment(deployment.lock_path, lock_digest, "podman-unknown")
+    deployment.lock_path.unlink()
     with pytest.raises(MacosAdapterEvidenceError, match="unavailable"):
-        load_macos_v2_deployment(lock_path, lock_digest, "podman-applehv")
+        load_macos_v2_deployment(deployment.lock_path, lock_digest, "podman-applehv")
+
+
+def test_build_macos_v2_request_passes_production_admission(tmp_path: Path) -> None:
+    """The frozen request and loaded evidence satisfy the admission authority."""
+    deployment, lock_digest, _ = _fixture(tmp_path)
+    worktree = (tmp_path / "worktree").resolve()
+    profile = (tmp_path / "profile").resolve()
+
+    request = build_macos_v2_request(
+        deployment,
+        run_nonce="a" * 64,
+        command=("codex", "exec", "--json", "bound prompt"),
+        environment=(("LANG", "C.UTF-8"),),
+        prompt="Bound prompt",
+        worktree_path=worktree,
+        worktree_identity=worktree,
+        private_profile_path=profile,
+        repository="HomericIntelligence/Hephaestus",
+        issue=3062,
+        model="gpt-5.6-sol",
+        session="session-1",
+        monotonic_deadline=900.0,
+    )
+    admission = importlib.import_module("hephaestus.agents.codex_adapter_admission")
+
+    admitted = admission.validate_macos_v2_admission(
+        lock_bytes=deployment.lock_bytes,
+        expected_sha256=lock_digest,
+        selected_entry_point="podman-applehv",
+        macos_v2_request=request,
+        macos_v2_evidence=deployment.evidence,
+        macos_v2_importer=admission._default_importer,
+        host_platform="darwin",
+        host_machine="arm64",
+        virtualization_available=True,
+        podman_available=True,
+        offline_verifier=lambda *_: None,
+        importer=admission._default_importer,
+    )
+
+    assert request.package_version == "1.0.0"
+    assert request.entry_point_name == "podman-applehv"
+    assert request.supported_host == ("darwin", "arm64", "applehv")
+    assert request.resources == (4, 8192, 20)
+    assert admitted.deployment_lock_sha256 == lock_digest
+    close = getattr(admitted.factory, "_close", None)
+    if callable(close):
+        close()
