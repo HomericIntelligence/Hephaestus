@@ -10,6 +10,7 @@ Provides helpers for:
 import logging
 import os
 import re
+import shlex
 import subprocess
 import threading
 from collections.abc import Callable, Collection
@@ -1202,7 +1203,14 @@ def _remove_untracked_files_tracked_by_ref(
 
 
 def _commit_policy_rebase_command(base_ref: str) -> list[str]:
-    """Return a rebase command that repairs signature and DCO metadata per commit."""
+    """Return a rebase command that repairs metadata for replayed commits only.
+
+    Do not amend a commit that the base contains. Thus, an empty replay leaves
+    HEAD at the base commit.
+    """
+    exec_command = (
+        f"git merge-base --is-ancestor HEAD {shlex.quote(base_ref)} || {COMMIT_POLICY_REWRITE_EXEC}"
+    )
     return [
         "git",
         "rebase",
@@ -1210,7 +1218,7 @@ def _commit_policy_rebase_command(base_ref: str) -> list[str]:
         "--empty=drop",
         base_ref,
         "--exec",
-        COMMIT_POLICY_REWRITE_EXEC,
+        exec_command,
     ]
 
 
@@ -1229,6 +1237,7 @@ def rebase_worktree_onto(
     """Rebase a worktree and sign each replayed commit.
 
     Fetch the base unless the caller supplies an exact fetched ``base_sha``.
+    Amend only replayed commits. Do not amend commits that the base contains.
     Abort on failure unless ``preserve_conflicts`` is set. With that option,
     leave the rebase paused for the host conflict-resolution process.
 
