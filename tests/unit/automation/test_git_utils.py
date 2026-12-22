@@ -2,6 +2,7 @@
 
 import inspect
 import os
+import shlex
 import subprocess
 import sys
 from collections.abc import Generator
@@ -12,6 +13,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 import hephaestus.git.runtime as git_runtime
+from hephaestus.config.child_environments import build_git_child_env
 from hephaestus.git import git_utils
 from hephaestus.git.commit_runtime import CommitIssueMetadata
 from hephaestus.git.git_utils import (
@@ -1307,8 +1309,105 @@ class TestSyncWorktreeToRemoteBranch:
         ]
 
 
+def _real_git(cwd: Path, env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
+    """Run one real Git command with an isolated environment."""
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _signing_repository(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    """Create a repository with isolated SSH signing configuration."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    hooks = tmp_path / "empty-hooks"
+    hooks.mkdir()
+    env = build_git_child_env()
+    env["HOME"] = str(home)
+    key = tmp_path / "signing-key"
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+        check=True,
+        capture_output=True,
+        env=env,
+        text=True,
+    )
+    public_key = Path(f"{key}.pub").read_text(encoding="utf-8").strip()
+    allowed_signers = tmp_path / "allowed-signers"
+    allowed_signers.write_text(f"* {public_key}\n", encoding="utf-8")
+    _real_git(repo, env, "init", "-q", "-b", "main", ".")
+    _real_git(repo, env, "config", "user.name", "Test User")
+    _real_git(repo, env, "config", "user.email", "test@example.invalid")
+    _real_git(repo, env, "config", "gpg.format", "ssh")
+    _real_git(repo, env, "config", "user.signingkey", str(key))
+    _real_git(repo, env, "config", "gpg.ssh.allowedSignersFile", str(allowed_signers))
+    _real_git(repo, env, "config", "core.hooksPath", str(hooks))
+    _real_git(repo, env, "config", "commit.gpgsign", "false")
+    return repo, env
+
+
 class TestRebaseWorktreeOnto:
     """Tests for rebase_worktree_onto (#871 — mechanical rebase before agent)."""
+
+    @pytest.mark.requires_posix
+    @pytest.mark.parametrize("writer_position", ["behind-base", "at-base-tip"])
+    def test_rebase_without_own_commit_preserves_base_tip(
+        self, tmp_path: Path, writer_position: str
+    ) -> None:
+        """A writer with no own commit must stay at the exact base SHA."""
+        repo, env = _signing_repository(tmp_path)
+        _real_git(repo, env, "commit", "-q", "--allow-empty", "-m", "base")
+        _real_git(repo, env, "branch", "work")
+        if writer_position == "behind-base":
+            _real_git(repo, env, "checkout", "-q", "main")
+            (repo / "upstream.txt").write_text("upstream\n", encoding="utf-8")
+            _real_git(repo, env, "add", "upstream.txt")
+            _real_git(repo, env, "commit", "-q", "-m", "upstream")
+        base_sha = _real_git(repo, env, "rev-parse", "main").stdout.strip()
+        _real_git(repo, env, "checkout", "-q", "work")
+
+        assert rebase_worktree_onto(repo, base_sha=base_sha, timeout=60, env=env) is True
+
+        assert _real_git(repo, env, "rev-parse", "HEAD").stdout.strip() == base_sha
+        assert _real_git(repo, env, "rev-parse", "work").stdout.strip() == base_sha
+        assert _real_git(repo, env, "rev-parse", "main").stdout.strip() == base_sha
+
+    @pytest.mark.requires_posix
+    def test_rebase_signs_and_signs_off_only_writer_commits(self, tmp_path: Path) -> None:
+        """Replay signs and signs off writer commits without rewriting the base."""
+        repo, env = _signing_repository(tmp_path)
+        _real_git(repo, env, "commit", "-q", "--allow-empty", "-m", "base")
+        _real_git(repo, env, "checkout", "-q", "-b", "work")
+        (repo / "writer.txt").write_text("writer\n", encoding="utf-8")
+        _real_git(repo, env, "add", "writer.txt")
+        _real_git(repo, env, "commit", "-q", "-m", "feat: writer change")
+        _real_git(repo, env, "checkout", "-q", "main")
+        (repo / "upstream.txt").write_text("upstream\n", encoding="utf-8")
+        _real_git(repo, env, "add", "upstream.txt")
+        _real_git(repo, env, "commit", "-q", "-m", "upstream")
+        base_sha = _real_git(repo, env, "rev-parse", "main").stdout.strip()
+        _real_git(repo, env, "checkout", "-q", "work")
+
+        assert rebase_worktree_onto(repo, base_sha=base_sha, timeout=60, env=env) is True
+
+        head = _real_git(repo, env, "rev-parse", "HEAD").stdout.strip()
+        assert _real_git(repo, env, "rev-parse", "main").stdout.strip() == base_sha
+        assert _real_git(repo, env, "rev-parse", "work").stdout.strip() == head
+        assert _real_git(repo, env, "rev-parse", "HEAD^").stdout.strip() == base_sha
+        assert _real_git(repo, env, "merge-base", base_sha, head).stdout.strip() == base_sha
+        assert _real_git(repo, env, "rev-list", f"{base_sha}..HEAD").stdout.splitlines() == [head]
+        assert _real_git(repo, env, "verify-commit", head).returncode == 0
+        message = _real_git(repo, env, "log", "-1", "--format=%B", head).stdout
+        assert [line for line in message.splitlines() if line.startswith("Signed-off-by: ")] == [
+            "Signed-off-by: Test User <test@example.invalid>"
+        ]
 
     def test_clean_rebase_fetches_then_rebases_returns_true(self, git_utils_mocks: Any) -> None:
         """Runs fetch, cleans stale files, then rebases with policy metadata repair."""
@@ -1332,6 +1431,7 @@ class TestRebaseWorktreeOnto:
             "--empty=drop",
             "origin/main",
             "--exec",
+            "git merge-base --is-ancestor HEAD origin/main || "
             "git commit --amend --no-edit -S -s --allow-empty",
         ]
         assert rebase_kwargs["cwd"] == worktree
@@ -1379,6 +1479,7 @@ class TestRebaseWorktreeOnto:
             "--empty=drop",
             "origin/main",
             "--exec",
+            "git merge-base --is-ancestor HEAD origin/main || "
             "git commit --amend --no-edit -S -s --allow-empty",
         ]
 
@@ -1398,6 +1499,16 @@ class TestRebaseWorktreeOnto:
         assert "--empty=drop" in command
         assert command.index("--empty=drop") < command.index("origin/main")
         assert "--allow-empty" in command[-1]
+
+    def test_policy_rebase_quotes_shell_significant_base_reference(self) -> None:
+        """The --exec shell must parse the base reference as data."""
+        base_ref = "refs/heads/topic; touch marker"
+        command = _commit_policy_rebase_command(base_ref)
+
+        assert command[-1] == (
+            f"git merge-base --is-ancestor HEAD {shlex.quote(base_ref)} || "
+            "git commit --amend --no-edit -S -s --allow-empty"
+        )
 
     def test_conflict_aborts_and_returns_false(self, git_utils_mocks: Any) -> None:
         """A rebase conflict triggers ``git rebase --abort`` and returns False."""
@@ -1504,6 +1615,7 @@ class TestRebaseWorktreeOnto:
             "--empty=drop",
             "upstream/develop",
             "--exec",
+            "git merge-base --is-ancestor HEAD upstream/develop || "
             "git commit --amend --no-edit -S -s --allow-empty",
         ]
 
