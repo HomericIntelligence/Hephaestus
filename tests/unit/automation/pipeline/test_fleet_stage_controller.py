@@ -923,6 +923,85 @@ def test_production_seam_resolves_payload_and_factory() -> None:
     asyncio.run(exercise())
 
 
+def test_agamemnon_command_view_stage_result_is_normalized() -> None:
+    """The durable command view's stageResult is the terminal document."""
+    result_doc = {
+        "schema": stage_contract.RESULT_SCHEMA,
+        "commandId": "command-1",
+        "generation": 1,
+        "outcome": "completed",
+        "stage": "planning",
+        "workspaceKey": "ws-1",
+        "baseRevision": _BASE,
+        "headRevision": None,
+        "branch": None,
+        "pullRequest": None,
+        "changedPaths": [],
+        "tests": None,
+        "reasonCode": None,
+        "message": None,
+        "resultRef": "e" * 32,
+    }
+    result_doc["sha256"] = stage_contract.digest(
+        {key: value for key, value in result_doc.items() if key != "sha256"}
+    )
+
+    class _ViewClient:
+        async def fleet_command(self, kind, resource_id, operation, body):
+            raise AssertionError("read_stage must not submit a command")
+
+        async def fleet_get(self, kind, resource_id):
+            assert (kind, resource_id) == ("commands", "command-1")
+            return {
+                "command": {
+                    "schema": "hi/fleet/stage/v1",
+                    "commandId": "command-1",
+                    "idempotencyKey": "key-1",
+                    "generation": 1,
+                    "repository": _REPOSITORY,
+                    "issue": _ISSUE,
+                    "stage": "planning",
+                    "planSha256": None,
+                    "baseRevision": _BASE,
+                    "branch": None,
+                    "workspaceKey": "ws-1",
+                    "promptRef": "e" * 32,
+                    "promptSha256": digest_for_body(b"prompt"),
+                    "budgets": {
+                        "deadlineSeconds": 30,
+                        "testTimeoutSeconds": 30,
+                        "maxTurns": 1,
+                    },
+                    "assignment": _placement().assignment_dict(),
+                },
+                "status": "completed",
+                "record": {
+                    "schema": "hi/fleet/v1",
+                    "kind": "workers",
+                    "id": "worker-1",
+                    "workerId": "worker-1",
+                    "poolId": "pool-1",
+                    "host": "laptop",
+                    "allocationId": "allocation-1",
+                    "generation": 1,
+                    "status": "created",
+                },
+                "stageRequest": {"operation": "run-stage"},
+                "stageResult": result_doc,
+                "intentDigest": "a" * 64,
+            }
+
+    async def exercise():
+        return await FleetStageController(_ViewClient()).read_stage("command-1")
+
+    receipt = asyncio.run(exercise())
+
+    assert receipt["status"] == "completed"
+    assert receipt["result"] == result_doc
+    assert receipt["resultRef"] == "e" * 32
+    assert receipt["intentDigest"] == "a" * 64
+
+
 def test_stage_executor_missing_placement_fails_closed() -> None:
     """An explicit executor without a matchable placement fails closed."""
 

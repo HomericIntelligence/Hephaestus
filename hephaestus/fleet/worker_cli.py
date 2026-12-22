@@ -266,17 +266,27 @@ def _dispatch_run_stage(worker: FleetWorker, message: dict[str, Any]) -> dict[st
     if not isinstance(command, dict):
         raise ValueError("run_stage_command_missing")
     channel = getattr(worker, "stage_channel", None)
-    if channel is None:
+    adapter = None
+    if channel is not None:
+        adapter = (
+            channel
+            if isinstance(channel, AsyncStageChannelAdapter)
+            else AsyncStageChannelAdapter(channel)
+        )
+    injected = message.get("prompt")
+    if injected is not None:
+        if not isinstance(injected, str) or not injected:
+            raise ValueError("run_stage_prompt_missing")
+        expected = command.get("promptSha256")
+        if not isinstance(expected, str) or not expected:
+            raise ValueError("prompt_digest_missing")
+        return worker.run_stage(message, prompt_body=injected, object_channel=adapter)
+    if adapter is None:
         raise ValueError("stage_channel_unavailable")
-    adapter = (
-        channel
-        if isinstance(channel, AsyncStageChannelAdapter)
-        else AsyncStageChannelAdapter(channel)
-    )
     reference = command.get("promptRef")
-    expected = command.get("promptSha256")
     if not isinstance(reference, str) or not reference:
         raise ValueError("run_stage_prompt_missing")
+    expected = command.get("promptSha256")
     if not isinstance(expected, str) or not expected:
         raise ValueError("prompt_digest_missing")
     body = adapter.read(

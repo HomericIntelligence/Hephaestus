@@ -290,11 +290,12 @@ class FleetStageController:
 
         The actual worker replies with the raw ``hi/fleet/stage-result/v1``
         document: outcome, binding fields, and the private evidence reference
-        (``resultRef``) live in that document itself. In-flight and replay
-        records may carry the legacy ``hi/fleet/job/v1`` envelope with an
-        explicit status and a ``resultRef``. A receipt that carries a nested
-        ``result`` mapping is not a valid terminal shape: the document is the
-        result.
+        (``resultRef``) live in that document itself. Agamemnon's durable
+        command view carries that document under ``stageResult`` with the
+        command and current record. In-flight and replay records may carry the
+        legacy ``hi/fleet/job/v1`` envelope with an explicit status and a
+        ``resultRef``. A receipt that carries a nested ``result`` mapping is
+        not a valid terminal shape: the document is the result.
         """
         if not isinstance(value, Mapping):
             raise StageProtocolError("stage_receipt_invalid")
@@ -302,6 +303,14 @@ class FleetStageController:
         if not isinstance(intent_digest, str):
             intent_digest = None
         schema = value.get("schema")
+        stage_result = value.get("stageResult")
+        if (
+            schema != stage_contract.RESULT_SCHEMA
+            and isinstance(stage_result, Mapping)
+            and stage_result.get("schema") == stage_contract.RESULT_SCHEMA
+        ):
+            value = stage_result
+            schema = stage_result.get("schema")
         if schema == stage_contract.RESULT_SCHEMA:
             outcome = value.get("outcome")
             status = _STATUS_BY_OUTCOME.get(str(outcome)) if outcome is not None else None
