@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
+from hephaestus.agents.agent_isolation import AGENT_ISOLATION_ADAPTER_ENTRY_POINT_GROUP
 from hephaestus.agents.codex_adapter_admission import MacosV2Evidence
 from hephaestus.automation.codex_adapter_distribution import (
     RELEASE_CATALOG_FILENAME,
@@ -34,7 +35,7 @@ from hephaestus.automation.codex_adapter_distribution import (
 )
 
 _ADAPTER_PACKAGE = "agent_isolation_adapter"
-_ENTRY_POINT_GROUP = "hephaestus.agent_isolation_adapters"
+_ENTRY_POINT_GROUP = AGENT_ISOLATION_ADAPTER_ENTRY_POINT_GROUP
 _DIST_INFO_GLOB = "hephaestus_agent_isolation_adapter-*.dist-info"
 _MAX_METADATA_BYTES = 256 * 1024
 _READ_CHUNK_BYTES = 1024 * 1024
