@@ -244,6 +244,72 @@ def test_run_stage_resolves_prompt_via_the_channel_before_effects():
     assert worker.control_messages == []
 
 
+def test_run_stage_accepts_bridge_injected_prompt_without_channel():
+    """A private local message may carry a spool-resolved prompt body."""
+
+    class StageWorker(Worker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stage_calls: list[tuple[Any, Any]] = []
+            self.control_messages: list[dict[str, Any]] = []
+
+        def run_stage(self, message, *, prompt_body=None, object_channel=None):
+            self.stage_calls.append((prompt_body, object_channel))
+            return {"schema": "hi/fleet/stage-result/v1", "outcome": "completed"}
+
+        def handle(self, message):
+            self.control_messages.append(message)
+            return {"error": "unsupported_operation"}
+
+    worker = StageWorker()
+    result = _dispatch(
+        worker,
+        {
+            "operation": "run-stage",
+            "command": {
+                "schema": "hi/fleet/stage/v1",
+                "commandId": "command-0001",
+                "promptRef": "e" * 32,
+                "promptSha256": "d" * 64,
+            },
+            "prompt": "bridge-resolved prompt",
+            "testsCommand": "pytest tests",
+        },
+    )
+    assert result["schema"] == "hi/fleet/stage-result/v1"
+    assert worker.stage_calls == [("bridge-resolved prompt", None)]
+    assert worker.control_messages == []
+
+
+def test_run_stage_injected_prompt_requires_digest_field():
+    """A malformed private message cannot bypass the prompt digest binding."""
+
+    class StageWorker(Worker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[Any] = []
+
+        def run_stage(self, message, *, prompt_body=None, object_channel=None):
+            self.calls.append(prompt_body)
+            return {"schema": "hi/fleet/stage-result/v1"}
+
+        def handle(self, message):
+            self.calls.append(message)
+            return {"error": "unsupported_operation"}
+
+    worker = StageWorker()
+    with pytest.raises(ValueError, match="prompt_digest_missing"):
+        _dispatch(
+            worker,
+            {
+                "operation": "run-stage",
+                "command": {"schema": "hi/fleet/stage/v1", "commandId": "command-0001"},
+                "prompt": "bridge-resolved prompt",
+            },
+        )
+    assert worker.calls == []
+
+
 def test_run_stage_without_channel_is_refused_before_the_worker():
     """A channel-free stage cannot cross the private boundary."""
 
