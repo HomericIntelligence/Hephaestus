@@ -17,6 +17,10 @@ from types import MappingProxyType
 
 from hephaestus.agents.agent_isolation import AGENT_ISOLATION_ADAPTER_ENTRY_POINT_GROUP
 from hephaestus.agents.codex_adapter_admission import MacosV2Evidence
+from hephaestus.agents.codex_isolation import (
+    CodexIsolationRequestV2,
+    canonical_sha256,
+)
 from hephaestus.automation.codex_adapter_distribution import (
     RELEASE_CATALOG_FILENAME,
     RELEASE_MANIFEST_FILENAME,
@@ -63,6 +67,7 @@ class MacosV2Deployment:
     manifest: ReleaseManifest
     catalog: ReleaseCatalog
     install_state: InstallStateRecord
+    package_version: str
     evidence: MacosV2Evidence
 
 
@@ -110,10 +115,7 @@ def _file_sha256(path: Path, label: str) -> str:
     return digest.hexdigest()
 
 
-def _read_installed_tree(
-    release_root: Path,
-    selected_entry_point: str,
-) -> tuple[InstalledAdapterTree, str, str]:
+def _site_packages_root(release_root: Path) -> Path:
     _require_real_directory(release_root, "release directory")
     venv = release_root / "venv"
     _require_real_directory(venv, "adapter venv")
@@ -124,11 +126,24 @@ def _read_installed_tree(
         raise MacosAdapterEvidenceError("adapter venv site-packages is not unique")
     root = site_packages[0]
     _require_real_directory(root, "adapter site-packages")
-    package_root = root / _ADAPTER_PACKAGE
-    _require_real_directory(package_root, "adapter package")
+    return root
+
+
+def _entry_point_metadata(
+    root: Path,
+    selected_entry_point: str,
+) -> tuple[str, str, str]:
     distributions = tuple(sorted(root.glob(_DIST_INFO_GLOB), key=lambda path: path.name))
     if len(distributions) != 1:
         raise MacosAdapterEvidenceError("adapter distribution metadata is not unique")
+    dist_info_name = distributions[0].name
+    prefix = "hephaestus_agent_isolation_adapter-"
+    suffix = ".dist-info"
+    if not dist_info_name.startswith(prefix) or not dist_info_name.endswith(suffix):
+        raise MacosAdapterEvidenceError("adapter package version is unavailable")
+    package_version = dist_info_name[len(prefix) : -len(suffix)]
+    if not package_version:
+        raise MacosAdapterEvidenceError("adapter package version is unavailable")
     entry_points_path = distributions[0] / "entry_points.txt"
     _require_regular_file(entry_points_path, "adapter entry points")
     try:
@@ -144,6 +159,12 @@ def _read_installed_tree(
     module_name, separator, factory_name = selected.strip().partition(":")
     if not separator or not module_name or not factory_name:
         raise MacosAdapterEvidenceError("adapter entry point is invalid")
+    return module_name, factory_name, package_version
+
+
+def _read_package_files(root: Path) -> Mapping[str, bytes]:
+    package_root = root / _ADAPTER_PACKAGE
+    _require_real_directory(package_root, "adapter package")
     files: dict[str, bytes] = {}
     try:
         paths = sorted(package_root.rglob("*.py"))
@@ -159,10 +180,23 @@ def _read_installed_tree(
             raise MacosAdapterEvidenceError("adapter package file is unreadable") from exc
     if not files:
         raise MacosAdapterEvidenceError("adapter package is empty")
+    return MappingProxyType(files)
+
+
+def _read_installed_tree(
+    release_root: Path,
+    selected_entry_point: str,
+) -> tuple[InstalledAdapterTree, str, str, str]:
+    root = _site_packages_root(release_root)
+    module_name, factory_name, package_version = _entry_point_metadata(
+        root,
+        selected_entry_point,
+    )
     return (
-        InstalledAdapterTree(root=root, files=MappingProxyType(files)),
+        InstalledAdapterTree(root=root, files=_read_package_files(root)),
         module_name,
         factory_name,
+        package_version,
     )
 
 
@@ -214,7 +248,7 @@ def load_macos_v2_deployment(
             "relay_policy": relay_policy_digest,
             "adapter_wheel": _file_sha256(Path(lock.adapter_wheel_path), "adapter wheel"),
         }
-        installed_tree, module_name, factory_name = _read_installed_tree(
+        installed_tree, module_name, factory_name, package_version = _read_installed_tree(
             release_root,
             selected_entry_point,
         )
@@ -241,5 +275,95 @@ def load_macos_v2_deployment(
         manifest=manifest,
         catalog=catalog,
         install_state=install_state,
+        package_version=package_version,
         evidence=evidence,
+    )
+
+
+def build_macos_v2_request(
+    deployment: MacosV2Deployment,
+    *,
+    run_nonce: str,
+    command: tuple[str, ...],
+    environment: tuple[tuple[str, str], ...],
+    prompt: str,
+    worktree_path: Path,
+    worktree_identity: Path,
+    private_profile_path: Path,
+    repository: str,
+    issue: int,
+    model: str,
+    session: str,
+    monotonic_deadline: float,
+) -> CodexIsolationRequestV2:
+    """Build one frozen macOS V2 request pinned to the loaded deployment."""
+    lock = deployment.lock
+    evidence = deployment.evidence
+    if not worktree_path.is_absolute():
+        raise MacosAdapterEvidenceError("worktree path is not absolute")
+    if not worktree_identity.is_absolute():
+        raise MacosAdapterEvidenceError("worktree identity is not absolute")
+    if not private_profile_path.is_absolute():
+        raise MacosAdapterEvidenceError("private profile path is not absolute")
+    worktree = str(worktree_path.resolve(strict=False))
+    identity = str(worktree_identity.resolve(strict=False))
+    profile = str(private_profile_path.resolve(strict=False))
+    resources = (
+        lock.resources.cpu_count,
+        lock.resources.memory_mib,
+        lock.resources.disk_gib,
+    )
+    bindings = (
+        lock.release_manifest_sha256,
+        hashlib.sha256(deployment.lock_bytes).hexdigest(),
+        lock.machine_name,
+        lock.machine_image_sha256,
+        lock.oci_archive_sha256,
+        lock.relay_policy_sha256,
+        ("darwin", "arm64", "applehv"),
+        resources,
+        lock.adapter_wheel_sha256,
+        evidence.installed_tree_digest,
+    )
+    session_identity = (
+        repository,
+        issue,
+        "implementer",
+        identity,
+        model,
+        session,
+    )
+    return CodexIsolationRequestV2(
+        schema_version=2,
+        run_nonce=run_nonce,
+        entry_point_name=evidence.entry_point_name,
+        adapter_api_version=lock.protocol.adapter_api_version,
+        package_version=deployment.package_version,
+        release_manifest_digest=bindings[0],
+        deployment_lock_digest=bindings[1],
+        machine_identity=bindings[2],
+        machine_image_digest=bindings[3],
+        oci_archive_digest=bindings[4],
+        relay_policy_digest=bindings[5],
+        supported_host=bindings[6],
+        resources=bindings[7],
+        wheel_digest=bindings[8],
+        installed_tree_digest=bindings[9],
+        binding_digest=canonical_sha256(bindings),
+        command=tuple(command),
+        command_digest=canonical_sha256(tuple(command)),
+        environment=tuple(environment),
+        environment_digest=canonical_sha256(tuple(environment)),
+        prompt=prompt,
+        prompt_digest=canonical_sha256(prompt),
+        worktree_path=worktree,
+        private_profile_path=profile,
+        repository=repository,
+        issue=issue,
+        role="implementer",
+        worktree_identity=identity,
+        model=model,
+        session=session,
+        session_identity_digest=canonical_sha256(session_identity),
+        monotonic_deadline=monotonic_deadline,
     )
