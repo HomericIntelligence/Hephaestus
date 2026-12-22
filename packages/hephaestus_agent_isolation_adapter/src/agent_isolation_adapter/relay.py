@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Self
+from typing import Any, Self
 
 _NONCE_RE = re.compile(r"[0-9a-f]{32,128}\Z")
 _URL_MAX_LENGTH = 256
@@ -17,7 +17,6 @@ class RelayError(RuntimeError):
 
     def __init__(self, code: str) -> None:
         """Store one stable, credential-free error code."""
-        super().__init__(code)
         self.code = code
 
 
@@ -93,7 +92,7 @@ class ProviderRelay:
         """Enter the guarded operation."""
         return self
 
-    def __exit__(self, *_exc: object) -> None:
+    def __exit__(self, *_exc: Any) -> None:
         """Remove the credential on success, failure, cancellation, or timeout."""
         self.close()
 

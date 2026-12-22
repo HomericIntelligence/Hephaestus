@@ -1072,6 +1072,10 @@ def _validate_import_closure(tree: _VerifiedInstalledTree, module_name: str) -> 
     """Reject imports that can select code outside the locked or host-owned closure."""
     adapter_root = module_name.split(".", maxsplit=1)[0]
     allowed_roots = set(sys.stdlib_module_names) | {adapter_root, "hephaestus"}
+    allowed_host_modules = {
+        "hephaestus.agents.codex_isolation",
+        "hephaestus.agents.agent_isolation",
+    }
     forbidden_names = {
         "__import__",
         "breakpoint",
@@ -1119,12 +1123,11 @@ def _validate_import_closure(tree: _VerifiedInstalledTree, module_name: str) -> 
                 isinstance(node, ast.ImportFrom)
                 and node.module
                 and node.module.startswith("hephaestus")
-                and node.module != "hephaestus.agents.codex_isolation"
+                and node.module not in allowed_host_modules
             ) or (
                 isinstance(node, ast.Import)
                 and any(
-                    alias.name.startswith("hephaestus")
-                    and alias.name != "hephaestus.agents.codex_isolation"
+                    alias.name.startswith("hephaestus") and alias.name not in allowed_host_modules
                     for alias in node.names
                 )
             ):
@@ -1646,9 +1649,17 @@ class ClosedFinder(importlib.abc.MetaPathFinder):
 
 
 CAPABILITY_EXPORTS = {
+    "__future__": {"annotations"},
     "base64": {
         "b64decode",
         "b64encode",
+    },
+    "collections.abc": {
+        "Callable",
+        "Iterable",
+        "Iterator",
+        "Mapping",
+        "Sequence",
     },
     "contextlib": {
         "ExitStack",
@@ -1755,6 +1766,7 @@ CAPABILITY_EXPORTS = {
         "write",
     },
     "pathlib": {"Path", "PosixPath", "PurePath", "PurePosixPath"},
+    "re": {"compile", "escape", "fullmatch", "match", "search"},
     "secrets": {"compare_digest", "token_bytes", "token_hex", "token_urlsafe"},
     "shutil": {
         "copy",
@@ -1828,6 +1840,7 @@ CAPABILITY_EXPORTS = {
         "Never",
         "Optional",
         "Protocol",
+        "Self",
         "Sequence",
         "TypeAlias",
         "TypeVar",
@@ -2230,7 +2243,7 @@ def close_value(value):
     if isinstance(value, types.ModuleType):
         module_name = value.__name__
         root = module_name.split(".", 1)[0]
-        exports = CAPABILITY_EXPORTS.get(root)
+        exports = CAPABILITY_EXPORTS.get(module_name, CAPABILITY_EXPORTS.get(root))
         if exports is None:
             raise AttributeError(module_name)
         closed = CapabilityModule(module_name)
@@ -2338,9 +2351,15 @@ try:
         if (
             name == protocol_name
             and isinstance(globals, dict)
-            and globals.get("__name__") != protocol_name
+            and globals.get("__name__") not in (protocol_name, isolation_name)
         ):
             return protocol_capability
+        if (
+            name == isolation_name
+            and isinstance(globals, dict)
+            and globals.get("__name__") not in (protocol_name, isolation_name)
+        ):
+            return isolation_capability
         if root == "builtins":
             if name != "builtins":
                 raise ModuleNotFoundError(name)
@@ -2404,6 +2423,10 @@ try:
     protocol_capability = CapabilityModule(protocol_name)
     for name in protocol.__all__:
         setattr(protocol_capability, name, getattr(protocol, name))
+    isolation_module = sys.modules[isolation_name]
+    isolation_capability = CapabilityModule(isolation_name)
+    for name in isolation_module.__all__:
+        setattr(isolation_capability, name, getattr(isolation_module, name))
     selected_module = importlib.import_module(payload["module"])
     factory = getattr(selected_module, payload["factory"])
     if not callable(factory):

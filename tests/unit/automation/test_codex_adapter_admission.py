@@ -3349,6 +3349,36 @@ def test_bridge_still_rejects_a_foreign_dataclass(
         factory._close()
 
 
+def test_real_adapter_package_passes_the_closed_importer() -> None:
+    """The installed adapter package imports through the default closed broker."""
+    module = _module()
+    source_root = (
+        Path(__file__).resolve().parents[3]
+        / "packages"
+        / "hephaestus_agent_isolation_adapter"
+        / "src"
+    )
+    files = {
+        path.relative_to(source_root).as_posix(): path.read_bytes()
+        for path in sorted(source_root.rglob("*.py"))
+    }
+    tree = module._VerifiedInstalledTree(root=source_root, files=files)
+
+    for module_name, expected_versions in (
+        ("agent_isolation_adapter.applehv", (2,)),
+        ("agent_isolation_adapter.lifecycle", (1, 3)),
+    ):
+        factory = module._default_importer(tree, module_name, "factory")
+        try:
+            adapter = factory()
+            assert adapter.adapter_distribution == "hephaestus-agent-isolation-adapter"
+            assert adapter.adapter_version == "1.0.0"
+            assert adapter.installed_tree_sha256 == "0" * 64
+            assert expected_versions == adapter.ACCEPTED_REQUEST_SCHEMA_VERSIONS
+        finally:
+            factory._close()
+
+
 @pytest.mark.parametrize(
     ("host_platform", "host_machine", "expected"),
     [
