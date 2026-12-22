@@ -114,6 +114,17 @@ def test_install_records_ordered_phases_and_atomic_activation(tmp_path: Path) ->
     lock = json.loads(
         fake_seams.written[root / "releases" / manifest.release_id / "deployment-lock-v2.json"]
     )
+    release_root = root / "releases" / manifest.release_id
+    assert fake_seams.written[release_root / "release-manifest.json"] == canonical_json(
+        manifest.to_mapping()
+    )
+    assert fake_seams.written[release_root / "release-catalog.json"] == canonical_json(
+        catalog.to_mapping()
+    )
+    phases = [(entry.phase, entry.detail) for entry in store.read_journal()]
+    assert phases.index(("release-metadata-written", manifest.release_id)) < phases.index(
+        ("deployment-lock-before", manifest.release_id)
+    )
     assert lock["podman_executable_sha256"] == "f" * 64
     assert lock["oci_loaded_digest"] == manifest.oci_archive_sha256
     assert json.loads(adapter_command_json("install", record))["release_id"] == manifest.release_id
