@@ -31,6 +31,8 @@ from hephaestus.io.utils import write_secure
 from hephaestus.utils.file_lock import LockUnavailableError, file_lock
 
 CATALOG_FILENAME = "codex_adapter_release_catalog.json"
+RELEASE_MANIFEST_FILENAME = "release-manifest.json"
+RELEASE_CATALOG_FILENAME = "release-catalog.json"
 MAX_JOURNAL_RECORDS = 64
 _MAX_DOCUMENT_BYTES = 64 * 1024
 _MECHANISM_RELEASE_OWNED = "release-owned"
@@ -1745,6 +1747,15 @@ def install_adapter(
             "adapter wheel installation failed",
         )
         install_state.append_journal("wheel-installed", manifest.adapter_wheel_sha256)
+        seams.write_bytes(
+            release_root / RELEASE_MANIFEST_FILENAME,
+            canonical_json(manifest.to_mapping()),
+        )
+        seams.write_bytes(
+            release_root / RELEASE_CATALOG_FILENAME,
+            canonical_json(catalog.to_mapping()),
+        )
+        install_state.append_journal("release-metadata-written", manifest.release_id)
         lock_path = release_root / "deployment-lock-v2.json"
         install_state.append_journal("deployment-lock-before", manifest.release_id)
         lock = DeploymentLockV2.from_mapping(
