@@ -7,6 +7,7 @@ import secrets
 import shutil
 import subprocess
 import time
+from typing import cast
 
 from hephaestus.agents.agent_isolation import RELAY_TOKEN_DELIVERY, IsolationRequestV3
 from hephaestus.agents.codex_isolation import (
@@ -160,6 +161,7 @@ class PodmanIsolationAdapter:
         request = self._request
         if request is None or prepared.guest_boot_nonce != self._guest_boot_nonce:
             raise AdapterError("request_mismatch")
+        policy = cast(CodexExecutionPolicyV1, request.policy)
         name = _container_name(request)
         deadline = request.monotonic_deadline
         started = time.monotonic()
@@ -196,7 +198,7 @@ class PodmanIsolationAdapter:
             exit_status = result.returncode
             output = result.stdout.decode("utf-8", "replace") if result.stdout else ""
         except subprocess.TimeoutExpired:
-            term_sent, kill_sent = self._terminate(name, request.policy)
+            term_sent, kill_sent = self._terminate(name, policy)
             output = ""
             exit_status = _TIMEOUT_EXIT_CODE
             error_code = "codex_adapter_timeout"
@@ -207,7 +209,7 @@ class PodmanIsolationAdapter:
             )
         pipes_at = min(time.monotonic(), deadline)
         inventories = (
-            _inventory(0, max(started, pipes_at - request.policy.inventory_quiescence_seconds)),
+            _inventory(0, max(started, pipes_at - policy.inventory_quiescence_seconds)),
             _inventory(1, pipes_at),
         )
         self._cleanup(name)

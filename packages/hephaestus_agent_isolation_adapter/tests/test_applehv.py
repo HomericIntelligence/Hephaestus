@@ -267,7 +267,12 @@ def test_invoke_caps_output_and_terminates_on_timeout(tmp_path: Path) -> None:
 
 def test_factory_returns_applehv_adapter() -> None:
     """The entry-point factory returns the AppleHV adapter."""
-    assert isinstance(factory(), AppleHvIsolationAdapter)
+    adapter = factory()
+    assert isinstance(adapter, AppleHvIsolationAdapter)
+    assert adapter.adapter_distribution == "hephaestus-agent-isolation-adapter"
+    assert adapter.adapter_version == "1.0.0"
+    assert adapter.installed_tree_sha256 == "0" * 64
+    assert adapter.ACCEPTED_REQUEST_SCHEMA_VERSIONS == (2,)
 
 
 def test_default_guest_seams_stage_and_remove_only_owned_paths() -> None:

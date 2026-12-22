@@ -31,7 +31,6 @@ class AppleHvAdapterError(RuntimeError):
 
     def __init__(self, code: str) -> None:
         """Store the stable failure code."""
-        super().__init__(code)
         self.code = code
 
 
@@ -78,6 +77,8 @@ class AppleHvIsolationAdapter:
 
     adapter_distribution = _ADAPTER_DISTRIBUTION
     adapter_version = _ADAPTER_VERSION
+    installed_tree_sha256 = "0" * 64
+    ACCEPTED_REQUEST_SCHEMA_VERSIONS = (2,)
 
     def __init__(
         self,
@@ -175,7 +176,7 @@ class AppleHvIsolationAdapter:
 
     def prepare(self, request: CodexIsolationRequestV2) -> CodexIsolationPreparedV2:
         """Create the nonce-owned guest and two-network runtime and relay pair."""
-        if type(request) is not CodexIsolationRequestV2:
+        if not isinstance(request, CodexIsolationRequestV2):
             raise AppleHvAdapterError("codex_adapter_request_mismatch")
         self._request = request
         nonce = request.run_nonce
@@ -237,7 +238,7 @@ class AppleHvIsolationAdapter:
 
     def invoke(self, prepared: CodexIsolationPreparedV2, auth_path: str) -> CodexIsolationResultV2:
         """Bound the provider command and transfer authentication only to the relay."""
-        if self._request is None or type(prepared) is not CodexIsolationPreparedV2:
+        if self._request is None or not isinstance(prepared, CodexIsolationPreparedV2):
             raise AppleHvAdapterError("codex_adapter_request_mismatch")
         request = self._request
         output = ""
@@ -316,7 +317,7 @@ class AppleHvIsolationAdapter:
 
     def destroy(self, prepared: CodexIsolationPreparedV2) -> None:
         """Remove adapter-owned resources; repeated destruction is a no-op."""
-        if type(prepared) is not CodexIsolationPreparedV2:
+        if not isinstance(prepared, CodexIsolationPreparedV2):
             raise AppleHvAdapterError("codex_adapter_request_mismatch")
         self._cleanup()
 

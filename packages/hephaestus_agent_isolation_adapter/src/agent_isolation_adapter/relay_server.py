@@ -42,7 +42,7 @@ import stat
 import sys
 import threading
 from collections.abc import Callable
-from typing import NamedTuple, Self, cast
+from typing import Any, NamedTuple, Self, cast
 from urllib.parse import urlsplit
 
 from agent_isolation_adapter.relay import ProviderRelay, RelayError, RelayPolicy
@@ -123,7 +123,6 @@ class _RequestError(Exception):
 
     def __init__(self, code: str) -> None:
         """Store the stable relay code."""
-        super().__init__(code)
         self.code = code
 
 
@@ -268,7 +267,7 @@ class RelayServer:
         """Enter the guarded operation."""
         return self
 
-    def __exit__(self, *_exc: object) -> None:
+    def __exit__(self, *_exc: Any) -> None:
         """Remove the credential and the socket file on any exit path."""
         self.close()
 
@@ -286,7 +285,7 @@ class _RelayUnixServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
     relay: RelayServer
 
-    def handle_error(self, request: object, client_address: object) -> None:
+    def handle_error(self, request: Any, client_address: Any) -> None:
         """Report one connection failure and keep serving.
 
         A single guest connection failing must not stop the relay. The
@@ -294,7 +293,7 @@ class _RelayUnixServer(socketserver.ThreadingUnixStreamServer):
         carries a credential or a request body.
         """
         exc_type, exc, _ = sys.exc_info()
-        name = exc_type.__name__ if exc_type is not None else "Exception"
+        name = str(exc_type) if exc_type is not None else "Exception"
         sys.stderr.write(f"relay_server: connection error: {name}: {exc}\n")
 
 
@@ -508,13 +507,13 @@ def _write_response(conn: socket.socket, response: http.client.HTTPResponse) -> 
     conn.sendall(b"0\r\n\r\n")
 
 
-def _close_quietly(target: object) -> None:
+def _close_quietly(target: Any) -> None:
     """Close one connection object and ignore a closed-already state."""
     with contextlib.suppress(OSError):
-        target.close()  # type: ignore[attr-defined]
+        target.close()
 
 
-def _read_config() -> dict[str, object]:
+def _read_config() -> dict[str, Any]:
     """Read and shape-check the stdin configuration document."""
     raw = sys.stdin.buffer.read(_MAX_CONFIG_BYTES + 1)
     if len(raw) > _MAX_CONFIG_BYTES:
@@ -528,7 +527,7 @@ def _read_config() -> dict[str, object]:
     return document
 
 
-def _build_server(document: dict[str, object]) -> RelayServer:
+def _build_server(document: dict[str, Any]) -> RelayServer:
     """Build one relay server from the validated configuration document."""
     endpoints = document["allowed_endpoints"]
     if not isinstance(endpoints, list) or any(not isinstance(item, str) for item in endpoints):
@@ -540,14 +539,14 @@ def _build_server(document: dict[str, object]) -> RelayServer:
     if isinstance(max_body_bytes, bool) or not isinstance(max_body_bytes, int):
         raise RelayError("relay_config_invalid")
     return RelayServer(
-        endpoint=document["endpoint"],  # type: ignore[arg-type]
+        endpoint=document["endpoint"],
         policy=RelayPolicy(
             allowed_endpoints=tuple(endpoints),
             max_body_bytes=max_body_bytes,
         ),
-        nonce=document["nonce"],  # type: ignore[arg-type]
-        credential=document["credential"],  # type: ignore[arg-type]
-        socket_path=document["socket_path"],  # type: ignore[arg-type]
+        nonce=document["nonce"],
+        credential=document["credential"],
+        socket_path=document["socket_path"],
     )
 
 
@@ -566,7 +565,7 @@ def main() -> int:
         return 2
     stop = threading.Event()
 
-    def request_stop(*_: object) -> None:
+    def request_stop(*_: Any) -> None:
         """Record the termination request; the watcher thread stops the loop."""
         stop.set()
 
