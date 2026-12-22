@@ -48,16 +48,21 @@ from hephaestus.agents.codex_isolation import (
     CodexIsolationAdapterV1,
     CodexIsolationError,
     CodexIsolationPreparedV1,
+    CodexIsolationPreparedV2,
     CodexIsolationRequestV1,
+    CodexIsolationRequestV2,
     CodexIsolationResultV1,
+    CodexIsolationResultV2,
     IsolationRequestV3,
     _CodexPrepareCleanupError,
     validate_adapter,
     validate_codex_harness_binding,
     validate_prepared,
+    validate_prepared_v2,
     validate_prepared_v3,
     validate_result_evidence,
     validate_result_evidence_v3,
+    validate_result_v2,
 )
 from hephaestus.agents.execution_policy import (
     AgentOperation,
@@ -122,6 +127,7 @@ CODEX_HELP_PROBE_SECONDS = 10
 GIT_COMMON_DIR_PROBE_SECONDS = 5
 CODEX_TERMINATION_GRACE_SECONDS = 5
 CODEX_FINAL_MESSAGE_GRACE_SECONDS = 5.0
+_MACOS_ADAPTER_CLEANUP_SECONDS = 5.0
 CODEX_PARENT_CONTEXT_ENV_VARS = ("CODEX_THREAD_ID",)
 CODEX_ATHENA_MARKETPLACE_SOURCE = "https://github.com/HomericIntelligence/Athena.git"
 CODEX_ATHENA_MARKETPLACE_REF = "5df1b2f9fd8037fe0655edb36a37e0189eaab8c9"
@@ -3256,6 +3262,77 @@ def _run_admitted_codex_implementation_session(  # noqa: C901
             raise cleanup_failure
         if destroy_failure is not None:
             raise destroy_failure
+
+
+def _run_admitted_macos_codex_session(  # noqa: C901 - one fail-closed adapter lifecycle
+    *,
+    adapter: Any,
+    request: CodexIsolationRequestV2,
+    execution_request: ExecutionRequest,
+    auth_source: Path | None = None,
+) -> AgentRunResult:
+    """Run one admitted macOS V2 Codex implementation request."""
+    validate_adapter(adapter)
+    expected_session_id = _validate_codex_session_authority(
+        cast(Any, request),
+        execution_request,
+    )
+    source = auth_source or Path(_codex_child_env()["CODEX_HOME"]) / "auth.json"
+    authentication = _read_codex_authentication(source)
+    if time.monotonic() >= request.monotonic_deadline:
+        raise CodexIsolationError("codex_adapter_timeout")
+    prepared: CodexIsolationPreparedV2 | None = None
+    try:
+        prepare_call = _start_codex_adapter_call(lambda: adapter.prepare(request))
+        if not _wait_for_codex_adapter_call(prepare_call, request.monotonic_deadline):
+            raise CodexIsolationError("codex_adapter_timeout")
+        prepared_ok, prepared_value = prepare_call.outcome[0]
+        if not prepared_ok:
+            if isinstance(prepared_value, _CodexPrepareCleanupError):
+                cleanup = prepared_value.claim_cleanup()
+                if cleanup is not None:
+                    cleanup_call = _start_codex_adapter_call(cleanup)
+                    _wait_for_codex_adapter_call(
+                        cleanup_call,
+                        time.monotonic() + _MACOS_ADAPTER_CLEANUP_SECONDS,
+                    )
+            elif isinstance(prepared_value, CodexIsolationError):
+                raise prepared_value
+            raise CodexIsolationError("codex_adapter_initialization_failed") from None
+        prepared = cast(CodexIsolationPreparedV2, prepared_value)
+        validate_prepared_v2(request, prepared)
+        if time.monotonic() >= min(request.monotonic_deadline, prepared.preparation_deadline):
+            raise CodexIsolationError("codex_adapter_timeout")
+        invoke_call = _start_codex_adapter_call(
+            lambda: adapter.invoke(prepared, str(source)),
+        )
+        if not _wait_for_codex_adapter_call(invoke_call, request.monotonic_deadline):
+            raise CodexIsolationError("codex_adapter_timeout")
+        invoked_ok, result_value = invoke_call.outcome[0]
+        if not invoked_ok:
+            if isinstance(result_value, CodexIsolationError):
+                raise result_value
+            raise CodexIsolationError("codex_adapter_launch_failed") from None
+        result = cast(CodexIsolationResultV2, result_value)
+        validate_result_v2(request, prepared, result)
+        _validate_codex_authentication_output(result.output, authentication, source)
+        provider_session_id, _message = _parse_codex_json_events(result.output)
+        if provider_session_id is None or (
+            expected_session_id is not None and provider_session_id != expected_session_id
+        ):
+            raise CodexIsolationError("codex_adapter_result_invalid")
+        return AgentRunResult(stdout=result.output, stderr="", session_id=provider_session_id)
+    finally:
+        if prepared is not None:
+            destroy_call = _start_codex_adapter_call(lambda: adapter.destroy(prepared))
+            if not _wait_for_codex_adapter_call(
+                destroy_call,
+                time.monotonic() + _MACOS_ADAPTER_CLEANUP_SECONDS,
+            ):
+                raise CodexIsolationError("codex_adapter_inventory_uncertain")
+            destroyed_ok, destroyed_value = destroy_call.outcome[0]
+            if not destroyed_ok or destroyed_value is not None:
+                raise CodexIsolationError("codex_adapter_inventory_uncertain")
 
 
 def _verify_codex_implementation_executable(
