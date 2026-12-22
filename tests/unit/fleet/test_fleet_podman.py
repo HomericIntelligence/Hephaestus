@@ -214,7 +214,7 @@ def _provider_spec(tmp_path: Path):
         agent_id="agent-1",
         state=state,
         installation=installation,
-        executable="/opt/codex/bin/codex",
+        executable="/usr/local/lib/codex/codex",
         mounts=(
             ProviderMount(config, "/home/agent/.codex/config.toml"),
             ProviderMount(auth, "/home/agent/.codex/auth.json"),
@@ -237,7 +237,7 @@ def test_provider_container_uses_read_only_config_and_writable_agent_state(
     assert "--network=none" not in arguments
     assert f"--user={os.getuid()}:{os.getgid()}" in arguments
     assert "--userns=keep-id" in arguments
-    assert "--entrypoint=/opt/codex/bin/codex" in arguments
+    assert "--entrypoint=/usr/local/lib/codex/codex" in arguments
     assert arguments[-len(PROVIDER_APP_SERVER_ARGS) :] == PROVIDER_APP_SERVER_ARGS
     assert "exec-server" not in arguments
     mounts = [arguments[index + 1] for index, value in enumerate(arguments) if value == "--mount"]
@@ -250,7 +250,7 @@ def test_provider_container_uses_read_only_config_and_writable_agent_state(
     installation_mount = next(
         mount
         for mount in mounts
-        if f"src={spec.provider.installation}" in mount and "dst=/opt/codex/bin" in mount
+        if f"src={spec.provider.installation}" in mount and "dst=/usr/local/lib/codex" in mount
     )
     assert ",ro," in installation_mount
     config_mount = next(mount for mount in mounts if "dst=/home/agent/.codex/config.toml" in mount)

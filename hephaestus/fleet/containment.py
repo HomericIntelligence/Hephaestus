@@ -24,7 +24,9 @@ _CONTAINER_SCRATCH = str(PurePosixPath("/") / "tmp")
 CONTAINER_WORKSPACE = "/workspace"
 CONTAINER_TOOLCHAIN_ROOT = "/opt/toolchain"
 CONTAINER_CODEX_HOME = "/home/agent/.codex"
-CONTAINER_CODEX_BIN = "/opt/codex/bin"
+# The managed Codex sandbox exposes /usr read-only. Keep the provider installation
+# under /usr so sandboxed commands can execute the measured Codex binary.
+CONTAINER_CODEX_BIN = "/usr/local/lib/codex"
 PROVIDER_APP_SERVER_ARGS = [
     "app-server",
     "--listen",
