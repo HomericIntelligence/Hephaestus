@@ -1414,8 +1414,8 @@ def build_test_fix_prompt(issue_number: int, prev_iteration: int, test_output: s
 class ImplementationStage(Stage):
     """Stage: gate plan GO, worktree, advise, implement, test, commit, PR."""
 
-    #: Bounded retries for a dirty-direct claim that hits its deadline before
-    #: any state changed; contention only (P038).
+    #: Bounded retries for a completed dirty-direct claim failure before any
+    #: state changed; timeout and other failures share one budget (P038).
     _DIRTY_CLAIM_TIMEOUT_RETRIES = 2
 
     def on_enter(self, item: WorkItem, ctx: StageContext) -> StageOutcome | None:
@@ -1630,33 +1630,37 @@ class ImplementationStage(Stage):
         _consume_plan_scope(item)
         return JobRequest(worktree_job, on_done_state=DIRTY_DECISION_WAIT)
 
-    def _dirty_direct_claim_timeout_outcome(
+    def _dirty_direct_claim_failure_outcome(
         self, item: WorkItem, result: object
     ) -> StepResult | None:
-        """Retry a deadline-hit claim within a bounded budget, or fail with the cause.
+        """Retry a completed claim failure within one bounded shared budget.
 
-        The claim holds writer locks and reads remote evidence, so
-        contention can push it past its deadline without any permanent
-        state change (#3649). A repeat timeout fails with the real cause
-        instead of a silent loop.
+        The claim holds writer locks and reads remote evidence, so timeout,
+        identity, and remote-state failures can stop it before any permanent
+        state change (#3649, #3972). ``_dirty_direct_claim_timeouts`` stays the
+        shared counter for restart and mixed-generation compatibility.
+        Interrupted and malformed results keep their non-retry terminal path.
         """
-        if not (
-            isinstance(result, dict)
-            and result.get("ok") is not True
-            and result.get("error") == "timeout"
+        if (
+            not isinstance(result, dict)
+            or result.get("ok") is not False
+            or result.get("interrupted") is True
         ):
             return None
-        timeouts = int(item.payload.get("_dirty_direct_claim_timeouts", 0)) + 1
-        if timeouts <= ImplementationStage._DIRTY_CLAIM_TIMEOUT_RETRIES:
-            item.payload["_dirty_direct_claim_timeouts"] = timeouts
+        retries = int(item.payload.get("_dirty_direct_claim_timeouts", 0)) + 1
+        if retries <= ImplementationStage._DIRTY_CLAIM_TIMEOUT_RETRIES:
+            item.payload["_dirty_direct_claim_timeouts"] = retries
             logger.warning(
-                "implementation:%s: dirty direct claim timed out; retry %d/%d",
+                "implementation:%s: dirty direct claim failed (%s); retry %d/%d",
                 item.issue,
-                timeouts,
+                redact_diagnostic_text(str(result.get("error") or "unknown error"))[:500],
+                retries,
                 ImplementationStage._DIRTY_CLAIM_TIMEOUT_RETRIES,
             )
             return Continue(next_state=WORKTREE_WAIT)
-        return StageOutcome(Disposition.FINISH_FAIL, "dirty_direct_claim_timeout")
+        if result.get("error") == "timeout":
+            return StageOutcome(Disposition.FINISH_FAIL, "dirty_direct_claim_timeout")
+        return StageOutcome(Disposition.FINISH_FAIL, "dirty_direct_claim_failed")
 
     @staticmethod
     def _adopt_claimed_lane_path(
@@ -1681,10 +1685,10 @@ class ImplementationStage(Stage):
         if callable(manager):
             manager = manager()
             ctx.paths.source_workspaces = manager
-        if timeout_outcome := self._dirty_direct_claim_timeout_outcome(item, result):
-            return timeout_outcome
         if isinstance(result, dict) and isinstance(manager, SourceWorkspaceManager):
             ImplementationStage._adopt_claimed_lane_path(item, result, manager)
+        if failure_outcome := self._dirty_direct_claim_failure_outcome(item, result):
+            return failure_outcome
         if not isinstance(result, dict) or result.get("ok") is not True:
             return StageOutcome(Disposition.FINISH_FAIL, "dirty_direct_claim_failed")
         value = result.get("value")

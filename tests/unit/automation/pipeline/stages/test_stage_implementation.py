@@ -6927,27 +6927,166 @@ class TestDirectPublicationRace:
         }
         assert "direct_scope_reservation_collision" not in item.payload
 
-    def test_dirty_direct_probe_failure_after_timeout_is_terminal(
-        self, make_ctx: Any, make_work_item: Any
+    @pytest.mark.parametrize(
+        "error",
+        [
+            "dirty direct reservation changed",
+            "dirty direct predecessor branch is not the direct issue writer",
+            "cannot verify remote writer head",
+        ],
+    )
+    def test_dirty_direct_claim_failure_retries_are_bounded(
+        self, make_ctx: Any, make_work_item: Any, error: str
     ) -> None:
-        """A changed remote reservation on the timed-out lane fails closed."""
+        """A completed non-timeout claim failure uses the bounded shared budget."""
         stage = ImplementationStage()
         ctx = make_ctx()
         item = make_work_item(issue=1, state="WORKTREE_WAIT")
         item.branch = "1-auto-impl"
         item.payload["_direct_scope_base_sha"] = "b" * 40
         item.payload["implementation_started"] = True
-        item.payload["dirty_direct_claim_inflight"] = True
 
-        stage.on_job_done(
-            item,
-            JobResult(ok=False, error="dirty direct reservation changed"),
-            ctx,
+        def fail_claim() -> Any:
+            item.payload["dirty_direct_claim_inflight"] = True
+            stage.on_job_done(item, JobResult(ok=False, error=error), ctx)
+            item.state = "DIRTY_DIRECT_CLAIM_WAIT"
+            return stage.step(item, ctx)
+
+        for attempt in range(1, ImplementationStage._DIRTY_CLAIM_TIMEOUT_RETRIES + 1):
+            assert fail_claim() == Continue(next_state="WORKTREE_WAIT")
+            assert item.payload["_dirty_direct_claim_timeouts"] == attempt
+            assert "dirty_direct_claim_inflight" not in item.payload
+            item.state = "WORKTREE_WAIT"
+            retry_request = stage.step(item, ctx)
+            assert isinstance(retry_request, JobRequest)
+            assert isinstance(retry_request.job, GitJob)
+            assert retry_request.job.op == "claim_dirty_direct_continuation"
+            assert item.payload["dirty_direct_claim_inflight"] is True
+
+        outcome = fail_claim()
+        assert outcome == StageOutcome(Disposition.FINISH_FAIL, "dirty_direct_claim_failed")
+        assert item.payload["_dirty_direct_claim_timeouts"] == (
+            ImplementationStage._DIRTY_CLAIM_TIMEOUT_RETRIES
         )
-        item.state = "DIRTY_DIRECT_CLAIM_WAIT"
+
+    @pytest.mark.parametrize(
+        ("errors", "expected"),
+        [
+            (
+                [
+                    "timeout",
+                    "dirty direct predecessor branch is not the direct issue writer",
+                    "timeout",
+                ],
+                "dirty_direct_claim_timeout",
+            ),
+            (
+                [
+                    "dirty direct predecessor branch is not the direct issue writer",
+                    "timeout",
+                    "dirty direct reservation changed",
+                ],
+                "dirty_direct_claim_failed",
+            ),
+        ],
+    )
+    def test_dirty_direct_claim_retry_budget_is_shared_by_failure_kinds(
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+        errors: list[str],
+        expected: str,
+    ) -> None:
+        """Timeout and other completed claim failures consume one retry budget."""
+        stage = ImplementationStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=1, state="WORKTREE_WAIT")
+        item.branch = "1-auto-impl"
+        item.payload["_direct_scope_base_sha"] = "b" * 40
+        item.payload["implementation_started"] = True
+
+        for attempt, error in enumerate(errors, start=1):
+            item.payload["dirty_direct_claim_inflight"] = True
+            stage.on_job_done(item, JobResult(ok=False, error=error), ctx)
+            item.state = "DIRTY_DIRECT_CLAIM_WAIT"
+            outcome = stage.step(item, ctx)
+            if attempt <= ImplementationStage._DIRTY_CLAIM_TIMEOUT_RETRIES:
+                assert outcome == Continue(next_state="WORKTREE_WAIT")
+                assert item.payload["_dirty_direct_claim_timeouts"] == attempt
+            else:
+                assert outcome == StageOutcome(Disposition.FINISH_FAIL, expected)
+
+    @pytest.mark.parametrize("shape", ["interrupted", "malformed"])
+    def test_dirty_direct_claim_failure_without_completed_result_is_not_retried(
+        self, make_ctx: Any, make_work_item: Any, shape: str
+    ) -> None:
+        """Interrupted and malformed results keep their non-retry terminal path."""
+        stage = ImplementationStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=1, state="DIRTY_DIRECT_CLAIM_WAIT")
+        item.payload["dirty_direct_preserve"] = True
+        item.payload["dirty_direct_claim_result"] = (
+            {"ok": False, "error": "timeout", "interrupted": True}
+            if shape == "interrupted"
+            else None
+        )
+
         outcome = stage.step(item, ctx)
 
         assert outcome == StageOutcome(Disposition.FINISH_FAIL, "dirty_direct_claim_failed")
+        assert "_dirty_direct_claim_timeouts" not in item.payload
+
+    def test_dirty_direct_not_applicable_legacy_stage_contract(
+        self, make_ctx: Any, make_work_item: Any, tmp_path: Path
+    ) -> None:
+        """Legacy not-applicable results adopt the lane and keep the retry budget."""
+        from hephaestus.git.source_worktree import SourceWorkspaceManager
+        from tests.unit.automation.test_source_worktree import _repository
+
+        repo, _, _ = _repository(tmp_path)
+        manager = SourceWorkspaceManager(repo, repository="test-repo")
+        lane_path = manager.path_for(1, SourceLane.IMPLEMENTATION)
+        lane_path.mkdir(parents=True)
+        stage = ImplementationStage()
+        ctx = make_ctx(paths=SimpleNamespace(repo_root=repo, source_workspaces=manager))
+        item = make_work_item(issue=1, state="WORKTREE_WAIT")
+        item.branch = "1-auto-impl-direct-" + "a" * 32
+        item.payload["dirty_direct_preserve"] = True
+        item.payload["_dirty_direct_claim_timeouts"] = 1
+        item.payload["dirty_direct_claim_inflight"] = True
+        stage.on_job_done(item, JobResult(ok=False, error="timeout"), ctx)
+        item.state = "DIRTY_DIRECT_CLAIM_WAIT"
+
+        assert stage.step(item, ctx) == Continue(next_state="WORKTREE_WAIT")
+        assert item.payload["_dirty_direct_claim_timeouts"] == 2
+        item.state = "WORKTREE_WAIT"
+        retry_request = stage.step(item, ctx)
+        assert isinstance(retry_request, JobRequest)
+        assert retry_request.job.op == "claim_dirty_direct_continuation"
+        assert retry_request.job.kwargs["probe"] is True
+
+        stage.on_job_done(
+            item,
+            JobResult(
+                ok=True,
+                value={
+                    "dirty_direct_not_applicable": True,
+                    "preserved_worktree": str(lane_path),
+                },
+            ),
+            ctx,
+        )
+        item.state = "DIRTY_DIRECT_CLAIM_WAIT"
+        assert stage.step(item, ctx) == Continue(next_state="WORKTREE_WAIT")
+        assert item.worktree == str(lane_path)
+        assert "dirty_direct_preserve" not in item.payload
+        assert item.payload["_dirty_direct_claim_timeouts"] == 2
+        item.state = "WORKTREE_WAIT"
+        request = stage.step(item, ctx)
+        assert isinstance(request, JobRequest) and isinstance(request.job, GitJob)
+        assert request.job.op == "create_worktree"
+        assert request.job.kwargs["branch_name"] == item.branch
+        assert request.job.kwargs.get("preserve_started_lane", False) is False
 
     def test_dirty_direct_claim_timeout_is_retried_not_terminal(
         self, make_ctx: Any, make_work_item: Any

@@ -533,6 +533,161 @@ def test_renamed_lane_fails_cleanly_without_poisoning_the_receipt(
         pool._executor.shutdown()
 
 
+@pytest.mark.parametrize(
+    "failure",
+    ["go_after_nogo", "missing_journal", "malformed_journal"],
+)
+@pytest.mark.parametrize("started", [False, True], ids=["fresh", "started"])
+def test_dirty_direct_plan_evidence_failure_uses_normal_writer_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
+    started: bool,
+) -> None:
+    """A failed plan-evidence read falls back to normal writer preparation."""
+    import queue
+    import threading
+    from dataclasses import asdict
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from hephaestus.automation.pipeline.coordinator_types import PipelineConfig
+    from hephaestus.automation.pipeline.github_jobs import DirtyDirectPrStateRead, FrozenJson
+    from hephaestus.automation.pipeline.jobs import GitJob, JobResult
+    from hephaestus.automation.pipeline.stages import (
+        Continue,
+        JobRequest,
+        StageContext,
+    )
+    from hephaestus.automation.pipeline.stages.implementation import ImplementationStage
+    from hephaestus.automation.pipeline.work_item import ItemKind, WorkItem
+    from hephaestus.automation.pipeline.worker_pool import WorkerPool
+    from hephaestus.automation.review_journal import (
+        IssueComment,
+        render_current_plan,
+        render_current_review,
+    )
+    from hephaestus.automation.state_labels import STATE_PLAN_GO
+    from tests.unit.automation.pipeline.stages.conftest import FakeStageGitHub
+
+    repo, _, head = _repository(tmp_path, origin_repository="example/project")
+    _registered_git_fixture(repo, monkeypatch)
+    _source_registration_fixture(repo, monkeypatch)
+    manager = SourceWorkspaceManager(repo, repository="project")
+    branch = _claim().branch
+    original = manager.prepare(12, SourceLane.IMPLEMENTATION, head, branch=branch)
+    (original.cwd / "tracked.txt").write_text("pending\n")
+    comments = [
+        IssueComment(
+            render_current_plan("## Files to Modify\n- `tracked.txt`", revision=5),
+            viewer_did_author=True,
+        ),
+        IssueComment(
+            render_current_review("state:plan-go", revision=5),
+            viewer_did_author=True,
+        ),
+    ]
+    if failure == "go_after_nogo":
+        labels: tuple[str, ...] = ("state:plan-go", "state:plan-no-go")
+        plan_journal: FrozenJson | None = FrozenJson.snapshot([asdict(c) for c in comments])
+    elif failure == "missing_journal":
+        labels = ("state:plan-go",)
+        plan_journal = None
+    else:
+        labels = ("state:plan-go",)
+        plan_journal = FrozenJson.snapshot(["not-a-journal-row"])
+    read = DirtyDirectPrStateRead(
+        "example/project",
+        12,
+        branch,
+        (),
+        None,
+        plan_journal=plan_journal,
+        issue_state="OPEN",
+        issue_labels=labels,
+    )
+    runner = MagicMock()
+    runner.run.return_value = read
+    pool = WorkerPool(
+        1,
+        threading.Event(),
+        queue.Queue(),
+        github_job_runner=runner,
+        host_capabilities=WorkerCapabilities(None, "unit-worker", FakeSigningProvider()),
+    )
+    if started:
+        start_job = GitJob(
+            repo="project",
+            op="rebase",
+            timeout_s=30,
+            expected_repository="example/project",
+            kwargs={
+                "repo_root": str(repo),
+                "cwd": original.cwd,
+                "issue_number": 12,
+                "branch": branch,
+            },
+        )
+        path, identity = pool._initial_start_identity(start_job)
+        pool._record_initial_start(
+            start_job, JobResult(ok=True, value={"head_sha": head}), path, identity
+        )
+    receipt_before = manager._require_receipt(12, SourceLane.IMPLEMENTATION)
+    snapshot_before = _dirty_worktree_content_snapshot(original.cwd, timeout=10)
+    try:
+        with (
+            patch.object(pool, "_read_remote_branch_state", return_value=head),
+            patch.object(
+                pool,
+                "_authenticated_remote_git_configuration",
+                return_value=(build_git_child_env(), ()),
+            ),
+            caplog.at_level(logging.WARNING, logger="hephaestus.automation.pipeline.worker_pool"),
+        ):
+            stage = ImplementationStage()
+            item = WorkItem(repo="project", kind=ItemKind.ISSUE, issue=12, state="WORKTREE_WAIT")
+            item.branch = branch
+            item.payload["implementation_started"] = started
+            ctx = StageContext(
+                config=PipelineConfig(org="example", repos=["project"]),
+                org="example",
+                dry_run=False,
+                github=FakeStageGitHub(labels=[STATE_PLAN_GO]),
+                paths=SimpleNamespace(repo_root=repo, source_workspaces=manager),
+            )
+            claim = stage.step(item, ctx)
+            assert isinstance(claim, JobRequest) and isinstance(claim.job, GitJob)
+            assert claim.job.op == "claim_dirty_direct_continuation"
+            assert claim.job.kwargs["probe"] is True
+            result = pool._run_git(claim.job)
+
+        assert result.ok, result.error
+        assert result.value["dirty_direct_not_applicable"] is True
+        assert result.value["preserved_worktree"] == str(receipt_before.path)
+        assert runner.run.call_count == 1
+        assert "dirty direct plan evidence" in caplog.text
+        assert "#12" in caplog.text
+        receipt_after = manager._require_receipt(12, SourceLane.IMPLEMENTATION)
+        assert receipt_after == receipt_before
+        assert receipt_after.schema_version == 1
+        assert receipt_after.dirty_claim is None
+        assert _dirty_worktree_content_snapshot(original.cwd, timeout=10) == snapshot_before
+
+        item.state = claim.on_done_state
+        stage.on_job_done(item, result, ctx)
+        assert stage.step(item, ctx) == Continue(next_state="WORKTREE_WAIT")
+        assert item.worktree == str(receipt_before.path)
+        item.state = "WORKTREE_WAIT"
+        next_request = stage.step(item, ctx)
+        assert isinstance(next_request, JobRequest) and isinstance(next_request.job, GitJob)
+        assert next_request.job.op == "create_worktree"
+        assert next_request.job.kwargs["branch_name"] == branch
+        assert next_request.job.kwargs.get("preserve_started_lane", False) is started
+    finally:
+        pool._executor.shutdown()
+
+
 def _dirty_restart_claim_request(
     pool: "WorkerPool", repo: Path, manager: SourceWorkspaceManager
 ) -> "tuple[ImplementationStage, WorkItem, StageContext, GitJob, str]":

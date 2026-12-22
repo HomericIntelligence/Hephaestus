@@ -93,7 +93,7 @@ def test_dirty_publication_completion_stops_before_pr_create(
 def test_failed_dirty_probe_records_only_its_deterministic_path(
     make_ctx: Any, make_work_item: Any, tmp_path: Any, foreign: bool, lazy: bool
 ) -> None:
-    """A preserved probe failure retains its exact path for terminal reporting."""
+    """An exhausted preserved claim failure keeps its exact terminal path."""
     from types import SimpleNamespace
 
     from hephaestus.agents.workspace import SourceLane
@@ -113,6 +113,7 @@ def test_failed_dirty_probe_records_only_its_deterministic_path(
     item.payload.update(
         {
             "dirty_direct_preserve": True,
+            "_dirty_direct_claim_timeouts": ImplementationStage._DIRTY_CLAIM_TIMEOUT_RETRIES,
             "dirty_direct_claim_result": {
                 "ok": False,
                 "value": {"preserved_worktree": str(tmp_path if foreign else path)},
