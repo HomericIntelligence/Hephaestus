@@ -204,7 +204,7 @@ class AppleHvIsolationAdapter:
             guest_boot_nonce=nonce,
             adapter_package_digest=request.wheel_digest,
             invocation_token=f"{nonce[:32]}{'f' * 32}",
-            preparation_deadline=min(self._clock() + 1.0, request.monotonic_deadline),
+            preparation_deadline=request.monotonic_deadline,
         )
 
     def _inventories(self, timestamp: float) -> tuple[Any, Any]:
@@ -261,7 +261,7 @@ class AppleHvIsolationAdapter:
             try:
                 result = self._run(
                     self._podman("exec", self._names("runtime"), *request.command),
-                    timeout=max(0.1, prepared.preparation_deadline - self._clock()),
+                    timeout=max(0.1, request.monotonic_deadline - self._clock()),
                 )
                 raw = result.stdout[:_OUTPUT_LIMIT_BYTES]
                 output = raw.decode("utf-8", "replace")

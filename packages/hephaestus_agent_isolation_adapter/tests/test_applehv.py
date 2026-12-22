@@ -165,7 +165,7 @@ def test_prepare_uses_two_networks_nonce_ownership_and_no_host_mounts(
     assert prepared.adapter_package_digest == request.wheel_digest
     assert prepared.guest_boot_nonce == _NONCE
     assert len(prepared.invocation_token) == 64
-    assert prepared.preparation_deadline <= request.monotonic_deadline
+    assert prepared.preparation_deadline == request.monotonic_deadline
 
 
 def test_prepare_failure_cleans_up_containers_and_networks(tmp_path: Path) -> None:
@@ -232,10 +232,13 @@ def test_invoke_caps_output_and_terminates_on_timeout(tmp_path: Path) -> None:
     """A timed-out command records bounded output, termination, and empty inventories."""
     import subprocess
 
+    timeouts: list[float] = []
+
     def timeout_run(
         args: tuple[str, ...], *, timeout: float, stdin_data: bytes | None = None
     ) -> Any:
         if args[3] == "exec" and "-i" not in args:
+            timeouts.append(timeout)
             raise subprocess.TimeoutExpired(args, 1.0)
         return seams.run(args, timeout=timeout)
 
@@ -251,6 +254,7 @@ def test_invoke_caps_output_and_terminates_on_timeout(tmp_path: Path) -> None:
 
     result = adapter.invoke(prepared, "/auth/temporary.json")
 
+    assert timeouts == [prepared.preparation_deadline - 100.0]
     assert result.exit_status == 124
     assert result.error_code == "codex_adapter_timeout"
     assert result.term_sent and result.kill_sent
