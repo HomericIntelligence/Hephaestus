@@ -153,8 +153,8 @@ environment.
 The `provider.command` entry can be the installed launcher or a native Codex
 executable. The runtime resolves the launcher on the host, finds its native
 platform executable, measures both, and requires the same version. It mounts
-the native installation directory read-only at `/opt/codex/bin` and uses
-`/opt/codex/bin/codex` as the app-server entrypoint. The container does not
+the native installation directory read-only at `/usr/local/lib/codex` and uses
+`/usr/local/lib/codex/codex` as the app-server entrypoint. The container does not
 need the host Node runtime.
 
 `provider.stateRoot` defaults to `~/.config/odysseus`. Each agent gets
@@ -1148,7 +1148,7 @@ requires kernel capability and namespace checks before the supervisor returns
 the endpoint to its caller. An engine home or control socket must not overlap
 the workspace, agent state, installation, or selected provider files.
 The `v2` container mounts the agent state read-write at `/home/agent/.codex`,
-the installation read-only at `/opt/codex/bin`, each selected file read-only
+the installation read-only at `/usr/local/lib/codex`, each selected file read-only
 under the agent home, and any configuration closure read-only at its original
 absolute path. Mount inspection rejects an unexpected writable provider file,
 an extra mount, or a missing read-only file.

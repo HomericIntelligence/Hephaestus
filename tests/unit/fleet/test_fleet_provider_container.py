@@ -38,6 +38,11 @@ from tests.unit.fleet.test_fleet_runtime import private_attachment_program
 pytestmark = pytest.mark.precommit
 
 
+def test_provider_installation_path_is_under_usr_for_managed_sandbox() -> None:
+    """Keep the provider binary in /usr so the managed Codex sandbox can execute it."""
+    assert CONTAINER_CODEX_BIN.startswith("/usr/")
+
+
 def _version_script(path: Path, version: str = "0.172.0") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write('codex-cli {version}\\n')\n")
