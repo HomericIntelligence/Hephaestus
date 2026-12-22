@@ -424,6 +424,7 @@ _PLAN_SCOPE_FAILURE_CAUSE = "_implementation_plan_scope_failure_cause"
 _PLAN_SCOPE_RETRIES = "_implementation_plan_scope_retries"
 _PLAN_SCOPE_RETRY_KIND = "_implementation_plan_scope_retry_kind"
 _PLAN_SCOPE_RETRY_DELAY = "_implementation_plan_scope_retry_delay"
+_NO_COMMIT_OUTCOME_MARKER = "<!-- hephaestus:implementation-no-commit -->"
 _DIRTY_FINALIZATION_INFLIGHT = "_dirty_direct_finalization_inflight"
 _DIRTY_FINALIZATION_RESULT = "_dirty_direct_finalization_result"
 _SYNC_RESTORED_WRITER_BEFORE_REBASE = "sync_restored_writer_before_rebase"
@@ -464,7 +465,9 @@ def _live_dependency_block_reason(item: WorkItem, ctx: StageContext) -> str | No
             type(dependency) is not int or dependency <= 0 for dependency in dependencies
         ):
             raise ValueError("dependency declarations are invalid")
-        canonical_dependencies = tuple(sorted(set(dependencies)))
+        canonical_dependencies = tuple(
+            sorted(dependency for dependency in set(dependencies) if dependency != issue)
+        )
         return dependency_block_reason(
             canonical_dependencies,
             ctx.github,
@@ -480,7 +483,31 @@ def _live_dependency_block_reason(item: WorkItem, ctx: StageContext) -> str | No
         return f"dependency #{issue} state could not be verified"
 
 
-def _dependency_retry(item: WorkItem, reason: str) -> StageOutcome:
+_DEPENDENCY_BLOCKED_MARKER = "<!-- hephaestus:dependency-blocked -->"
+
+
+def _record_dependency_blocked(item: WorkItem, ctx: StageContext | None, reason: str) -> None:
+    """Publish a visible blocked outcome when a dependency wait exhausts."""
+    if item.issue is None or ctx is None:
+        return
+    body = (
+        "Hephaestus implementation is blocked on an open dependency: "
+        f"{reason}.\n\n"
+        "Resolve or close the dependency, then clear `state:blocked` and rerun "
+        "the issue."
+    )
+    try:
+        ctx.github.upsert_issue_comment(item.issue, _DEPENDENCY_BLOCKED_MARKER, body)
+        ctx.github.edit_labels(item.issue, add=[STATE_BLOCKED], remove=[])
+    except Exception as exc:
+        logger.warning(
+            "implementation:%s: could not publish dependency-blocked outcome: %s",
+            item.issue,
+            type(exc).__name__,
+        )
+
+
+def _dependency_retry(item: WorkItem, reason: str, ctx: StageContext | None = None) -> StageOutcome:
     """Park the same item, bounded, without changing its implementation mini-state.
 
     Repeated polls are geometric, capped, and visible: the first block logs the
@@ -506,6 +533,7 @@ def _dependency_retry(item: WorkItem, reason: str) -> StageOutcome:
             attempts,
             reason,
         )
+        _record_dependency_blocked(item, ctx, reason)
         return StageOutcome(Disposition.BLOCKED, reason)
     delay = _DEPENDENCY_RETRY_BACKOFF_S[min(attempts, len(_DEPENDENCY_RETRY_BACKOFF_S) - 1)]
     if attempts == 0:
@@ -1506,7 +1534,7 @@ class ImplementationStage(Stage):
                 dependency_reason = _live_dependency_block_reason(item, ctx)
                 if dependency_reason is not None:
                     _restore_work_item(item, item_snapshot)
-                    return _dependency_retry(item, dependency_reason)
+                    return _dependency_retry(item, dependency_reason, ctx)
                 _clear_dependency_retry(item)
             return result
 
@@ -1560,6 +1588,26 @@ class ImplementationStage(Stage):
         restored_rebase = self._restored_post_review_rebase_outcome(item)
         if restored_rebase is not None:
             return restored_rebase
+        if (
+            item.pr is None
+            and not item.payload.get("existing_pr")
+            and not item.payload.get("manual_rebase_required")
+            and item.payload.get("implementation_started")
+            and item.payload.get("dirty_direct_checked")
+            and item.worktree
+            and Path(item.worktree).is_dir()
+            and isinstance(item.payload.get("_impl_source_workspace"), dict)
+        ):
+            # A hard-failed implementer keeps its clean writer lane. Re-running
+            # create_worktree would reject the already registered writer with
+            # a deterministic receipt error, so continue from the preserved
+            # lane after the dirty probe found no uncommitted continuation.
+            logger.info(
+                "implementation:%d: resuming preserved writer lane %s",
+                issue,
+                item.worktree,
+            )
+            return Continue(next_state=DIRTY_DECISION_WAIT)
         logger.info("implementation:%d: requesting worktree job", issue)
         adopted = bool(item.payload.get("existing_pr"))
         initial_source = not adopted and not item.payload.get("implementation_started")
@@ -4716,7 +4764,7 @@ class ImplementationStage(Stage):
 
         dependency_reason = _live_dependency_block_reason(item, ctx)
         if dependency_reason is not None:
-            return _dependency_retry(item, dependency_reason)
+            return _dependency_retry(item, dependency_reason, ctx)
         _clear_dependency_retry(item)
 
         discovery = self._first_publication_discovery(item, ctx)
@@ -4825,6 +4873,37 @@ class ImplementationStage(Stage):
             on_done_state=PR_CREATE,
         )
 
+    @staticmethod
+    def _record_no_commit_outcome(
+        item: WorkItem,
+        ctx: StageContext,
+        *,
+        agent_status: str,
+        returncode_status: str,
+        summary_status: str,
+    ) -> None:
+        """Publish a visible outcome for an implementation turn without commits."""
+        if item.issue is None:
+            return
+        body = (
+            "Hephaestus implementation finished without a commit, so it did not "
+            "open a pull request. "
+            f"agent_ok={agent_status}; agent_returncode={returncode_status}; "
+            f"summary_available={summary_status}.\n\n"
+            "Inspect the preserved worktree and the agent transcript. Resolve the "
+            "failure or confirm that no code change is required, then clear "
+            "`state:blocked` and rerun the issue."
+        )
+        try:
+            ctx.github.upsert_issue_comment(item.issue, _NO_COMMIT_OUTCOME_MARKER, body)
+            ctx.github.edit_labels(item.issue, add=[STATE_BLOCKED], remove=[])
+        except Exception as exc:
+            logger.warning(
+                "implementation:%s: could not publish no-commit outcome: %s",
+                item.issue,
+                type(exc).__name__,
+            )
+
     def _create_pr(  # noqa: C901
         self, item: WorkItem, ctx: StageContext
     ) -> StepResult:
@@ -4853,7 +4932,7 @@ class ImplementationStage(Stage):
         if item.payload.get("no_commits"):
             dependency_reason = _live_dependency_block_reason(item, ctx)
             if dependency_reason is not None:
-                return _dependency_retry(item, dependency_reason)
+                return _dependency_retry(item, dependency_reason, ctx)
             _clear_dependency_retry(item)
             # The agent can commit, push, and open its PR before the host
             # examines the result. Bind that PR only when its identity matches
@@ -4901,6 +4980,13 @@ class ImplementationStage(Stage):
             )
             summary_status = (
                 "true" if item.payload.get("implement_summary_available") is True else "false"
+            )
+            self._record_no_commit_outcome(
+                item,
+                ctx,
+                agent_status=agent_status,
+                returncode_status=returncode_status,
+                summary_status=summary_status,
             )
             return StageOutcome(
                 Disposition.FINISH_FAIL,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1289,6 +1290,33 @@ def test_remove_worktree_rejects_rebound_valid_path_symlink(tmp_path: Path) -> N
     assert result.error == "worktree cleanup identity is invalid"
     assert redirected_root.exists()
     git_run.assert_not_called()
+
+
+def test_remove_worktree_retry_removes_partial_directory_without_git_link(
+    tmp_path: Path,
+) -> None:
+    """A timed-out removal leaves a partial directory that cleanup can finish."""
+    (tmp_path / ".git").mkdir()
+    worktree = tmp_path / "issue-7"
+    worktree.mkdir()
+    (worktree / "leftover.txt").write_text("partial\n", encoding="utf-8")
+
+    def run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        if command[:2] == ["git", "status"]:
+            raise subprocess.CalledProcessError(
+                128, command, stderr="fatal: not a git repository\n"
+            )
+        return SimpleNamespace(stdout="")
+
+    with (
+        patch.object(WorktreeManager, "list_worktrees", return_value=_registered_record(worktree)),
+        patch("hephaestus.automation.pipeline.git_cleanup.run", side_effect=run) as git_run,
+    ):
+        result = run_cleanup_job(_remove_job(tmp_path, worktree))
+
+    assert result.ok is True
+    assert not worktree.exists()
+    assert any(call.args[0][:3] == ["git", "worktree", "prune"] for call in git_run.call_args_list)
 
 
 def test_remove_worktree_retry_releases_branch_after_checkout_is_absent(

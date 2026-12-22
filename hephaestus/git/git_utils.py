@@ -1222,6 +1222,18 @@ def _commit_policy_rebase_command(base_ref: str) -> list[str]:
     ]
 
 
+def _missing_object_error(exc: subprocess.CalledProcessError) -> bool:
+    """Return whether a rebase failed because the object store lacks blobs."""
+    parts = [str(exc)]
+    for value in (exc.output, exc.stderr):
+        if isinstance(value, bytes):
+            parts.append(value.decode("utf-8", errors="replace"))
+        elif isinstance(value, str):
+            parts.append(value)
+    text = "\n".join(parts).casefold()
+    return "invalid object" in text or "error building trees" in text
+
+
 def rebase_worktree_onto(
     cwd: Path,
     base_branch: str = "main",
@@ -1272,8 +1284,29 @@ def rebase_worktree_onto(
     elif re.fullmatch(r"[0-9a-f]{40}", base_sha) is None:
         raise ValueError("rebase base must be a full commit SHA")
     _remove_untracked_files_tracked_by_ref(cwd, base_ref, timeout=timeout)
+    rebase_command = _commit_policy_rebase_command(base_ref)
     try:
-        run(_commit_policy_rebase_command(base_ref), cwd=cwd, **run_kwargs)
+        try:
+            run(rebase_command, cwd=cwd, **run_kwargs)
+        except subprocess.CalledProcessError as exc:
+            if not _missing_object_error(exc):
+                raise
+            logger.warning(
+                "Rebase at %s hit missing objects; refetching %s/%s and retrying",
+                cwd,
+                remote,
+                base_branch,
+            )
+            run(["git", "rebase", "--abort"], cwd=cwd, check=False, **run_kwargs)
+            fetched = run(
+                ["git", *fetch_config, "fetch", "--refetch", "--no-filter", remote, base_branch],
+                cwd=cwd,
+                check=False,
+                **fetch_kwargs,
+            )
+            if fetched.returncode != 0:
+                raise
+            run(rebase_command, cwd=cwd, **run_kwargs)
         logger.info("Rebased worktree at %s onto %s/%s cleanly", cwd, remote, base_branch)
         return True
     except subprocess.CalledProcessError:

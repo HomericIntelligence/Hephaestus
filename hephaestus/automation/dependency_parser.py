@@ -69,26 +69,30 @@ def parse_issue_dependencies(issue_body: str) -> list[int]:
     """
     dependencies: list[int] = []
 
-    # Read only references in the dependency clause(s) on each line. A clause
-    # ends at a sentence boundary (". "), a semicolon, or a parenthesis; clauses
-    # whose only substance is parent/epic prose ("Part of #N", "(parent: #N)")
-    # are not dependency declarations and are skipped entirely.
-    dep_keywords = r"(?:depends on|blocked by|requires|dependencies?:?)"
+    # Read only references that follow an explicit dependency keyword. Find
+    # every keyword occurrence on a line so prose that names a non-dependency
+    # before the real declaration does not make the declaration's subject a
+    # dependency. A clause ends at a sentence boundary, semicolon, or
+    # parenthesis; clauses that describe parent/epic prose, negation, or the
+    # reverse "blocks" direction are skipped.
+    dep_keywords = r"\b(?:depends on|blocked by|requires|dependencies?:?)\b"
     keyword_re = re.compile(dep_keywords, re.IGNORECASE)
     clause_split_re = re.compile(r"(?<=[.!?])\s+|;|,|[()\[\]]")
-    parent_prose_re = re.compile(
-        r"\b(part of|child of|sub-?issue of|parent( of)?|epic( of)?|relates? to)\b",
+    prose_re = re.compile(
+        r"\b(part of|child of|sub-?issue of|parent(?: of)?|epic(?: of)?|relates? to|"
+        r"blocks|not (?=\S+\s+dependenc))\b",
         re.IGNORECASE,
     )
+    sentence_split_re = re.compile(r"(?<=[.!?])\s+")
     for line in issue_body.split("\n"):
-        keyword_match = keyword_re.search(line)
-        if keyword_match:
-            scope = line[keyword_match.start() :]
-            for clause in clause_split_re.split(scope):
-                if parent_prose_re.search(clause):
-                    continue
-                for match in re.finditer(r"#(\d+)", clause):
-                    dependencies.append(int(match.group(1)))
+        for sentence in sentence_split_re.split(line):
+            for keyword_match in keyword_re.finditer(sentence):
+                scope = sentence[keyword_match.end() :]
+                for clause in clause_split_re.split(scope):
+                    if prose_re.search(clause):
+                        continue
+                    for match in re.finditer(r"#(\d+)", clause):
+                        dependencies.append(int(match.group(1)))
 
     # Also read issue references in list items under a Dependencies heading.
     dep_section_match = re.search(

@@ -1607,6 +1607,68 @@ class TestPlanReviewStageStep:
             "plan_history": "",
         }
 
+    def test_amend_failure_retries_amend_without_a_stale_no_go_round(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A failed amend job retries amend and never reuses the old verdict."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub()
+        ctx = make_ctx(github=github)
+        item = make_work_item(issue=11, state="AMEND_WAIT")
+        item.payload["plan_text"] = "Plan v1"
+        item.payload["plan_revision"] = 1
+        item.payload["issue_body"] = "x" * 200_000
+        item.session_ids["planner"] = "planner-session-id"
+        request = stage.step(item, ctx)
+        assert isinstance(request, JobRequest)
+        assert request.on_done_state == "REVIEW_WAIT"
+
+        stage.on_job_done(
+            item,
+            JobResult(
+                ok=False,
+                error=(
+                    "agent_error: provider.invalid-request: "
+                    "Input length (229709 tokens) exceeds maximum"
+                ),
+            ),
+            ctx,
+        )
+        item.state = "REVIEW_WAIT"  # coordinator applies on_done_state
+        retry = stage.step(item, ctx)
+
+        assert isinstance(retry, StageOutcome)
+        assert retry.disposition == Disposition.RETRY
+        assert item.state == "AMEND_WAIT"
+        assert item.attempts.get("plan_review_iter", 0) == 0
+        assert item.payload["amend_error_retries"] == 1
+        assert "review_verdict" not in item.payload
+        assert item.payload["amend_compact_prompt"] is True
+        assert "planner" not in item.session_ids
+
+        second = stage.step(item, ctx)
+        assert isinstance(second, JobRequest)
+        assert isinstance(second.job, AgentJob)
+        assert len(second.job.prompt_kwargs["issue_body"]) <= 16_000
+
+    def test_amend_retry_exhaustion_fails_without_a_no_go_label(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Repeated amend failures fail cleanly without inventing a NOGO verdict."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub()
+        ctx = make_ctx(github=github)
+        item = make_work_item(issue=12, state="AMEND_WAIT")
+        item.payload["amend_error_retries"] = 2
+        item.payload["amend_job_error"] = "provider unavailable"
+
+        outcome = stage.step(item, ctx)
+
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition == Disposition.FINISH_FAIL
+        assert "amend error retries exhausted" in outcome.note
+        assert github.mutation_log == []
+
     def test_amend_wait_uses_captured_default_branch_source(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
@@ -3499,10 +3561,10 @@ class TestPreAgentFailureClassification:
 class TestStalePlanRecheck:
     """A stale-plan recheck NO-GO re-plans instead of blocking for a human."""
 
-    def test_stale_plan_nogo_amends_the_accepted_plan(
+    def test_stale_plan_nogo_routes_to_fresh_planning(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
-        """The armed recheck NO-GO charges a normal NOGO round and amends."""
+        """A stale-plan recheck NO-GO returns to planning instead of amending."""
         stage = PlanReviewStage()
         github = FakeStageGitHub(labels=[STATE_PLAN_GO])
         _seed_canonical_plan(github, 1)
@@ -3512,7 +3574,7 @@ class TestStalePlanRecheck:
 
         outcome = stage.step(item, make_ctx(github=github))
 
-        assert outcome == Continue(next_state="AMEND_WAIT")
+        assert outcome == StageOutcome(Disposition.FAIL_BACK, "nogo")
         assert github.labels[1] == {STATE_PLAN_NO_GO}
         assert "stale_plan_recheck" not in item.payload
         assert not any(

@@ -24,6 +24,7 @@ from hephaestus.prompts.fencing import (
 # callers still import the names from this module.
 __all__ = [
     "FencedContent",
+    "bounded_prompt_field",
     "fence_content",
     "fence_untrusted",
     "get_terse_output_directive",
@@ -35,6 +36,19 @@ _prompts_logger = logging.getLogger("hephaestus.automation.prompts")
 # Package-internal alias preserved for existing callers/tests; the canonical
 # primitive now lives in hephaestus.prompts.fencing.
 _fence_untrusted = fence_untrusted
+
+
+def bounded_prompt_field(value: object, *, limit: int) -> str:
+    """Return a bounded prompt field with a visible middle omission marker."""
+    if not isinstance(value, str):
+        return ""
+    if len(value) <= limit:
+        return value
+    omission = "\n...[truncated]...\n"
+    keep = max(0, limit - len(omission))
+    head = keep * 2 // 3
+    tail = keep - head
+    return f"{value[:head]}{omission}{value[-tail:] if tail else ''}"
 
 
 def _relativize_path(path: str, repo_root: str | None) -> str:

@@ -7,7 +7,9 @@ import json
 import logging
 import os
 import re
+import shutil
 import stat
+import subprocess
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -1244,6 +1246,24 @@ def _cleanup_metadata_lock(path: Path, job: GitJob) -> Iterator[None]:
         yield
 
 
+def _remove_partial_worktree_directory(worktree_path: Path) -> JobResult | None:
+    """Delete a checkout directory whose Git link was already removed.
+
+    A timed-out ``git worktree remove`` can delete ``.git`` before the
+    directory tree is gone. A retry then cannot run Git inside the path, so
+    remove the remainder directly when no Git worktree link is present.
+    """
+    if worktree_path.is_symlink() or not worktree_path.is_dir():
+        return None
+    if (worktree_path / ".git").exists():
+        return None
+    try:
+        shutil.rmtree(worktree_path)
+    except OSError as exc:
+        return JobResult(ok=False, error=f"partial worktree cleanup failed: {exc}")
+    return None
+
+
 def run_cleanup_job(  # noqa: C901 - cleanup validates independent durable receipts
     job: GitJob,
     *,
@@ -1328,6 +1348,23 @@ def run_cleanup_job(  # noqa: C901 - cleanup validates independent durable recei
                 worktree_path,
             ):
                 return JobResult(ok=False, error="worktree cleanup identity is invalid")
+            if record is None and worktree_path.exists() and not (worktree_path / ".git").exists():
+                partial_failure = _remove_partial_worktree_directory(worktree_path)
+                if partial_failure is not None:
+                    return partial_failure
+                run(
+                    ["git", "worktree", "prune"],
+                    cwd=repo_root,
+                    check=False,
+                    timeout=job.timeout_s,
+                )
+                local_result = _cleanup_local_branch(
+                    job.kwargs.get("local_branch_cleanup"),
+                    expected_branch=expected_branch,
+                    repo_root=repo_root,
+                    timeout=job.timeout_s,
+                )
+                return local_result or JobResult(ok=True)
             if _ownership_changed(
                 record,
                 expected_branch=expected_branch,
@@ -1342,11 +1379,42 @@ def run_cleanup_job(  # noqa: C901 - cleanup validates independent durable recei
             )
             if quarantine_failure is not None:
                 return quarantine_failure
-            status = run(
-                ["git", "status", "--porcelain", "--untracked-files=all"],
-                cwd=worktree_path,
-                timeout=job.timeout_s,
-            )
+            try:
+                status = run(
+                    ["git", "status", "--porcelain", "--untracked-files=all"],
+                    cwd=worktree_path,
+                    timeout=job.timeout_s,
+                )
+            except subprocess.CalledProcessError:
+                if (
+                    worktree_path.is_symlink()
+                    or not worktree_path.is_dir()
+                    or (worktree_path / ".git").exists()
+                ):
+                    raise
+                session_failure = _codex_session_cleanup_failure(
+                    worktree_path,
+                    repository=job.repo,
+                    issue_number=issue_number,
+                )
+                if session_failure is not None:
+                    return session_failure
+                partial_failure = _remove_partial_worktree_directory(worktree_path)
+                if partial_failure is not None:
+                    return partial_failure
+                run(
+                    ["git", "worktree", "prune"],
+                    cwd=repo_root,
+                    check=False,
+                    timeout=job.timeout_s,
+                )
+                local_result = _cleanup_local_branch(
+                    job.kwargs.get("local_branch_cleanup"),
+                    expected_branch=expected_branch,
+                    repo_root=repo_root,
+                    timeout=job.timeout_s,
+                )
+                return local_result or JobResult(ok=True)
             if status.stdout.strip() and not quarantine_authorized:
                 # Preserve the worktree. Git will not remove a checkout that
                 # holds uncommitted work, and discarding it would destroy the

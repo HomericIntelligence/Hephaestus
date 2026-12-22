@@ -840,6 +840,32 @@ class TestQuiescence:
         assert any(reason.startswith("poisoned: boom") for reason in reasons)
         assert any(reason == "fine" for reason in reasons)
 
+    def test_wrapped_comment_journal_failure_parks_instead_of_poisoning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A wrapped GitHub comment read error retries instead of failing the item."""
+        from hephaestus.automation.review_journal import CommentJournalReadError
+
+        coordinator, _, _ = make_coordinator(tmp_path, monkeypatch)
+        item = WorkItem(
+            repo="repo-a",
+            kind=ItemKind.ISSUE,
+            issue=6165,
+            stage=StageName.PLAN_REVIEW,
+            state="REVIEW_WAIT",
+        )
+        cause = subprocess.CalledProcessError(
+            1, ["gh", "api", "/repos/org/repo-a/issues/6165/comments"]
+        )
+        failure = CommentJournalReadError("failed to read issue comments")
+        failure.__cause__ = cause
+
+        assert coordinator._park_recoverable_exception(item, failure) is True
+
+        assert item.payload["_recoverable_github_retries"] == 1
+        assert coordinator.ledger == []
+        assert len(coordinator.timers) == 1
+
     def test_duplicate_plan_owner_ejection_keeps_run_successful(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

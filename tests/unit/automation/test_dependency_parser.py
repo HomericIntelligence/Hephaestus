@@ -60,3 +60,20 @@ def test_requires_version_with_periods_keeps_later_reference() -> None:
     """Periods inside numeric clauses do not end the keyword scope."""
     body = "Requires version 1.2.3 of the tool, see #55"
     assert parse_issue_dependencies(body) == [55]
+
+
+def test_prose_negation_and_reverse_blocks_are_not_dependencies() -> None:
+    """A dependency declaration does not harvest its own subject or later prose."""
+    body = (
+        "#703/#704 are not plan, implementation, relationship, or closure "
+        "dependencies and must not be queried or edited for this work. "
+        "The accepted requirements above are input to #714; then #715 implements it. "
+        "#715 remains blocked by #475, #517, and #714, and then blocks #691 conformance."
+    )
+    assert parse_issue_dependencies(body) == [475, 517, 714]
+
+
+def test_self_reference_in_adjacent_sentence_is_not_a_dependency() -> None:
+    """A sentence that names the issue itself does not leak into the declaration."""
+    body = "The acceptance criteria belong to #715. #715 remains blocked by #517."
+    assert parse_issue_dependencies(body) == [517]

@@ -1141,16 +1141,42 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
             self._park_resumable(item)
             return True
         github_failure = _classify_github_failure(exc, now_epoch=time.time())
-        if github_failure is not None and github_failure[0] == "github_rate_limit":
-            # The account budget is spent. This is a wait, not a defect in
-            # the item, so park until the quota resets instead of failing
-            # the item permanently.
-            delay = max(0.0, float(github_failure[1]) + 5.0)
+        if github_failure is not None:
+            kind, retry_after = github_failure
+            if kind == "github_rate_limit":
+                # The account budget is spent. This is a wait, not a defect in
+                # the item, so park until the quota resets instead of failing
+                # the item permanently.
+                delay = max(0.0, float(retry_after) + 5.0)
+                logger.warning(
+                    "GitHub rate limit reached for item %s at %s; parking resumable "
+                    "for %.0fs until the quota resets",
+                    self._item_key(item),
+                    item.stage.value,
+                    delay,
+                )
+                self._timer_park(item, delay)
+                return True
+            retries = int(item.payload.get("_recoverable_github_retries", 0)) + 1
+            item.payload["_recoverable_github_retries"] = retries
+            if retries > 5:
+                logger.warning(
+                    "recoverable GitHub failure (%s) persisted for item %s at %s; "
+                    "parking resumable after %d retries",
+                    kind,
+                    self._item_key(item),
+                    item.stage.value,
+                    retries - 1,
+                )
+                self._park_resumable(item)
+                return True
+            delay = max(float(retry_after), min(60.0, float(2 ** (retries - 1))))
             logger.warning(
-                "GitHub rate limit reached for item %s at %s; parking resumable "
-                "for %.0fs until the quota resets",
+                "transient GitHub failure (%s) for item %s at %s; parking retry %d/5 for %.0fs",
+                kind,
                 self._item_key(item),
                 item.stage.value,
+                retries,
                 delay,
             )
             self._timer_park(item, delay)

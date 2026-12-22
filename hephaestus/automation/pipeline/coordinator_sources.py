@@ -912,7 +912,11 @@ class SourceCoordinator(_CoordinatorHost):
                 item.payload["existing_pr"] = True
         item.state = "ENTER"
         if item.issue is not None:
-            item.payload["dependencies"] = parse_issue_dependencies(entry.issue_body)
+            item.payload["dependencies"] = [
+                dependency
+                for dependency in parse_issue_dependencies(entry.issue_body)
+                if dependency != item.issue
+            ]
         item.payload["entry_reason"] = entry.reason
         return item
 

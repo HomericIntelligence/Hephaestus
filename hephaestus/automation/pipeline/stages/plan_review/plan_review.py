@@ -120,7 +120,10 @@ from hephaestus.automation.plan_review_session import (
     decomposition_generation_session_key,
     decomposition_review_session_key,
 )
-from hephaestus.automation.prompts._shared import fence_content
+from hephaestus.automation.prompts._shared import (
+    bounded_prompt_field as _bounded_prompt_field,
+    fence_content,
+)
 from hephaestus.automation.prompts.planning import (
     get_plan_decomposition_prompt,
     get_plan_decomposition_review_prompt,
@@ -332,6 +335,14 @@ _PLAN_FEEDBACK_INTEGRATED = "plan_feedback_integrated"
 #: Bounds the in-stage ERROR retry loop without burning ``plan_review_iter``
 #: or stamping labels (#911). Reset whenever a real verdict arrives.
 REVIEW_ERROR_RETRY_CAP = 2
+
+#: Payload key: an amend job that failed and needs a bounded retry instead of
+#: re-entering the review panel with the previous completed verdict.
+_AMEND_JOB_INFLIGHT = "_amend_job_inflight"
+_AMEND_JOB_ERROR = "amend_job_error"
+_AMEND_COMPACT_PROMPT = "amend_compact_prompt"
+_PROMPT_FIELD_CHAR_LIMIT = 60_000
+_COMPACT_PROMPT_FIELD_CHAR_LIMIT = 16_000
 
 #: Max bounded verdict-clarification re-asks for one reviewer response that
 #: carries review text but no final verdict field (#3823). Each re-ask
@@ -1351,6 +1362,8 @@ def _record_amendment_value(item: WorkItem, plan_text: str, ctx: StageContext) -
     )
     item.payload["plan_text"] = publication.plan
     item.payload["plan_revision"] = publication.revision
+    item.payload.pop("amend_error_retries", None)
+    item.payload.pop(_AMEND_COMPACT_PROMPT, None)
     # A new canonical plan starts a complete new review panel.
     _clear_panel_round(item)
     if publication.canonical_body:
@@ -1418,6 +1431,73 @@ def _record_feedback_value(item: WorkItem, plan_text: str, ctx: StageContext) ->
             plan_revision=int(item.payload.get("plan_revision") or 1),
             plan_fingerprint=plan_fingerprint(plan_text),
         )
+
+
+def _prompt_field(item: WorkItem, value: object) -> str:
+    """Bound one untrusted prompt field using the item's compact retry mode."""
+    limit = (
+        _COMPACT_PROMPT_FIELD_CHAR_LIMIT
+        if item.payload.get(_AMEND_COMPACT_PROMPT)
+        else _PROMPT_FIELD_CHAR_LIMIT
+    )
+    return _bounded_prompt_field(value, limit=limit)
+
+
+def _is_prompt_size_failure(error: object) -> bool:
+    """Return whether an agent failure is a prompt/context size limit."""
+    text = str(error or "").casefold()
+    return any(
+        marker in text
+        for marker in (
+            "input length",
+            "maximum allowed",
+            "context length",
+            "context window",
+            "too many tokens",
+            "output-limit",
+        )
+    )
+
+
+def _reset_planner_amend_session(item: WorkItem) -> None:
+    """Forget the planner conversation after an amend failure.
+
+    The amended plan is restored from the journal on the next turn, while a
+    prior provider transcript may carry the overflowing context that caused
+    the failure.
+    """
+    item.session_ids.pop(AGENT_PLANNER, None)
+    item.session_bindings.pop(AGENT_PLANNER, None)
+
+
+def _amend_failure_outcome(item: WorkItem) -> StageOutcome:
+    """Retry a failed amend job without charging a review round."""
+    detail = str(item.payload.pop(_AMEND_JOB_ERROR, "") or "amend agent failed")
+    retries = int(item.payload.get("amend_error_retries", 0)) + 1
+    item.payload["amend_error_retries"] = retries
+    if retries > REVIEW_ERROR_RETRY_CAP:
+        logger.error(
+            "plan_review:%s: amend failures exhausted: %s",
+            item.issue,
+            detail,
+        )
+        return StageOutcome(
+            Disposition.FINISH_FAIL,
+            f"amend error retries exhausted ({detail[:400]})",
+        )
+    logger.warning(
+        "plan_review:%s: amend failed: %s; retry %d/%d",
+        item.issue,
+        detail,
+        retries,
+        REVIEW_ERROR_RETRY_CAP,
+    )
+    item.state = "AMEND_WAIT"
+    item.payload["retry_delay_s"] = float(2 ** (retries - 1))
+    return StageOutcome(
+        Disposition.RETRY,
+        f"amend failed: {detail[:400]}; retry {retries}/{REVIEW_ERROR_RETRY_CAP}",
+    )
 
 
 def build_amend_prompt(
@@ -1665,6 +1745,8 @@ class PlanReviewStage(Stage):
         if not item.issue:
             return StageOutcome(Disposition.FINISH_FAIL, "no issue number")
 
+        if _AMEND_JOB_ERROR in item.payload:
+            return _amend_failure_outcome(item)
         if item.payload.get("review_session_error") == "review-session-lost":
             recovery_outcome = _restart_review_conversation(item, ctx)
             if recovery_outcome is not None:
@@ -2816,6 +2898,8 @@ class PlanReviewStage(Stage):
         assert item.issue is not None  # noqa: S101 - the stage validates the issue
         logger.info("plan_review:%d: requesting amend job", item.issue)
         workspace = planning_source_workspace_binding(item, ctx)
+        _clear_panel_round(item)
+        item.payload[_AMEND_JOB_INFLIGHT] = True
         job = AgentJob(
             repo=item.repo,
             issue=item.issue,
@@ -2847,10 +2931,12 @@ class PlanReviewStage(Stage):
             prompt_kwargs={
                 "issue_number": item.issue,
                 "issue_title": item.payload.get("issue_title", ""),
-                "issue_body": item.payload.get("issue_body", ""),
-                "advise_findings": item.payload.get("advise_findings", ""),
-                "prior_review": item.payload.get("prior_review", ""),
-                "plan_history": _plan_history(ctx.artifact_journal.issue_comments(item.issue)),
+                "issue_body": _prompt_field(item, item.payload.get("issue_body", "")),
+                "advise_findings": _prompt_field(item, item.payload.get("advise_findings", "")),
+                "prior_review": _prompt_field(item, item.payload.get("prior_review", "")),
+                "plan_history": _prompt_field(
+                    item, _plan_history(ctx.artifact_journal.issue_comments(item.issue))
+                ),
             },
             descr="amend",
         )
@@ -2902,10 +2988,12 @@ class PlanReviewStage(Stage):
             prompt_kwargs={
                 "issue_number": item.issue,
                 "issue_title": item.payload.get("issue_title", ""),
-                "issue_body": item.payload.get("issue_body", ""),
-                "advise_findings": item.payload.get("advise_findings", ""),
-                "prior_review": item.payload.get(_PLAN_REVIEW_FINDINGS, ""),
-                "plan_history": _plan_history(ctx.artifact_journal.issue_comments(item.issue)),
+                "issue_body": _prompt_field(item, item.payload.get("issue_body", "")),
+                "advise_findings": _prompt_field(item, item.payload.get("advise_findings", "")),
+                "prior_review": _prompt_field(item, item.payload.get(_PLAN_REVIEW_FINDINGS, "")),
+                "plan_history": _prompt_field(
+                    item, _plan_history(ctx.artifact_journal.issue_comments(item.issue))
+                ),
             },
             descr="feedback-integrate",
         )
@@ -2921,13 +3009,14 @@ class PlanReviewStage(Stage):
         verdict = review.verdict
 
         # A stale-plan recheck NO-GO means the accepted plan no longer
-        # applies to the current tree. The plan is amended against the
-        # current tree under the ordinary NOGO rules: a human is never asked
-        # to resolve tree drift that the planner can re-plan.
-        if item.payload.pop("stale_plan_recheck", None) is not None:
+        # applies to the current tree. Re-enter the planning stage for a
+        # fresh plan instead of spending amendment rounds on an obsolete
+        # plan body.
+        stale_plan_recheck = item.payload.pop("stale_plan_recheck", None) is not None
+        if stale_plan_recheck:
             logger.warning(
                 "plan_review:%d: stale-plan recheck failed (%s); re-planning "
-                "the accepted plan against the current tree",
+                "a fresh plan against the current tree",
                 item.issue,
                 verdict.verdict,
             )
@@ -2945,6 +3034,9 @@ class PlanReviewStage(Stage):
             return StageOutcome(Disposition.RETRY, "plan-no-go label was not confirmed")
         if identity_outcome := self._review_identity_outcome(item, ctx, review):
             return identity_outcome
+        if stale_plan_recheck:
+            _complete_review_cycle(item, ctx)
+            return StageOutcome(Disposition.FAIL_BACK, "nogo")
 
         # NOGO: amend within the cycle-relative budget.
         budget_iter = ctx.budget("plan_review_iter")
@@ -3691,6 +3783,23 @@ class PlanReviewStage(Stage):
                 }
                 return
             item.payload[_PANEL_RAW_KEY] = result.value if isinstance(result.value, str) else ""
+            return
+        amend_job = bool(item.payload.pop(_AMEND_JOB_INFLIGHT, False))
+        if amend_job and not result.ok:
+            reason = _safe_agent_failure_reason(result.error)
+            cause = bounded_pipeline_diagnostic(result.error or "", limit=500)
+            detail = cause if reason == "agent job failed" and cause else reason
+            if cause and cause != detail:
+                detail = f"{detail} ({cause})"
+            logger.error(
+                "plan_review:%s: amend agent failed due to %s; retrying amend",
+                item.issue,
+                detail,
+            )
+            if _is_prompt_size_failure(result.error):
+                item.payload[_AMEND_COMPACT_PROMPT] = True
+            _reset_planner_amend_session(item)
+            item.payload[_AMEND_JOB_ERROR] = bounded_pipeline_diagnostic(detail, limit=500)
             return
         if (
             not result.ok

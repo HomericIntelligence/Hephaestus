@@ -7289,13 +7289,6 @@ class WorkerPool:
                         ok=False,
                         error="dirty direct predecessor branch is not the direct issue writer",
                     )
-                direct_nonce_pattern = rf"{issue}-auto-impl-direct-[0-9a-f]{{32}}"
-                if not re.fullmatch(direct_nonce_pattern, physical_branch_name):
-                    # Legacy stable-branch lane: the direct claim cannot prove its
-                    # identity on a branch that is not a direct-nonce lane, so
-                    # the continuation is not applicable. The original commit/push
-                    # path commits and publishes the preserved changes instead.
-                    return JobResult(ok=True, value={"dirty_direct_not_applicable": True})
                 physical_head = manager._head_revision(original.path)
                 evidence = self._read_dirty_direct_state(
                     job, repo_root=repo_root, issue=issue, branch=physical_branch_name

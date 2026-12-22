@@ -6350,7 +6350,10 @@ class TestCommitPushAndPrCreate:
         assert item.pr is None
         assert item.state == "PR_CREATE"
         assert item.payload["no_commits"]
-        assert github.mutation_log == []
+        assert github.mutation_log == [
+            ("gh_issue_upsert_comment", (9, "<!-- hephaestus:implementation-no-commit -->")),
+            ("edit_labels", (9, (STATE_BLOCKED,), ())),
+        ]
 
     @pytest.mark.parametrize(
         ("local_head", "remote_head", "expected"),
@@ -6411,9 +6414,13 @@ class TestCommitPushAndPrCreate:
         assert item.pr == (1001 if expected.disposition is Disposition.ADVANCE else None)
         if expected.disposition is Disposition.ADVANCE:
             assert "no_commits" not in item.payload
+            assert github.mutation_log == []
         else:
             assert item.payload["no_commits"]
-        assert github.mutation_log == []
+            assert github.mutation_log == [
+                ("gh_issue_upsert_comment", (9, "<!-- hephaestus:implementation-no-commit -->")),
+                ("edit_labels", (9, (STATE_BLOCKED,), ())),
+            ]
 
     @pytest.mark.parametrize(
         ("pr_state", "expected"),
@@ -6595,8 +6602,11 @@ class TestCommitPushAndPrCreate:
         assert item.state == "PR_CREATE"
         assert item.payload["no_commits"] is True
         assert "git_error_retries" not in item.payload
-        assert github.labels.get(9, set()) == set()
-        assert github.mutation_log == []
+        assert github.labels.get(9, set()) == {STATE_BLOCKED}
+        assert github.mutation_log == [
+            ("gh_issue_upsert_comment", (9, "<!-- hephaestus:implementation-no-commit -->")),
+            ("edit_labels", (9, (STATE_BLOCKED,), ())),
+        ]
         assert "Raw agent output" not in result.note
 
     def test_push_failure_retries_without_pr(self, make_ctx: Any, make_work_item: Any) -> None:
@@ -6862,6 +6872,28 @@ class TestDirectPublicationRace:
         assert request.job.op == "claim_dirty_direct_continuation"
         assert request.job.kwargs["probe"] is True
         assert request.on_done_state == "DIRTY_DIRECT_CLAIM_WAIT"
+
+    def test_worktree_reentry_resumes_clean_preserved_writer_lane(
+        self, tmp_path: Path, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A clean failed writer resumes instead of re-creating the same lane."""
+        lane = tmp_path / "lane"
+        lane.mkdir()
+        stage = ImplementationStage()
+        item = make_work_item(issue=1, state="WORKTREE_WAIT")
+        item.branch = "1-auto-impl"
+        item.worktree = str(lane)
+        item.payload.update(
+            {
+                "implementation_started": True,
+                "dirty_direct_checked": True,
+                "_impl_source_workspace": {"schema_version": 1},
+            }
+        )
+
+        result = stage.step(item, make_ctx())
+
+        assert result == Continue(next_state="DIRTY_DECISION_WAIT")
 
     def test_dirty_direct_claim_adoption_routes_to_implement(
         self, make_ctx: Any, make_work_item: Any
