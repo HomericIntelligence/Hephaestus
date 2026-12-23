@@ -3754,6 +3754,49 @@ class TestStalePlanRecheck:
         assert outcome == StageOutcome(Disposition.ADVANCE, "plan approved")
         assert item.payload["stale_plan_recheck"] == marker
 
+    @pytest.mark.parametrize(
+        ("labels", "expected"),
+        [
+            ([STATE_PLAN_GO], "plan_changed"),
+            ([STATE_NEEDS_PLAN], "plan_missing"),
+        ],
+    )
+    def test_missing_plan_failback_clears_stale_marker(
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+        labels: list[str],
+        expected: str,
+    ) -> None:
+        """Every terminal missing-plan failback leaves no stale marker behind."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub(labels=labels)
+        item = make_work_item(issue=4, state="ENTER")
+        item.payload["stale_plan_recheck"] = {"plan_sha256": "a" * 64, "age_days": 9}
+        ctx = make_ctx(github=github)
+
+        outcome = stage.on_enter(item, ctx)
+
+        assert outcome == StageOutcome(Disposition.FAIL_BACK, expected)
+        assert "stale_plan_recheck" not in item.payload
+
+    def test_restart_review_conversation_clears_stale_marker_on_plan_missing(
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+    ) -> None:
+        """A lost session whose canonical plan is gone cannot keep a stale marker."""
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        item = make_work_item(issue=7, state="REVIEW_WAIT")
+        item.payload["review_session_error"] = "review-session-lost"
+        item.payload["stale_plan_recheck"] = {"plan_sha256": "a" * 64, "age_days": 9}
+        ctx = make_ctx(github=github)
+
+        outcome = plan_review._restart_review_conversation(item, ctx)
+
+        assert outcome == StageOutcome(Disposition.FAIL_BACK, "plan_missing")
+        assert "stale_plan_recheck" not in item.payload
+
 
 class TestPlanReviewArtifactJournal:
     """Review artifacts use the selected journal while verdict labels stay native."""

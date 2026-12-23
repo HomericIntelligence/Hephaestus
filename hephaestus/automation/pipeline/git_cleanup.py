@@ -1467,6 +1467,11 @@ def run_cleanup_job(  # noqa: C901 - cleanup validates independent durable recei
                 worktree_manager_type=worktree_manager_type,
             )
             if record is None and not worktree_path.exists():
+                if _unexpected_staged_sibling(worktree_path) is not None:
+                    return JobResult(
+                        ok=False,
+                        error="partial worktree cleanup found a non-directory staged path",
+                    )
                 if len(_partial_cleanup_paths(worktree_path)) > 1:
                     quarantine_authorized, quarantine_failure = _codex_session_quarantine_proof(
                         worktree_path,

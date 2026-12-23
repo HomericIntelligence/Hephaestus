@@ -1238,7 +1238,13 @@ def _existing_impl_receipt(item: WorkItem) -> SourceWorkspaceReceipt:
 
 
 def _preserved_impl_writer_ready(item: WorkItem, ctx: StageContext) -> bool:
-    """Return whether an untouched writer checkout matches the durable receipt."""
+    """Return whether a preserved writer checkout matches its durable receipt.
+
+    Uncommitted edits do not disqualify the lane: retrying in the verified
+    checkout preserves that work instead of failing the deterministic writer
+    receipt on a second create. Path, registration, branch, and HEAD must
+    still match the current receipt exactly.
+    """
     if item.issue is None or not item.worktree:
         return False
     try:
@@ -1262,7 +1268,16 @@ def _preserved_impl_writer_ready(item: WorkItem, ctx: StageContext) -> bool:
         if current != receipt:
             return False
         manager._reject_foreign_owner(current, item.issue, SourceLane.IMPLEMENTATION)
-        return manager._physical_matches_receipt(current)
+        path = current.path
+        if path.is_symlink() or not path.exists():
+            return False
+        if not manager._path_is_registered_to_repository(path):
+            return False
+        expected_branch = None if current.detached else f"refs/heads/{current.branch}"
+        return (
+            manager._head_revision(path) == current.revision
+            and manager._head_branch(path) == expected_branch
+        )
     except (OSError, RuntimeError, ValueError):
         return False
 
@@ -4990,7 +5005,12 @@ class ImplementationStage(Stage):
                 raise
             return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_creation_failed")
         if branch is None:
-            raise GitHubUnavailableError("dirty direct PR head read is unavailable")
+            head_failures = int(item.payload.get("dirty_direct_head_failures", 0)) + 1
+            item.payload["dirty_direct_head_failures"] = head_failures
+            if head_failures < 2:
+                raise GitHubUnavailableError("dirty direct PR head read is unavailable")
+            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_identity_invalid")
+        item.payload.pop("dirty_direct_head_failures", None)
         if branch != item.branch:
             return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_identity_invalid")
         if not writable:

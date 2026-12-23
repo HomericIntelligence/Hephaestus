@@ -91,19 +91,21 @@ def parse_issue_dependencies(  # noqa: C901
         r"(?:\b(?:not|never|without|no(?:\s+longer)?|cannot|neither|nor|nothing)\b|n't\b)",
         re.IGNORECASE,
     )
-    no_prefix_re = re.compile(r"\bno\b[^.;]*$", re.IGNORECASE)
-    local_clause_split_re = re.compile(r"[;,]|\band\b|\bbut\b", re.IGNORECASE)
+    strong_clause_split_re = re.compile(r";|\band\b|\bbut\b", re.IGNORECASE)
     reverse_scope_re = re.compile(r"\b(?:blocks|implements|preserves?)\b", re.IGNORECASE)
     sentence_split_re = re.compile(r"(?<=[.!?])\s+")
     for line in issue_body.split("\n"):
         for sentence in sentence_split_re.split(line):
             for keyword_match in keyword_re.finditer(sentence):
                 prefix = sentence[: keyword_match.start()]
-                if keyword_match.group(0).casefold().startswith(
-                    "dependenc"
-                ) and no_prefix_re.search(prefix):
-                    continue
-                local_prefix = local_clause_split_re.split(prefix)[-1]
+                # A comma whose following text is empty ends the previous clause,
+                # so "No blockers, dependencies: #10" keeps its dependency. A
+                # non-empty comma run stays one phrase, so "No direct, indirect,
+                # or transitive dependencies on #715" remains negated.
+                if not prefix.rsplit(",", 1)[-1].strip():
+                    local_prefix = ""
+                else:
+                    local_prefix = strong_clause_split_re.split(prefix)[-1]
                 if negation_re.search(local_prefix):
                     continue
                 scope = sentence[keyword_match.end() :]

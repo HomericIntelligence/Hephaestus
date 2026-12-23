@@ -689,7 +689,9 @@ def _missing_plan_admission_outcome(
             "forcing a new planning epoch",
             item.issue,
         )
-        return StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+        return _clear_stale_failback_marker(
+            item, StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+        )
     item.payload.pop("plan_text", None)
     item.payload.pop("plan_revision", None)
     item.payload.pop(_REVIEWED_PLAN_COMMENT_BODY, None)
@@ -698,7 +700,7 @@ def _missing_plan_admission_outcome(
         "plan_review:%d: canonical plan missing at admission; replanning",
         item.issue,
     )
-    return StageOutcome(Disposition.FAIL_BACK, "plan_missing")
+    return _clear_stale_failback_marker(item, StageOutcome(Disposition.FAIL_BACK, "plan_missing"))
 
 
 def _finalized_plan_admission_outcome(
@@ -1196,10 +1198,12 @@ def _restart_review_conversation(item: WorkItem, ctx: StageContext) -> StageOutc
         return StageOutcome(Disposition.FINISH_FAIL, "no issue number")
     failure = _reviewer_failure(item, "review-session-lost")
     if failure.disposition is Disposition.FINISH_FAIL:
-        return failure
+        return _clear_stale_failback_marker(item, failure)
     snapshot = journal_snapshot(reconcile_plan_journal(item.issue, ctx.artifact_journal))
     if not snapshot.current_plan:
-        return StageOutcome(Disposition.FAIL_BACK, "plan_missing")
+        return _clear_stale_failback_marker(
+            item, StageOutcome(Disposition.FAIL_BACK, "plan_missing")
+        )
     item.payload["plan_text"] = snapshot.current_plan
     item.payload["plan_revision"] = snapshot.revision
     item.payload[_REVIEWED_PLAN_COMMENT_BODY] = snapshot.current_plan_body
@@ -1215,7 +1219,7 @@ def _restart_review_conversation(item: WorkItem, ctx: StageContext) -> StageOutc
         has_prior_review=True,
     )
     if outcome is not None:
-        return outcome
+        return _clear_stale_failback_marker(item, outcome)
     item.payload.pop("review_session_error", None)
     item.payload.pop("review_verdict", None)
     item.payload.pop("accepted_plan_review", None)
@@ -1879,7 +1883,9 @@ class PlanReviewStage(Stage):
                     cause="canonical_plan_changed",
                 )
                 _clear_panel_round(item)
-                return StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+                return _clear_stale_failback_marker(
+                    item, StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+                )
         try:
             if isinstance(raw_state, dict):
                 panel = ReviewPanel.resume(raw_state, policy=policy, source=source)
@@ -2014,7 +2020,9 @@ class PlanReviewStage(Stage):
         current_source = _panel_current_source(item, ctx)
         if current_source.content_digest != source.content_digest:
             _clear_panel_round(item)
-            return StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+            return _clear_stale_failback_marker(
+                item, StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+            )
         return self._panel_aggregate_job(item, ctx, policy, request)
 
     def _panel_apply_result(  # noqa: C901 - participant and aggregate results share bounds

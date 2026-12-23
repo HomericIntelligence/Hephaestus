@@ -1407,6 +1407,27 @@ def test_remove_worktree_partial_cleanup_rejects_non_directory_staged_sibling(
     git_run.assert_not_called()
 
 
+def test_remove_worktree_absent_path_rejects_non_directory_staged_sibling(
+    tmp_path: Path,
+) -> None:
+    """An absent checkout still rejects a non-directory staged sibling."""
+    (tmp_path / ".git").mkdir()
+    worktree = tmp_path / "issue-7"
+    staged = worktree.with_name(f".{worktree.name}.removing-{'b' * 32}")
+    staged.write_text("unexpected\n", encoding="utf-8")
+
+    with (
+        patch.object(WorktreeManager, "list_worktrees", return_value=[]),
+        patch("hephaestus.automation.pipeline.git_cleanup.run") as git_run,
+    ):
+        result = run_cleanup_job(_remove_job(tmp_path, worktree))
+
+    assert result.ok is False
+    assert result.error == "partial worktree cleanup found a non-directory staged path"
+    assert staged.exists()
+    git_run.assert_not_called()
+
+
 def test_remove_worktree_partial_cleanup_does_not_swallow_timeout(tmp_path: Path) -> None:
     """A status timeout is re-raised instead of triggering partial deletion."""
     (tmp_path / ".git").mkdir()

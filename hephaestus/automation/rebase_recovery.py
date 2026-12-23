@@ -198,13 +198,8 @@ def _read_record_bytes(descriptor: int, name: str, deadline: CapabilityDeadline)
         os.close(handle)
 
 
-def _read_record(
-    descriptor: int, name: str, deadline: CapabilityDeadline
-) -> tuple[PendingRebaseRecord, bytes] | None:
-    """Decode only the rebase schema from verified private record bytes."""
-    content = _read_record_bytes(descriptor, name, deadline)
-    if content is None:
-        return None
+def _decode_record(content: bytes, name: str) -> PendingRebaseRecord:
+    """Decode one exact record from already verified bytes."""
     try:
         record = PendingRebaseRecord.from_dict(
             json.loads(content.decode("utf-8"), object_pairs_hook=_unique_object)
@@ -213,7 +208,60 @@ def _read_record(
         raise ValueError("The pending rebase record is malformed.") from error
     if _record_name(record.request.issue_number, record.request.request_id) != name:
         raise ValueError("The pending rebase record identity does not match its name.")
-    return record, content
+    return record
+
+
+def _read_record(
+    descriptor: int, name: str, deadline: CapabilityDeadline
+) -> tuple[PendingRebaseRecord, bytes] | None:
+    """Decode only the rebase schema from verified private record bytes."""
+    content = _read_record_bytes(descriptor, name, deadline)
+    if content is None:
+        return None
+    return _decode_record(content, name), content
+
+
+def _abort_proof_name(issue: int, candidate: str) -> str:
+    """Return the exact private proof filename for one verified abort."""
+    _record_name(issue, candidate)
+    return f"{issue}-{candidate}.restored"
+
+
+def _read_abort_proof(
+    descriptor: int,
+    record: PendingRebaseRecord,
+    deadline: CapabilityDeadline,
+) -> str | None:
+    """Return the verified restored tree for one intent, or None when absent."""
+    if record.phase != "intent":
+        return None
+    name = _abort_proof_name(record.request.issue_number, record.request.request_id)
+    content = _read_record_bytes(descriptor, name, deadline)
+    if content is None:
+        return None
+    try:
+        payload = json.loads(content.decode("utf-8"), object_pairs_hook=_unique_object)
+        if type(payload) is not dict or set(payload) != {
+            "schema_version",
+            "phase",
+            "record",
+            "restored_tree_sha",
+        }:
+            raise ValueError("The pending rebase abort proof schema is invalid.")
+        if (
+            type(payload["schema_version"]) is not int
+            or payload["schema_version"] != 1
+            or payload["phase"] != "abort_restored"
+            or type(payload["restored_tree_sha"]) is not str
+            or re.fullmatch(r"[0-9a-f]{40}", payload["restored_tree_sha"]) is None
+        ):
+            raise ValueError("The pending rebase abort proof identity is invalid.")
+        proven = PendingRebaseRecord.from_dict(payload["record"])
+    except (UnicodeError, TypeError, KeyError, AttributeError) as error:
+        raise ValueError("The pending rebase abort proof is malformed.") from error
+    if proven != record or proven.phase != "intent":
+        raise ValueError("The pending rebase abort proof does not match its intent.")
+    return str(payload["restored_tree_sha"])
 
 
 def _records_for_issue(
@@ -232,6 +280,8 @@ def _records_for_issue(
                 if value is None:
                     raise ValueError("The pending rebase record disappeared during discovery.")
                 if value[0].phase not in {"complete", "aborted"}:
+                    if _read_abort_proof(descriptor, value[0], deadline) is not None:
+                        continue
                     records.append(value[0])
     return records
 
@@ -317,37 +367,48 @@ class PendingRebaseStore:
                     raise ValueError("The pending rebase state needs operator recovery.")
                 return active[0] if active else None
 
-    def matching_discovery_intent(
-        self,
-        issue: int,
-        *,
-        repository: str,
-        pr_number: object,
-        branch: str,
-        workspace: object,
-    ) -> PendingRebaseRecord | None:
-        """Return one active intent that matches a discovery retry identity."""
-        _record_name(issue, "0" * 32)
+    def record_abort_proof(self, intent: PendingRebaseRecord, tree: str) -> None:
+        """Durably retain one verified abort restoration after a terminal write failure."""
+        replace(intent)
+        if intent.phase != "intent" or re.fullmatch(r"[0-9a-f]{40}", tree) is None:
+            raise ValueError("The pending rebase abort proof identity is invalid.")
+        name = _record_name(intent.request.issue_number, intent.request.request_id)
+        proof_name = _abort_proof_name(intent.request.issue_number, intent.request.request_id)
         self.deadline.remaining()
         with _namespace(self.common_dir, create=False) as opened:
             if opened is None:
-                return None
-            _, descriptor, identities = opened
+                raise ValueError("The pending rebase namespace is unavailable.")
+            directory, descriptor, identities = opened
             with _record_lock(descriptor, self.deadline):
-                active = _records_for_issue(descriptor, issue, self.deadline)
+                raw_current = _read_record_bytes(descriptor, name, self.deadline)
+                if raw_current is None:
+                    raise ValueError("The pending rebase intent disappeared.")
+                current = _decode_record(raw_current, name)
+                if current.phase == "aborted":
+                    _require_current(self.common_dir, identities)
+                    return
+                if current != intent:
+                    raise ValueError("The pending rebase intent changed before abort proof.")
+                content = (
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "phase": "abort_restored",
+                            "record": intent.to_dict(),
+                            "restored_tree_sha": tree,
+                        },
+                        sort_keys=True,
+                    )
+                    + "\n"
+                )
+                if len(content.encode("utf-8")) > _MAX_BYTES:
+                    raise ValueError("The pending rebase abort proof exceeds its byte limit.")
+                _write_receipt(directory, descriptor, directory / proof_name, content)
+                verified = _read_record_bytes(descriptor, proof_name, self.deadline)
+                if verified != content.encode("utf-8"):
+                    raise ValueError("The pending rebase abort proof readback failed.")
                 _require_current(self.common_dir, identities)
                 self.deadline.remaining()
-                if len(active) != 1 or active[0].phase != "intent":
-                    return None
-                record = active[0]
-                if (
-                    record.request.repository == repository
-                    and record.request.pr_number == pr_number
-                    and record.branch == branch
-                    and record.request.workspace == workspace
-                ):
-                    return record
-                return None
 
     def matching_intent(
         self, issue: int, template: PendingRebaseRecord

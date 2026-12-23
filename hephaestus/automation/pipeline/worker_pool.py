@@ -3318,20 +3318,9 @@ class WorkerPool:
             with manager.acquire(binding, deadline=deadline):
                 if receipt.branch != branch:
                     raise ValueError("The rebase discovery branch changed.")
-                store = PendingRebaseStore(manager.common_dir, deadline=deadline)
-                try:
-                    candidate = store.candidate(issue)
-                except ValueError as error:
-                    intent = store.matching_discovery_intent(
-                        issue,
-                        repository=job.transport_repository,
-                        pr_number=job.kwargs.get("pr_number"),
-                        branch=branch,
-                        workspace=binding,
-                    )
-                    if intent is None:
-                        raise error
-                    candidate = None
+                candidate = PendingRebaseStore(manager.common_dir, deadline=deadline).candidate(
+                    issue
+                )
                 if candidate is not None and (
                     candidate.request.repository != job.transport_repository
                     or candidate.request.pr_number != job.kwargs.get("pr_number")
@@ -4953,7 +4942,23 @@ class WorkerPool:
                 restored_workspace=intent.request.workspace,
                 restored_tree_sha=tree,
             )
-            store.write(terminal, expected=intent)
+            try:
+                store.write(terminal, expected=intent)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                try:
+                    store.record_abort_proof(intent, tree)
+                except (
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    subprocess.SubprocessError,
+                ) as proof_error:
+                    logger.warning(
+                        "missing-object abort proof could not be retained for issue %s: %r",
+                        intent.request.issue_number,
+                        proof_error,
+                    )
+                raise
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             return JobResult(
                 ok=False,
@@ -4997,7 +5002,23 @@ class WorkerPool:
                 restored_workspace=intent.request.workspace,
                 restored_tree_sha=tree,
             )
-            store.write(terminal, expected=intent)
+            try:
+                store.write(terminal, expected=intent)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                try:
+                    store.record_abort_proof(intent, tree)
+                except (
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    subprocess.SubprocessError,
+                ) as proof_error:
+                    logger.warning(
+                        "conflict abort proof could not be retained for issue %s: %r",
+                        intent.request.issue_number,
+                        proof_error,
+                    )
+                raise
             return None
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             if isinstance(error, subprocess.TimeoutExpired):
@@ -7362,6 +7383,14 @@ class WorkerPool:
                     raise SourceWorkspaceError("dirty direct predecessor has no head branch")
                 physical_branch_name = physical_branch.removeprefix("refs/heads/")
                 if not _is_direct_writer_branch(issue, physical_branch_name):
+                    if job.kwargs.get("probe") is True:
+                        return JobResult(
+                            ok=True,
+                            value={
+                                "dirty_direct_not_applicable": True,
+                                "preserved_worktree": str(original.path),
+                            },
+                        )
                     return JobResult(
                         ok=False,
                         error="dirty direct predecessor branch is not the direct issue writer",

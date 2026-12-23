@@ -99,6 +99,8 @@ def test_self_reference_in_adjacent_sentence_is_not_a_dependency() -> None:
         ("Neither blocked by #10 nor #20", 1, []),
         ("No blockers, depends on #10", 1, [10]),
         ("No blockers, blocked by #5", 1, [5]),
+        ("No blockers, dependencies: #10", 1, [10]),
+        ("No blockers, but dependencies: #10", 1, [10]),
         ("Depends on #10 and not #20", 1, [10]),
         ("Depends on #10 and is part of #20", 1, [10]),
     ],

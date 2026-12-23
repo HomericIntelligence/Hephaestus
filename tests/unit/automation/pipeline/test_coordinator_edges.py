@@ -910,6 +910,33 @@ class TestRunItemEdges:
         assert item.result.reason == "resumable at planning"
         assert item.stage is StageName.PLANNING
 
+    def test_strict_pr_ambiguity_step_failure_parks_not_poisons(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A strict PR wrapper failure enters bounded GitHub recovery."""
+        coordinator = _coordinator(tmp_path, monkeypatch)
+
+        class AmbiguousPrStage(Stage):
+            def on_enter(self, i: WorkItem, ctx: Any) -> Any:
+                return None
+
+            def step(self, i: WorkItem, ctx: Any) -> Any:
+                raise RuntimeError("strict PR creation outcome is ambiguous")
+
+            def on_job_done(self, i: WorkItem, result: JobResult, ctx: Any) -> None:
+                pass
+
+        coordinator.stages[StageName.PLANNING] = AmbiguousPrStage()
+        item = _item()
+        coordinator._push_item(item, StageName.PLANNING, enter=True)
+
+        coordinator._drain_queues()
+
+        assert item.result is None
+        assert item.stage is StageName.PLANNING
+        assert item.payload["_recoverable_github_retries"] == 1
+        assert len(coordinator.timers) == 1
+
     def test_timeout_expired_step_poisons_item(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
