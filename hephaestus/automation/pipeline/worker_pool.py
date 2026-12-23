@@ -4926,6 +4926,35 @@ class WorkerPool:
             error="mechanical rebase hit conflicts; resolution required",
         )
 
+    def _record_missing_object_abort(
+        self,
+        job: GitJob,
+        recovery: tuple[PendingRebaseStore, PendingRebaseRecord],
+    ) -> JobResult | None:
+        """Record a verified abort before a missing-object Git retry."""
+        store, intent = recovery
+        try:
+            tree = self._verify_aborted_rebase_source(job, store, intent)
+            terminal = replace(
+                intent,
+                schema_version=2,
+                phase="aborted",
+                restored_workspace=intent.request.workspace,
+                restored_tree_sha=tree,
+            )
+            store.write(terminal, expected=intent)
+        except (OSError, RuntimeError, ValueError) as error:
+            return JobResult(
+                ok=False,
+                value={"failure_kind": "validation_runner"},
+                error=(
+                    "Rebase missing-object abort is unverified: "
+                    f"{redact_diagnostic_text(str(error))[:_ERR_MAX]}"
+                ),
+                interrupted=isinstance(error, InterruptedError),
+            )
+        return None
+
     def _abort_pending_rebase(
         self,
         job: GitJob,
@@ -5175,6 +5204,9 @@ class WorkerPool:
         except subprocess.CalledProcessError as exc:
             if not git_utils.is_missing_object_error(exc):
                 raise
+            abort_failure = self._record_missing_object_abort(job, recovery)
+            if abort_failure is not None:
+                return abort_failure
             stderr = (
                 exc.stderr.decode("utf-8", errors="replace")
                 if isinstance(exc.stderr, bytes)

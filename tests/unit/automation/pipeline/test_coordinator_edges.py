@@ -690,6 +690,36 @@ class TestCompletionEdges:
         assert item.payload["_recoverable_github_retries"] == 1
         assert len(coordinator.timers) == 1
 
+    def test_wrapped_github_cli_failure_in_on_job_done_parks_not_poisons(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A wrapped gh CLI failure in on_job_done retries the item."""
+        coordinator = _coordinator(tmp_path, monkeypatch)
+        item = _item()
+        coordinator._submit(
+            claim_test_item(coordinator, item), JobRequest(_agent_job(), on_done_state="VERIFY")
+        )
+
+        class WrappedCliStage(Stage):
+            def on_enter(self, i: WorkItem, ctx: Any) -> Any:
+                return None
+
+            def step(self, i: WorkItem, ctx: Any) -> Any:
+                return StageOutcome(Disposition.SKIP, "unreached")
+
+            def on_job_done(self, i: WorkItem, result: JobResult, ctx: Any) -> None:
+                failure = RuntimeError("failed to edit labels")
+                failure.__cause__ = subprocess.CalledProcessError(1, ("gh", "issue", "edit"))
+                raise failure
+
+        coordinator.stages[StageName.PLANNING] = WrappedCliStage()
+        coordinator._drain_completions()
+
+        assert item.result is None
+        assert item.stage is StageName.PLANNING
+        assert item.payload["_recoverable_github_retries"] == 1
+        assert len(coordinator.timers) == 1
+
     def test_transient_subprocess_failure_parks_resumable(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

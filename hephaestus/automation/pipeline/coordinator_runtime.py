@@ -1157,10 +1157,14 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
                 )
                 self._timer_park(item, delay)
                 return True
-            if kind not in {
+            allowed = {
                 "github_unavailable",
                 "comment_journal_read_error",
-            }:
+                "github_cli_error",
+            }
+            if kind == "github_timeout" and type(exc).__name__ != "TimeoutExpired":
+                allowed.add(kind)
+            if kind not in allowed:
                 return False
             retries = int(item.payload.get("_recoverable_github_retries", 0)) + 1
             item.payload["_recoverable_github_retries"] = retries

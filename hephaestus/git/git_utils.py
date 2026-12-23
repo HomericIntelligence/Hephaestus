@@ -1234,7 +1234,7 @@ def is_missing_object_error(exc: subprocess.CalledProcessError) -> bool:
     return "invalid object" in text or "error building trees" in text
 
 
-def rebase_worktree_onto(  # noqa: C901
+def rebase_worktree_onto(
     cwd: Path,
     base_branch: str = "main",
     *,
@@ -1305,21 +1305,6 @@ def rebase_worktree_onto(  # noqa: C901
                 check=False,
                 **fetch_kwargs,
             )
-            if fetched.returncode != 0 and base_sha is not None:
-                fetched = run(
-                    [
-                        "git",
-                        *fetch_config,
-                        "fetch",
-                        "--refetch",
-                        "--no-filter",
-                        remote,
-                        base_branch,
-                    ],
-                    cwd=cwd,
-                    check=False,
-                    **fetch_kwargs,
-                )
             if fetched.returncode != 0:
                 raise
             run(rebase_command, cwd=cwd, **run_kwargs)

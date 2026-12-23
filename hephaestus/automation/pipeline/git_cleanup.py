@@ -1247,7 +1247,7 @@ def _cleanup_metadata_lock(path: Path, job: GitJob) -> Iterator[None]:
 def _partial_cleanup_paths(worktree_path: Path) -> list[Path]:
     """Return the partial checkout and any staged-removal siblings."""
     paths = [worktree_path]
-    prefix = f".{worktree_path.name}.removing-"
+    pattern = re.compile(rf"\.{re.escape(worktree_path.name)}\.removing-[0-9a-f]{{32}}")
     parent = worktree_path.parent
     try:
         entries = list(os.scandir(parent))
@@ -1255,7 +1255,7 @@ def _partial_cleanup_paths(worktree_path: Path) -> list[Path]:
         entries = []
     for entry in sorted(entries, key=lambda item: item.name):
         if (
-            entry.name.startswith(prefix)
+            pattern.fullmatch(entry.name)
             and entry.is_dir(follow_symlinks=False)
             and not entry.is_symlink()
         ):
@@ -1276,6 +1276,10 @@ def _remove_partial_worktree_directory(  # noqa: C901
     remove the remainder directly when no Git worktree link is present.
     """
     candidates = _partial_cleanup_paths(worktree_path)
+    deadline = time.monotonic() + max(1, int(timeout_s))
+    if deadline_s is not None:
+        deadline = min(deadline, deadline_s)
+    shutdown = current_operation_shutdown()
     for candidate in candidates:
         if candidate == worktree_path:
             if candidate.is_symlink():
@@ -1286,10 +1290,6 @@ def _remove_partial_worktree_directory(  # noqa: C901
                 continue
         if candidate != worktree_path and (candidate.is_symlink() or not candidate.is_dir()):
             continue
-        deadline = time.monotonic() + max(1, int(timeout_s))
-        if deadline_s is not None:
-            deadline = min(deadline, deadline_s)
-        shutdown = current_operation_shutdown()
         stack: list[tuple[Path, bool]] = [(candidate, False)]
         while stack:
             if shutdown is not None and shutdown.is_set():
@@ -1311,6 +1311,14 @@ def _remove_partial_worktree_directory(  # noqa: C901
                 stack.append((current, True))
                 with os.scandir(current) as entries:
                     for entry in entries:
+                        if shutdown is not None and shutdown.is_set():
+                            return JobResult(ok=False, error="interrupted", interrupted=True)
+                        if time.monotonic() >= deadline:
+                            return JobResult(
+                                ok=False,
+                                value={"cleanup_progress": True},
+                                error="partial worktree cleanup timed out",
+                            )
                         child = Path(entry.path)
                         if entry.is_dir(follow_symlinks=False) and not entry.is_symlink():
                             stack.append((child, False))

@@ -6548,6 +6548,26 @@ class TestCommitPushAndPrCreate:
         with pytest.raises(GitHubUnavailableError):
             ImplementationStage().step(item, make_ctx(github=github))
 
+    def test_no_commit_unconfirmed_blocked_label_retries(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """An unconfirmed blocked label keeps the item retrying publication."""
+
+        class IgnoringLabelGitHub(FakeStageGitHub):
+            def edit_labels(self, issue_number: int, *, add: list[str], remove: list[str]) -> None:
+                self._log("edit_labels", issue_number, tuple(add), tuple(remove))
+
+        github = IgnoringLabelGitHub()
+        item = make_work_item(issue=9, state="PR_CREATE", payload={"no_commits": True})
+        item.branch = "9-auto-impl"
+
+        result = ImplementationStage().step(item, make_ctx(github=github))
+
+        assert isinstance(result, StageOutcome)
+        assert result.disposition is Disposition.RETRY
+        assert item.payload["retry_delay_s"] == 1.0
+        assert STATE_BLOCKED not in github.labels.get(9, set())
+
     @pytest.mark.parametrize(
         ("agent_ok", "returncode", "summary", "expected_status"),
         [

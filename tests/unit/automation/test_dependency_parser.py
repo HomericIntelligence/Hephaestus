@@ -88,6 +88,11 @@ def test_self_reference_in_adjacent_sentence_is_not_a_dependency() -> None:
         ("Blocked by #475 and blocks #691 conformance.", 1, [475]),
         ("#715 remains blocked by #715.", 715, []),
         ("#715 remains blocked by #475, #517.", 715, [475, 517]),
+        ("Depends on #10, not #20.", 1, [10]),
+        ("Depends on #10; no dependencies on #20.", 1, [10]),
+        ("This issue isn't blocked by #715.", 1, []),
+        ("No direct, indirect, or transitive dependencies on #715.", 1, []),
+        ("The change is not optional and depends on #10.", 1, [10]),
     ],
 )
 def test_negative_reverse_and_self_dependency_text(

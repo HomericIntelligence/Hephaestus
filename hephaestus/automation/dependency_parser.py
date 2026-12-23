@@ -60,7 +60,9 @@ def canonical_dependency_numbers(dependencies: Sequence[int]) -> tuple[int, ...]
     return numbers
 
 
-def parse_issue_dependencies(issue_body: str, *, issue_number: int | None = None) -> list[int]:
+def parse_issue_dependencies(  # noqa: C901
+    issue_body: str, *, issue_number: int | None = None
+) -> list[int]:
     """Return the unique issue numbers named as dependencies in *issue_body*.
 
     The parser reads references after explicit dependency keywords and list
@@ -83,16 +85,22 @@ def parse_issue_dependencies(issue_body: str, *, issue_number: int | None = None
         re.IGNORECASE,
     )
     negation_re = re.compile(
-        r"(?:\b(?:not|never|without|no(?:\s+longer)?|cannot|can't)\b"
-        r"(?:\s+\w+){0,3}\s*)$",
+        r"(?:\b(?:not|never|without|no(?:\s+longer)?|cannot)\b|n't\b)",
         re.IGNORECASE,
     )
+    local_clause_split_re = re.compile(r"[;,]|\band\b|\bbut\b", re.IGNORECASE)
     reverse_scope_re = re.compile(r"\b(?:blocks|implements|preserves?)\b", re.IGNORECASE)
     sentence_split_re = re.compile(r"(?<=[.!?])\s+")
     for line in issue_body.split("\n"):
         for sentence in sentence_split_re.split(line):
             for keyword_match in keyword_re.finditer(sentence):
-                if negation_re.search(sentence[: keyword_match.start()]):
+                prefix = sentence[: keyword_match.start()]
+                local_prefix = local_clause_split_re.split(prefix)[-1]
+                if negation_re.search(local_prefix):
+                    continue
+                if keyword_match.group(0).casefold().startswith("dependenc") and re.search(
+                    r"\bno\b", prefix, re.IGNORECASE
+                ):
                     continue
                 scope = sentence[keyword_match.end() :]
                 reverse = reverse_scope_re.search(scope)
@@ -102,6 +110,8 @@ def parse_issue_dependencies(issue_body: str, *, issue_number: int | None = None
                     if prose_re.search(clause):
                         continue
                     for match in re.finditer(r"#(\d+)", clause):
+                        if negation_re.search(clause[: match.start()]):
+                            continue
                         dependencies.append(int(match.group(1)))
 
     # Also read issue references in list items under a Dependencies heading.

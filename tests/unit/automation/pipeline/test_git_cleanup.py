@@ -1348,6 +1348,24 @@ def test_remove_worktree_partial_cleanup_removes_staged_sibling(tmp_path: Path) 
     assert not staged.exists()
 
 
+def test_remove_worktree_partial_cleanup_ignores_unbound_staged_name(tmp_path: Path) -> None:
+    """Only a valid 32-hex staged sibling can be removed with the checkout."""
+    (tmp_path / ".git").mkdir()
+    worktree = tmp_path / "issue-7"
+    foreign = tmp_path / f".{worktree.name}.removing-not-a-receipt"
+    foreign.mkdir()
+
+    with (
+        patch.object(WorktreeManager, "list_worktrees", return_value=[]),
+        patch("hephaestus.automation.pipeline.git_cleanup.run") as git_run,
+    ):
+        result = run_cleanup_job(_remove_job(tmp_path, worktree))
+
+    assert result.ok is True
+    assert foreign.exists()
+    git_run.assert_not_called()
+
+
 def test_remove_worktree_partial_cleanup_does_not_swallow_timeout(tmp_path: Path) -> None:
     """A status timeout is re-raised instead of triggering partial deletion."""
     (tmp_path / ".git").mkdir()

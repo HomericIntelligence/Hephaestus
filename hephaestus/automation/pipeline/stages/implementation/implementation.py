@@ -118,6 +118,7 @@ from hephaestus.automation.test_summary import (
 from hephaestus.git.commit_policy import (
     normalize_strict_conventional_title as normalize_strict_conventional_title,
 )
+from hephaestus.git.gh.client import GitHubRateLimitError, GitHubUnavailableError
 from hephaestus.git.source_worktree import (
     SourceWorkspaceError,
     SourceWorkspaceManager,
@@ -140,6 +141,7 @@ from hephaestus.git.worktree_receipt import (
 )
 from hephaestus.prompts import PromptCatalog
 from hephaestus.prompts.fencing import fence_content
+from hephaestus.resilience.circuit_breaker import CircuitBreakerOpenError
 from hephaestus.utils.git import _is_full_digest
 
 from ...admission import dependency_block_reason, parse_issue_dependencies
@@ -484,18 +486,52 @@ def _live_dependency_block_reason(item: WorkItem, ctx: StageContext) -> str | No
 _DEPENDENCY_BLOCKED_MARKER = "<!-- hephaestus:dependency-blocked -->"
 
 
-def _record_dependency_blocked(item: WorkItem, ctx: StageContext | None, reason: str) -> None:
+def _is_transient_github_error(error: BaseException) -> bool:
+    """Return whether an exception chain carries a transient GitHub failure."""
+    chain: list[BaseException] = []
+    current: BaseException | None = error
+    while current is not None and all(current is not seen for seen in chain):
+        chain.append(current)
+        if isinstance(
+            current,
+            (GitHubRateLimitError, GitHubUnavailableError, CircuitBreakerOpenError),
+        ):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _publish_blocked_outcome(
+    item: WorkItem,
+    ctx: StageContext,
+    *,
+    marker: str,
+    body: str,
+) -> bool:
+    """Publish one blocked outcome and confirm the state label by readback."""
+    if item.issue is None:
+        return True
+    ctx.github.upsert_issue_comment(item.issue, marker, body)
+    ctx.github.edit_labels(item.issue, add=[STATE_BLOCKED], remove=[])
+    return STATE_BLOCKED in set(_require_issue_labels(item, ctx))
+
+
+def _record_dependency_blocked(item: WorkItem, ctx: StageContext | None, reason: str) -> bool:
     """Publish a visible blocked outcome when a dependency wait exhausts."""
     if item.issue is None or ctx is None:
-        return
+        return True
     body = (
         "Hephaestus implementation is blocked on an open dependency: "
         f"{reason}.\n\n"
         "Resolve or close the dependency, then clear `state:blocked` and rerun "
         "the issue."
     )
-    ctx.github.upsert_issue_comment(item.issue, _DEPENDENCY_BLOCKED_MARKER, body)
-    ctx.github.edit_labels(item.issue, add=[STATE_BLOCKED], remove=[])
+    return _publish_blocked_outcome(
+        item,
+        ctx,
+        marker=_DEPENDENCY_BLOCKED_MARKER,
+        body=body,
+    )
 
 
 def _dependency_retry(item: WorkItem, reason: str, ctx: StageContext | None = None) -> StageOutcome:
@@ -524,7 +560,9 @@ def _dependency_retry(item: WorkItem, reason: str, ctx: StageContext | None = No
             attempts,
             reason,
         )
-        _record_dependency_blocked(item, ctx, reason)
+        if not _record_dependency_blocked(item, ctx, reason):
+            item.payload["retry_delay_s"] = 1.0
+            return StageOutcome(Disposition.RETRY, "dependency blocked label was not confirmed")
         return StageOutcome(Disposition.BLOCKED, reason)
     delay = _DEPENDENCY_RETRY_BACKOFF_S[min(attempts, len(_DEPENDENCY_RETRY_BACKOFF_S) - 1)]
     if attempts == 0:
@@ -4846,17 +4884,20 @@ class ImplementationStage(Stage):
         reason: str,
     ) -> StageOutcome:
         """Publish a visible blocked outcome for a failed dirty-direct PR."""
-        if item.issue is not None:
-            body = (
-                "Hephaestus dirty-direct implementation publication failed: "
-                f"{reason}.\n\n"
-                "Inspect the preserved worktree and the agent transcript. Resolve "
-                "the failure, then clear `state:blocked` and rerun the issue."
-            )
-            ctx.github.upsert_issue_comment(
-                item.issue, "<!-- hephaestus:implementation-dirty-direct-blocked -->", body
-            )
-            ctx.github.edit_labels(item.issue, add=[STATE_BLOCKED], remove=[])
+        body = (
+            "Hephaestus dirty-direct implementation publication failed: "
+            f"{reason}.\n\n"
+            "Inspect the preserved worktree and the agent transcript. Resolve "
+            "the failure, then clear `state:blocked` and rerun the issue."
+        )
+        if not _publish_blocked_outcome(
+            item,
+            ctx,
+            marker="<!-- hephaestus:implementation-dirty-direct-blocked -->",
+            body=body,
+        ):
+            item.payload["retry_delay_s"] = 1.0
+            return StageOutcome(Disposition.RETRY, "dirty_direct blocked label was not confirmed")
         return StageOutcome(Disposition.FINISH_FAIL, reason)
 
     def _create_dirty_direct_pr(self, item: WorkItem, ctx: StageContext) -> StepResult:
@@ -4905,8 +4946,14 @@ class ImplementationStage(Stage):
                 or not ctx.github.pr_head_is_writable(item.pr)
             ):
                 raise ValueError("dirty direct created PR head is unconfirmed")
-        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
-            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_creation_failed")
+        except Exception as exc:
+            if _is_transient_github_error(exc):
+                raise
+            if isinstance(exc, (KeyError, OSError, RuntimeError, TypeError, ValueError)):
+                return self._record_dirty_direct_blocked(
+                    item, ctx, "dirty_direct_pr_creation_failed"
+                )
+            raise
         item.payload[_DIRTY_FINALIZATION_INFLIGHT] = True
         return JobRequest(
             GitJob(
@@ -4934,10 +4981,10 @@ class ImplementationStage(Stage):
         agent_status: str,
         returncode_status: str,
         summary_status: str,
-    ) -> None:
+    ) -> bool:
         """Publish a visible outcome for an implementation turn without commits."""
         if item.issue is None:
-            return
+            return True
         body = (
             "Hephaestus implementation finished without a commit, so it did not "
             "open a pull request. "
@@ -4947,8 +4994,12 @@ class ImplementationStage(Stage):
             "failure or confirm that no code change is required, then clear "
             "`state:blocked` and rerun the issue."
         )
-        ctx.github.upsert_issue_comment(item.issue, _NO_COMMIT_OUTCOME_MARKER, body)
-        ctx.github.edit_labels(item.issue, add=[STATE_BLOCKED], remove=[])
+        return _publish_blocked_outcome(
+            item,
+            ctx,
+            marker=_NO_COMMIT_OUTCOME_MARKER,
+            body=body,
+        )
 
     def _create_pr(  # noqa: C901
         self, item: WorkItem, ctx: StageContext
@@ -5027,13 +5078,15 @@ class ImplementationStage(Stage):
             summary_status = (
                 "true" if item.payload.get("implement_summary_available") is True else "false"
             )
-            self._record_no_commit_outcome(
+            if not self._record_no_commit_outcome(
                 item,
                 ctx,
                 agent_status=agent_status,
                 returncode_status=returncode_status,
                 summary_status=summary_status,
-            )
+            ):
+                item.payload["retry_delay_s"] = 1.0
+                return StageOutcome(Disposition.RETRY, "no-commit outcome label was not confirmed")
             return StageOutcome(
                 Disposition.FINISH_FAIL,
                 "no_commit: "

@@ -1577,6 +1577,30 @@ class TestPlanReviewStageStep:
         assert item.attempts["plan_review_iter"] == 0  # no iteration burned
         assert item.payload["review_error_retries"] == 1
 
+    def test_review_prompt_fields_are_bounded_and_compact(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Reviewer prompt fields use the compact bound and preserve fencing."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub()
+        plan = "## Plan\n\n" + "p" * 100_000
+        _seed_canonical_plan(github, 15, plan)
+        item = _review_item(make_work_item, github, issue=15, state="REVIEW_WAIT")
+        item.payload["issue_body"] = "b" * 100_000
+        item.payload["prior_review"] = "r" * 100_000
+        item.payload["advise_findings"] = "a" * 100_000
+        item.payload["review_compact_prompt"] = True
+
+        result = stage.step(item, make_ctx(github=github))
+
+        assert isinstance(result, JobRequest)
+        assert isinstance(result.job, AgentJob)
+        kwargs = result.job.prompt_kwargs
+        assert len(kwargs["issue_body"]) <= 16_000
+        assert len(kwargs["plan_text"]) <= 16_000
+        assert len(kwargs["prior_review"]) <= 16_000
+        assert len(kwargs["advise_findings"]) <= 16_000
+
     def test_amend_wait_requests_plan(self, make_ctx: Any, make_work_item: Any) -> None:
         """AMEND_WAIT submits the amend job carrying the reviewer feedback."""
         stage = PlanReviewStage()
@@ -3635,6 +3659,45 @@ class TestStalePlanRecheck:
         assert not any(
             "hephaestus-stale-plan-block" in str(comment) for comment in github.comments[1]
         )
+
+    def test_stale_plan_nogo_keeps_marker_until_label_is_confirmed(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A transient label failure does not turn a stale recheck into an amend."""
+
+        class FailingOnceGitHub(FakeStageGitHub):
+            def __init__(self) -> None:
+                super().__init__(labels=[STATE_PLAN_GO])
+                self.fail = True
+
+            def edit_labels(self, issue_number: int, *, add: list[str], remove: list[str]) -> None:
+                if self.fail:
+                    self.fail = False
+                    raise RuntimeError("transient label write failure")
+                super().edit_labels(issue_number, add=add, remove=remove)
+
+        stage = PlanReviewStage()
+        github = FailingOnceGitHub()
+        _seed_canonical_plan(github, 3)
+        item = _review_item(make_work_item, github, issue=3, state="EVAL")
+        marker = {"plan_sha256": "a" * 64, "age_days": 9}
+        item.payload["stale_plan_recheck"] = marker
+        item.payload["review_verdict"] = _verdict("NOGO")
+        ctx = make_ctx(github=github)
+
+        first = stage.step(item, ctx)
+
+        assert isinstance(first, StageOutcome)
+        assert first.disposition is Disposition.RETRY
+        assert item.payload["stale_plan_recheck"] == marker
+        assert item.attempts.get("plan_cycles", 0) == 0
+
+        item.state = "EVAL"
+        second = stage.step(item, ctx)
+
+        assert second == StageOutcome(Disposition.FAIL_BACK, "nogo")
+        assert "stale_plan_recheck" not in item.payload
+        assert item.attempts["plan_cycles"] == 1
 
     def test_stale_plan_go_keeps_marker_for_implementation_handoff(
         self, make_ctx: Any, make_work_item: Any
