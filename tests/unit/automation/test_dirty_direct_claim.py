@@ -535,7 +535,7 @@ def test_renamed_lane_fails_cleanly_without_poisoning_the_receipt(
 
 @pytest.mark.parametrize(
     "failure",
-    ["go_after_nogo", "missing_journal", "malformed_journal"],
+    ["go_after_nogo", "missing_journal", "malformed_journal", "closed_issue", "skipped_label"],
 )
 @pytest.mark.parametrize("started", [False, True], ids=["fresh", "started"])
 def test_dirty_direct_plan_evidence_failure_uses_normal_writer_path(
@@ -588,15 +588,19 @@ def test_dirty_direct_plan_evidence_failure_uses_normal_writer_path(
             viewer_did_author=True,
         ),
     ]
+    issue_state = "OPEN"
+    labels: tuple[str, ...] = ("state:plan-go",)
+    plan_journal: FrozenJson | None = FrozenJson.snapshot([asdict(c) for c in comments])
     if failure == "go_after_nogo":
-        labels: tuple[str, ...] = ("state:plan-go", "state:plan-no-go")
-        plan_journal: FrozenJson | None = FrozenJson.snapshot([asdict(c) for c in comments])
+        labels = ("state:plan-go", "state:plan-no-go")
     elif failure == "missing_journal":
-        labels = ("state:plan-go",)
         plan_journal = None
-    else:
-        labels = ("state:plan-go",)
+    elif failure == "malformed_journal":
         plan_journal = FrozenJson.snapshot(["not-a-journal-row"])
+    elif failure == "closed_issue":
+        issue_state = "CLOSED"
+    else:
+        labels = ("state:plan-go", "state:skip")
     read = DirtyDirectPrStateRead(
         "example/project",
         12,
@@ -604,7 +608,7 @@ def test_dirty_direct_plan_evidence_failure_uses_normal_writer_path(
         (),
         None,
         plan_journal=plan_journal,
-        issue_state="OPEN",
+        issue_state=issue_state,
         issue_labels=labels,
     )
     runner = MagicMock()

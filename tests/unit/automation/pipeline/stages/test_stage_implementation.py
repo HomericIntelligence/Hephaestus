@@ -6936,9 +6936,15 @@ class TestDirectPublicationRace:
         ],
     )
     def test_dirty_direct_claim_failure_retries_are_bounded(
-        self, make_ctx: Any, make_work_item: Any, error: str
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+        caplog: pytest.LogCaptureFixture,
+        error: str,
     ) -> None:
         """A completed non-timeout claim failure uses the bounded shared budget."""
+        import logging
+
         stage = ImplementationStage()
         ctx = make_ctx()
         item = make_work_item(issue=1, state="WORKTREE_WAIT")
@@ -6952,18 +6958,24 @@ class TestDirectPublicationRace:
             item.state = "DIRTY_DIRECT_CLAIM_WAIT"
             return stage.step(item, ctx)
 
-        for attempt in range(1, ImplementationStage._DIRTY_CLAIM_TIMEOUT_RETRIES + 1):
-            assert fail_claim() == Continue(next_state="WORKTREE_WAIT")
-            assert item.payload["_dirty_direct_claim_timeouts"] == attempt
-            assert "dirty_direct_claim_inflight" not in item.payload
-            item.state = "WORKTREE_WAIT"
-            retry_request = stage.step(item, ctx)
-            assert isinstance(retry_request, JobRequest)
-            assert isinstance(retry_request.job, GitJob)
-            assert retry_request.job.op == "claim_dirty_direct_continuation"
-            assert item.payload["dirty_direct_claim_inflight"] is True
+        with caplog.at_level(
+            logging.WARNING,
+            logger="hephaestus.automation.pipeline.stages.implementation.implementation",
+        ):
+            for attempt in range(1, ImplementationStage._DIRTY_CLAIM_TIMEOUT_RETRIES + 1):
+                assert fail_claim() == Continue(next_state="WORKTREE_WAIT")
+                assert item.payload["_dirty_direct_claim_timeouts"] == attempt
+                assert "dirty_direct_claim_inflight" not in item.payload
+                item.state = "WORKTREE_WAIT"
+                retry_request = stage.step(item, ctx)
+                assert isinstance(retry_request, JobRequest)
+                assert isinstance(retry_request.job, GitJob)
+                assert retry_request.job.op == "claim_dirty_direct_continuation"
+                assert item.payload["dirty_direct_claim_inflight"] is True
+            outcome = fail_claim()
 
-        outcome = fail_claim()
+        assert error in caplog.text
+        assert "retry 1/2" in caplog.text
         assert outcome == StageOutcome(Disposition.FINISH_FAIL, "dirty_direct_claim_failed")
         assert item.payload["_dirty_direct_claim_timeouts"] == (
             ImplementationStage._DIRTY_CLAIM_TIMEOUT_RETRIES
@@ -7023,13 +7035,15 @@ class TestDirectPublicationRace:
         """Interrupted and malformed results keep their non-retry terminal path."""
         stage = ImplementationStage()
         ctx = make_ctx()
-        item = make_work_item(issue=1, state="DIRTY_DIRECT_CLAIM_WAIT")
+        item = make_work_item(issue=1, state="WORKTREE_WAIT")
         item.payload["dirty_direct_preserve"] = True
-        item.payload["dirty_direct_claim_result"] = (
-            {"ok": False, "error": "timeout", "interrupted": True}
-            if shape == "interrupted"
-            else None
-        )
+        if shape == "interrupted":
+            item.payload["dirty_direct_claim_inflight"] = True
+            stage.on_job_done(item, JobResult(ok=False, error="timeout", interrupted=True), ctx)
+            assert item.payload["dirty_direct_claim_result"]["interrupted"] is True
+        else:
+            item.payload["dirty_direct_claim_result"] = None
+        item.state = "DIRTY_DIRECT_CLAIM_WAIT"
 
         outcome = stage.step(item, ctx)
 

@@ -3605,6 +3605,7 @@ class ImplementationStage(Stage):
                 "ok": result.ok,
                 "value": result.value,
                 "error": result.error,
+                "interrupted": result.interrupted,
             }
             return
         if item.state == COMMIT_PUSH_WAIT and item.payload.get("dirty_direct_active"):
