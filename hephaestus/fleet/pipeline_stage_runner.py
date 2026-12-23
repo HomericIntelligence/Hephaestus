@@ -25,6 +25,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from hephaestus.fleet.provider import ProviderError
 from hephaestus.fleet.stage_contract import (
     PIPELINE_SESSION_STAGE,
     RESULT_SCHEMA,
@@ -709,18 +710,35 @@ class StageRunner:
             read_only["config"] = config
             parameters = read_only
         thread_id = session.get("providerThreadId")
+        expected_thread_id = thread_id
         try:
             if thread_id is None:
                 result = worker.provider.request("thread/start", {**parameters, "ephemeral": False})
             else:
-                result = worker.provider.request(
-                    "thread/resume",
-                    {**parameters, "threadId": thread_id, "excludeTurns": True},
-                )
+                try:
+                    result = worker.provider.request(
+                        "thread/resume",
+                        {**parameters, "threadId": thread_id, "excludeTurns": True},
+                    )
+                except ProviderError as error:
+                    rpc_error = error.rpc_error if isinstance(error.rpc_error, dict) else {}
+                    message = str(rpc_error.get("message", "")).lower()
+                    if (
+                        str(error) != "provider_rejected_request"
+                        or "no rollout found" not in message
+                    ):
+                        raise
+                    # Codex persists a thread rollout only after its first turn. A
+                    # freshly started session therefore cannot resume its start
+                    # thread; create the stage thread and retain its identity.
+                    result = worker.provider.request(
+                        "thread/start", {**parameters, "ephemeral": False}
+                    )
+                    expected_thread_id = None
         except Exception as error:
             raise ProviderUnavailableError("provider_thread_start_failed") from error
         resumed_id = result["thread"]["id"]
-        if thread_id is not None and resumed_id != thread_id:
+        if expected_thread_id is not None and resumed_id != expected_thread_id:
             raise ProviderUnavailableError("provider_thread_identity_mismatch")
         session["providerThreadId"] = resumed_id
         worker._activity(session, "idle")
