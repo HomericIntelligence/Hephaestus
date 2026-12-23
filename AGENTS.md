@@ -1,10 +1,11 @@
 # AGENTS.md
 
-This file is the single authoritative agent contract for Hephaestus. It is
-self-contained: it holds the project overview, development rules (commit policy,
-branch naming, version model), the skill catalog, and the AI-agent topology map
-used by Hephaestus and the wider HomericIntelligence ecosystem. For enabled skill
-plugins see [`.claude/settings.json`](.claude/settings.json).
+This file is the single authoritative agent contract for Hephaestus. It holds
+the project overview, development rules (commit policy, branch naming, version
+model), and the AI-agent topology map used by Hephaestus and the wider
+HomericIntelligence ecosystem. For enabled skill plugins see
+[`.claude/settings.json`](.claude/settings.json). For environment setup and
+common commands, see [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Goals
 
@@ -35,54 +36,38 @@ Hephaestus is the shared utilities and tooling repository of the
 HomericIntelligence ecosystem. Named after Hephaestus, the Greek god of
 craftsmanship, forging, and ingenious invention, this project provides the
 foundational scripts, helpers, and infrastructure that support development across
-all other repositories.
-
-**Purpose**: Centralize and maintain Python utilities, helper functions, and
-common abstractions used throughout the HomericIntelligence suite.
+all other repositories: Odyssey (training and capability development), Keystone
+(automated task DAG execution), Scylla (testing, measurement, and optimization),
+Mnemosyne (knowledge, skills, and memory preservation), Hermes (agent
+communication and message routing), Argus (observability, monitoring, and
+alerting), Proteus (dynamic configuration and environment adaptation), Myrmidons
+(agent swarm coordination and task distribution), and AchaeanFleet (multi-agent
+fleet orchestration).
 
 Hephaestus supports Linux and macOS, subject to each feature's host requirements.
 Windows is unsupported for development and execution. Do not add Windows
 compatibility paths or Windows CI jobs. Keep input-validation and isolation
 checks that use Windows-style values on supported hosts.
 
-**Role in Ecosystem**:
-
-- Odyssey → Training and capability development
-- Keystone → Automated task DAG execution
-- Scylla → Testing, measurement, and optimization
-- Mnemosyne → Knowledge, skills, and memory preservation
-- Hermes → Agent communication and message routing
-- Argus → Observability, monitoring, and alerting
-- Proteus → Dynamic configuration and environment adaptation
-- Myrmidons → Agent swarm coordination and task distribution
-- AchaeanFleet → Multi-agent fleet orchestration
-- **Hephaestus → Shared utilities, tooling, and foundational components**
-
 ## ASD-STE100 writing standard
 
-Hephaestus MUST use ASD-STE100 Simplified Technical English for all English
-technical prose that it owns and creates or revises. Hephaestus adopts Issue 9,
-dated January 15, 2025. Use this issue until the project explicitly adopts a
-later issue.
+Hephaestus MUST use ASD-STE100 Simplified Technical English (Issue 9, dated
+January 15, 2025) for all English technical prose that it owns and creates or
+revises. This rule applies to Hephaestus-owned skill text, agent directions,
+packaged prompts, documentation, code comments, docstrings, user-interface text,
+and issue or pull-request text. It also applies to new or revised text that an
+agent creates when Hephaestus supplies an external skill. Do not change
+third-party skill source text or versioned external contract fixtures.
 
-This rule applies to Hephaestus-owned skill text, agent directions, packaged
-prompts, documentation, code comments, docstrings, user-interface text, and
-issue or pull-request text. It also applies to new or revised text that an agent
-creates when Hephaestus supplies an external skill. Do not change third-party
-skill source text or versioned external contract fixtures.
+The wording of explicit project-principle declarations is the only prose
+exception. References to, explanations of, and applications of a principle MUST
+follow the standard. Use Issue 9 until the project explicitly adopts a later
+issue.
 
-The wording of the project principles is the only prose exception. This
-exception applies only to sections or prompt blocks that explicitly declare
-project principles, including specialized principle lists. Do not rewrite this
-text to meet the writing standard. References to, explanations of, and
-applications of a principle MUST follow the standard.
-
-Follow the complete [Hephaestus ASD-STE100 policy](docs/asd-ste100.md). Use the
-[official ASD-STE100 website](https://www.asd-ste100.org/) and
-[request a free official copy](https://www.asd-ste100.org/STE_downloads.html)
-when you need the standard. Do not copy its rules, dictionary, PDF, or logo
-into this repository. This project policy does not state or imply that ASD or
-STEMG approves, certifies, or endorses Hephaestus.
+Follow the complete [Hephaestus ASD-STE100 policy](docs/asd-ste100.md), including
+the official [ASD-STE100 website](https://www.asd-ste100.org/) and
+[free official copy request](https://www.asd-ste100.org/STE_downloads.html).
+Do not copy the standard's rules, dictionary, PDF, or logo into this repository.
 
 ## Repository Structure
 
@@ -199,76 +184,15 @@ also updates this section.
 
 ## Python Development Guidelines
 
-### Language Preference
+**Python 3.13** is the implementation language for all Hephaestus code.
 
-**Python 3.13** is the implementation language for all Hephaestus code:
-
-- Shared utility scripts and helpers
-- Configuration management tools
-- Logging and monitoring utilities
-- Cross-project abstraction layers
-- Automation and maintenance scripts
-
-### Key Principles
-
-1. **Modularity**: Develop independent modules with well-defined interfaces
-2. **Reusability**: Design components for use across multiple projects
-3. **Consistency**: Follow established patterns and conventions
-4. **Reliability**: Write robust, well-tested code with clear error handling
-5. **Documentation**: Provide comprehensive docstrings and inline comments
-
-### Python Standards
-
-```python
-#!/usr/bin/env python3
-
-"""
-Module description with purpose, usage, and examples.
-
-Usage:
-    python scripts/script_name.py [options]
-"""
-
-# Standard library imports first
-import sys
-import os
-from typing import List, Dict, Optional
-
-# Third-party imports next
-# import requests
-# import numpy as np
-
-# Local imports last
-# from hephaestus.utils.helpers import helper_function
-
-
-def function_name(param: str, optional_param: Optional[int] = None) -> bool:
-    """Clear docstring with purpose, parameters, and return value.
-
-    Args:
-        param: Description of parameter
-        optional_param: Description of optional parameter
-
-    Returns:
-        Description of return value
-
-    Raises:
-        SpecificException: When something goes wrong
-    """
-    pass
-```
-
-### Requirements
-
-- Python 3.13
-- Type hints required for all functions
-- Clear docstrings for public functions and classes
-- Error handling at module boundaries only. See
-  [Error handling](#error-handling).
-- Core-library test coverage — 85% test coverage for the whole `hephaestus/`
-  package, enforced by the CI gate (`fail_under = 85`). See
+- Type hints are required for all functions.
+- Give public functions and classes clear docstrings. Follow the Google Python
+  Style Guide and PEP 8.
+- Handle errors at module boundaries only. See [Error handling](#error-handling).
+- Keep core-library test coverage at 85% test coverage for the whole
+  `hephaestus/` package, enforced by the CI gate (`fail_under = 85`). See
   [Test policy](#test-policy).
-- Follow PEP 8 style guidelines
 
 ## Error handling
 
@@ -308,17 +232,7 @@ Keep coverage honest: do not add a test to raise a number.
 
 ## Key Development Principles
 
-1. **KISS** - *Keep It Simple, Stupid* → Don't add complexity when a simpler solution works
-2. **YAGNI** - *You Ain't Gonna Need It* → Don't add things until they are required
-3. **DRY** - *Don't Repeat Yourself* → Don't duplicate functionality, data structures, or algorithms
-4. **SOLID** Principles:
-   - Single Responsibility: Each module/class should have one reason to change
-   - Open/Closed: Open for extension, closed for modification
-   - Liskov Substitution: Subtypes must be substitutable for their base types
-   - Interface Segregation: Clients should not be forced to depend on interfaces they don't use
-   - Dependency Inversion: Depend on abstractions, not concretions
-5. **Modularity** - Develop independent modules through well-defined interfaces
-6. **POLA** - *Principle of Least Astonishment* - Create intuitive and predictable interfaces
+The project follows the Athena agent contract v1.0.0 development principles:
 
 <!-- BEGIN ATHENA DEVELOPMENT PRINCIPLES: agent-contract-v1.0.0 -->
 - [P001 — KISS — Keep It Simple, Stupid](https://github.com/HomericIntelligence/Athena/blob/agent-contract-v1.0.0/docs/principles/details/p001-kiss.md) — Select the design with minimum complexity that obeys all requirements that evidence shows are necessary.
@@ -416,78 +330,35 @@ Keep coverage honest: do not add a test to raise a number.
 
 ## Security Configuration Guidelines
 
-### Secrets Management
-
-- **Never hardcode secrets** in source code
-- Use environment variables for sensitive configuration
-- Document secret requirements in README, not code
+- **Never hardcode secrets** in source code. Use environment variables for
+  sensitive configuration and document secret requirements in README, not code.
+- Validate input types, ranges, and encoding at every module boundary. Sanitize
+  potentially malicious content and log suspicious input.
+- Follow least privilege for file system access. Do not expose sensitive
+  information in error output.
 
 Do not add a provenance or attestation layer for ordinary inputs. Trust a value
 that came from your own process. Validate it at the boundary where it enters.
 
-### Input Validation
-
-All utility functions accepting external input must:
-
-1. Validate input types and ranges
-2. Sanitize potentially malicious content
-3. Handle encoding/decoding safely
-4. Log suspicious inputs appropriately
-
-### Secure Coding Practices
-
-- Always use parameterized queries for database interactions
-- Implement proper error handling without exposing sensitive information
-- Follow principle of least privilege for file system access
-- Validate and sanitize all external inputs
-
 ## Documentation Rules
 
-### Code Documentation
-
-- **Inline Comments**: Explain *why*, not *what*
-- **Function Docstrings**: Follow Google Python Style Guide
-- **Class Docstrings**: Describe purpose, attributes, and usage
-- **Module Docstrings**: Explain module purpose and key components
-
-### Technical Documentation
-
-- Maintain README.md with setup and usage instructions
-- Document API endpoints in OpenAPI format when applicable
-- Reference external documentation rather than duplicating
-- Follow the [ASD-STE100 writing standard](docs/asd-ste100.md)
+- Inline comments explain *why*, not *what*. Follow the Google Python Style
+  Guide for docstrings.
+- Reference external documentation rather than duplicating it. Follow the
+  [ASD-STE100 writing standard](docs/asd-ste100.md).
 
 **No CHANGELOG.md.** Do not create, edit, or file issues against `CHANGELOG.md`. Release notes are generated from commits at release time via `gh release create --generate-notes`. Audit reports MUST NOT flag missing/stale changelog entries.
 
 ## Claude Code Optimization
 
-### When to Use Extended Thinking
-
-Use Extended Thinking for:
-
-- Designing new utility abstractions
-- Analyzing complex cross-cutting concerns
-- Planning refactoring of shared components
-- Understanding dependency relationships
-- Evaluating tradeoffs in utility design
-
-Skip Extended Thinking for:
-
-- Simple utility function implementation
-- Straightforward bug fixes
-- Boilerplate code generation
-- Well-defined refactorings
-
 ### Automatic Skill Selection
 
-Before a substantive task, select the applicable skills from the installed
-skill catalog. Always use that catalog as the starting point. You may also use
-`athena:skill-advisor` when it is available and useful. The advisor is optional;
-its absence or failure does not block skill selection or the task.
-Keep all applicable task, skill, and repository requirements.
-
-For a subagent task, use the installed catalog for the assigned scope and
-follow the task prompt.
+Before a substantive task, select the applicable skills from the enabled plugin
+catalog in `.claude/settings.json`. You may also use `athena:skill-advisor` when
+it is available and useful; its absence or failure does not block skill
+selection or the task. Keep all applicable task, skill, and repository
+requirements. For a subagent task, use the installed catalog for the assigned
+scope and follow the task prompt.
 
 ### Verification
 
@@ -537,62 +408,6 @@ merges, and changes outside the request require separate approval.
 Required CI/CD supplies the merge evidence. It does not authorize the
 implementation GO state; the queue's `pr_review` stage does.
 
-### Skill Catalog
-
-Invoke an Athena skill with `Skill(skill: "athena:<name>", args: "<argument>")`, or
-`/athena:<name> <argument>` interactively. The **Arguments** column mirrors the
-Athena plugin's `argument-hint` frontmatter; `—` means the skill takes no
-argument. `.claude/settings.json` is the
-repository-local source of truth for which skill plugins are enabled.
-
-| Skill | Arguments | When to Use |
-|-------|-----------|-------------|
-| `athena:skill-advisor` | `<task description>` | Optional aid after consulting the installed skill catalog |
-| `athena:advise` | `<task description>` | Before starting work — search Mnemosyne for prior learnings |
-| `athena:learn` | — | After completing work — capture session learnings in Mnemosyne |
-| `athena:implement` | `<issue number>` | Implement an approved plan, handling a dirty worktree or stale branch yourself |
-| `athena:address-review` | `<PR number>` | Reply to and resolve every review thread on a PR |
-| `athena:realign` | `<plan or issue>` | When a plan conflicts with the architecture — bring the plan back into alignment |
-| `athena:myrmidon-swarm` | `<task description>` | Complex multi-step tasks requiring parallel agent coordination |
-| `athena:brainstorm` | `<idea or feature description>` | Before implementing a new feature — design before code |
-| `athena:test-driven-development` | `<feature or bugfix description>` | Before writing implementation code — RED-GREEN-REFACTOR |
-| `athena:systematic-debugging` | `<description of the bug or failure>` | Before proposing fixes — root cause first |
-| `athena:verification` | `<what you are verifying>` | Before claiming work is done — evidence before assertions |
-| `athena:git-worktrees` | `<branch-name or feature description>` | When needing isolated branch workspace |
-| `athena:finish-branch` | `"<optional: base branch name>"` | When implementation is complete — branch completion workflow |
-| `athena:code-review` | `<what was implemented>` | After major feature completion — Sonnet reviewer + feedback reception |
-| `athena:repo-analyze` | — | Comprehensive 15-dimension repository audit |
-| `athena:repo-analyze-quick` | — | Quick repository health check |
-| `athena:repo-analyze-strict` | — | Ruthlessly thorough repository audit |
-| `athena:repo-analyze-full` | — | Full-coverage audit — one swarm agent per section, no sampling cap |
-| `athena:repo-analyze-quick-full` | — | Quick health check with full file coverage |
-| `athena:repo-analyze-strict-full` | — | Strict audit with full file coverage (swarm per section) |
-| `athena:pr-review` | — | Athena full-coverage pull-request review |
-| `athena:worktree-cleanup` | `"<optional: --dry-run>"` | Audit + prune git worktrees (never deletes branches) |
-| `athena:tidy` | `"<optional: --dry-run \| --no-swarm \| --trunk BRANCH \| --max-concurrent N>"` | Clean merged branches; select rebases only through an explicit operation |
-| `athena:create-reusable-utilities` | — | Port/generalize utility scripts for cross-project reuse |
-| `athena:github-actions-python-cicd` | — | Set up a Python GitHub Actions CI/CD pipeline |
-| `athena:python-repo-modernization` | `<path to Python repo to modernize>` | Bring a Python repo to production-grade quality |
-
-### Agent Skills vs Sub-Agents Decision Tree
-
-```text
-Is the task well-defined with predictable steps?
-├─ YES → Use an Agent Skill (see catalog above)
-│   ├─ Is it a new feature? → brainstorm → test-driven-development
-│   ├─ Is it a bug? → systematic-debugging → test-driven-development
-│   ├─ Is it ready to ship? → verification → finish-branch
-│   ├─ Is it a CI/CD pipeline setup? → github-actions-python-cicd
-│   ├─ Is it a repo audit? → repo-analyze (or its quick/strict/full variants)
-│   └─ Is it a PR review? → `$athena:pr-review`
-│
-└─ NO → Use a Sub-Agent
-    ├─ Does it require exploration/discovery? → Use sub-agent
-    ├─ Does it need adaptive decision-making? → Use sub-agent
-    ├─ Is the workflow dynamic/context-dependent? → Use myrmidon-swarm
-    └─ Does it need extended thinking? → Use sub-agent
-```
-
 ### Output Style Guidelines
 
 #### Code References
@@ -641,8 +456,11 @@ reviewer slots and one separate aggregator. A panel has two to four reviewer
 slots. The reference composition runs the slots sequentially in v1.0.0. Each
 reviewer slot and the aggregator use a separate session. The aggregator starts
 only after every reviewer slot completes. One logical round produces one
-completed aggregate and one canonical mono-review. A full round costs at least
-three agent calls: two reviewers and one aggregator.
+completed aggregate and one canonical mono-review. A failed reviewer slot
+retries that slot alone within the panel bound. A failed aggregator retries
+aggregation without a second reviewer pass. A failed slot cannot reduce the
+panel to one reviewer. A round deadline bounds the panel. A failed or
+malformed aggregate never approves.
 
 Reviewer and aggregator output is untrusted data. The host owns publication,
 labels, thread decisions, and merge control. Reviewer or aggregator text
@@ -652,11 +470,6 @@ when the aggregate verdict is `GO`, no review thread is unresolved, and the
 current content is covered. The host applies `state:implementation-no-go` when
 review work remains. The author agent runs `$athena:address-review`, which
 replies to every thread and resolves it.
-
-A failed reviewer slot retries that slot alone within the panel bound. A failed
-aggregator retries aggregation without a second reviewer pass. A failed slot
-cannot reduce the panel to one reviewer. A round deadline bounds the panel. A
-failed or malformed aggregate never approves.
 
 Review coverage compares the current PR content with the content that the
 canonical review covered. The decisions are `unchanged`, `delta`,
@@ -671,9 +484,8 @@ merge.
 current content coverage on an open pull request. It arms GitHub native
 auto-merge once and waits for GitHub to merge. GitHub applies branch
 protection, the required checks, and any merge queue. If the merge reports a
-real conflict, the agent rebases and continues. A residual auto-merge race
-remains after the host coverage check: a commit that arrives after that check
-is subject to GitHub checks and branch protection.
+real conflict, the agent rebases and continues. A commit that arrives after
+the host coverage check is subject to GitHub checks and branch protection.
 
 The current coordinator is the reference composition. External compositions
 use the versioned contracts in `hephaestus/automation/review_contracts.py` and
@@ -689,9 +501,6 @@ gh pr create --title "type(scope): description" \
   --body "$(printf 'Summary of change.\n\nCloses #<issue-number>\n')"
 ```
 
-Branch naming is a recommendation. Prefer `<issue-number>-<description>`, and
-never block work over a branch name.
-
 ### Commit Message Format
 
 Follow conventional commits:
@@ -703,162 +512,34 @@ docs(readme): Update installation instructions
 refactor(io): Simplify file handling logic
 ```
 
-### Testing Strategy
-
-Follow the [test policy](#test-policy). A test must import and exercise a
-module under `hephaestus/`. Cover the real error cases a caller can reach: bad
-input, a missing file, a failed subprocess, an unreachable host, a timeout.
-Do not add tests for documentation text, prompt strings, repository
-configuration, exact message wording, or impossible states.
-
-Verify your change with focused tests before you open the pull request. Full
-suites and coverage run in CI/CD. The automation loop prepares the branch
-before implementation and does not do a routine final rebase.
-
-```bash
-# Run an affected test file, including tests outside the default fast selection
-uv run --locked pytest tests/unit/utils/test_general_utils.py \
-  --override-ini="addopts=" -v --strict-markers
-```
-
-Use the paths and node IDs for the change. Full suites and coverage run in
-CI/CD. A complete local run is not a PR-creation or merge prerequisite.
-
-## Environment Setup
-
-This project uses [uv](https://uv.sh) for environment management. The
-one-command bootstrap (deps + editable install + pre-commit hooks) is
-`just bootstrap`:
-
-```bash
-# Install deps, the editable hephaestus package, and pre-commit hooks
-just bootstrap
-```
-
-`just bootstrap` wraps the two commands below. Run them manually if you do
-not have [`just`](https://just.systems/) installed:
-
-```bash
-# 1. Install dependencies and create the environment
-uv sync
-
-# 2. Install the pre-commit hooks (uv-managed binary)
-uv run pre-commit install
-```
-
-## Common Commands
-
-### Development Workflows
-
-```bash
-# Run tests
-uv run pytest tests/unit
-
-# Run linter
-uv run ruff check hephaestus/ tests/
-
-# Check formatter
-uv run ruff format --check hephaestus/ tests/
-
-# Run type checking
-uv run mypy hephaestus/ scripts/ tests/
-```
-
-### Pre-commit Hooks
-
-Pre-commit hooks check code quality and run a fast test selection. Required
-CI/CD supplies the full merge evidence. Nightly CI/CD owns the full-suite and
-coverage results.
-
-```bash
-# Install pre-commit hooks (one-time setup)
-pre-commit install
-
-# Run hooks manually on all files
-pre-commit run --all-files
-
-# NEVER skip hooks with --no-verify
-```
-
-## Troubleshooting
-
-### Common Issues
-
-1. **Import Errors**: Check that `uv sync` has been run
-2. **Dependency Conflicts**: Update `pyproject.toml` and run `uv sync`
-3. **Test Failures**: Run tests with verbose output for details
-4. **Formatting Issues**: Run `uv run ruff format hephaestus/ tests/`
-
-### Getting Help
-
-1. Check existing GitHub issues and discussions
-2. Review documentation in docs/ directory
-3. Post implementation questions as issue comments
-
-## Key Files and Directories
-
-- `hephaestus/utils/` - Core utility functions (slugify, retry, subprocess helpers)
-- `hephaestus/config/` - Configuration loading (YAML, JSON, env vars)
-- `hephaestus/io/` - File I/O (read, write, safe_write, load/save data)
-- `hephaestus/logging/` - Enhanced logging (ContextLogger, setup_logging)
-- `hephaestus/cli/` - CLI utilities (argument parsing, output formatting)
-- `hephaestus/system/` - System information collection
-- `hephaestus/fleet/` - Fleet contained runtime, build controller, and worker entry points
-- `hephaestus/git/` - Git-family library subpackage (`config_safety`, `commit_paths`, `commit_policy`, `commit_runtime`, `git_utils`, `remote_git`, `repo_intake`, `runtime`, `snapshot`, `source_worktree`, `worktree_manager`, `writer`, `gh/`, `github/`, `verification/`)
-- `hephaestus/git/github/` - GitHub automation (PR merging)
-- `tests/unit/` - Unit test suite. It mirrors the hephaestus/ subpackages.
-  `SANCTIONED_EXTRA_TEST_DIRS` in `hephaestus/validation/test_layout.py` names
-  the extra test directories that have no source counterpart.
-- `tests/integration/` - Integration tests (package importability, smoke tests)
-- `scripts/` - Automation and maintenance tools
-- `docs/` - Documentation and guides
-- `pyproject.toml` - Project metadata, dependencies, tool, and uv environment configuration
-- `.claude/` - Claude Code configuration and guidance
-
 ## Version Management
 
-This project uses **hatch-vcs dynamic versioning** — the package version is derived
-from git tags, not stored in any file.
+This project uses **hatch-vcs dynamic versioning**: the package version comes from
+the latest `vX.Y.Z` git tag, not from a file. `pyproject.toml` declares
+`dynamic = ["version"]` with `[tool.hatch.version]` `source = "vcs"` and must not
+have a static `[project].version`. `hephaestus/_version.py` is generated at build
+time and is not committed; `hephaestus/__init__.py` reads `__version__` from
+installed package metadata.
 
-- **Single source of truth**: the latest `vX.Y.Z` git tag. `pyproject.toml` declares
-  `dynamic = ["version"]` with `[tool.hatch.version]` `source = "vcs"`; there is **no**
-  static `[project].version` field.
-- **`hephaestus/_version.py`** is generated at build time by the hatch-vcs build hook
-  (`[tool.hatch.build.hooks.vcs]`, `version-file = "hephaestus/_version.py"`) and is not
-  committed. At runtime, `hephaestus/__init__.py` reads `__version__` from installed
-  package metadata via `importlib.metadata`.
-- **`pyproject.toml`** intentionally has no version field — do not add one.
-- The `check-version-single-source` pre-commit hook enforces this invariant: it fails if
-  a static `[project].version` is reintroduced, if `dynamic = ["version"]` or
-  `[tool.hatch.version]` `source = "vcs"` is missing.
-- To cut a release you do **not** edit any version field — a signed `vX.Y.Z` git tag drives
-  it. See `docs/RELEASING.md` and `CONTRIBUTING.md` for the workflow.
+The `check-version-single-source` pre-commit hook enforces this invariant. To cut
+a release, do not edit a version field; create a signed `vX.Y.Z` tag. See
+[docs/RELEASING.md](docs/RELEASING.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Make sure all temporary files are in the build/ directory.
-
----
-
-## AI-agent topology
-
-The remainder of this document is a single-page map of the AI-agent topology and
-conventions used by Hephaestus and the wider HomericIntelligence ecosystem.
-The queue topology below is implemented as six main-lane queues and two
-auxiliary queues.
 
 ## Agents the codebase orchestrates
 
 The default `hephaestus-automation-loop` path is the queue-based in-process
 pipeline in `hephaestus.automation.pipeline.coordinator`. The coordinator owns
-eight bounded stage queues. A main worker pool runs ordinary work. A separate
-host-only pool runs learning and terminal cleanup. Each agent job runs
-**Claude Code**, **Codex**, **Pi** (admission-gated), or **OpenCode**, chosen via the
-optional `--agent` CLI flag or auto-detected with a Claude preference when
-omitted (see `hephaestus.agents.runtime.add_agent_argument`).
+six main-lane queues and two auxiliary queues: a main worker pool runs ordinary
+work and a host-only pool runs learning and terminal cleanup. Each agent job
+runs **Claude Code**, **Codex**, **Pi** (admission-gated), or **OpenCode**,
+chosen via the optional `--agent` CLI flag or auto-detected with a Claude
+preference when omitted (see `hephaestus.agents.runtime.add_agent_argument`).
 Pi is never auto-selected.
 
 **Approval:** `pr_review` runs a review panel with two to four reviewer slots
-and one separate aggregator session. A full round has at least two reviewer
-sessions and one aggregation session. The reference composition runs the slots
+and one separate aggregator session. The reference composition runs the slots
 sequentially in v1.0.0. Only the aggregator produces the canonical review, and
 the host publishes it as one mono-review. Reviewer and aggregator text never
 applies a label or resolves a thread. The host publishes, applies labels,
@@ -871,17 +552,6 @@ flow, human or agent, may apply the label.
 A reviewer can report that a fix must ship as its own child issue. The host
 creates that child issue and the source PR stays in `state:implementation-no-go`
 until the child merges.
-
-**Error handling:** handle errors at module boundaries. Inside a helper, raise
-plainly instead of catching and guarding. A dirty worktree is data, not a
-fault: the agent classifies what it finds, stages only its own files, and
-continues. Do not add a refusal for a dirty tree. Do not add a provenance,
-attestation, or exact-identity check for a value your own process produced.
-
-**Test policy:** test the core library. A test must import and exercise a
-module under `hephaestus/`. Do not add tests for documentation text, prompt
-strings, repository configuration, exact message wording, or impossible
-states. Cover the real error cases a caller can reach.
 
 | Queue stage | Module | Purpose |
 |-------------|--------|---------|
@@ -918,16 +588,12 @@ command accepts `--stages` with contiguous main stage names in queue order.
 Use `--merge-attempts` and `--max-workers`. Removed commands and option aliases
 have no compatibility path.
 
-The coordinator owns admission, routes, timers, permits, and completion.
-Workers receive frozen requests and return one result for coordinator routing.
-The accepted work item retains its repository-qualified file reservation
-through implementation, review, and merge. Source jobs use an explicit
-workspace binding. The worker checks source ownership under the workspace
-lease before execution. One deadline covers lock waits, checks, and execution.
-
-Current journals preserve plan pointers, learning claims, issue-wave
-checkpoints, and source ownership. On restart, the coordinator reads GitHub for
-the current labels and review threads and continues from there.
+The coordinator owns admission, routes, timers, permits, and completion. Current
+journals preserve plan pointers, learning claims, issue-wave checkpoints, and
+source ownership. On restart, the coordinator reads GitHub for the current
+labels and review threads and continues from there. See
+[`docs/architecture.md`](docs/architecture.md) for the queue and worker
+contracts.
 
 Stop old coordinators before cutover or rollback. Preserve uncertain effects,
 local commits, worktrees, and current journals. Do not run old and new owners
@@ -937,26 +603,26 @@ against the same state directory. See
 ## Agent runtime
 
 `hephaestus.agents.runtime` is the thin layer that abstracts over Claude Code,
-Codex, the currently fail-closed Pi provider boundary, and OpenCode. It provides:
+Codex, the currently fail-closed Pi provider boundary, and OpenCode. It
+supplies `add_agent_argument(parser)` for a uniform `--agent` flag, the
+provider branches (`is_codex`, `is_pi`, `is_opencode`), and the `run_codex_*`
+and `run_agent_*` text/session/resume helpers.
 
-- `add_agent_argument(parser)` — adds a uniform `--agent` flag to any CLI.
-- `is_codex(agent_str)` / `is_pi(agent_str)` / `is_opencode(agent_str)` —
-  provider-adapter branches kept inside the shared runtime.
-- `run_codex_*` and `run_agent_*` text/session/resume helpers invoke direct
-  providers through the neutral boundary. Public `run_pi_*` execution helpers
-  also reject unadmitted automation; only `run_pi_smoke_session` is the fixed
-  tool-free, non-interactive operator smoke seam. Normal Pi automation requires
-  a reviewed external OS-isolation adapter. A fresh process loads only the
-  explicitly selected `HEPH_PI_ISOLATION_ADAPTER` factory from the
-  `hephaestus.pi_isolation_adapters` entry-point group; the base package ships
-  no adapter and never auto-selects one.
-  `hephaestus-install-pi-plugins` installs and preflights the catalog-pinned Pi
-  CLI/package set, but passing preflight does not bypass external isolation,
-  lifecycle, or role-scope admission gates. The smoke seam is not admission
-  evidence. See ADR-0019, ADR-0020, ADR-0023, and ADR-0029.
-- Claude is normally invoked via `hephaestus.automation.claude_invoke.invoke_claude_with_session`;
-  the library-only fleet-sync conflict fallback uses `claude_code_sdk` with the scoped call-site
-  controls below.
+Public `run_pi_*` execution helpers reject unadmitted automation. Only
+`run_pi_smoke_session` is the fixed tool-free, non-interactive operator smoke
+seam; it is not admission evidence. Normal Pi automation requires a reviewed
+external OS-isolation adapter. A fresh process loads only the explicitly
+selected `HEPH_PI_ISOLATION_ADAPTER` factory from the
+`hephaestus.pi_isolation_adapters` entry-point group; the base package ships
+no adapter and never auto-selects one. `hephaestus-install-pi-plugins` installs
+and preflights the catalog-pinned Pi CLI/package set, but passing preflight
+does not bypass external isolation, lifecycle, or role-scope admission gates.
+See ADR-0019, ADR-0020, ADR-0023, and ADR-0029.
+
+Claude is normally invoked via
+`hephaestus.automation.claude_invoke.invoke_claude_with_session`; the
+library-only fleet-sync conflict fallback uses `claude_code_sdk` with the
+scoped call-site controls below.
 
 Athena `advise` and `learn` are host-owned operations, not agent-runtime
 operations. `AthenaSkillJob` routes them only to the Mnemosyne host executor.
@@ -973,74 +639,16 @@ defaults. The common parser exposes role timeout options, `--poll-max-wait`,
 and `--git-message-timeout`. Host-owned advice and learning do not use agent
 provider timeout options.
 
-The automation loop selects the agent, model, and thinking per step. The six
-stage-specific flags `--planner`, `--plan-reviewer`, `--implementer`,
-`--implementation-reviewer`, `--merge-wait`, and `--drive-green` select the
-agent behind one step. They inherit from the loop-category flags
-`--plan-agent` (planner + plan-reviewer), `--impl-agent` (implementer +
-implementation-reviewer), and `--cicd-agent` (merge-wait + drive-green), which
-inherit from the global `--agent`, then the selected tool's defaults. Every
-flag uses the unified `<agent>[:<model>[:<thinking>]]` format; the first
-non-unset flag wins. There is no model catalog or alias translation.
-Implementation helpers inherit the implementation tool and model. See ADR-0044.
-
-Panel configuration uses `--plan-review-panel` and `--pr-review-panel`
-(repeat each for more members) plus `--plan-review-aggregator` and
-`--pr-review-aggregator`. The resolved panel values live in `plan_review_panel`
-and `pr_review_panel` with their aggregator selections. The default panel
-derives two reviewer slots and one aggregator from the resolved scalar
-selection. Existing public constructors and scalar stage flags stay valid.
-Panel member values use the same
-`<agent>[:<model>[:<thinking>]]` grammar. A session with a different provider
-or model does not resume. The `[automation]` extra still gates the product
-layer. External consumers use the versioned contracts in
+The automation loop selects the agent, model, and thinking per step through
+the stage, category, and global flags. Every flag uses the unified
+`<agent>[:<model>[:<thinking>]]` format; the first non-unset flag wins. There
+is no model catalog or alias translation. See ADR-0044 and
+[`docs/architecture.md`](docs/architecture.md) for the flag hierarchy,
+planning budgets, panel configuration, and effort mapping. A session with a
+different provider or model does not resume. The `[automation]` extra gates
+the product layer. External consumers use the versioned contracts in
 `hephaestus/automation/review_contracts.py`, not coordinator internals. See
 [ADR-0079](docs/adr/0079-review-panel-contracts-and-reference-composition.md).
-
-The planning budget follows the provider that runs the planning stage. An
-explicit `--planner-timeout` always wins. Without one, an OpenCode planner uses
-7200 s and every other provider uses 1800 s. OpenCode plans with its configured
-default model and a measured plan exceeded the 1800 s budget, including its
-1.5x adaptive retry.
-
-The automation loop model options accept `MODEL[:EFFORT]`. The final nonempty
-colon segment is a free-form effort. The runtime maps it to Codex
-`model_reasoning_effort`, OpenCode `--variant`, or Pi `--thinking`. The value
-`default` selects the applicable provider default. Claude uses the base model
-without an effort selector. Codex retries one exact pre-work
-unsupported-effort rejection without an explicit effort. OpenCode and Pi own
-their native fallback behavior. OpenCode v1 applies only variants that its
-resolved model configuration defines. It uses the base model options for an
-unknown variant.
-
-## Design Philosophy
-
-The agent topology above is not accidental — it follows a small set of design
-principles inherited from **ProjectOdyssey**, where the queue-based agent loop
-and plan/review quality gates were first incubated before being generalized into
-Hephaestus's shared tooling. Those principles, applied to agent design, are:
-
-- **Simplicity first (KISS / YAGNI).** Each queue stage owns one responsibility
-  and one reason to change; we do not add stages, providers, or abstractions
-  until a concrete workflow needs them. The deferred `AgentProtocol` and
-  resilience wiring (issues #468, #469) are intentionally *not* built yet.
-- **One-way dependencies (DRY / boundaries).** The dependency arrow points only
-  automation → library (see [Library vs product layer](#library-vs-product-layer)).
-  Prompt construction lives in exactly one module (`hephaestus.automation.prompts`)
-  so untrusted-content fencing is defined once, not per call site.
-- **Substitutable providers (SOLID).** `hephaestus.agents.runtime` abstracts over
-  Claude Code and Codex behind a uniform `--agent` flag so either provider is
-  substitutable at a call site without changing orchestration logic.
-- **Least privilege, least astonishment (POLA).** Every agent call site declares
-  an explicit `--allowedTools` scope (see the permission-policy table below),
-  runs in a scoped worktree, and defers irreversible actions to explicit
-  repository policy gates.
-- **Reviewed merges.** Every pull request is reviewed and its threads are
-  resolved before it merges. GitHub branch protection and the required checks
-  stay the merge contract.
-
-For the full, non-agent-specific statement of these principles see
-[Key Development Principles](#key-development-principles).
 
 ## Claude non-interactive permission policy
 
@@ -1108,23 +716,9 @@ gates:
 
 Every PR opened by the automation pipeline goes through GitHub's normal branch
 protection and the `pr-policy` required-check gate
-(see [PR policy](#pr-policy)); required CI/CD checks enforce the merge contract,
-and the GitHub required-approving-review count remains intentionally zero for
-this single-maintainer repository.
-
-## Skill catalog (agent highlights)
-
-The Athena plugins enabled in `.claude/settings.json` provide 23 reusable skills
-the agents can invoke. See the [Skill Catalog](#skill-catalog) table above for
-the full listing. Highlights:
-
-- **Workflow**: `skill-advisor`, `advise`, `brainstorm`, `test-driven-development`,
-  `systematic-debugging`, `verification`, `finish-branch`, `code-review`.
-- **Repo audits**: `repo-analyze` and its `-quick`, `-strict`, `-full`, and
-  `*-full` variants.
-- **Worktrees**: `git-worktrees`, `worktree-cleanup`, `tidy`.
-- **Orchestration**: `myrmidon-swarm` for hierarchical multi-agent fan-out.
-- **Knowledge capture**: `learn` (writes back to the Mnemosyne marketplace).
+(see [required checks](docs/ci/required-checks.md)); required CI/CD checks
+enforce the merge contract, and the GitHub required-approving-review count
+remains intentionally zero for this single-maintainer repository.
 
 ## Configuration / boundaries
 
