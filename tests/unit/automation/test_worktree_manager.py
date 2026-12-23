@@ -2190,6 +2190,13 @@ class TestCreateWorktreeBranchCollision:
     ) -> None:
         """A dirty, detached, moved, or drifting registered lane fails closed."""
         issue_number = 7
+        expected_reason = {
+            "dirty": "implementation writer started lane is dirty",
+            "detached": "implementation writer started lane is detached",
+            "wrong_branch": "implementation writer started lane is on a different branch",
+            "head_changed": "implementation writer started lane changed during reuse",
+            "holder_changed": "implementation writer predecessor holder changed",
+        }
         with _registered_started_writer_lane(tmp_path, issue_number) as (
             manager,
             repo,
@@ -2287,6 +2294,7 @@ class TestCreateWorktreeBranchCollision:
 
             error = exc_info.value
             assert error.disposition is WorktreeReceiptDisposition.DETERMINISTIC
+            assert expected_reason[condition] in str(error)
             assert error.recovery is not None
             assert error.recovery["kind"] == "unproven_predecessor"
             assert error.recovery["item_number"] == issue_number
@@ -2295,6 +2303,47 @@ class TestCreateWorktreeBranchCollision:
             expected = expected_after if expected_after else before
             assert after == expected
             assert after["registered"] is True
+
+    def test_preserve_started_lane_rejects_direct_base_pin(self, tmp_path: Path) -> None:
+        """A preserve request cannot also pin a direct-scope base SHA."""
+        issue_number = 7
+        with _registered_started_writer_lane(tmp_path, issue_number) as (
+            manager,
+            repo,
+            lane,
+            branch,
+        ):
+            head = _run_git(lane, "rev-parse", "HEAD")
+            before = (
+                head,
+                _run_git(lane, "branch", "--show-current"),
+                _run_git(lane, "status", "--porcelain"),
+                (lane / "tracked.txt").read_text(encoding="utf-8"),
+            )
+            source_manager = SourceWorkspaceManager(repo, repository="test/repo")
+            with (
+                source_manager.implementation_writer_handoff(issue_number) as handoff,
+                pytest.raises(RuntimeError, match="preserve_started_lane"),
+            ):
+                manager.create_worktree(
+                    issue_number=issue_number,
+                    branch_name=branch,
+                    base_sha=head,
+                    remote_branch_reserved=True,
+                    source_lane="impl",
+                    implementation_writer_handoff=handoff,
+                    preserve_started_lane=True,
+                    timeout=60,
+                )
+
+            after = (
+                _run_git(lane, "rev-parse", "HEAD"),
+                _run_git(lane, "branch", "--show-current"),
+                _run_git(lane, "status", "--porcelain"),
+                (lane / "tracked.txt").read_text(encoding="utf-8"),
+            )
+            assert after == before
+            assert lane.exists()
 
     def test_local_branch_with_unique_commits_is_preserved(
         self, worktree_mocks: Any, tmp_path: Any
