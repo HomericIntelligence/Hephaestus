@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 import hephaestus.fleet.pipeline_stage_runner as stage_module
+from hephaestus.fleet.provider import ProviderError
 from hephaestus.fleet.worker import FleetWorker
 from tests.unit.fleet.test_stage_runner_pipeline import (
     _BASE,
@@ -23,6 +24,7 @@ from tests.unit.fleet.test_stage_runner_pipeline import (
     CountingProvider,
     FakeGitOps,
     FakePR,
+    FakeStageChannel,
     _completed_process,
     _digest,
     command,
@@ -311,6 +313,76 @@ def test_admitted_session_requires_idle_matching_reservation(
 
     with pytest.raises(stage_module.StageRefusalError, match=reason):
         runner.run(command(), _PROMPT, target_id=admitted["sessionId"])
+
+
+def test_stage_bootstraps_thread_when_start_thread_has_no_rollout(
+    worker: FleetWorker,
+) -> None:
+    """A fresh start thread without a rollout falls back to a stage thread."""
+    admitted = _admitted_session(worker)
+    started = worker.provider.request("thread/start", {"cwd": admitted["workspace"]})
+    start_thread_id = started["thread"]["id"]
+    admitted["providerThreadId"] = start_thread_id
+    worker.journal.append("session", admitted)
+
+    class RejectResume(CountingProvider):
+        def __init__(self, provider: Any) -> None:
+            super().__init__(provider)
+            self.resume_attempts = 0
+
+        def request(self, method: str, params: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+            if method == "thread/resume":
+                self.resume_attempts += 1
+                raise ProviderError(
+                    "provider_rejected_request",
+                    rpc_error={
+                        "code": -32600,
+                        "message": f"no rollout found for thread id {start_thread_id}",
+                    },
+                )
+            return super().request(method, params, **kwargs)
+
+    provider = RejectResume(worker.provider)
+    worker.provider = provider  # type: ignore[assignment]
+    plan_prompt = "Plan the issue"
+    worker.provider.request(
+        "fixture/message",
+        {
+            "message": {
+                "method": "item/completed",
+                "params": {
+                    "threadId": "thread-2",
+                    "turnId": "turn-1",
+                    "item": {
+                        "id": "item-final",
+                        "type": "agentMessage",
+                        "phase": "final_answer",
+                        "delivery": None,
+                        "text": "Plan body",
+                    },
+                },
+            }
+        },
+    )
+    runner = make_runner(
+        worker, TransitionGit(), FakePR(), tests_command=None, object_channel=FakeStageChannel()
+    )
+    result = runner.run(
+        command(
+            commandId="command-plan",
+            idempotencyKey="intent-plan",
+            stage="planning",
+            branch=None,
+            promptSha256=_digest(plan_prompt.encode()),
+        ),
+        plan_prompt,
+        target_id=admitted["sessionId"],
+    )
+    assert result["outcome"] == "completed"
+    assert provider.resume_attempts == 1
+    session = worker.journal.sessions[admitted["sessionId"]]
+    assert session["providerThreadId"] == "thread-2"
+    assert provider.turn_starts[0]["threadId"] == "thread-2"
 
 
 def test_pipeline_transitions_share_workspace_and_resume_idle_thread(
