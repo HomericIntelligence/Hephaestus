@@ -93,6 +93,10 @@ def test_self_reference_in_adjacent_sentence_is_not_a_dependency() -> None:
         ("This issue isn't blocked by #715.", 1, []),
         ("No direct, indirect, or transitive dependencies on #715.", 1, []),
         ("The change is not optional and depends on #10.", 1, [10]),
+        ("No changes are needed; dependencies: #10", 1, [10]),
+        ("Depends on #10; #20 is not a dependency.", 1, [10]),
+        ("Depends on #10, but #20 doesn't matter.", 1, [10]),
+        ("Neither blocked by #10 nor #20", 1, []),
     ],
 )
 def test_negative_reverse_and_self_dependency_text(

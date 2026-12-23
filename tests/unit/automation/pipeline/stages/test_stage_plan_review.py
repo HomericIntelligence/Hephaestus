@@ -1747,6 +1747,41 @@ class TestPlanReviewStageStep:
         assert outcome.disposition is Disposition.RETRY
         assert item.payload["amend_compact_prompt"] is True
 
+    def test_amend_publication_retries_label_transition_without_marking_stuck(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A label failure after plan publication resumes the label transition."""
+
+        class FailingOnceGitHub(FakeStageGitHub):
+            def __init__(self) -> None:
+                super().__init__(labels=[STATE_PLAN_NO_GO])
+                self.fail = True
+
+            def edit_labels(self, issue_number: int, *, add: list[str], remove: list[str]) -> None:
+                if self.fail:
+                    self.fail = False
+                    raise RuntimeError("transient label write failure")
+                super().edit_labels(issue_number, add=add, remove=remove)
+
+        github = FailingOnceGitHub()
+        github.comments[5] = [
+            render_current_plan("Old plan", revision=1),
+            render_current_review("Review\n\nstate:plan-no-go", revision=1),
+        ]
+        ctx = make_ctx(github=github)
+        item = make_work_item(issue=5, state="AMEND_WAIT")
+        item.payload["plan_revision"] = 1
+
+        with pytest.raises(RuntimeError, match="transient label write failure"):
+            plan_review._record_amendment_value(item, "New plan", ctx)
+
+        plan_review._record_amendment_value(item, "New plan", ctx)
+
+        assert "no_progress_reason" not in item.payload
+        assert item.payload["needs_plan_transition_pending"] is True
+        assert STATE_NEEDS_PLAN in github.labels[5]
+        assert item.payload["plan_text"] == "New plan"
+
     def test_amend_wait_uses_captured_default_branch_source(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:

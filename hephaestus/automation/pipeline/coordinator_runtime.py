@@ -1052,7 +1052,7 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
                 self._run_item(item)
             self._drain_pending_handoffs()
 
-    def _run_item(self, item: ct.WorkItem) -> None:
+    def _run_item(self, item: ct.WorkItem) -> None:  # noqa: C901
         """Drive one item: on_enter, then step until ct.JobRequest or outcome.
 
         Per-item try/except — a poisoned item routes to finished(fail) and
@@ -1062,6 +1062,35 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         self._observe_timing(item, activity=work_item_mod.PhaseActivity.ACTIVE)
         stage = self.stages[item.stage]
         ctx = self._ctx_for(item)
+        pending_done = item.payload.pop("_pending_job_done", None)
+        if isinstance(pending_done, dict) and isinstance(pending_done.get("result"), JobResult):
+            try:
+                stage.on_job_done(item, pending_done["result"], ctx)
+            except Exception as exc:
+                if self._park_recoverable_exception(item, exc):
+                    if item.result is None:
+                        item.payload["_pending_job_done"] = pending_done
+                    return
+                logger.exception(
+                    "on_job_done poisoned item %s at %s",
+                    self._item_key(item),
+                    item.stage.value,
+                )
+                self._finish(item, passed=False, reason="poisoned: on_job_done raised")
+                return
+            item.payload.pop("_recoverable_github_retries", None)
+            self._register_pipeline_writer_worktree(
+                item, pending_done.get("job"), pending_done["result"]
+            )
+            on_done_state = pending_done.get("on_done_state")
+            item.state = (
+                on_done_state.value
+                if isinstance(on_done_state, ct.StageName)
+                else str(on_done_state)
+            )
+            if self.shutdown.is_set() or self._pool_shut_down:
+                self._park_resumable(item)
+                return
         try:
             if item.payload.pop("_enter_pending", False):
                 outcome = stage.on_enter(item, ctx)

@@ -4943,7 +4943,7 @@ class WorkerPool:
                 restored_tree_sha=tree,
             )
             store.write(terminal, expected=intent)
-        except (OSError, RuntimeError, ValueError) as error:
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             return JobResult(
                 ok=False,
                 value={"failure_kind": "validation_runner"},
@@ -5118,7 +5118,13 @@ class WorkerPool:
                 policy_name=policy.name if policy is not None else None,
                 phase="intent",
             )
-            store.write(record, expected=None)
+            try:
+                store.write(record, expected=None)
+            except ValueError:
+                existing = store.matching_intent(record.request.issue_number, record)
+                if existing is None:
+                    raise
+                record = existing
             return store, record
         except (OSError, RuntimeError, ValueError) as error:
             return JobResult(

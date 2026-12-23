@@ -427,6 +427,12 @@ class ExecutionCoordinator(_CoordinatorHost):
             stage.on_job_done(item, result, ctx)
         except Exception as exc:
             if self._park_recoverable_exception(item, exc):
+                if item.result is None:
+                    item.payload["_pending_job_done"] = {
+                        "job": handle.job,
+                        "on_done_state": handle.on_done_state,
+                        "result": result,
+                    }
                 return
             logger.exception(
                 "on_job_done poisoned item %s at %s", self._item_key(item), item.stage.value

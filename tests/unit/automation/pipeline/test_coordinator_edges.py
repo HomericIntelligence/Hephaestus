@@ -720,6 +720,60 @@ class TestCompletionEdges:
         assert item.payload["_recoverable_github_retries"] == 1
         assert len(coordinator.timers) == 1
 
+    def test_recoverable_on_job_done_error_preserves_result_for_retry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An on_job_done GitHub failure retries the same result after wake."""
+        from hephaestus.git.gh.client import GitHubUnavailableError
+
+        coordinator = _coordinator(tmp_path, monkeypatch)
+        pool = coordinator.pool
+        assert isinstance(pool, FakeWorkerPool)
+        item = _item()
+        item.state = "PLAN_WAIT"
+        coordinator._submit(
+            claim_test_item(coordinator, item), JobRequest(_agent_job(), on_done_state="VERIFY")
+        )
+
+        class FlakyDoneStage(Stage):
+            def __init__(self) -> None:
+                self.calls = 0
+                self.results: list[object] = []
+
+            def on_enter(self, i: WorkItem, ctx: Any) -> Any:
+                return None
+
+            def step(self, i: WorkItem, ctx: Any) -> Any:
+                return StageOutcome(Disposition.SKIP, "done")
+
+            def on_job_done(self, i: WorkItem, result: JobResult, ctx: Any) -> None:
+                self.calls += 1
+                self.results.append(result.value)
+                if self.calls == 1:
+                    raise GitHubUnavailableError("GitHub unavailable")
+                i.payload["retry_result"] = result.value
+
+        stage = FlakyDoneStage()
+        coordinator.stages[StageName.PLANNING] = stage
+        pool.queue_result(JobResult(ok=True, value="completed"))
+        coordinator._drain_completions()
+
+        assert stage.calls == 1
+        assert item.result is None
+        assert "_pending_job_done" in item.payload
+
+        _deadline, sequence, parked = coordinator.timers[0]
+        coordinator.timers[0] = (0.0, sequence, parked)
+        coordinator._wake_timers()
+        claimed = coordinator._claim_item(StageName.PLANNING)
+        assert claimed is item
+        coordinator._run_item(claim_test_item(coordinator, item))
+
+        assert stage.calls == 2
+        assert stage.results[0] == stage.results[1]
+        assert item.payload["retry_result"] == stage.results[1]
+        assert "_pending_job_done" not in item.payload
+
     def test_transient_subprocess_failure_parks_resumable(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

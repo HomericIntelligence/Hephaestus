@@ -1284,7 +1284,12 @@ def _remove_partial_worktree_directory(  # noqa: C901
         if candidate == worktree_path:
             if candidate.is_symlink():
                 return None
-            if candidate.exists() and (not candidate.is_dir() or (candidate / ".git").exists()):
+            if candidate.exists() and not candidate.is_dir():
+                return JobResult(
+                    ok=False,
+                    error="partial worktree cleanup path is not a directory",
+                )
+            if candidate.exists() and (candidate / ".git").exists():
                 return None
             if not candidate.exists():
                 continue
@@ -1357,6 +1362,10 @@ def _cleanup_partial_worktree(
     )
     if partial_failure is not None:
         return partial_failure
+    if worktree_path.exists() or worktree_path.is_symlink():
+        return JobResult(ok=False, error="partial worktree cleanup incomplete")
+    if any(path.exists() for path in _partial_cleanup_paths(worktree_path)):
+        return JobResult(ok=False, error="partial worktree cleanup incomplete")
     run(
         ["git", "worktree", "prune"],
         cwd=repo_root,

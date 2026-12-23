@@ -118,7 +118,11 @@ from hephaestus.automation.test_summary import (
 from hephaestus.git.commit_policy import (
     normalize_strict_conventional_title as normalize_strict_conventional_title,
 )
-from hephaestus.git.gh.client import GitHubRateLimitError, GitHubUnavailableError
+from hephaestus.git.gh.client import (
+    ClaudeUsageCapError,
+    GitHubRateLimitError,
+    GitHubUnavailableError,
+)
 from hephaestus.git.source_worktree import (
     SourceWorkspaceError,
     SourceWorkspaceManager,
@@ -494,7 +498,23 @@ def _is_transient_github_error(error: BaseException) -> bool:
         chain.append(current)
         if isinstance(
             current,
-            (GitHubRateLimitError, GitHubUnavailableError, CircuitBreakerOpenError),
+            (
+                ClaudeUsageCapError,
+                GitHubRateLimitError,
+                GitHubUnavailableError,
+                CircuitBreakerOpenError,
+            ),
+        ):
+            return True
+        if any(
+            cls.__name__ in {"SubprocessError", "CalledProcessError", "TimeoutExpired"}
+            for cls in type(current).__mro__
+        ):
+            return True
+        text = str(current).casefold()
+        if (
+            "strict pr absence read failed" in text
+            or "strict pr creation outcome is ambiguous" in text
         ):
             return True
         current = current.__cause__ or current.__context__
@@ -4900,7 +4920,9 @@ class ImplementationStage(Stage):
             return StageOutcome(Disposition.RETRY, "dirty_direct blocked label was not confirmed")
         return StageOutcome(Disposition.FINISH_FAIL, reason)
 
-    def _create_dirty_direct_pr(self, item: WorkItem, ctx: StageContext) -> StepResult:
+    def _create_dirty_direct_pr(  # noqa: C901
+        self, item: WorkItem, ctx: StageContext
+    ) -> StepResult:
         """Create one PR without adopting a concurrent PR or clearing failed work."""
         result = item.payload.get("dirty_direct_publication_result")
         if not isinstance(result, dict) or result.get("ok") is not True:
@@ -4918,7 +4940,8 @@ class ImplementationStage(Stage):
             if isinstance(outcome, StageOutcome) and outcome.disposition is Disposition.FINISH_FAIL:
                 return self._record_dirty_direct_blocked(item, ctx, outcome.note)
             return outcome
-        if item.pr is not None:
+        pending_pr = item.payload.get("dirty_direct_pr_pending")
+        if item.pr is not None and pending_pr != item.pr:
             return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_identity_invalid")
         try:
             binding = WorkspaceBinding.from_dict(item.payload["dirty_direct_binding"])
@@ -4933,27 +4956,49 @@ class ImplementationStage(Stage):
                 changes="See the PR diff for the full change set.",
                 testing=item.payload.get("test_receipt") or "Not run by the automation pipeline.",
             )
-            item.pr = ctx.github.create_pr(
-                item.issue, item.branch, title, body, strict_absence=True
-            )
+        except (KeyError, TypeError, ValueError):
+            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_creation_failed")
+        if item.pr is None:
+            try:
+                item.pr = ctx.github.create_pr(
+                    item.issue, item.branch, title, body, strict_absence=True
+                )
+            except Exception as exc:
+                if _is_transient_github_error(exc):
+                    raise
+                if isinstance(exc, (KeyError, OSError, RuntimeError, TypeError, ValueError)):
+                    return self._record_dirty_direct_blocked(
+                        item, ctx, "dirty_direct_pr_creation_failed"
+                    )
+                raise
+            item.payload["dirty_direct_pr_pending"] = item.pr
+        try:
             state = ctx.github.gh_pr_state(item.pr)
-            if (
-                not isinstance(state, dict)
-                or state.get("state") != "OPEN"
-                or state.get("headRefOid") != head
-                or state.get("baseRefName") != "main"
-                or ctx.github.get_pr_head_branch(item.pr) != item.branch
-                or not ctx.github.pr_head_is_writable(item.pr)
-            ):
-                raise ValueError("dirty direct created PR head is unconfirmed")
         except Exception as exc:
             if _is_transient_github_error(exc):
                 raise
-            if isinstance(exc, (KeyError, OSError, RuntimeError, TypeError, ValueError)):
-                return self._record_dirty_direct_blocked(
-                    item, ctx, "dirty_direct_pr_creation_failed"
-                )
             raise
+        if state is None:
+            raise GitHubUnavailableError("dirty direct PR state is unavailable")
+        if (
+            not isinstance(state, dict)
+            or state.get("state") != "OPEN"
+            or state.get("headRefOid") != head
+            or state.get("baseRefName") != "main"
+        ):
+            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_identity_invalid")
+        try:
+            branch = ctx.github.get_pr_head_branch(item.pr)
+            writable = ctx.github.pr_head_is_writable(item.pr)
+        except Exception as exc:
+            if _is_transient_github_error(exc):
+                raise
+            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_creation_failed")
+        if branch is None or not writable:
+            raise GitHubUnavailableError("dirty direct PR ownership read is unavailable")
+        if branch != item.branch:
+            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_identity_invalid")
+        item.payload.pop("dirty_direct_pr_pending", None)
         item.payload[_DIRTY_FINALIZATION_INFLIGHT] = True
         return JobRequest(
             GitJob(

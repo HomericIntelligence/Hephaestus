@@ -343,6 +343,7 @@ _AMEND_JOB_INFLIGHT = "_amend_job_inflight"
 _AMEND_JOB_ERROR = "amend_job_error"
 _AMEND_COMPACT_PROMPT = "amend_compact_prompt"
 _REVIEW_COMPACT_PROMPT = "review_compact_prompt"
+_AMEND_PUBLICATION_APPLIED = "_amend_publication_applied"
 _PROMPT_FIELD_CHAR_LIMIT = 60_000
 _COMPACT_PROMPT_FIELD_CHAR_LIMIT = 16_000
 
@@ -1359,39 +1360,42 @@ def _record_review_value(item: WorkItem, value: object, ctx: StageContext) -> No
 def _record_amendment_value(item: WorkItem, plan_text: str, ctx: StageContext) -> None:
     """Publish an amended plan and append its durable handoff artifact."""
     assert item.issue is not None  # noqa: S101 - caller validates issue
-    publication = publish_plan_revision(
-        item.issue, plan_text, ctx.artifact_journal, require_change=True
-    )
-    item.payload["plan_text"] = publication.plan
-    item.payload["plan_revision"] = publication.revision
-    item.payload.pop("amend_error_retries", None)
-    item.payload.pop(_AMEND_COMPACT_PROMPT, None)
-    item.payload.pop(_REVIEW_COMPACT_PROMPT, None)
-    # A new canonical plan starts a complete new review panel.
-    _clear_panel_round(item)
-    if publication.canonical_body:
-        item.payload[_REVIEWED_PLAN_COMMENT_BODY] = publication.canonical_body
-    cycle_id = str(item.payload.get("plan_review_cycle_id") or "")
-    if ctx.plan_review_sessions is not None and cycle_id:
-        ctx.plan_review_sessions.append_artifact(
-            cycle_id,
-            kind="amendment",
-            content=publication.plan,
-            round_index=int(item.payload.get("review_round") or 0),
-            plan_revision=publication.revision,
-            plan_fingerprint=plan_fingerprint(publication.plan),
+    if not item.payload.pop(_AMEND_PUBLICATION_APPLIED, False):
+        publication = publish_plan_revision(
+            item.issue, plan_text, ctx.artifact_journal, require_change=True
         )
-    if publication.is_stuck:
-        logger.warning(
-            "plan_review:%s: planning made no progress: %s",
-            item.issue,
-            publication.no_progress_reason,
-        )
-        item.payload["no_progress_reason"] = publication.no_progress_reason
-        return
+        item.payload["plan_text"] = publication.plan
+        item.payload["plan_revision"] = publication.revision
+        item.payload.pop("amend_error_retries", None)
+        item.payload.pop(_AMEND_COMPACT_PROMPT, None)
+        item.payload.pop(_REVIEW_COMPACT_PROMPT, None)
+        # A new canonical plan starts a complete new review panel.
+        _clear_panel_round(item)
+        if publication.canonical_body:
+            item.payload[_REVIEWED_PLAN_COMMENT_BODY] = publication.canonical_body
+        cycle_id = str(item.payload.get("plan_review_cycle_id") or "")
+        if ctx.plan_review_sessions is not None and cycle_id:
+            ctx.plan_review_sessions.append_artifact(
+                cycle_id,
+                kind="amendment",
+                content=publication.plan,
+                round_index=int(item.payload.get("review_round") or 0),
+                plan_revision=publication.revision,
+                plan_fingerprint=plan_fingerprint(publication.plan),
+            )
+        if publication.is_stuck:
+            logger.warning(
+                "plan_review:%s: planning made no progress: %s",
+                item.issue,
+                publication.no_progress_reason,
+            )
+            item.payload["no_progress_reason"] = publication.no_progress_reason
+            return
+        item.payload[_AMEND_PUBLICATION_APPLIED] = True
     add, remove = enter_planning_transition()
     ctx.github.edit_labels(item.issue, add=add, remove=remove)
     item.payload["needs_plan_transition_pending"] = True
+    item.payload.pop(_AMEND_PUBLICATION_APPLIED, None)
     item.payload.pop("no_progress_reason", None)
 
 
@@ -1454,6 +1458,47 @@ def _review_prompt_field(item: WorkItem, value: object) -> str:
         else _PROMPT_FIELD_CHAR_LIMIT
     )
     return _bounded_prompt_field(value, limit=limit)
+
+
+def _bounded_decomposition_sequence(item: WorkItem, value: object) -> object:
+    """Bound one decomposition manifest or layer sequence for prompts."""
+    if not isinstance(value, (list, tuple)):
+        return value
+    limit = (
+        _COMPACT_PROMPT_FIELD_CHAR_LIMIT
+        if item.payload.get(_REVIEW_COMPACT_PROMPT)
+        else _PROMPT_FIELD_CHAR_LIMIT
+    )
+    max_items = 200
+    result: list[object] = []
+    for entry in value[:max_items]:
+        if isinstance(entry, str):
+            result.append(_bounded_prompt_field(entry, limit=min(limit, 4_000)))
+        elif isinstance(entry, dict):
+            result.append(
+                {
+                    key: (
+                        _bounded_prompt_field(entry_value, limit=min(limit, 4_000))
+                        if isinstance(entry_value, str)
+                        else entry_value
+                    )
+                    for key, entry_value in entry.items()
+                }
+            )
+        elif isinstance(entry, (list, tuple)):
+            result.append(
+                [
+                    (
+                        _bounded_prompt_field(nested, limit=min(limit, 4_000))
+                        if isinstance(nested, str)
+                        else nested
+                    )
+                    for nested in entry[:max_items]
+                ]
+            )
+        else:
+            result.append(entry)
+    return result
 
 
 def _reset_planner_amend_session(item: WorkItem) -> None:
@@ -3069,6 +3114,8 @@ class PlanReviewStage(Stage):
         ):
             return StageOutcome(Disposition.RETRY, "plan-no-go label was not confirmed")
         if identity_outcome := self._review_identity_outcome(item, ctx, review):
+            if identity_outcome.disposition is not Disposition.RETRY:
+                item.payload.pop("stale_plan_recheck", None)
             return identity_outcome
         if stale_plan_recheck:
             item.payload.pop("stale_plan_recheck", None)
@@ -3282,16 +3329,22 @@ class PlanReviewStage(Stage):
             prompt_kwargs={
                 "issue_number": item.issue,
                 "issue_title": item.payload.get("issue_title", ""),
-                "issue_body": item.payload.get("issue_body", ""),
-                "plan_text": plan_text,
-                "requirement_manifest": intent.requirement_manifest,
-                "finding_manifest": intent.finding_manifest,
+                "issue_body": _review_prompt_field(item, item.payload.get("issue_body", "")),
+                "plan_text": _review_prompt_field(item, plan_text),
+                "requirement_manifest": _bounded_decomposition_sequence(
+                    item, intent.requirement_manifest
+                ),
+                "finding_manifest": _bounded_decomposition_sequence(item, intent.finding_manifest),
                 "requirements_epoch": epoch,
                 "source_plan_revision": intent.source_plan_revision,
                 "source_plan_fingerprint": intent.source_plan_fingerprint,
                 "rejected_draft_digest": str(item.payload.get(_DECOMP_REJECTED_KEY) or ""),
-                "validation_errors": item.payload.get(_DECOMP_ERRORS_KEY, ()),
-                "review_findings": str(item.payload.get(_DECOMP_FINDINGS_KEY) or ""),
+                "validation_errors": _bounded_decomposition_sequence(
+                    item, item.payload.get(_DECOMP_ERRORS_KEY, ())
+                ),
+                "review_findings": _review_prompt_field(
+                    item, str(item.payload.get(_DECOMP_FINDINGS_KEY) or "")
+                ),
             },
             descr="decompose",
         )
@@ -3420,16 +3473,18 @@ class PlanReviewStage(Stage):
             prompt_kwargs={
                 "issue_number": item.issue,
                 "issue_title": item.payload.get("issue_title", ""),
-                "plan_text": complete_current_plan_context(comments),
+                "plan_text": _review_prompt_field(item, complete_current_plan_context(comments)),
                 "draft_digest": digest,
-                "tree_json": _tree_json(units),
-                "requirement_manifest": (
-                    intent.requirement_manifest if isinstance(intent, DecompositionIntent) else []
+                "tree_json": _review_prompt_field(item, _tree_json(units)),
+                "requirement_manifest": _bounded_decomposition_sequence(
+                    item,
+                    intent.requirement_manifest if isinstance(intent, DecompositionIntent) else [],
                 ),
-                "finding_manifest": (
-                    intent.finding_manifest if isinstance(intent, DecompositionIntent) else []
+                "finding_manifest": _bounded_decomposition_sequence(
+                    item,
+                    intent.finding_manifest if isinstance(intent, DecompositionIntent) else [],
                 ),
-                "layers": layers,
+                "layers": _bounded_decomposition_sequence(item, layers),
             },
             descr="decomposition review",
         )
@@ -3864,6 +3919,8 @@ class PlanReviewStage(Stage):
         if not result.ok:
             if is_prompt_size_failure(result.error):
                 item.payload[_REVIEW_COMPACT_PROMPT] = True
+                if item.state == REVIEW_WAIT:
+                    item.payload["review_session_error"] = "review-session-lost"
             reason = _safe_agent_failure_reason(result.error)
             cause = bounded_pipeline_diagnostic(result.error or "", limit=500)
             if reason == "agent job failed" and cause:

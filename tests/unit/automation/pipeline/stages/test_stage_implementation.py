@@ -6523,6 +6523,48 @@ class TestCommitPushAndPrCreate:
         assert github.dependency_fact_requests == [(10,)]
         assert github.mutation_log == []
 
+    def test_dirty_direct_pr_creation_re_raises_transient_github_failure(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A transient GitHub failure does not mark the dirty-direct item blocked."""
+        from hephaestus.git.gh.client import GitHubUnavailableError
+
+        class FailingCreateGitHub(FakeStageGitHub):
+            def create_pr(
+                self,
+                issue_number: int,
+                branch: str,
+                title: str,
+                body: str,
+                *,
+                strict_absence: bool = False,
+            ) -> int:
+                del issue_number, branch, title, body, strict_absence
+                raise GitHubUnavailableError("GitHub unavailable")
+
+        github = FailingCreateGitHub()
+        stage = ImplementationStage()
+        item = make_work_item(issue=9, state="PR_CREATE")
+        binding = _writer_binding(item)
+        item.payload.update(
+            {
+                "dirty_direct_active": True,
+                "dirty_direct_publication_result": {
+                    "ok": True,
+                    "value": {"pushed": True, "head_sha": "a" * 40},
+                },
+                "dirty_direct_binding": binding.to_dict(),
+                "issue_title": "Fix the issue",
+            }
+        )
+
+        with pytest.raises(GitHubUnavailableError):
+            stage._create_dirty_direct_pr(item, make_ctx(github=github))
+
+        assert item.pr is None
+        assert STATE_BLOCKED not in github.labels.get(9, set())
+        assert github.mutation_log == []
+
     def test_no_commit_publication_failure_is_not_silently_swallowed(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:

@@ -85,9 +85,10 @@ def parse_issue_dependencies(  # noqa: C901
         re.IGNORECASE,
     )
     negation_re = re.compile(
-        r"(?:\b(?:not|never|without|no(?:\s+longer)?|cannot)\b|n't\b)",
+        r"(?:\b(?:not|never|without|no(?:\s+longer)?|cannot|neither|nor|nothing)\b|n't\b)",
         re.IGNORECASE,
     )
+    no_prefix_re = re.compile(r"\bno\b[^.;]*$", re.IGNORECASE)
     local_clause_split_re = re.compile(r"[;,]|\band\b|\bbut\b", re.IGNORECASE)
     reverse_scope_re = re.compile(r"\b(?:blocks|implements|preserves?)\b", re.IGNORECASE)
     sentence_split_re = re.compile(r"(?<=[.!?])\s+")
@@ -95,23 +96,19 @@ def parse_issue_dependencies(  # noqa: C901
         for sentence in sentence_split_re.split(line):
             for keyword_match in keyword_re.finditer(sentence):
                 prefix = sentence[: keyword_match.start()]
+                if no_prefix_re.search(prefix):
+                    continue
                 local_prefix = local_clause_split_re.split(prefix)[-1]
                 if negation_re.search(local_prefix):
-                    continue
-                if keyword_match.group(0).casefold().startswith("dependenc") and re.search(
-                    r"\bno\b", prefix, re.IGNORECASE
-                ):
                     continue
                 scope = sentence[keyword_match.end() :]
                 reverse = reverse_scope_re.search(scope)
                 if reverse is not None:
                     scope = scope[: reverse.start()]
                 for clause in clause_split_re.split(scope):
-                    if prose_re.search(clause):
+                    if prose_re.search(clause) or negation_re.search(clause):
                         continue
                     for match in re.finditer(r"#(\d+)", clause):
-                        if negation_re.search(clause[: match.start()]):
-                            continue
                         dependencies.append(int(match.group(1)))
 
     # Also read issue references in list items under a Dependencies heading.
