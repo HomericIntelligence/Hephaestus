@@ -57,7 +57,7 @@ _WORKER_POOL_MODULE = "hephaestus.automation.pipeline.worker_pool"
         ),
     ],
 )
-def test_pre_agent_source_workspace_failure_is_classified_at_the_job_boundary(
+def test_pre_agent_failure_is_classified_at_the_job_boundary(
     error: Exception,
     expected: str,
 ) -> None:
