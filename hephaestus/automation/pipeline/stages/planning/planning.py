@@ -1220,6 +1220,10 @@ def _requirements_recovery_pre_agent_failure_outcome(item: WorkItem) -> StageOut
         reason = f"requirements recovery source workspace ownership unavailable: {cause}"
         logger.error("planning:%s: %s", item.issue, reason)
         return StageOutcome(Disposition.FINISH_FAIL, reason)
+    if kind == "prompt_contract":
+        reason = f"requirements recovery prompt contract mismatch: {cause}"
+        logger.error("planning:%s: %s", item.issue, reason)
+        return StageOutcome(Disposition.FINISH_FAIL, reason)
     retries = int(item.payload.get("requirements_recovery_pre_agent_failure_retries", 0)) + 1
     item.payload["requirements_recovery_pre_agent_failure_retries"] = retries
     reason = f"requirements recovery source workspace preparation failed: {cause}"
