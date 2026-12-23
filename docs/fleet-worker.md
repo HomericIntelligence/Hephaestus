@@ -127,6 +127,10 @@ keeps its installed packages. It validates the executable target separately.
 }
 ```
 
+The fixed container environments set `TOKIO_WORKER_THREADS=2` so each runtime
+helper does not scale its thread count to the allocation CPU count. The engine
+environment also sets `GOMAXPROCS=2` for the same bounded resource reason.
+
 The optional top-level `toolchain` object exposes a host Python toolchain in
 both `v1` and `v2` containers. `root` is an absolute directory outside the host
 home and all protected roots. The worker user must own this directory, and

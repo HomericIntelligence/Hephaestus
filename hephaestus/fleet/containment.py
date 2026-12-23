@@ -54,6 +54,7 @@ TOOL_ENVIRONMENT = {
     "PATH": "/usr/bin:/bin",
     "SHELL": "/bin/sh",
     "LANG": "C.UTF-8",
+    "TOKIO_WORKER_THREADS": "2",
     "HOSTNAME": "fleet-tool",
 }
 AGENT_ENVIRONMENT = {
@@ -68,6 +69,7 @@ AGENT_ENVIRONMENT = {
     "PATH": "/usr/bin:/bin",
     "SHELL": "/bin/sh",
     "LANG": "C.UTF-8",
+    "TOKIO_WORKER_THREADS": "2",
     "HOSTNAME": "fleet-agent",
 }
 _HISTORY_NAMES = frozenset(

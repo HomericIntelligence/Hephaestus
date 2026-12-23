@@ -94,15 +94,18 @@ def test_explicit_engine_context_and_finite_container_environment(engine_process
         args[index + 1].split("=", 1) for index, arg in enumerate(args) if arg == "--env"
     )
     assert actual_env == TOOL_ENVIRONMENT
+    assert actual_env["TOKIO_WORKER_THREADS"] == "2"
     assert set(environment) <= {
         "HOME",
         "PATH",
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "XDG_RUNTIME_DIR",
+        "GOMAXPROCS",
         "LC_CTYPE",
     }
     assert environment["HOME"] == str((private / "home").resolve())
+    assert environment["GOMAXPROCS"] == "2"
     assert "--mount" in args and str(spec.workspace) in args[args.index("--mount") + 1]
 
 
