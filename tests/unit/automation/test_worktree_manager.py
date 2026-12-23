@@ -2133,9 +2133,14 @@ class TestCreateWorktreeBranchCollision:
 
         worktree_mocks.run.side_effect = fake_run
         manager = WorktreeManager()
+        worktree_path = manager.base_dir / "issue-1109"
 
-        with patch.object(manager, "list_worktrees", return_value=[]):
-            manager.create_worktree(1109, "1109-auto-impl", preserve_started_lane=True)
+        manager._add_worktree_for_branch(
+            worktree_path,
+            "1109-auto-impl",
+            preserve_started_lane=True,
+            timeout=60,
+        )
 
         argvs = [c.args[0] for c in worktree_mocks.run.call_args_list]
         assert ["git", "branch", "-f", "1109-auto-impl", manager.base_branch] not in argvs
@@ -2143,7 +2148,7 @@ class TestCreateWorktreeBranchCollision:
             "git",
             "worktree",
             "add",
-            str(manager.base_dir / "issue-1109"),
+            str(worktree_path),
             "1109-auto-impl",
         ] in argvs
 
@@ -2344,6 +2349,39 @@ class TestCreateWorktreeBranchCollision:
             )
             assert after == before
             assert lane.exists()
+
+    @pytest.mark.parametrize(
+        ("source_lane", "isolated", "implementation_adoption_head"),
+        [
+            (None, False, None),
+            ("review", False, None),
+            ("impl", True, None),
+            ("impl", False, "a" * 40),
+        ],
+        ids=["missing-impl-lane", "review-lane", "isolated", "adoption"],
+    )
+    def test_preserve_started_lane_rejects_out_of_scope_request(
+        self,
+        tmp_path: Path,
+        source_lane: str | None,
+        isolated: bool,
+        implementation_adoption_head: str | None,
+    ) -> None:
+        """A preserve request accepts only a non-isolated, non-adopted impl lane."""
+        manager = WorktreeManager(
+            base_dir=tmp_path / "worktrees",
+            base_branch="main",
+            repo_root=tmp_path,
+        )
+        with pytest.raises(RuntimeError, match="preserve_started_lane"):
+            manager.create_worktree(
+                issue_number=7,
+                branch_name="7-auto",
+                source_lane=source_lane,
+                isolated=isolated,
+                implementation_adoption_head=implementation_adoption_head,
+                preserve_started_lane=True,
+            )
 
     def test_local_branch_with_unique_commits_is_preserved(
         self, worktree_mocks: Any, tmp_path: Any

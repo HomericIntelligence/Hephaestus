@@ -656,7 +656,8 @@ class WorktreeManager:
             preserve_started_lane: Keep a started implementation lane at its
                 exact head. Do not delete or fast-forward its branch because
                 the base advanced. Ownership and handoff checks still apply.
-                It cannot be combined with a direct-scope base pin.
+                Use only with the non-isolated implementation source lane and
+                without adoption or a direct-scope base pin.
             timeout: Optional timeout in seconds for each git command.
 
         Returns:
@@ -677,6 +678,8 @@ class WorktreeManager:
             isolated=isolated,
             isolated_generation=isolated_generation,
             direct_worktree_nonce=direct_worktree_nonce,
+            source_lane=source_lane,
+            implementation_adoption_head=implementation_adoption_head,
             preserve_started_lane=preserve_started_lane,
         )
         with self.lock:
@@ -1104,6 +1107,8 @@ class WorktreeManager:
         isolated: bool,
         isolated_generation: int,
         direct_worktree_nonce: str | None,
+        source_lane: str | None,
+        implementation_adoption_head: str | None,
         preserve_started_lane: bool = False,
     ) -> None:
         """Validate non-I/O worktree request invariants before acquiring locks."""
@@ -1121,9 +1126,15 @@ class WorktreeManager:
             or branch_name != f"{issue_number}-auto-impl-direct-{direct_worktree_nonce}"
         ):
             raise RuntimeError("direct scope worktree nonce is invalid")
-        if preserve_started_lane and base_sha is not None:
+        if preserve_started_lane and (
+            base_sha is not None
+            or isolated
+            or source_lane != "impl"
+            or implementation_adoption_head is not None
+        ):
             raise RuntimeError(
-                "preserve_started_lane cannot be combined with a direct scope base pin"
+                "preserve_started_lane requires a non-isolated implementation lane "
+                "without adoption or a direct scope base pin"
             )
         if base_sha is not None and (
             refresh_base
