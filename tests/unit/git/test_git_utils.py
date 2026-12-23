@@ -51,6 +51,48 @@ def test_product_caller_binds_the_relocated_module() -> None:
     assert cast(Any, worker_pool).git_utils is git_utils
 
 
+def test_rebase_retries_after_refetching_missing_partial_clone_objects(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """A missing-object rebase error aborts, refetches, and retries once."""
+    calls: list[list[str]] = []
+    rebase_attempts = 0
+
+    def run(command: list[str], **kwargs: Any) -> Any:
+        nonlocal rebase_attempts
+        del kwargs
+        calls.append(command)
+        if command[:2] == ["git", "ls-files"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:2] == ["git", "rebase"] and "--force-rebase" in command:
+            rebase_attempts += 1
+            if rebase_attempts == 1:
+                raise subprocess.CalledProcessError(
+                    1,
+                    command,
+                    stderr="error: invalid object 100644 deadbeef for 'tests/test_config.py'",
+                )
+        if command[:3] == ["git", "fetch", "--refetch"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(git_utils, "run", run)
+
+    assert (
+        git_utils.rebase_worktree_onto(
+            tmp_path,
+            base_sha="a" * 40,
+            timeout=10,
+        )
+        is True
+    )
+    assert rebase_attempts == 2
+    fetch_calls = [command for command in calls if "--refetch" in command]
+    assert fetch_calls
+    assert fetch_calls[0][-1] == "a" * 40
+    assert any(command[:3] == ["git", "rebase", "--abort"] for command in calls)
+
+
 def test_git_utils_does_not_import_the_product_layer() -> None:
     """Verify importing the module loads no automation module in a clean process."""
     code = (

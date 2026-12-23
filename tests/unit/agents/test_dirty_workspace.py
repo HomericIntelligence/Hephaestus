@@ -101,6 +101,34 @@ def test_dirty_source_workspace_accepts_an_empty_informational_scope(tmp_path: P
     assert validate_workspace_binding(binding) == path
 
 
+def test_stable_issue_branch_dirty_claim_round_trips_and_validates(tmp_path: Path) -> None:
+    """A dirty continuation accepts the legacy stable issue branch."""
+    claim = replace(_claim(), branch="12-auto-impl")
+    assert DirtyDirectClaim.from_dict(claim.to_dict()) == claim
+
+    repo, revision = _repository(tmp_path)
+    path = tmp_path / "auto-12-impl"
+    _git(repo, "worktree", "add", "-b", claim.branch, str(path), revision)
+    (path / "tracked.txt").write_text("pending\n")
+    binding = replace(
+        WorkspaceBinding.source(
+            cwd=path,
+            reusable_root=repo,
+            repository="example/project",
+            ownership_key="example/project:12:impl",
+            item_number=12,
+            lane=SourceLane.IMPLEMENTATION,
+            revision=revision,
+            generation=2,
+            detached=False,
+        ),
+        schema_version=2,
+        dirty_claim=replace(claim, reservation_base_sha=revision),
+    )
+
+    assert validate_workspace_binding(binding) == path
+
+
 def test_dirty_workspace_accepted_after_round_trip_through_json(tmp_path: Path) -> None:
     """A deserialized dirty binding works without a process-local permit."""
     path, binding = _dirty_source_binding(tmp_path)

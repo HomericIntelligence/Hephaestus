@@ -419,12 +419,18 @@ def _classify_github_failure(error: BaseException, *, now_epoch: float) -> tuple
             else 60.0
         )
         return "github_unavailable", delay
+    if any(isinstance(item, CommentJournalReadError) for item in chain):
+        return "comment_journal_read_error", 1.0
     if any(isinstance(item, subprocess.CalledProcessError) for item in chain):
         return "github_cli_error", 1.0
     if any(isinstance(item, (subprocess.TimeoutExpired, _GitLockTimeoutError)) for item in chain):
         return "github_timeout", 1.0
-    if any(isinstance(item, CommentJournalReadError) for item in chain):
-        return "comment_journal_read_error", 1.0
+    transient_strict_pr = {
+        "strict pr absence read failed",
+        "strict pr creation outcome is ambiguous",
+    }
+    if any(str(item).casefold() in transient_strict_pr for item in chain):
+        return "github_unavailable", 60.0
     return None
 
 

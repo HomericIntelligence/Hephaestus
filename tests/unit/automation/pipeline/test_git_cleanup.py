@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1289,6 +1290,162 @@ def test_remove_worktree_rejects_rebound_valid_path_symlink(tmp_path: Path) -> N
     assert result.error == "worktree cleanup identity is invalid"
     assert redirected_root.exists()
     git_run.assert_not_called()
+
+
+def test_remove_worktree_retry_removes_partial_directory_without_git_link(
+    tmp_path: Path,
+) -> None:
+    """A timed-out removal leaves a partial directory that cleanup can finish."""
+    (tmp_path / ".git").mkdir()
+    worktree = tmp_path / "issue-7"
+    worktree.mkdir()
+    (worktree / "leftover.txt").write_text("partial\n", encoding="utf-8")
+
+    def run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        if command[:2] == ["git", "status"]:
+            raise subprocess.CalledProcessError(
+                128, command, stderr="fatal: not a git repository\n"
+            )
+        return SimpleNamespace(stdout="")
+
+    with (
+        patch.object(WorktreeManager, "list_worktrees", return_value=_registered_record(worktree)),
+        patch("hephaestus.automation.pipeline.git_cleanup.run", side_effect=run) as git_run,
+    ):
+        result = run_cleanup_job(_remove_job(tmp_path, worktree))
+
+    assert result.ok is True
+    assert not worktree.exists()
+    assert any(call.args[0][:3] == ["git", "worktree", "prune"] for call in git_run.call_args_list)
+
+
+def test_remove_worktree_partial_cleanup_removes_staged_sibling(tmp_path: Path) -> None:
+    """A staged removal sibling is reaped with the partial checkout."""
+    (tmp_path / ".git").mkdir()
+    worktree = tmp_path / "issue-7"
+    worktree.mkdir()
+    (worktree / "leftover.txt").write_text("partial\n", encoding="utf-8")
+    staged = worktree.with_name(f".{worktree.name}.removing-{'a' * 32}")
+    staged.mkdir()
+    (staged / "staged.txt").write_text("staged\n", encoding="utf-8")
+
+    def run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if command[:2] == ["git", "status"]:
+            raise subprocess.CalledProcessError(
+                128, command, stderr="fatal: not a git repository\n"
+            )
+        return SimpleNamespace(stdout="")
+
+    with (
+        patch.object(WorktreeManager, "list_worktrees", return_value=_registered_record(worktree)),
+        patch("hephaestus.automation.pipeline.git_cleanup.run", side_effect=run),
+    ):
+        result = run_cleanup_job(_remove_job(tmp_path, worktree))
+
+    assert result.ok is True
+    assert not worktree.exists()
+    assert not staged.exists()
+
+
+def test_remove_worktree_partial_cleanup_ignores_unbound_staged_name(tmp_path: Path) -> None:
+    """Only a valid 32-hex staged sibling can be removed with the checkout."""
+    (tmp_path / ".git").mkdir()
+    worktree = tmp_path / "issue-7"
+    foreign = tmp_path / f".{worktree.name}.removing-not-a-receipt"
+    foreign.mkdir()
+
+    with (
+        patch.object(WorktreeManager, "list_worktrees", return_value=[]),
+        patch("hephaestus.automation.pipeline.git_cleanup.run") as git_run,
+    ):
+        result = run_cleanup_job(_remove_job(tmp_path, worktree))
+
+    assert result.ok is True
+    assert foreign.exists()
+    git_run.assert_not_called()
+
+
+def test_remove_worktree_partial_cleanup_rejects_non_directory_path(tmp_path: Path) -> None:
+    """A regular file at the managed worktree path is not reported as removed."""
+    (tmp_path / ".git").mkdir()
+    worktree = tmp_path / "issue-7"
+    worktree.write_text("partial\n", encoding="utf-8")
+
+    with (
+        patch.object(WorktreeManager, "list_worktrees", return_value=[]),
+        patch("hephaestus.automation.pipeline.git_cleanup.run") as git_run,
+    ):
+        result = run_cleanup_job(_remove_job(tmp_path, worktree))
+
+    assert result.ok is False
+    assert result.error == "partial worktree cleanup path is not a directory"
+    assert worktree.exists()
+    git_run.assert_not_called()
+
+
+def test_remove_worktree_partial_cleanup_rejects_non_directory_staged_sibling(
+    tmp_path: Path,
+) -> None:
+    """A non-directory staged sibling fails cleanup instead of being ignored."""
+    (tmp_path / ".git").mkdir()
+    worktree = tmp_path / "issue-7"
+    worktree.mkdir()
+    (worktree / "leftover.txt").write_text("partial\n", encoding="utf-8")
+    staged = worktree.with_name(f".{worktree.name}.removing-{'a' * 32}")
+    staged.write_text("unexpected\n", encoding="utf-8")
+
+    with (
+        patch.object(WorktreeManager, "list_worktrees", return_value=[]),
+        patch("hephaestus.automation.pipeline.git_cleanup.run") as git_run,
+    ):
+        result = run_cleanup_job(_remove_job(tmp_path, worktree))
+
+    assert result.ok is False
+    assert result.error == "partial worktree cleanup found a non-directory staged path"
+    assert staged.exists()
+    git_run.assert_not_called()
+
+
+def test_remove_worktree_absent_path_rejects_non_directory_staged_sibling(
+    tmp_path: Path,
+) -> None:
+    """An absent checkout still rejects a non-directory staged sibling."""
+    (tmp_path / ".git").mkdir()
+    worktree = tmp_path / "issue-7"
+    staged = worktree.with_name(f".{worktree.name}.removing-{'b' * 32}")
+    staged.write_text("unexpected\n", encoding="utf-8")
+
+    with (
+        patch.object(WorktreeManager, "list_worktrees", return_value=[]),
+        patch("hephaestus.automation.pipeline.git_cleanup.run") as git_run,
+    ):
+        result = run_cleanup_job(_remove_job(tmp_path, worktree))
+
+    assert result.ok is False
+    assert result.error == "partial worktree cleanup found a non-directory staged path"
+    assert staged.exists()
+    git_run.assert_not_called()
+
+
+def test_remove_worktree_partial_cleanup_does_not_swallow_timeout(tmp_path: Path) -> None:
+    """A status timeout is re-raised instead of triggering partial deletion."""
+    (tmp_path / ".git").mkdir()
+    worktree = tmp_path / "issue-7"
+    worktree.mkdir()
+
+    def run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        del command, kwargs
+        raise subprocess.TimeoutExpired(("git", "status"), 30)
+
+    with (
+        patch.object(WorktreeManager, "list_worktrees", return_value=_registered_record(worktree)),
+        patch("hephaestus.automation.pipeline.git_cleanup.run", side_effect=run),
+    ):
+        with pytest.raises(subprocess.TimeoutExpired):
+            run_cleanup_job(_remove_job(tmp_path, worktree))
+
+    assert worktree.exists()
 
 
 def test_remove_worktree_retry_releases_branch_after_checkout_is_absent(

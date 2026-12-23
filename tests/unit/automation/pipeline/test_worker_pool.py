@@ -23523,6 +23523,33 @@ def test_ordinary_review_keeps_valid_git_filenames(pool: WorkerPool, tmp_path: P
     assert result.value["changed_paths"] == [name]
 
 
+def test_dirty_claim_probe_preserves_non_direct_writer_lane(
+    pool: WorkerPool, tmp_path: Path
+) -> None:
+    """A dirty stable writer lane is not a direct claim; it stays resumable."""
+    from hephaestus.agents.workspace import SourceLane
+    from hephaestus.git.source_worktree import SourceWorkspaceManager
+    from tests.unit.automation.test_source_worktree import _repository
+
+    repo, _, head = _repository(tmp_path)
+    manager = SourceWorkspaceManager(repo, repository="repo")
+    binding = manager.prepare(1, SourceLane.IMPLEMENTATION, head, branch="1-custom")
+    (binding.cwd / "tracked.txt").write_text("dirty\n", encoding="utf-8")
+    job = GitJob(
+        repo="repo",
+        op="claim_dirty_direct_continuation",
+        timeout_s=30,
+        kwargs={"issue_number": 1, "repo_root": str(repo), "probe": True},
+    )
+
+    result = pool._git_claim_dirty_direct_continuation(job)
+
+    assert result.ok is True
+    assert result.value["dirty_direct_not_applicable"] is True
+    assert result.value["preserved_worktree"] == str(binding.cwd)
+    assert (binding.cwd / "tracked.txt").read_text(encoding="utf-8") == "dirty\n"
+
+
 def test_dirty_codex_adapter_retains_consumed_lease_through_close(
     pool: WorkerPool, tmp_path: Path
 ) -> None:

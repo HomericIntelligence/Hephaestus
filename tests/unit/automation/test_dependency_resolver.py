@@ -74,6 +74,15 @@ class TestDependencyResolver:
 
         assert resolver.graph.get_dependencies(123) == [100]
 
+    def test_add_issue_ignores_self_dependency(self) -> None:
+        """A self-reference cannot create a dependency cycle."""
+        resolver = DependencyResolver()
+
+        issue = IssueInfo(number=123, title="Self", dependencies=[123, 100])
+        resolver.add_issue(issue)
+
+        assert resolver.graph.get_dependencies(123) == [100]
+
     def test_detect_cycles_no_cycle(self) -> None:
         """Test cycle detection with no cycles."""
         resolver = DependencyResolver()

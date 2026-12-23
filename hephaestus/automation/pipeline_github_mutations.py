@@ -4,6 +4,7 @@ import subprocess
 import hephaestus.git.runtime as git_runtime
 from hephaestus.automation.github_api import prs as github_prs
 from hephaestus.automation.operation_deadlines import operation_deadline_after
+from hephaestus.git.gh.client import GitHubUnavailableError
 
 from .pipeline_github_merge_mutations import PipelineGitHubMergeMutations
 from .pipeline_github_transport import (
@@ -161,7 +162,7 @@ class PipelineGitHubMutations(PipelineGitHubMergeMutations):
                 raise
             # A failed create can still have reached GitHub. Never adopt its result.
             self._require_strict_pr_absence(issue_number, branch)
-            raise RuntimeError("strict PR creation outcome is ambiguous") from None
+            raise GitHubUnavailableError("strict PR creation outcome is ambiguous") from None
 
     def _require_strict_pr_absence(self, issue_number: int, branch: str) -> None:
         """Reject reuse using a fresh complete branch and issue read."""
@@ -169,7 +170,7 @@ class PipelineGitHubMutations(PipelineGitHubMergeMutations):
             branches = self.open_prs_for_branch(branch)
             issue_pr = self.find_pr_for_issue(issue_number)
         except (subprocess.SubprocessError, OSError, RuntimeError, ValueError, TypeError):
-            raise RuntimeError("strict PR absence read failed") from None
+            raise GitHubUnavailableError("strict PR absence read failed") from None
         if branches or issue_pr is not None:
             raise RuntimeError("strict PR absence violated by an existing open PR")
 
@@ -213,13 +214,13 @@ class PipelineGitHubMutations(PipelineGitHubMergeMutations):
         if strict_absence and (
             not isinstance(raw_output, str) or getattr(result, "returncode", 0) != 0
         ):
-            raise RuntimeError("strict PR creation outcome is ambiguous")
+            raise GitHubUnavailableError("strict PR creation outcome is ambiguous")
         output = raw_output.strip()
         match = re.search(r"/pull/(\d+)", output)
         if match:
             return int(match.group(1))
         if strict_absence:
-            raise RuntimeError("strict PR creation outcome is ambiguous")
+            raise GitHubUnavailableError("strict PR creation outcome is ambiguous")
         logger.error("Failed to parse PR number from gh pr create output: %r", raw_output)
         raise RuntimeError(f"Failed to parse PR number from gh pr create output: {raw_output!r}")
 

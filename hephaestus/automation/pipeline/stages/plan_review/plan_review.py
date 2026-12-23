@@ -120,7 +120,11 @@ from hephaestus.automation.plan_review_session import (
     decomposition_generation_session_key,
     decomposition_review_session_key,
 )
-from hephaestus.automation.prompts._shared import fence_content
+from hephaestus.automation.prompts._shared import (
+    bounded_prompt_field as _bounded_prompt_field,
+    fence_content,
+    is_prompt_size_failure,
+)
 from hephaestus.automation.prompts.planning import (
     get_plan_decomposition_prompt,
     get_plan_decomposition_review_prompt,
@@ -332,6 +336,17 @@ _PLAN_FEEDBACK_INTEGRATED = "plan_feedback_integrated"
 #: Bounds the in-stage ERROR retry loop without burning ``plan_review_iter``
 #: or stamping labels (#911). Reset whenever a real verdict arrives.
 REVIEW_ERROR_RETRY_CAP = 2
+
+#: Payload key: an amend job that failed and needs a bounded retry instead of
+#: re-entering the review panel with the previous completed verdict.
+_AMEND_JOB_INFLIGHT = "_amend_job_inflight"
+_AMEND_JOB_ERROR = "amend_job_error"
+_AMEND_COMPACT_PROMPT = "amend_compact_prompt"
+_REVIEW_COMPACT_PROMPT = "review_compact_prompt"
+_AMEND_PUBLICATION_APPLIED = "_amend_publication_applied"
+_AMEND_PUBLICATION_PENDING = "_amend_publication_pending"
+_PROMPT_FIELD_CHAR_LIMIT = 60_000
+_COMPACT_PROMPT_FIELD_CHAR_LIMIT = 16_000
 
 #: Max bounded verdict-clarification re-asks for one reviewer response that
 #: carries review text but no final verdict field (#3823). Each re-ask
@@ -674,7 +689,9 @@ def _missing_plan_admission_outcome(
             "forcing a new planning epoch",
             item.issue,
         )
-        return StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+        return _clear_stale_failback_marker(
+            item, StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+        )
     item.payload.pop("plan_text", None)
     item.payload.pop("plan_revision", None)
     item.payload.pop(_REVIEWED_PLAN_COMMENT_BODY, None)
@@ -683,7 +700,7 @@ def _missing_plan_admission_outcome(
         "plan_review:%d: canonical plan missing at admission; replanning",
         item.issue,
     )
-    return StageOutcome(Disposition.FAIL_BACK, "plan_missing")
+    return _clear_stale_failback_marker(item, StageOutcome(Disposition.FAIL_BACK, "plan_missing"))
 
 
 def _finalized_plan_admission_outcome(
@@ -1181,10 +1198,12 @@ def _restart_review_conversation(item: WorkItem, ctx: StageContext) -> StageOutc
         return StageOutcome(Disposition.FINISH_FAIL, "no issue number")
     failure = _reviewer_failure(item, "review-session-lost")
     if failure.disposition is Disposition.FINISH_FAIL:
-        return failure
+        return _clear_stale_failback_marker(item, failure)
     snapshot = journal_snapshot(reconcile_plan_journal(item.issue, ctx.artifact_journal))
     if not snapshot.current_plan:
-        return StageOutcome(Disposition.FAIL_BACK, "plan_missing")
+        return _clear_stale_failback_marker(
+            item, StageOutcome(Disposition.FAIL_BACK, "plan_missing")
+        )
     item.payload["plan_text"] = snapshot.current_plan
     item.payload["plan_revision"] = snapshot.revision
     item.payload[_REVIEWED_PLAN_COMMENT_BODY] = snapshot.current_plan_body
@@ -1200,7 +1219,7 @@ def _restart_review_conversation(item: WorkItem, ctx: StageContext) -> StageOutc
         has_prior_review=True,
     )
     if outcome is not None:
-        return outcome
+        return _clear_stale_failback_marker(item, outcome)
     item.payload.pop("review_session_error", None)
     item.payload.pop("review_verdict", None)
     item.payload.pop("accepted_plan_review", None)
@@ -1346,36 +1365,54 @@ def _record_review_value(item: WorkItem, value: object, ctx: StageContext) -> No
 def _record_amendment_value(item: WorkItem, plan_text: str, ctx: StageContext) -> None:
     """Publish an amended plan and append its durable handoff artifact."""
     assert item.issue is not None  # noqa: S101 - caller validates issue
-    publication = publish_plan_revision(
-        item.issue, plan_text, ctx.artifact_journal, require_change=True
-    )
-    item.payload["plan_text"] = publication.plan
-    item.payload["plan_revision"] = publication.revision
-    # A new canonical plan starts a complete new review panel.
-    _clear_panel_round(item)
-    if publication.canonical_body:
-        item.payload[_REVIEWED_PLAN_COMMENT_BODY] = publication.canonical_body
-    cycle_id = str(item.payload.get("plan_review_cycle_id") or "")
-    if ctx.plan_review_sessions is not None and cycle_id:
-        ctx.plan_review_sessions.append_artifact(
-            cycle_id,
-            kind="amendment",
-            content=publication.plan,
-            round_index=int(item.payload.get("review_round") or 0),
-            plan_revision=publication.revision,
-            plan_fingerprint=plan_fingerprint(publication.plan),
+    if not item.payload.get(_AMEND_PUBLICATION_APPLIED):
+        candidate_fingerprint = plan_fingerprint(plan_text)
+        pending = item.payload.get(_AMEND_PUBLICATION_PENDING)
+        resume_publication = (
+            isinstance(pending, dict) and pending.get("fingerprint") == candidate_fingerprint
         )
-    if publication.is_stuck:
-        logger.warning(
-            "plan_review:%s: planning made no progress: %s",
+        item.payload[_AMEND_PUBLICATION_PENDING] = {"fingerprint": candidate_fingerprint}
+        publication = publish_plan_revision(
             item.issue,
-            publication.no_progress_reason,
+            plan_text,
+            ctx.artifact_journal,
+            require_change=True,
+            resume_publication=resume_publication,
         )
-        item.payload["no_progress_reason"] = publication.no_progress_reason
-        return
+        item.payload["plan_text"] = publication.plan
+        item.payload["plan_revision"] = publication.revision
+        item.payload.pop("amend_error_retries", None)
+        item.payload.pop(_AMEND_COMPACT_PROMPT, None)
+        item.payload.pop(_REVIEW_COMPACT_PROMPT, None)
+        # A new canonical plan starts a complete new review panel.
+        _clear_panel_round(item)
+        if publication.canonical_body:
+            item.payload[_REVIEWED_PLAN_COMMENT_BODY] = publication.canonical_body
+        cycle_id = str(item.payload.get("plan_review_cycle_id") or "")
+        if ctx.plan_review_sessions is not None and cycle_id:
+            ctx.plan_review_sessions.append_artifact(
+                cycle_id,
+                kind="amendment",
+                content=publication.plan,
+                round_index=int(item.payload.get("review_round") or 0),
+                plan_revision=publication.revision,
+                plan_fingerprint=plan_fingerprint(publication.plan),
+            )
+        if publication.is_stuck:
+            logger.warning(
+                "plan_review:%s: planning made no progress: %s",
+                item.issue,
+                publication.no_progress_reason,
+            )
+            item.payload["no_progress_reason"] = publication.no_progress_reason
+            item.payload.pop(_AMEND_PUBLICATION_PENDING, None)
+            return
+        item.payload[_AMEND_PUBLICATION_APPLIED] = True
     add, remove = enter_planning_transition()
     ctx.github.edit_labels(item.issue, add=add, remove=remove)
     item.payload["needs_plan_transition_pending"] = True
+    item.payload.pop(_AMEND_PUBLICATION_APPLIED, None)
+    item.payload.pop(_AMEND_PUBLICATION_PENDING, None)
     item.payload.pop("no_progress_reason", None)
 
 
@@ -1418,6 +1455,115 @@ def _record_feedback_value(item: WorkItem, plan_text: str, ctx: StageContext) ->
             plan_revision=int(item.payload.get("plan_revision") or 1),
             plan_fingerprint=plan_fingerprint(plan_text),
         )
+
+
+def _prompt_field(item: WorkItem, value: object) -> str:
+    """Bound one untrusted prompt field using the item's compact retry mode."""
+    limit = (
+        _COMPACT_PROMPT_FIELD_CHAR_LIMIT
+        if item.payload.get(_AMEND_COMPACT_PROMPT)
+        else _PROMPT_FIELD_CHAR_LIMIT
+    )
+    return _bounded_prompt_field(value, limit=limit)
+
+
+def _review_prompt_field(item: WorkItem, value: object) -> str:
+    """Bound one reviewer prompt field with the review compact retry limit."""
+    limit = (
+        _COMPACT_PROMPT_FIELD_CHAR_LIMIT
+        if item.payload.get(_REVIEW_COMPACT_PROMPT)
+        else _PROMPT_FIELD_CHAR_LIMIT
+    )
+    return _bounded_prompt_field(value, limit=limit)
+
+
+def _clear_stale_failback_marker(item: WorkItem, outcome: StageOutcome) -> StageOutcome:
+    """Drop a stale-plan marker only when the item leaves this review cycle."""
+    if outcome.disposition is not Disposition.RETRY:
+        item.payload.pop("stale_plan_recheck", None)
+    return outcome
+
+
+def _bounded_decomposition_sequence(item: WorkItem, value: object) -> object:
+    """Bound one decomposition manifest or layer sequence for prompts."""
+    if not isinstance(value, (list, tuple)):
+        return value
+    limit = (
+        _COMPACT_PROMPT_FIELD_CHAR_LIMIT
+        if item.payload.get(_REVIEW_COMPACT_PROMPT)
+        else _PROMPT_FIELD_CHAR_LIMIT
+    )
+    max_items = 200
+    result: list[object] = []
+    for entry in value[:max_items]:
+        if isinstance(entry, str):
+            result.append(_bounded_prompt_field(entry, limit=min(limit, 4_000)))
+        elif isinstance(entry, dict):
+            result.append(
+                {
+                    key: (
+                        _bounded_prompt_field(entry_value, limit=min(limit, 4_000))
+                        if isinstance(entry_value, str)
+                        else entry_value
+                    )
+                    for key, entry_value in entry.items()
+                }
+            )
+        elif isinstance(entry, (list, tuple)):
+            result.append(
+                [
+                    (
+                        _bounded_prompt_field(nested, limit=min(limit, 4_000))
+                        if isinstance(nested, str)
+                        else nested
+                    )
+                    for nested in entry[:max_items]
+                ]
+            )
+        else:
+            result.append(entry)
+    return result
+
+
+def _reset_planner_amend_session(item: WorkItem) -> None:
+    """Forget the planner conversation after an amend failure.
+
+    The amended plan is restored from the journal on the next turn, while a
+    prior provider transcript may carry the overflowing context that caused
+    the failure.
+    """
+    item.session_ids.pop(AGENT_PLANNER, None)
+    item.session_bindings.pop(AGENT_PLANNER, None)
+
+
+def _amend_failure_outcome(item: WorkItem) -> StageOutcome:
+    """Retry a failed amend job without charging a review round."""
+    detail = str(item.payload.pop(_AMEND_JOB_ERROR, "") or "amend agent failed")
+    retries = int(item.payload.get("amend_error_retries", 0)) + 1
+    item.payload["amend_error_retries"] = retries
+    if retries > REVIEW_ERROR_RETRY_CAP:
+        logger.error(
+            "plan_review:%s: amend failures exhausted: %s",
+            item.issue,
+            detail,
+        )
+        return StageOutcome(
+            Disposition.FINISH_FAIL,
+            f"amend error retries exhausted ({detail[:400]})",
+        )
+    logger.warning(
+        "plan_review:%s: amend failed: %s; retry %d/%d",
+        item.issue,
+        detail,
+        retries,
+        REVIEW_ERROR_RETRY_CAP,
+    )
+    item.state = "AMEND_WAIT"
+    item.payload["retry_delay_s"] = float(2 ** (retries - 1))
+    return StageOutcome(
+        Disposition.RETRY,
+        f"amend failed: {detail[:400]}; retry {retries}/{REVIEW_ERROR_RETRY_CAP}",
+    )
 
 
 def build_amend_prompt(
@@ -1665,6 +1811,8 @@ class PlanReviewStage(Stage):
         if not item.issue:
             return StageOutcome(Disposition.FINISH_FAIL, "no issue number")
 
+        if _AMEND_JOB_ERROR in item.payload:
+            return _amend_failure_outcome(item)
         if item.payload.get("review_session_error") == "review-session-lost":
             recovery_outcome = _restart_review_conversation(item, ctx)
             if recovery_outcome is not None:
@@ -1735,7 +1883,9 @@ class PlanReviewStage(Stage):
                     cause="canonical_plan_changed",
                 )
                 _clear_panel_round(item)
-                return StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+                return _clear_stale_failback_marker(
+                    item, StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+                )
         try:
             if isinstance(raw_state, dict):
                 panel = ReviewPanel.resume(raw_state, policy=policy, source=source)
@@ -1870,7 +2020,9 @@ class PlanReviewStage(Stage):
         current_source = _panel_current_source(item, ctx)
         if current_source.content_digest != source.content_digest:
             _clear_panel_round(item)
-            return StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+            return _clear_stale_failback_marker(
+                item, StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+            )
         return self._panel_aggregate_job(item, ctx, policy, request)
 
     def _panel_apply_result(  # noqa: C901 - participant and aggregate results share bounds
@@ -1890,6 +2042,18 @@ class PlanReviewStage(Stage):
         stream_key = str(current.get("stream_key") or "")
         store = ctx.plan_review_sessions
         if failure is not None:
+            failure_error = failure.get("error") if isinstance(failure, dict) else failure
+            if is_prompt_size_failure(failure_error):
+                item.payload[_REVIEW_COMPACT_PROMPT] = True
+                if store is not None and stream_key:
+                    try:
+                        store.mark_stream_recovery_required(stream_key)
+                    except (KeyError, ValueError, PlanReviewSessionLostError) as exc:
+                        logger.warning(
+                            "plan_review:%s: could not reset oversized panel stream: %s",
+                            item.issue,
+                            type(exc).__name__,
+                        )
             failure_class = (
                 str(failure.get("class") or "agent_job_failed")
                 if isinstance(failure, dict)
@@ -2176,18 +2340,24 @@ class PlanReviewStage(Stage):
             prompt_kwargs={
                 "issue_number": item.issue,
                 "issue_title": item.payload.get("issue_title", ""),
-                "issue_body": item.payload.get("issue_body", ""),
-                "plan_text": item.payload.get("plan_text", ""),
-                "learnings": item.payload.get("learnings", ""),
+                "issue_body": _review_prompt_field(item, item.payload.get("issue_body", "")),
+                "plan_text": _review_prompt_field(item, item.payload.get("plan_text", "")),
+                "learnings": _review_prompt_field(item, item.payload.get("learnings", "")),
                 "iteration": int(item.payload.get("review_round") or 0),
-                "prior_review": item.payload.get("prior_review") or None,
-                "advise_findings": item.payload.get("advise_findings", ""),
+                "prior_review": (
+                    _review_prompt_field(item, item.payload.get("prior_review"))
+                    if item.payload.get("prior_review")
+                    else None
+                ),
+                "advise_findings": _review_prompt_field(
+                    item, item.payload.get("advise_findings", "")
+                ),
                 "plan_history": "",
                 "planning_cycle_id": str(item.payload.get("plan_review_cycle_id") or ""),
                 "reviewer_session_id": session_id or "pending",
                 "plan_revision": int(item.payload.get("plan_revision") or 1),
                 "plan_fingerprint": plan_fingerprint(str(item.payload.get("plan_text") or "")),
-                "review_transcript": transcript,
+                "review_transcript": _review_prompt_field(item, transcript),
             },
             descr=f"panel-participant-{request.slot.slot_key}",
         )
@@ -2257,13 +2427,21 @@ class PlanReviewStage(Stage):
             prompt_kwargs={
                 "issue_number": item.issue,
                 "issue_title": item.payload.get("issue_title", ""),
-                "issue_body": item.payload.get("issue_body", ""),
-                "plan_text": item.payload.get("plan_text", ""),
-                "learnings": item.payload.get("learnings", ""),
+                "issue_body": _review_prompt_field(item, item.payload.get("issue_body", "")),
+                "plan_text": _review_prompt_field(item, item.payload.get("plan_text", "")),
+                "learnings": _review_prompt_field(item, item.payload.get("learnings", "")),
                 "iteration": int(item.payload.get("review_round") or 0),
-                "prior_review": item.payload.get("prior_review") or None,
-                "participant_reviews": [result.raw_text for result in request.participants],
-                "advise_findings": item.payload.get("advise_findings", ""),
+                "prior_review": (
+                    _review_prompt_field(item, item.payload.get("prior_review"))
+                    if item.payload.get("prior_review")
+                    else None
+                ),
+                "participant_reviews": [
+                    _review_prompt_field(item, result.raw_text) for result in request.participants
+                ],
+                "advise_findings": _review_prompt_field(
+                    item, item.payload.get("advise_findings", "")
+                ),
                 "plan_history": "",
                 "context": request.context,
                 "plan_revision": int(item.payload.get("plan_revision") or 1),
@@ -2271,7 +2449,9 @@ class PlanReviewStage(Stage):
                 "verdict_followup": clarification > 0,
                 "verdict_followup_attempt": clarification,
                 "verdict_followup_attempts": REVIEW_VERDICT_CLARIFICATION_ATTEMPTS,
-                "invalid_review": str(item.payload.get("unclassified_review_text") or ""),
+                "invalid_review": _review_prompt_field(
+                    item, str(item.payload.get("unclassified_review_text") or "")
+                ),
             },
             descr="panel-aggregate",
         )
@@ -2602,15 +2782,21 @@ class PlanReviewStage(Stage):
             prompt_kwargs={
                 "issue_number": item.issue,
                 "issue_title": item.payload.get("issue_title", ""),
-                "issue_body": item.payload.get("issue_body", ""),
-                "plan_text": item.payload.get("plan_text", ""),
+                "issue_body": _review_prompt_field(item, item.payload.get("issue_body", "")),
+                "plan_text": _review_prompt_field(item, item.payload.get("plan_text", "")),
                 # Populated from the payload when present; wiring the
                 # legacy capture_planner_learnings step into the pipeline
                 # is deferred to the coordinator slice (#1817).
-                "learnings": item.payload.get("learnings", ""),
+                "learnings": _review_prompt_field(item, item.payload.get("learnings", "")),
                 "iteration": round_index,
-                "prior_review": item.payload.get("prior_review") or None,
-                "advise_findings": item.payload.get("advise_findings", ""),
+                "prior_review": (
+                    _review_prompt_field(item, item.payload.get("prior_review"))
+                    if item.payload.get("prior_review")
+                    else None
+                ),
+                "advise_findings": _review_prompt_field(
+                    item, item.payload.get("advise_findings", "")
+                ),
                 # The reviewer already receives the complete current plan
                 # and direct prior critique; superseded journal entries
                 # would only duplicate stale feedback.
@@ -2621,10 +2807,13 @@ class PlanReviewStage(Stage):
                 ),
                 "plan_revision": int(item.payload.get("plan_revision") or 1),
                 "plan_fingerprint": plan_fingerprint(str(item.payload.get("plan_text") or "")),
-                "review_transcript": (
-                    str(item.payload.get("unclassified_review_text") or "")
-                    if verdict_followup
-                    else transcript
+                "review_transcript": _review_prompt_field(
+                    item,
+                    (
+                        str(item.payload.get("unclassified_review_text") or "")
+                        if verdict_followup
+                        else transcript
+                    ),
                 ),
                 "verdict_followup": verdict_followup,
                 "verdict_followup_attempt": clarification_attempt,
@@ -2760,7 +2949,7 @@ class PlanReviewStage(Stage):
         verdict = review.verdict
 
         if identity_outcome := self._review_identity_outcome(item, ctx, review):
-            return identity_outcome
+            return _clear_stale_failback_marker(item, identity_outcome)
         if review.charged_round is None:
             round_done = int(item.payload.get("review_round", 0)) + 1
             review = replace(review, charged_round=round_done)
@@ -2781,7 +2970,7 @@ class PlanReviewStage(Stage):
             item.payload["accepted_plan_review"] = review
             emit_panel_publication(ctx, stage=STAGE_PLAN_REVIEW, result="ok")
         if identity_outcome := self._review_identity_outcome(item, ctx, review):
-            return identity_outcome
+            return _clear_stale_failback_marker(item, identity_outcome)
 
         if verdict.is_go:
             return self._complete_go_with_feedback(item, ctx, review, issue_number)
@@ -2816,6 +3005,10 @@ class PlanReviewStage(Stage):
         assert item.issue is not None  # noqa: S101 - the stage validates the issue
         logger.info("plan_review:%d: requesting amend job", item.issue)
         workspace = planning_source_workspace_binding(item, ctx)
+        _clear_panel_round(item)
+        item.payload.pop("accepted_plan_review", None)
+        item.payload.pop("review_verdict", None)
+        item.payload[_AMEND_JOB_INFLIGHT] = True
         job = AgentJob(
             repo=item.repo,
             issue=item.issue,
@@ -2847,10 +3040,12 @@ class PlanReviewStage(Stage):
             prompt_kwargs={
                 "issue_number": item.issue,
                 "issue_title": item.payload.get("issue_title", ""),
-                "issue_body": item.payload.get("issue_body", ""),
-                "advise_findings": item.payload.get("advise_findings", ""),
-                "prior_review": item.payload.get("prior_review", ""),
-                "plan_history": _plan_history(ctx.artifact_journal.issue_comments(item.issue)),
+                "issue_body": _prompt_field(item, item.payload.get("issue_body", "")),
+                "advise_findings": _prompt_field(item, item.payload.get("advise_findings", "")),
+                "prior_review": _prompt_field(item, item.payload.get("prior_review", "")),
+                "plan_history": _prompt_field(
+                    item, _plan_history(ctx.artifact_journal.issue_comments(item.issue))
+                ),
             },
             descr="amend",
         )
@@ -2902,10 +3097,12 @@ class PlanReviewStage(Stage):
             prompt_kwargs={
                 "issue_number": item.issue,
                 "issue_title": item.payload.get("issue_title", ""),
-                "issue_body": item.payload.get("issue_body", ""),
-                "advise_findings": item.payload.get("advise_findings", ""),
-                "prior_review": item.payload.get(_PLAN_REVIEW_FINDINGS, ""),
-                "plan_history": _plan_history(ctx.artifact_journal.issue_comments(item.issue)),
+                "issue_body": _prompt_field(item, item.payload.get("issue_body", "")),
+                "advise_findings": _prompt_field(item, item.payload.get("advise_findings", "")),
+                "prior_review": _prompt_field(item, item.payload.get(_PLAN_REVIEW_FINDINGS, "")),
+                "plan_history": _prompt_field(
+                    item, _plan_history(ctx.artifact_journal.issue_comments(item.issue))
+                ),
             },
             descr="feedback-integrate",
         )
@@ -2921,13 +3118,14 @@ class PlanReviewStage(Stage):
         verdict = review.verdict
 
         # A stale-plan recheck NO-GO means the accepted plan no longer
-        # applies to the current tree. The plan is amended against the
-        # current tree under the ordinary NOGO rules: a human is never asked
-        # to resolve tree drift that the planner can re-plan.
-        if item.payload.pop("stale_plan_recheck", None) is not None:
+        # applies to the current tree. Re-enter the planning stage for a
+        # fresh plan instead of spending amendment rounds on an obsolete
+        # plan body.
+        stale_plan_recheck = item.payload.get("stale_plan_recheck") is not None
+        if stale_plan_recheck:
             logger.warning(
                 "plan_review:%d: stale-plan recheck failed (%s); re-planning "
-                "the accepted plan against the current tree",
+                "a fresh plan against the current tree",
                 item.issue,
                 verdict.verdict,
             )
@@ -2944,7 +3142,21 @@ class PlanReviewStage(Stage):
         ):
             return StageOutcome(Disposition.RETRY, "plan-no-go label was not confirmed")
         if identity_outcome := self._review_identity_outcome(item, ctx, review):
-            return identity_outcome
+            return _clear_stale_failback_marker(item, identity_outcome)
+        if stale_plan_recheck:
+            item.payload.pop("stale_plan_recheck", None)
+            _complete_review_cycle(item, ctx)
+            cycles = item.attempts.get("plan_cycles", 0) + 1
+            item.attempts["plan_cycles"] = cycles
+            if cycles >= ctx.budget("plan_cycles"):
+                logger.error(
+                    "plan_review:%d: plan_cycles exhausted (%d/%d)",
+                    item.issue,
+                    cycles,
+                    ctx.budget("plan_cycles"),
+                )
+                return StageOutcome(Disposition.FAIL_BACK, "plan_cycles_exhausted")
+            return StageOutcome(Disposition.FAIL_BACK, "nogo")
 
         # NOGO: amend within the cycle-relative budget.
         budget_iter = ctx.budget("plan_review_iter")
@@ -3143,16 +3355,22 @@ class PlanReviewStage(Stage):
             prompt_kwargs={
                 "issue_number": item.issue,
                 "issue_title": item.payload.get("issue_title", ""),
-                "issue_body": item.payload.get("issue_body", ""),
-                "plan_text": plan_text,
-                "requirement_manifest": intent.requirement_manifest,
-                "finding_manifest": intent.finding_manifest,
+                "issue_body": _review_prompt_field(item, item.payload.get("issue_body", "")),
+                "plan_text": _review_prompt_field(item, plan_text),
+                "requirement_manifest": _bounded_decomposition_sequence(
+                    item, intent.requirement_manifest
+                ),
+                "finding_manifest": _bounded_decomposition_sequence(item, intent.finding_manifest),
                 "requirements_epoch": epoch,
                 "source_plan_revision": intent.source_plan_revision,
                 "source_plan_fingerprint": intent.source_plan_fingerprint,
                 "rejected_draft_digest": str(item.payload.get(_DECOMP_REJECTED_KEY) or ""),
-                "validation_errors": item.payload.get(_DECOMP_ERRORS_KEY, ()),
-                "review_findings": str(item.payload.get(_DECOMP_FINDINGS_KEY) or ""),
+                "validation_errors": _bounded_decomposition_sequence(
+                    item, item.payload.get(_DECOMP_ERRORS_KEY, ())
+                ),
+                "review_findings": _review_prompt_field(
+                    item, str(item.payload.get(_DECOMP_FINDINGS_KEY) or "")
+                ),
             },
             descr="decompose",
         )
@@ -3281,16 +3499,18 @@ class PlanReviewStage(Stage):
             prompt_kwargs={
                 "issue_number": item.issue,
                 "issue_title": item.payload.get("issue_title", ""),
-                "plan_text": complete_current_plan_context(comments),
+                "plan_text": _review_prompt_field(item, complete_current_plan_context(comments)),
                 "draft_digest": digest,
-                "tree_json": _tree_json(units),
-                "requirement_manifest": (
-                    intent.requirement_manifest if isinstance(intent, DecompositionIntent) else []
+                "tree_json": _review_prompt_field(item, _tree_json(units)),
+                "requirement_manifest": _bounded_decomposition_sequence(
+                    item,
+                    intent.requirement_manifest if isinstance(intent, DecompositionIntent) else [],
                 ),
-                "finding_manifest": (
-                    intent.finding_manifest if isinstance(intent, DecompositionIntent) else []
+                "finding_manifest": _bounded_decomposition_sequence(
+                    item,
+                    intent.finding_manifest if isinstance(intent, DecompositionIntent) else [],
                 ),
-                "layers": layers,
+                "layers": _bounded_decomposition_sequence(item, layers),
             },
             descr="decomposition review",
         )
@@ -3620,7 +3840,7 @@ class PlanReviewStage(Stage):
         ):
             return StageOutcome(Disposition.RETRY, "plan-go label was not confirmed")
         if identity_outcome := self._review_identity_outcome(item, ctx, review):
-            return identity_outcome
+            return _clear_stale_failback_marker(item, identity_outcome)
         _complete_review_cycle(item, ctx)
         # Keep the recheck marker for the GO-to-implementation handoff. It is
         # the within-run, plan-identity-keyed suppression that prevents the
@@ -3692,6 +3912,23 @@ class PlanReviewStage(Stage):
                 return
             item.payload[_PANEL_RAW_KEY] = result.value if isinstance(result.value, str) else ""
             return
+        amend_job = bool(item.payload.pop(_AMEND_JOB_INFLIGHT, False))
+        if amend_job and not result.ok:
+            reason = _safe_agent_failure_reason(result.error)
+            cause = bounded_pipeline_diagnostic(result.error or "", limit=500)
+            detail = cause if reason == "agent job failed" and cause else reason
+            if cause and cause != detail:
+                detail = f"{detail} ({cause})"
+            logger.error(
+                "plan_review:%s: amend agent failed due to %s; retrying amend",
+                item.issue,
+                detail,
+            )
+            if is_prompt_size_failure(result.error):
+                item.payload[_AMEND_COMPACT_PROMPT] = True
+            _reset_planner_amend_session(item)
+            item.payload[_AMEND_JOB_ERROR] = bounded_pipeline_diagnostic(detail, limit=500)
+            return
         if (
             not result.ok
             and result.pre_agent_failure
@@ -3706,6 +3943,10 @@ class PlanReviewStage(Stage):
         if _checkpoint_review_identity(item, result, ctx):
             return
         if not result.ok:
+            if is_prompt_size_failure(result.error):
+                item.payload[_REVIEW_COMPACT_PROMPT] = True
+                if item.state == REVIEW_WAIT:
+                    item.payload["review_session_error"] = "review-session-lost"
             reason = _safe_agent_failure_reason(result.error)
             cause = bounded_pipeline_diagnostic(result.error or "", limit=500)
             if reason == "agent job failed" and cause:

@@ -1052,7 +1052,7 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
                 self._run_item(item)
             self._drain_pending_handoffs()
 
-    def _run_item(self, item: ct.WorkItem) -> None:
+    def _run_item(self, item: ct.WorkItem) -> None:  # noqa: C901
         """Drive one item: on_enter, then step until ct.JobRequest or outcome.
 
         Per-item try/except — a poisoned item routes to finished(fail) and
@@ -1062,6 +1062,35 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         self._observe_timing(item, activity=work_item_mod.PhaseActivity.ACTIVE)
         stage = self.stages[item.stage]
         ctx = self._ctx_for(item)
+        pending_done = item.payload.pop("_pending_job_done", None)
+        if isinstance(pending_done, dict) and isinstance(pending_done.get("result"), JobResult):
+            try:
+                stage.on_job_done(item, pending_done["result"], ctx)
+            except Exception as exc:
+                if self._park_recoverable_exception(item, exc):
+                    if item.result is None:
+                        item.payload["_pending_job_done"] = pending_done
+                    return
+                logger.exception(
+                    "on_job_done poisoned item %s at %s",
+                    self._item_key(item),
+                    item.stage.value,
+                )
+                self._finish(item, passed=False, reason="poisoned: on_job_done raised")
+                return
+            item.payload.pop("_recoverable_github_retries", None)
+            self._register_pipeline_writer_worktree(
+                item, pending_done.get("job"), pending_done["result"]
+            )
+            on_done_state = pending_done.get("on_done_state")
+            item.state = (
+                on_done_state.value
+                if isinstance(on_done_state, ct.StageName)
+                else str(on_done_state)
+            )
+            if self.shutdown.is_set() or self._pool_shut_down:
+                self._park_resumable(item)
+                return
         try:
             if item.payload.pop("_enter_pending", False):
                 outcome = stage.on_enter(item, ctx)
@@ -1141,16 +1170,51 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
             self._park_resumable(item)
             return True
         github_failure = _classify_github_failure(exc, now_epoch=time.time())
-        if github_failure is not None and github_failure[0] == "github_rate_limit":
-            # The account budget is spent. This is a wait, not a defect in
-            # the item, so park until the quota resets instead of failing
-            # the item permanently.
-            delay = max(0.0, float(github_failure[1]) + 5.0)
+        if github_failure is not None:
+            kind, retry_after = github_failure
+            if kind == "github_rate_limit":
+                # The account budget is spent. This is a wait, not a defect in
+                # the item, so park until the quota resets instead of failing
+                # the item permanently.
+                delay = max(0.0, float(retry_after) + 5.0)
+                logger.warning(
+                    "GitHub rate limit reached for item %s at %s; parking resumable "
+                    "for %.0fs until the quota resets",
+                    self._item_key(item),
+                    item.stage.value,
+                    delay,
+                )
+                self._timer_park(item, delay)
+                return True
+            allowed = {
+                "github_unavailable",
+                "comment_journal_read_error",
+                "github_cli_error",
+            }
+            if kind == "github_timeout" and type(exc).__name__ != "TimeoutExpired":
+                allowed.add(kind)
+            if kind not in allowed:
+                return False
+            retries = int(item.payload.get("_recoverable_github_retries", 0)) + 1
+            item.payload["_recoverable_github_retries"] = retries
+            if retries > 5:
+                logger.warning(
+                    "recoverable GitHub failure (%s) persisted for item %s at %s; "
+                    "parking resumable after %d retries",
+                    kind,
+                    self._item_key(item),
+                    item.stage.value,
+                    retries - 1,
+                )
+                self._park_resumable(item)
+                return True
+            delay = max(float(retry_after), min(60.0, float(2 ** (retries - 1))))
             logger.warning(
-                "GitHub rate limit reached for item %s at %s; parking resumable "
-                "for %.0fs until the quota resets",
+                "transient GitHub failure (%s) for item %s at %s; parking retry %d/5 for %.0fs",
+                kind,
                 self._item_key(item),
                 item.stage.value,
+                retries,
                 delay,
             )
             self._timer_park(item, delay)
@@ -1208,6 +1272,8 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         self, item: ct.WorkItem, outcome: ct.StageOutcome
     ) -> None:
         """Apply the Disposition-to-action table (plan #1817)."""
+        if outcome.disposition is not Disposition.RETRY:
+            item.payload.pop("_recoverable_github_retries", None)
         if item.stage is ct.StageName.REPO and item.payload.get(_DIRECT_SCOPE_BOOTSTRAP_KEY, False):
             self._route_direct_scope_bootstrap(item, outcome)
             return

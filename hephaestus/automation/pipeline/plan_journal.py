@@ -134,6 +134,7 @@ def publish_plan_revision(
     *,
     require_change: bool,
     forced_planning_epoch: bool = False,
+    resume_publication: bool = False,
 ) -> PlanPublication:
     """Publish a current plan, then its pending review, and confirm both.
 
@@ -183,11 +184,20 @@ def publish_plan_revision(
         )
 
     if snapshot.current_plan and candidate_fingerprint == current_fingerprint:
-        if not require_change:
+        if not require_change or resume_publication:
+            if resume_publication and snapshot.current_plan_body:
+                _confirm_publication(
+                    issue_number,
+                    snapshot.current_plan_body,
+                    snapshot.revision,
+                    github,
+                    forced_planning_epoch=snapshot.forced_planning_epoch,
+                )
             return PlanPublication(
                 revision=snapshot.revision,
                 plan=snapshot.current_plan,
-                changed=False,
+                changed=resume_publication,
+                canonical_body=snapshot.current_plan_body,
             )
         return PlanPublication(
             revision=snapshot.revision,

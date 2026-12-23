@@ -87,6 +87,9 @@ class DependencyResolver:
             depends_on: Issue that must complete first.
 
         """
+        if issue_number == depends_on:
+            logger.warning("Ignoring self-dependency for issue #%s", issue_number)
+            return
         self.graph.add_dependency(issue_number, depends_on)
 
     def load_epic(self, epic_number: int) -> None:
