@@ -97,6 +97,10 @@ def test_self_reference_in_adjacent_sentence_is_not_a_dependency() -> None:
         ("Depends on #10; #20 is not a dependency.", 1, [10]),
         ("Depends on #10, but #20 doesn't matter.", 1, [10]),
         ("Neither blocked by #10 nor #20", 1, []),
+        ("No blockers, depends on #10", 1, [10]),
+        ("No blockers, blocked by #5", 1, [5]),
+        ("Depends on #10 and not #20", 1, [10]),
+        ("Depends on #10 and is part of #20", 1, [10]),
     ],
 )
 def test_negative_reverse_and_self_dependency_text(

@@ -344,6 +344,7 @@ _AMEND_JOB_ERROR = "amend_job_error"
 _AMEND_COMPACT_PROMPT = "amend_compact_prompt"
 _REVIEW_COMPACT_PROMPT = "review_compact_prompt"
 _AMEND_PUBLICATION_APPLIED = "_amend_publication_applied"
+_AMEND_PUBLICATION_PENDING = "_amend_publication_pending"
 _PROMPT_FIELD_CHAR_LIMIT = 60_000
 _COMPACT_PROMPT_FIELD_CHAR_LIMIT = 16_000
 
@@ -1360,9 +1361,19 @@ def _record_review_value(item: WorkItem, value: object, ctx: StageContext) -> No
 def _record_amendment_value(item: WorkItem, plan_text: str, ctx: StageContext) -> None:
     """Publish an amended plan and append its durable handoff artifact."""
     assert item.issue is not None  # noqa: S101 - caller validates issue
-    if not item.payload.pop(_AMEND_PUBLICATION_APPLIED, False):
+    if not item.payload.get(_AMEND_PUBLICATION_APPLIED):
+        candidate_fingerprint = plan_fingerprint(plan_text)
+        pending = item.payload.get(_AMEND_PUBLICATION_PENDING)
+        resume_publication = (
+            isinstance(pending, dict) and pending.get("fingerprint") == candidate_fingerprint
+        )
+        item.payload[_AMEND_PUBLICATION_PENDING] = {"fingerprint": candidate_fingerprint}
         publication = publish_plan_revision(
-            item.issue, plan_text, ctx.artifact_journal, require_change=True
+            item.issue,
+            plan_text,
+            ctx.artifact_journal,
+            require_change=True,
+            resume_publication=resume_publication,
         )
         item.payload["plan_text"] = publication.plan
         item.payload["plan_revision"] = publication.revision
@@ -1390,12 +1401,14 @@ def _record_amendment_value(item: WorkItem, plan_text: str, ctx: StageContext) -
                 publication.no_progress_reason,
             )
             item.payload["no_progress_reason"] = publication.no_progress_reason
+            item.payload.pop(_AMEND_PUBLICATION_PENDING, None)
             return
         item.payload[_AMEND_PUBLICATION_APPLIED] = True
     add, remove = enter_planning_transition()
     ctx.github.edit_labels(item.issue, add=add, remove=remove)
     item.payload["needs_plan_transition_pending"] = True
     item.payload.pop(_AMEND_PUBLICATION_APPLIED, None)
+    item.payload.pop(_AMEND_PUBLICATION_PENDING, None)
     item.payload.pop("no_progress_reason", None)
 
 
@@ -1458,6 +1471,13 @@ def _review_prompt_field(item: WorkItem, value: object) -> str:
         else _PROMPT_FIELD_CHAR_LIMIT
     )
     return _bounded_prompt_field(value, limit=limit)
+
+
+def _clear_stale_failback_marker(item: WorkItem, outcome: StageOutcome) -> StageOutcome:
+    """Drop a stale-plan marker only when the item leaves this review cycle."""
+    if outcome.disposition is not Disposition.RETRY:
+        item.payload.pop("stale_plan_recheck", None)
+    return outcome
 
 
 def _bounded_decomposition_sequence(item: WorkItem, value: object) -> object:
@@ -2921,7 +2941,7 @@ class PlanReviewStage(Stage):
         verdict = review.verdict
 
         if identity_outcome := self._review_identity_outcome(item, ctx, review):
-            return identity_outcome
+            return _clear_stale_failback_marker(item, identity_outcome)
         if review.charged_round is None:
             round_done = int(item.payload.get("review_round", 0)) + 1
             review = replace(review, charged_round=round_done)
@@ -2942,7 +2962,7 @@ class PlanReviewStage(Stage):
             item.payload["accepted_plan_review"] = review
             emit_panel_publication(ctx, stage=STAGE_PLAN_REVIEW, result="ok")
         if identity_outcome := self._review_identity_outcome(item, ctx, review):
-            return identity_outcome
+            return _clear_stale_failback_marker(item, identity_outcome)
 
         if verdict.is_go:
             return self._complete_go_with_feedback(item, ctx, review, issue_number)
@@ -3114,9 +3134,7 @@ class PlanReviewStage(Stage):
         ):
             return StageOutcome(Disposition.RETRY, "plan-no-go label was not confirmed")
         if identity_outcome := self._review_identity_outcome(item, ctx, review):
-            if identity_outcome.disposition is not Disposition.RETRY:
-                item.payload.pop("stale_plan_recheck", None)
-            return identity_outcome
+            return _clear_stale_failback_marker(item, identity_outcome)
         if stale_plan_recheck:
             item.payload.pop("stale_plan_recheck", None)
             _complete_review_cycle(item, ctx)
@@ -3814,7 +3832,7 @@ class PlanReviewStage(Stage):
         ):
             return StageOutcome(Disposition.RETRY, "plan-go label was not confirmed")
         if identity_outcome := self._review_identity_outcome(item, ctx, review):
-            return identity_outcome
+            return _clear_stale_failback_marker(item, identity_outcome)
         _complete_review_cycle(item, ctx)
         # Keep the recheck marker for the GO-to-implementation handoff. It is
         # the within-run, plan-identity-keyed suppression that prevents the

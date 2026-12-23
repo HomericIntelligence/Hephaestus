@@ -4972,12 +4972,7 @@ class ImplementationStage(Stage):
                     )
                 raise
             item.payload["dirty_direct_pr_pending"] = item.pr
-        try:
-            state = ctx.github.gh_pr_state(item.pr)
-        except Exception as exc:
-            if _is_transient_github_error(exc):
-                raise
-            raise
+        state = ctx.github.gh_pr_state(item.pr)
         if state is None:
             raise GitHubUnavailableError("dirty direct PR state is unavailable")
         if (
@@ -4994,10 +4989,17 @@ class ImplementationStage(Stage):
             if _is_transient_github_error(exc):
                 raise
             return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_creation_failed")
-        if branch is None or not writable:
-            raise GitHubUnavailableError("dirty direct PR ownership read is unavailable")
+        if branch is None:
+            raise GitHubUnavailableError("dirty direct PR head read is unavailable")
         if branch != item.branch:
             return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_identity_invalid")
+        if not writable:
+            failures = int(item.payload.get("dirty_direct_ownership_failures", 0)) + 1
+            item.payload["dirty_direct_ownership_failures"] = failures
+            if failures < 2:
+                raise GitHubUnavailableError("dirty direct PR ownership read is unavailable")
+            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_identity_invalid")
+        item.payload.pop("dirty_direct_ownership_failures", None)
         item.payload.pop("dirty_direct_pr_pending", None)
         item.payload[_DIRTY_FINALIZATION_INFLIGHT] = True
         return JobRequest(

@@ -1244,6 +1244,21 @@ def _cleanup_metadata_lock(path: Path, job: GitJob) -> Iterator[None]:
         yield
 
 
+def _unexpected_staged_sibling(worktree_path: Path) -> Path | None:
+    """Return a matching staged name that is not a removable directory."""
+    pattern = re.compile(rf"\.{re.escape(worktree_path.name)}\.removing-[0-9a-f]{{32}}")
+    try:
+        entries = list(os.scandir(worktree_path.parent))
+    except OSError:
+        return None
+    for entry in sorted(entries, key=lambda item: item.name):
+        if not pattern.fullmatch(entry.name):
+            continue
+        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            return Path(entry.path)
+    return None
+
+
 def _partial_cleanup_paths(worktree_path: Path) -> list[Path]:
     """Return the partial checkout and any staged-removal siblings."""
     paths = [worktree_path]
@@ -1346,6 +1361,12 @@ def _cleanup_partial_worktree(
     quarantine_authorized: bool,
 ) -> JobResult | None:
     """Remove partial checkout state after Codex-session validation."""
+    unexpected = _unexpected_staged_sibling(worktree_path)
+    if unexpected is not None:
+        return JobResult(
+            ok=False,
+            error="partial worktree cleanup found a non-directory staged path",
+        )
     session_failure = _codex_session_cleanup_failure(
         worktree_path,
         repository=job.repo,

@@ -317,6 +317,38 @@ class PendingRebaseStore:
                     raise ValueError("The pending rebase state needs operator recovery.")
                 return active[0] if active else None
 
+    def matching_discovery_intent(
+        self,
+        issue: int,
+        *,
+        repository: str,
+        pr_number: object,
+        branch: str,
+        workspace: object,
+    ) -> PendingRebaseRecord | None:
+        """Return one active intent that matches a discovery retry identity."""
+        _record_name(issue, "0" * 32)
+        self.deadline.remaining()
+        with _namespace(self.common_dir, create=False) as opened:
+            if opened is None:
+                return None
+            _, descriptor, identities = opened
+            with _record_lock(descriptor, self.deadline):
+                active = _records_for_issue(descriptor, issue, self.deadline)
+                _require_current(self.common_dir, identities)
+                self.deadline.remaining()
+                if len(active) != 1 or active[0].phase != "intent":
+                    return None
+                record = active[0]
+                if (
+                    record.request.repository == repository
+                    and record.request.pr_number == pr_number
+                    and record.branch == branch
+                    and record.request.workspace == workspace
+                ):
+                    return record
+                return None
+
     def matching_intent(
         self, issue: int, template: PendingRebaseRecord
     ) -> PendingRebaseRecord | None:

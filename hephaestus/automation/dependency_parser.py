@@ -79,7 +79,10 @@ def parse_issue_dependencies(  # noqa: C901
     # are skipped.
     dep_keywords = r"\b(?:depends on|blocked by|requires|dependencies?:?)\b"
     keyword_re = re.compile(dep_keywords, re.IGNORECASE)
-    clause_split_re = re.compile(r"(?<=[.!?])\s+|;|,|[()\[\]]")
+    clause_split_re = re.compile(
+        r"(?<=[.!?])\s+|;|,|\(|\)|\[|\]|\band\b|\bbut\b",
+        re.IGNORECASE,
+    )
     prose_re = re.compile(
         r"\b(?:part of|child of|sub-?issue of|parent(?: of)?|epic(?: of)?|relates? to)\b",
         re.IGNORECASE,
@@ -96,7 +99,9 @@ def parse_issue_dependencies(  # noqa: C901
         for sentence in sentence_split_re.split(line):
             for keyword_match in keyword_re.finditer(sentence):
                 prefix = sentence[: keyword_match.start()]
-                if no_prefix_re.search(prefix):
+                if keyword_match.group(0).casefold().startswith(
+                    "dependenc"
+                ) and no_prefix_re.search(prefix):
                     continue
                 local_prefix = local_clause_split_re.split(prefix)[-1]
                 if negation_re.search(local_prefix):

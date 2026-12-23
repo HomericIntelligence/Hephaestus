@@ -1752,18 +1752,18 @@ class TestPlanReviewStageStep:
     ) -> None:
         """A label failure after plan publication resumes the label transition."""
 
-        class FailingOnceGitHub(FakeStageGitHub):
+        class FailingTwiceGitHub(FakeStageGitHub):
             def __init__(self) -> None:
                 super().__init__(labels=[STATE_PLAN_NO_GO])
-                self.fail = True
+                self.failures = 2
 
             def edit_labels(self, issue_number: int, *, add: list[str], remove: list[str]) -> None:
-                if self.fail:
-                    self.fail = False
+                if self.failures:
+                    self.failures -= 1
                     raise RuntimeError("transient label write failure")
                 super().edit_labels(issue_number, add=add, remove=remove)
 
-        github = FailingOnceGitHub()
+        github = FailingTwiceGitHub()
         github.comments[5] = [
             render_current_plan("Old plan", revision=1),
             render_current_review("Review\n\nstate:plan-no-go", revision=1),
@@ -1772,8 +1772,9 @@ class TestPlanReviewStageStep:
         item = make_work_item(issue=5, state="AMEND_WAIT")
         item.payload["plan_revision"] = 1
 
-        with pytest.raises(RuntimeError, match="transient label write failure"):
-            plan_review._record_amendment_value(item, "New plan", ctx)
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="transient label write failure"):
+                plan_review._record_amendment_value(item, "New plan", ctx)
 
         plan_review._record_amendment_value(item, "New plan", ctx)
 

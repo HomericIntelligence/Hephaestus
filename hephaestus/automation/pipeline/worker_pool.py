@@ -3318,9 +3318,20 @@ class WorkerPool:
             with manager.acquire(binding, deadline=deadline):
                 if receipt.branch != branch:
                     raise ValueError("The rebase discovery branch changed.")
-                candidate = PendingRebaseStore(manager.common_dir, deadline=deadline).candidate(
-                    issue
-                )
+                store = PendingRebaseStore(manager.common_dir, deadline=deadline)
+                try:
+                    candidate = store.candidate(issue)
+                except ValueError as error:
+                    intent = store.matching_discovery_intent(
+                        issue,
+                        repository=job.transport_repository,
+                        pr_number=job.kwargs.get("pr_number"),
+                        branch=branch,
+                        workspace=binding,
+                    )
+                    if intent is None:
+                        raise error
+                    candidate = None
                 if candidate is not None and (
                     candidate.request.repository != job.transport_repository
                     or candidate.request.pr_number != job.kwargs.get("pr_number")
