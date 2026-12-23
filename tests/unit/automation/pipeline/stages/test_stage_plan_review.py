@@ -3502,7 +3502,7 @@ class TestStalePlanRecheck:
     def test_stale_plan_nogo_amends_the_accepted_plan(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
-        """The armed recheck NO-GO charges a normal NOGO round and amends."""
+        """The armed recheck NOGO is out-of-cycle and amends with a fresh round budget."""
         stage = PlanReviewStage()
         github = FakeStageGitHub(labels=[STATE_PLAN_GO])
         _seed_canonical_plan(github, 1)
@@ -3515,18 +3515,136 @@ class TestStalePlanRecheck:
         assert outcome == Continue(next_state="AMEND_WAIT")
         assert github.labels[1] == {STATE_PLAN_NO_GO}
         assert "stale_plan_recheck" not in item.payload
+        assert item.payload["review_round"] == 0
+        assert item.attempts.get("plan_cycles", 0) == 0
+        assert item.attempts["plan_review_iter"] == 1
         assert not any(
             "hephaestus-stale-plan-block" in str(comment) for comment in github.comments[1]
         )
 
+    def test_stale_plan_nogo_after_completed_rounds_preserves_ordinary_budget(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A recheck at the cycle cap still leaves all three ordinary rounds."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub(labels=[STATE_PLAN_GO])
+        _seed_canonical_plan(github, 3)
+        ctx = make_ctx(github=github)
+        item = _review_item(make_work_item, github, issue=3, state="EVAL")
+        item.attempts["plan_cycles"] = 1
+        item.attempts["plan_review_iter"] = 6
+        item.payload["review_cycle"] = 1
+        item.payload["review_round"] = 3
+        item.payload["stale_plan_recheck"] = {"plan_sha256": "a" * 64, "age_days": 9}
+        item.payload["review_verdict"] = _verdict("NOGO")
+
+        outcome = stage.step(item, ctx)
+
+        assert outcome == Continue(next_state="AMEND_WAIT")
+        assert github.labels[3] == {STATE_PLAN_NO_GO}
+        assert "stale_plan_recheck" not in item.payload
+        assert item.payload["review_round"] == 0
+        assert item.attempts["plan_cycles"] == 1
+        assert item.attempts["plan_review_iter"] == 7
+
+        prompt_iterations: list[int] = []
+        for index in range(3):
+            item.state = "AMEND_WAIT"
+            amend = stage.step(item, ctx)
+            assert isinstance(amend, JobRequest)
+            stage.on_job_done(
+                item,
+                JobResult(ok=True, value=f"# Amended plan round {index + 1}"),
+                ctx,
+            )
+            item.state = "REVIEW_WAIT"
+            review_request = stage.step(item, ctx)
+            assert isinstance(review_request, JobRequest)
+            assert isinstance(review_request.job, AgentJob)
+            prompt_iterations.append(review_request.job.prompt_kwargs["iteration"])
+            stage.on_job_done(item, JobResult(ok=True, value=_verdict("NOGO")), ctx)
+            item.state = "EVAL"
+            result = stage.step(item, ctx)
+            if index < 2:
+                assert result == Continue(next_state="AMEND_WAIT")
+                assert item.payload["review_round"] == index + 1
+            else:
+                assert isinstance(result, StageOutcome)
+                assert result.disposition == Disposition.FAIL_BACK
+                assert result.note == "plan_cycles_exhausted"
+
+        assert prompt_iterations == [0, 1, 2]
+        assert item.payload["review_round"] == 3
+        assert item.attempts["plan_cycles"] == 2
+        assert item.attempts["plan_review_iter"] == 10
+
+    def test_stale_plan_nogo_publication_retry_keeps_out_of_cycle_policy(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """An unconfirmed NOGO label retries without a second audit charge."""
+
+        class UnconfirmedNoGoGitHub(FakeStageGitHub):
+            def __init__(self) -> None:
+                super().__init__(labels=[STATE_PLAN_GO])
+                self.label_writes = 0
+
+            def edit_labels(self, issue_number: int, *, add: list[str], remove: list[str]) -> None:
+                self.label_writes += 1
+                if self.label_writes == 1:
+                    self._log("edit_labels", issue_number, tuple(add), tuple(remove))
+                    return
+                super().edit_labels(issue_number, add=add, remove=remove)
+
+        stage = PlanReviewStage()
+        github = UnconfirmedNoGoGitHub()
+        _seed_canonical_plan(github, 4)
+        ctx = make_ctx(github=github)
+        item = _review_item(make_work_item, github, issue=4, state="EVAL")
+        item.attempts["plan_cycles"] = 1
+        item.attempts["plan_review_iter"] = 2
+        item.payload["review_cycle"] = 1
+        item.payload["review_round"] = 2
+        marker = {"plan_sha256": "a" * 64, "age_days": 9}
+        item.payload["stale_plan_recheck"] = marker
+        item.payload["review_verdict"] = _verdict("NOGO")
+
+        first = stage.step(item, ctx)
+
+        assert isinstance(first, StageOutcome)
+        assert first.disposition is Disposition.RETRY
+        assert item.payload["stale_plan_recheck"] == marker
+        assert item.payload["review_round"] == 2
+        assert item.attempts["plan_cycles"] == 1
+        assert item.attempts["plan_review_iter"] == 3
+
+        item.state = "EVAL"
+        second = stage.step(item, ctx)
+
+        assert second == Continue(next_state="AMEND_WAIT")
+        assert github.labels[4] == {STATE_PLAN_NO_GO}
+        assert "stale_plan_recheck" not in item.payload
+        assert item.payload["review_round"] == 0
+        assert item.attempts["plan_cycles"] == 1
+        assert item.attempts["plan_review_iter"] == 3
+        canonical_upserts = [
+            entry
+            for entry in github.mutation_log
+            if entry[0] == "gh_issue_upsert_comment" and entry[1][1] == PLAN_REVIEW_CANONICAL_MARKER
+        ]
+        assert len(canonical_upserts) == 1
+
     def test_stale_plan_go_keeps_marker_for_implementation_handoff(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
-        """A recheck GO keeps the marker so implementation does not re-arm the gate."""
+        """A recheck GO keeps the marker and cycle counters and adds one audit charge."""
         stage = PlanReviewStage()
         github = FakeStageGitHub(labels=[STATE_PLAN_GO])
         _seed_canonical_plan(github, 2)
         item = _review_item(make_work_item, github, issue=2, state="EVAL")
+        item.attempts["plan_cycles"] = 1
+        item.attempts["plan_review_iter"] = 4
+        item.payload["review_cycle"] = 1
+        item.payload["review_round"] = 1
         marker = {"plan_sha256": "a" * 64, "age_days": 9}
         item.payload["stale_plan_recheck"] = marker
         item.payload["review_verdict"] = _verdict("GO")
@@ -3537,6 +3655,9 @@ class TestStalePlanRecheck:
 
         assert outcome == StageOutcome(Disposition.ADVANCE, "plan approved")
         assert item.payload["stale_plan_recheck"] == marker
+        assert item.payload["review_round"] == 1
+        assert item.attempts["plan_cycles"] == 1
+        assert item.attempts["plan_review_iter"] == 5
 
 
 class TestPlanReviewArtifactJournal:

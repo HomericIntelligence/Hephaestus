@@ -1261,6 +1261,15 @@ Architectural contract:
   and charged round. Publication retries reuse that verdict and do not charge
   the logical round again. The stage checks current plan identity before
   publication, after the audit write, and after the label transition.
+- A stale-plan recheck runs one out-of-cycle review per armed implementation
+  gate. Its verdict adds one charge to the per-lifetime
+  `attempts["plan_review_iter"]` audit count. It adds no review round to the
+  cycle-relative counter and no plan cycle to `attempts["plan_cycles"]`. A
+  recheck NOGO resets the cycle-relative review round to zero before
+  amendment, so the amended plan receives the full ordinary three-round
+  review cycle. A recheck GO keeps the current cycle counters and the
+  handoff marker. Only ordinary review exhaustion produces
+  `plan_cycles_exhausted`.
 - Before a Codex implementation GO, plan review uses the implementation scope
   parser on the exact canonical plan. The plan must declare at least one safe
   path under `## Files to Modify`, `## Files to Create`, or `## File Changes`.

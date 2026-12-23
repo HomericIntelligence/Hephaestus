@@ -141,6 +141,7 @@ def test_changed_recheck_plan_cannot_reuse_stale_plan_go(
     assert outcome == StageOutcome(Disposition.FAIL_BACK, "plan_changed")
     assert item.attempts == original_attempts
     assert item.payload.get("review_round", 0) == 0
+    assert "stale_plan_recheck" not in item.payload
     assert github.labels[1] == {STATE_PLAN_GO}
     assert github.mutation_log == []
 
