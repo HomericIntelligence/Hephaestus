@@ -60,34 +60,44 @@ def canonical_dependency_numbers(dependencies: Sequence[int]) -> tuple[int, ...]
     return numbers
 
 
-def parse_issue_dependencies(issue_body: str) -> list[int]:
+def parse_issue_dependencies(issue_body: str, *, issue_number: int | None = None) -> list[int]:
     """Return the unique issue numbers named as dependencies in *issue_body*.
 
-    The parser reads references after dependency keywords and list entries in
-    a ``Dependencies`` section. It does not read GitHub or make any other
-    external call.
+    The parser reads references after explicit dependency keywords and list
+    entries in a ``Dependencies`` section. It does not read GitHub or make any
+    other external call.
     """
     dependencies: list[int] = []
 
     # Read only references that follow an explicit dependency keyword. Find
-    # every keyword occurrence on a line so prose that names a non-dependency
-    # before the real declaration does not make the declaration's subject a
-    # dependency. A clause ends at a sentence boundary, semicolon, or
-    # parenthesis; clauses that describe parent/epic prose, negation, or the
-    # reverse "blocks" direction are skipped.
+    # every keyword occurrence in a sentence so prose that names a
+    # non-dependency before the real declaration does not make the
+    # declaration's subject a dependency. A scope stops before reverse
+    # direction verbs; clauses that describe parent/epic prose or negation
+    # are skipped.
     dep_keywords = r"\b(?:depends on|blocked by|requires|dependencies?:?)\b"
     keyword_re = re.compile(dep_keywords, re.IGNORECASE)
     clause_split_re = re.compile(r"(?<=[.!?])\s+|;|,|[()\[\]]")
     prose_re = re.compile(
-        r"\b(part of|child of|sub-?issue of|parent(?: of)?|epic(?: of)?|relates? to|"
-        r"blocks|not (?=\S+\s+dependenc))\b",
+        r"\b(?:part of|child of|sub-?issue of|parent(?: of)?|epic(?: of)?|relates? to)\b",
         re.IGNORECASE,
     )
+    negation_re = re.compile(
+        r"(?:\b(?:not|never|without|no(?:\s+longer)?|cannot|can't)\b"
+        r"(?:\s+\w+){0,3}\s*)$",
+        re.IGNORECASE,
+    )
+    reverse_scope_re = re.compile(r"\b(?:blocks|implements|preserves?)\b", re.IGNORECASE)
     sentence_split_re = re.compile(r"(?<=[.!?])\s+")
     for line in issue_body.split("\n"):
         for sentence in sentence_split_re.split(line):
             for keyword_match in keyword_re.finditer(sentence):
+                if negation_re.search(sentence[: keyword_match.start()]):
+                    continue
                 scope = sentence[keyword_match.end() :]
+                reverse = reverse_scope_re.search(scope)
+                if reverse is not None:
+                    scope = scope[: reverse.start()]
                 for clause in clause_split_re.split(scope):
                     if prose_re.search(clause):
                         continue
@@ -103,6 +113,8 @@ def parse_issue_dependencies(issue_body: str) -> list[int]:
         for match in re.finditer(list_pattern, dep_section_match.group(1), re.MULTILINE):
             dependencies.append(int(match.group(1)))
 
+    if issue_number is not None:
+        dependencies = [dependency for dependency in dependencies if dependency != issue_number]
     return list(dict.fromkeys(dependencies))
 
 

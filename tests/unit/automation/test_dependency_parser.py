@@ -77,3 +77,21 @@ def test_self_reference_in_adjacent_sentence_is_not_a_dependency() -> None:
     """A sentence that names the issue itself does not leak into the declaration."""
     body = "The acceptance criteria belong to #715. #715 remains blocked by #517."
     assert parse_issue_dependencies(body) == [517]
+
+
+@pytest.mark.parametrize(
+    ("body", "issue_number", "expected"),
+    [
+        ("This issue is not blocked by #715.", 1, []),
+        ("No dependencies on #715.", 1, []),
+        ("without dependencies on #10", 1, []),
+        ("Blocked by #475 and blocks #691 conformance.", 1, [475]),
+        ("#715 remains blocked by #715.", 715, []),
+        ("#715 remains blocked by #475, #517.", 715, [475, 517]),
+    ],
+)
+def test_negative_reverse_and_self_dependency_text(
+    body: str, issue_number: int, expected: list[int]
+) -> None:
+    """Negation, reverse blocks prose, and self references do not declare dependencies."""
+    assert parse_issue_dependencies(body, issue_number=issue_number) == expected

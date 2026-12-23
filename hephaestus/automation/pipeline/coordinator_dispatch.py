@@ -69,11 +69,9 @@ class ImplementationDispatcher(_CoordinatorHost):
             for item in issue_items.values():
                 issue_body = item.payload.get("issue_body")
                 if isinstance(issue_body, str) and item.issue is not None:
-                    item.payload["dependencies"] = [
-                        dependency
-                        for dependency in _admission.parse_issue_dependencies(issue_body)
-                        if dependency != item.issue
-                    ]
+                    item.payload["dependencies"] = _admission.parse_issue_dependencies(
+                        issue_body, issue_number=item.issue
+                    )
             infos = [
                 IssueInfo(
                     number=number,

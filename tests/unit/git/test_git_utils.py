@@ -87,7 +87,9 @@ def test_rebase_retries_after_refetching_missing_partial_clone_objects(
         is True
     )
     assert rebase_attempts == 2
-    assert any("--refetch" in command for command in calls)
+    fetch_calls = [command for command in calls if "--refetch" in command]
+    assert fetch_calls
+    assert fetch_calls[0][-1] == "a" * 40
     assert any(command[:3] == ["git", "rebase", "--abort"] for command in calls)
 
 

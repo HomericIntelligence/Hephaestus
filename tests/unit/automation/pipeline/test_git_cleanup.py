@@ -1319,6 +1319,55 @@ def test_remove_worktree_retry_removes_partial_directory_without_git_link(
     assert any(call.args[0][:3] == ["git", "worktree", "prune"] for call in git_run.call_args_list)
 
 
+def test_remove_worktree_partial_cleanup_removes_staged_sibling(tmp_path: Path) -> None:
+    """A staged removal sibling is reaped with the partial checkout."""
+    (tmp_path / ".git").mkdir()
+    worktree = tmp_path / "issue-7"
+    worktree.mkdir()
+    (worktree / "leftover.txt").write_text("partial\n", encoding="utf-8")
+    staged = worktree.with_name(f".{worktree.name}.removing-{'a' * 32}")
+    staged.mkdir()
+    (staged / "staged.txt").write_text("staged\n", encoding="utf-8")
+
+    def run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if command[:2] == ["git", "status"]:
+            raise subprocess.CalledProcessError(
+                128, command, stderr="fatal: not a git repository\n"
+            )
+        return SimpleNamespace(stdout="")
+
+    with (
+        patch.object(WorktreeManager, "list_worktrees", return_value=_registered_record(worktree)),
+        patch("hephaestus.automation.pipeline.git_cleanup.run", side_effect=run),
+    ):
+        result = run_cleanup_job(_remove_job(tmp_path, worktree))
+
+    assert result.ok is True
+    assert not worktree.exists()
+    assert not staged.exists()
+
+
+def test_remove_worktree_partial_cleanup_does_not_swallow_timeout(tmp_path: Path) -> None:
+    """A status timeout is re-raised instead of triggering partial deletion."""
+    (tmp_path / ".git").mkdir()
+    worktree = tmp_path / "issue-7"
+    worktree.mkdir()
+
+    def run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        del command, kwargs
+        raise subprocess.TimeoutExpired(("git", "status"), 30)
+
+    with (
+        patch.object(WorktreeManager, "list_worktrees", return_value=_registered_record(worktree)),
+        patch("hephaestus.automation.pipeline.git_cleanup.run", side_effect=run),
+    ):
+        with pytest.raises(subprocess.TimeoutExpired):
+            run_cleanup_job(_remove_job(tmp_path, worktree))
+
+    assert worktree.exists()
+
+
 def test_remove_worktree_retry_releases_branch_after_checkout_is_absent(
     tmp_path: Path,
 ) -> None:

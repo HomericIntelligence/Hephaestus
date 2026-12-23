@@ -1222,7 +1222,7 @@ def _commit_policy_rebase_command(base_ref: str) -> list[str]:
     ]
 
 
-def _missing_object_error(exc: subprocess.CalledProcessError) -> bool:
+def is_missing_object_error(exc: subprocess.CalledProcessError) -> bool:
     """Return whether a rebase failed because the object store lacks blobs."""
     parts = [str(exc)]
     for value in (exc.output, exc.stderr):
@@ -1234,7 +1234,7 @@ def _missing_object_error(exc: subprocess.CalledProcessError) -> bool:
     return "invalid object" in text or "error building trees" in text
 
 
-def rebase_worktree_onto(
+def rebase_worktree_onto(  # noqa: C901
     cwd: Path,
     base_branch: str = "main",
     *,
@@ -1289,21 +1289,37 @@ def rebase_worktree_onto(
         try:
             run(rebase_command, cwd=cwd, **run_kwargs)
         except subprocess.CalledProcessError as exc:
-            if not _missing_object_error(exc):
+            if not is_missing_object_error(exc):
                 raise
+            target = base_sha or base_branch
             logger.warning(
                 "Rebase at %s hit missing objects; refetching %s/%s and retrying",
                 cwd,
                 remote,
-                base_branch,
+                target,
             )
             run(["git", "rebase", "--abort"], cwd=cwd, check=False, **run_kwargs)
             fetched = run(
-                ["git", *fetch_config, "fetch", "--refetch", "--no-filter", remote, base_branch],
+                ["git", *fetch_config, "fetch", "--refetch", "--no-filter", remote, target],
                 cwd=cwd,
                 check=False,
                 **fetch_kwargs,
             )
+            if fetched.returncode != 0 and base_sha is not None:
+                fetched = run(
+                    [
+                        "git",
+                        *fetch_config,
+                        "fetch",
+                        "--refetch",
+                        "--no-filter",
+                        remote,
+                        base_branch,
+                    ],
+                    cwd=cwd,
+                    check=False,
+                    **fetch_kwargs,
+                )
             if fetched.returncode != 0:
                 raise
             run(rebase_command, cwd=cwd, **run_kwargs)

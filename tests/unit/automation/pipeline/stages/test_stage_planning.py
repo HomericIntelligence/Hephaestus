@@ -3424,6 +3424,42 @@ class TestPlanningStageOnJobDone:
         assert secret not in cause
         assert len(cause) <= 500
 
+    def test_planner_prompt_size_failure_selects_compact_retry(
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A prompt-size failure resets the planner conversation and compacts fields."""
+        stage = PlanningStage()
+        github = FakeStageGitHub(has_plan=False)
+        ctx = make_ctx(github=github)
+        item = make_work_item(issue=3682, state="PLAN_WAIT")
+        item.session_ids["planner"] = "planner-session"
+        item.payload["issue_body"] = "b" * 100_000
+
+        def unexpected_discovery(_issue: int) -> PlanDiscoveryResult:
+            raise AssertionError("planner failure must precede plan discovery")
+
+        monkeypatch.setattr(github, "discover_plan", unexpected_discovery)
+        stage.on_job_done(
+            item,
+            JobResult(ok=False, error="isolated adapter output exceeds policy"),
+            ctx,
+        )
+        item.state = "VERIFY"
+        outcome = stage.step(item, ctx)
+
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition is Disposition.RETRY
+        assert item.payload["planning_compact_prompt"] is True
+        assert "planner" not in item.session_ids
+        assert item.state == "PLAN_WAIT"
+        request = stage.step(item, ctx)
+        assert isinstance(request, JobRequest)
+        assert isinstance(request.job, AgentJob)
+        assert len(request.job.prompt_kwargs["issue_body"]) <= 16_000
+
     def test_planner_agent_failure_exhausts_its_own_retry_budget(
         self,
         make_ctx: Any,

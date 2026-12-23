@@ -123,6 +123,7 @@ from hephaestus.automation.plan_review_session import (
 from hephaestus.automation.prompts._shared import (
     bounded_prompt_field as _bounded_prompt_field,
     fence_content,
+    is_prompt_size_failure,
 )
 from hephaestus.automation.prompts.planning import (
     get_plan_decomposition_prompt,
@@ -1441,22 +1442,6 @@ def _prompt_field(item: WorkItem, value: object) -> str:
         else _PROMPT_FIELD_CHAR_LIMIT
     )
     return _bounded_prompt_field(value, limit=limit)
-
-
-def _is_prompt_size_failure(error: object) -> bool:
-    """Return whether an agent failure is a prompt/context size limit."""
-    text = str(error or "").casefold()
-    return any(
-        marker in text
-        for marker in (
-            "input length",
-            "maximum allowed",
-            "context length",
-            "context window",
-            "too many tokens",
-            "output-limit",
-        )
-    )
 
 
 def _reset_planner_amend_session(item: WorkItem) -> None:
@@ -2899,6 +2884,8 @@ class PlanReviewStage(Stage):
         logger.info("plan_review:%d: requesting amend job", item.issue)
         workspace = planning_source_workspace_binding(item, ctx)
         _clear_panel_round(item)
+        item.payload.pop("accepted_plan_review", None)
+        item.payload.pop("review_verdict", None)
         item.payload[_AMEND_JOB_INFLIGHT] = True
         job = AgentJob(
             repo=item.repo,
@@ -3036,6 +3023,7 @@ class PlanReviewStage(Stage):
             return identity_outcome
         if stale_plan_recheck:
             _complete_review_cycle(item, ctx)
+            item.attempts["plan_cycles"] = item.attempts.get("plan_cycles", 0) + 1
             return StageOutcome(Disposition.FAIL_BACK, "nogo")
 
         # NOGO: amend within the cycle-relative budget.
@@ -3796,7 +3784,7 @@ class PlanReviewStage(Stage):
                 item.issue,
                 detail,
             )
-            if _is_prompt_size_failure(result.error):
+            if is_prompt_size_failure(result.error):
                 item.payload[_AMEND_COMPACT_PROMPT] = True
             _reset_planner_amend_session(item)
             item.payload[_AMEND_JOB_ERROR] = bounded_pipeline_diagnostic(detail, limit=500)

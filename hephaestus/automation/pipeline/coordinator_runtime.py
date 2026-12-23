@@ -1157,6 +1157,11 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
                 )
                 self._timer_park(item, delay)
                 return True
+            if kind not in {
+                "github_unavailable",
+                "comment_journal_read_error",
+            }:
+                return False
             retries = int(item.payload.get("_recoverable_github_retries", 0)) + 1
             item.payload["_recoverable_github_retries"] = retries
             if retries > 5:
@@ -1234,6 +1239,8 @@ class CoordinatorRuntime(PendingHandoffCoordinator, _CoordinatorHost):
         self, item: ct.WorkItem, outcome: ct.StageOutcome
     ) -> None:
         """Apply the Disposition-to-action table (plan #1817)."""
+        if outcome.disposition is not Disposition.RETRY:
+            item.payload.pop("_recoverable_github_retries", None)
         if item.stage is ct.StageName.REPO and item.payload.get(_DIRECT_SCOPE_BOOTSTRAP_KEY, False):
             self._route_direct_scope_bootstrap(item, outcome)
             return

@@ -72,7 +72,11 @@ from hephaestus.automation.pipeline.stage_executor import (
     resolve_stage_setup,
 )
 from hephaestus.automation.pipeline.summary import record_summary_action
-from hephaestus.automation.prompts._shared import bounded_prompt_field, fence_content
+from hephaestus.automation.prompts._shared import (
+    bounded_prompt_field,
+    fence_content,
+    is_prompt_size_failure,
+)
 from hephaestus.automation.prompts.planning import get_plan_prompt
 from hephaestus.automation.requirements_recovery import (
     OBSOLETE_EXPLANATION_MARKER,
@@ -162,6 +166,7 @@ _TRANSIENT_LOCK_RETRY_BUDGET = 6
 
 PLAN_AGENT_ERROR_RETRY_CAP = 2
 PROMPT_FIELD_CHAR_LIMIT = 60_000
+COMPACT_PROMPT_FIELD_CHAR_LIMIT = 16_000
 PRE_AGENT_FAILURE_RETRY_CAP = 2
 # Terminal worker outcomes that end one immutable planning intent.
 _TERMINAL_STAGE_FAILURES = frozenset(
@@ -261,8 +266,13 @@ def build_plan_prompt(
     )
 
 
-def _bounded_prompt_field(value: object, *, limit: int = PROMPT_FIELD_CHAR_LIMIT) -> str:
-    """Return one bounded planning prompt field."""
+def _bounded_prompt_field(item: WorkItem, value: object) -> str:
+    """Return one bounded planning prompt field for the current retry mode."""
+    limit = (
+        COMPACT_PROMPT_FIELD_CHAR_LIMIT
+        if item.payload.get("planning_compact_prompt")
+        else PROMPT_FIELD_CHAR_LIMIT
+    )
     return bounded_prompt_field(value, limit=limit)
 
 
@@ -1067,10 +1077,10 @@ def _worker_plan_step(
         issue,
         issue_title=item.payload.get("issue_title", ""),
         issue_body=_bounded_prompt_field(
-            sealed_body if sealed_body is not None else str(issue_body or "")
+            item, sealed_body if sealed_body is not None else str(issue_body or "")
         ),
-        advise_findings=_bounded_prompt_field(item.payload.get("advise_findings", "")),
-        issue_history=_bounded_prompt_field(item.payload.get("issue_history", "")),
+        advise_findings=_bounded_prompt_field(item, item.payload.get("advise_findings", "")),
+        issue_history=_bounded_prompt_field(item, item.payload.get("issue_history", "")),
     )
     try:
         budget = stage_timeout(
@@ -1331,7 +1341,7 @@ def _requirements_recovery_step(item: WorkItem, ctx: StageContext) -> StepResult
             prompt_kwargs={
                 "issue_number": item.issue,
                 "issue_title": item.payload.get("issue_title", ""),
-                "issue_body": _bounded_prompt_field(item.payload.get("issue_body", "")),
+                "issue_body": _bounded_prompt_field(item, item.payload.get("issue_body", "")),
                 "repository": item.repo,
                 "repository_revision": revision,
             },
@@ -1373,7 +1383,7 @@ def _requirements_recovery_step(item: WorkItem, ctx: StageContext) -> StepResult
             prompt_kwargs={
                 "issue_number": item.issue,
                 "issue_title": item.payload.get("issue_title", ""),
-                "issue_body": _bounded_prompt_field(item.payload.get("issue_body", "")),
+                "issue_body": _bounded_prompt_field(item, item.payload.get("issue_body", "")),
                 "proposal_json": recovered_requirements_json(proposal),
                 "repository": item.repo,
                 "repository_revision": revision or "",
@@ -1786,20 +1796,10 @@ def _planner_agent_failure_outcome(item: WorkItem) -> StageOutcome | None:
             Disposition.FINISH_FAIL,
             f"{reason}; exhausted after {PLAN_AGENT_ERROR_RETRY_CAP} retries",
         )
-    lowered = cause.casefold()
-    if any(
-        marker in lowered
-        for marker in (
-            "input length",
-            "maximum allowed",
-            "context length",
-            "context window",
-            "too many tokens",
-            "output-limit",
-        )
-    ):
+    if is_prompt_size_failure(cause):
         item.session_ids.pop(AGENT_PLANNER, None)
         item.session_bindings.pop(AGENT_PLANNER, None)
+        item.payload["planning_compact_prompt"] = True
     logger.warning(
         "planning:%s: %s; retry %d/%d",
         item.issue,
@@ -1843,6 +1843,7 @@ def _clear_planner_agent_failure_state(item: WorkItem) -> None:
     item.payload.pop("planner_agent_error_pending", None)
     item.payload.pop("planner_agent_error", None)
     item.payload.pop("planner_agent_error_retries", None)
+    item.payload.pop("planning_compact_prompt", None)
 
 
 def _verify_plan(item: WorkItem, ctx: StageContext) -> StageOutcome:
@@ -1972,9 +1973,9 @@ def _plan_wait_step(item: WorkItem, ctx: StageContext) -> StepResult:
         prompt_kwargs={
             "issue_number": item.issue,
             "issue_title": item.payload.get("issue_title", ""),
-            "issue_body": _bounded_prompt_field(item.payload.get("issue_body", "")),
-            "advise_findings": _bounded_prompt_field(item.payload.get("advise_findings", "")),
-            "issue_history": _bounded_prompt_field(item.payload.get("issue_history", "")),
+            "issue_body": _bounded_prompt_field(item, item.payload.get("issue_body", "")),
+            "advise_findings": _bounded_prompt_field(item, item.payload.get("advise_findings", "")),
+            "issue_history": _bounded_prompt_field(item, item.payload.get("issue_history", "")),
         },
         descr="plan",
     )

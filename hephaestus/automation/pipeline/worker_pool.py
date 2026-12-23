@@ -5132,7 +5132,7 @@ class WorkerPool:
                 interrupted=isinstance(error, InterruptedError),
             )
 
-    def _git_rebase_once(
+    def _git_rebase_once(  # noqa: C901
         self,
         job: GitJob,
         *,
@@ -5155,15 +5155,43 @@ class WorkerPool:
         recovery = self._begin_rebase_recovery(job, base_sha)
         if isinstance(recovery, JobResult):
             return recovery
-        result = git_utils.rebase_worktree_onto(
+        fetch_env, fetch_config = self._authenticated_remote_git_configuration(
             cwd=cwd,
-            base_branch="main",
-            remote="origin",
-            base_sha=base_sha,
-            preserve_conflicts=True,
+            expected_repo=job.transport_repository,
             timeout=job.timeout_s,
-            env=signing_env,
         )
+        try:
+            result = git_utils.rebase_worktree_onto(
+                cwd=cwd,
+                base_branch="main",
+                remote="origin",
+                base_sha=base_sha,
+                preserve_conflicts=True,
+                timeout=job.timeout_s,
+                env=signing_env,
+                fetch_env=fetch_env,
+                fetch_config=fetch_config,
+            )
+        except subprocess.CalledProcessError as exc:
+            if not git_utils.is_missing_object_error(exc):
+                raise
+            stderr = (
+                exc.stderr.decode("utf-8", errors="replace")
+                if isinstance(exc.stderr, bytes)
+                else str(exc.stderr or "")
+            )
+            stdout = (
+                exc.stdout.decode("utf-8", errors="replace")
+                if isinstance(exc.stdout, bytes)
+                else str(exc.stdout or "")
+            )
+            return JobResult(
+                ok=False,
+                error="partial_clone_missing_objects",
+                value={"failure_kind": "partial_clone_missing_objects"},
+                stdout_tail=bounded_pipeline_diagnostic(stdout, limit=_TAIL),
+                stderr_tail=bounded_pipeline_diagnostic(stderr, limit=_TAIL),
+            )
         if not result:
             return self._retain_rebase_intent(
                 self._writer_rebase_conflict(job, base_sha, signing_env, recovery=recovery),

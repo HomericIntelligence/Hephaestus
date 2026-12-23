@@ -29,6 +29,7 @@ __all__ = [
     "fence_untrusted",
     "get_terse_output_directive",
     "get_untrusted_notice",
+    "is_prompt_size_failure",
 ]
 
 _prompts_logger = logging.getLogger("hephaestus.automation.prompts")
@@ -36,6 +37,28 @@ _prompts_logger = logging.getLogger("hephaestus.automation.prompts")
 # Package-internal alias preserved for existing callers/tests; the canonical
 # primitive now lives in hephaestus.prompts.fencing.
 _fence_untrusted = fence_untrusted
+
+
+def is_prompt_size_failure(error: object) -> bool:
+    """Return whether an agent failure reports a prompt or context size limit."""
+    text = str(error or "").casefold()
+    return any(
+        marker in text
+        for marker in (
+            "input length",
+            "maximum allowed",
+            "context length",
+            "context window",
+            "maximum context",
+            "too many tokens",
+            "output-limit",
+            "output_limit",
+            "output limit",
+            "output exceeds",
+            "exceeds policy",
+            "prompt is too long",
+        )
+    )
 
 
 def bounded_prompt_field(value: object, *, limit: int) -> str:

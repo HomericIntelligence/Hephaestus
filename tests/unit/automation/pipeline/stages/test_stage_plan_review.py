@@ -1669,6 +1669,60 @@ class TestPlanReviewStageStep:
         assert "amend error retries exhausted" in outcome.note
         assert github.mutation_log == []
 
+    def test_amend_clears_accepted_verdict_and_bounds_compact_prompt(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Amendment consumes the verdict and renders bounded fenced fields."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub()
+        ctx = make_ctx(github=github)
+        item = make_work_item(issue=13, state="AMEND_WAIT")
+        item.payload["accepted_plan_review"] = object()
+        item.payload["review_verdict"] = object()
+        item.payload["prior_review"] = "r" * 200_000
+        item.payload["issue_body"] = "b" * 200_000
+        item.payload["amend_compact_prompt"] = True
+
+        request = stage.step(item, ctx)
+
+        assert isinstance(request, JobRequest)
+        assert isinstance(request.job, AgentJob)
+        assert "accepted_plan_review" not in item.payload
+        assert "review_verdict" not in item.payload
+        kwargs = request.job.prompt_kwargs
+        assert len(kwargs["issue_body"]) <= 16_000
+        assert len(kwargs["prior_review"]) <= 16_000
+        prompt = build_amend_prompt(
+            issue_number=13,
+            prior_review=kwargs["prior_review"],
+            issue_body=kwargs["issue_body"],
+            advise_findings=kwargs["advise_findings"],
+            plan_history=kwargs["plan_history"],
+        )
+        assert len(prompt) < 100_000
+        assert "UNTRUSTED" in prompt.upper() or "untrusted" in prompt
+
+    def test_output_limit_variant_selects_compact_prompt(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Provider output_limit wording also selects the compact retry."""
+        stage = PlanReviewStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=14, state="AMEND_WAIT")
+        item.payload["issue_body"] = "b" * 100_000
+        request = stage.step(item, ctx)
+        assert isinstance(request, JobRequest)
+        stage.on_job_done(
+            item,
+            JobResult(ok=False, error="agent_error: provider output_limit exceeded"),
+            ctx,
+        )
+        item.state = "REVIEW_WAIT"
+        outcome = stage.step(item, ctx)
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition is Disposition.RETRY
+        assert item.payload["amend_compact_prompt"] is True
+
     def test_amend_wait_uses_captured_default_branch_source(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
@@ -3576,6 +3630,7 @@ class TestStalePlanRecheck:
 
         assert outcome == StageOutcome(Disposition.FAIL_BACK, "nogo")
         assert github.labels[1] == {STATE_PLAN_NO_GO}
+        assert item.attempts["plan_cycles"] == 1
         assert "stale_plan_recheck" not in item.payload
         assert not any(
             "hephaestus-stale-plan-block" in str(comment) for comment in github.comments[1]

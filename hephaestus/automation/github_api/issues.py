@@ -819,11 +819,7 @@ def fetch_issue_info(issue_number: int) -> IssueInfo:
     issue_data = _api.gh_issue_json(issue_number)
 
     number = issue_data["number"]
-    dependencies = [
-        dependency
-        for dependency in _api.parse_issue_dependencies(issue_data.get("body", ""))
-        if dependency != number
-    ]
+    dependencies = _api.parse_issue_dependencies(issue_data.get("body", ""), issue_number=number)
     return IssueInfo(
         number=number,
         title=issue_data["title"],
