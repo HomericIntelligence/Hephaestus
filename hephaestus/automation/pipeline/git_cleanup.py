@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import stat
-import subprocess
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -1385,7 +1384,7 @@ def run_cleanup_job(  # noqa: C901 - cleanup validates independent durable recei
                     cwd=worktree_path,
                     timeout=job.timeout_s,
                 )
-            except subprocess.CalledProcessError:
+            except Exception:
                 if (
                     worktree_path.is_symlink()
                     or not worktree_path.is_dir()
