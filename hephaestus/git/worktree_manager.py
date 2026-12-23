@@ -657,7 +657,8 @@ class WorktreeManager:
                 exact head. Do not delete or fast-forward its branch because
                 the base advanced. Ownership and handoff checks still apply.
                 Use only with the non-isolated implementation source lane and
-                without adoption or a direct-scope base pin.
+                without adoption or a direct-scope base pin. A base refresh is
+                compatible because it does not move the lane branch.
             timeout: Optional timeout in seconds for each git command.
 
         Returns:
@@ -1427,7 +1428,11 @@ class WorktreeManager:
         timeout: int | None,
         preserve_started_lane: bool = False,
     ) -> bool:
-        """Reject every pre-existing fresh-writer path or branch before cleanup."""
+        """Reject unowned pre-existing writer paths or branches before cleanup.
+
+        A registered started implementation lane is validated and accepted
+        when preserve_started_lane is True.
+        """
         registered = self._registered_worktree_at_path(worktree_path, timeout=timeout)
         if registered is not None:
             if reserved_remote_branch_sha is not None and isinstance(

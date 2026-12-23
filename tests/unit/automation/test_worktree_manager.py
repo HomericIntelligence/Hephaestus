@@ -2383,6 +2383,50 @@ class TestCreateWorktreeBranchCollision:
                 preserve_started_lane=True,
             )
 
+    def test_preserve_started_lane_reuses_unregistered_local_branch(self, tmp_path: Path) -> None:
+        """A started lane with a pruned worktree resumes its local branch head."""
+        issue_number = 7
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _run_git(repo, "init", "-q", "-b", "main")
+        _run_git(repo, "config", "user.name", "Test User")
+        _run_git(repo, "config", "user.email", "test@example.invalid")
+        (repo / ".gitignore").write_text("build/\n", encoding="utf-8")
+        (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+        _run_git(repo, "add", ".gitignore", "tracked.txt")
+        _run_git(repo, "commit", "-q", "--no-gpg-sign", "-m", "base")
+        branch = f"{issue_number}-auto"
+        _run_git(repo, "branch", branch)
+        started_head = _run_git(repo, "rev-parse", branch)
+        (repo / "tracked.txt").write_text("advanced\n", encoding="utf-8")
+        _run_git(repo, "commit", "-q", "--no-gpg-sign", "-am", "advance base")
+        _run_git(
+            repo,
+            "update-ref",
+            "refs/remotes/origin/main",
+            _run_git(repo, "rev-parse", "main"),
+        )
+        manager = WorktreeManager(
+            repo_root=repo,
+            base_dir=repo / "build" / ".worktrees",
+            base_branch="main",
+        )
+        source_manager = SourceWorkspaceManager(repo, repository="test/repo")
+        with source_manager.implementation_writer_handoff(issue_number) as handoff:
+            path = manager.create_worktree(
+                issue_number=issue_number,
+                branch_name=branch,
+                source_lane="impl",
+                implementation_writer_handoff=handoff,
+                preserve_started_lane=True,
+                timeout=60,
+            )
+
+        assert path == manager.base_dir / f"auto-{issue_number}-impl"
+        assert _run_git(path, "rev-parse", "HEAD") == started_head
+        assert _run_git(path, "branch", "--show-current") == branch
+        assert _run_git(path, "status", "--porcelain") == ""
+
     def test_local_branch_with_unique_commits_is_preserved(
         self, worktree_mocks: Any, tmp_path: Any
     ) -> None:
