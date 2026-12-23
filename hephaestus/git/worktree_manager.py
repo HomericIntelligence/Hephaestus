@@ -3025,15 +3025,20 @@ class WorktreeManager:
         support = self._worktree_list_z_supported
         try:
             if support is True or support is None:
+                probe_log_errors = support is not None
                 try:
                     result = self._run_worktree_list(
                         z=True,
                         timeout=timeout,
                         shutdown=shutdown,
-                        log_errors=support is not None,
+                        log_errors=probe_log_errors,
                     )
                     self._worktree_list_z_supported = True
                     return self._parse_worktree_list_z(result.stdout)
+                except subprocess.TimeoutExpired as exc:
+                    if not probe_log_errors:
+                        logger.error("Failed to list worktrees: %s", exc)
+                    raise
                 except subprocess.CalledProcessError as exc:
                     if support is True or exc.returncode != 129:
                         raise

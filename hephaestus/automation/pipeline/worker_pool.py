@@ -31,7 +31,7 @@ from contextlib import (
 from contextvars import copy_context
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, cast
 
 import hephaestus.agents.claude_invoke as claude_invoke
 import hephaestus.agents.codex_adapter_admission as codex_adapter_admission
@@ -594,6 +594,16 @@ def _source_workspace_log_detail(exc: BaseException, *, include_self: bool = Fal
     if include_self and isinstance(exc, SourceWorkspaceError) and exc is not selected:
         return _bounded_source_workspace_log_detail(str(exc))
     return None
+
+
+def _raise_source_workspace_creation_failure(
+    failure: SourceWorkspaceCreationError, value: dict[str, Any]
+) -> NoReturn:
+    """Raise a creation failure and keep any safe log detail from its result."""
+    detail = value.get("source_workspace_log_detail")
+    if isinstance(detail, str) and detail:
+        raise failure from SourceWorkspaceError(detail)
+    raise failure
 
 
 def _post_create_failure_category(exc: Exception) -> SourceWorkspaceCreationFailure:
@@ -8055,7 +8065,7 @@ class WorkerPool:
                         ),
                     )
                     failure.worktree_materialized = value.get(WORKTREE_MATERIALIZED_KEY) is True
-                    raise failure
+                    _raise_source_workspace_creation_failure(failure, value)
                 return result
         except SourceWorkspaceCreationError as exc:
             return WorkerPool._source_workspace_creation_error_result(
@@ -8294,7 +8304,7 @@ class WorkerPool:
                 requested_reservation_created=reservation_created,
             )
             failure.worktree_materialized = result_value.get(WORKTREE_MATERIALIZED_KEY) is True
-            raise failure
+            _raise_source_workspace_creation_failure(failure, result_value)
         if (
             job.kwargs.get("record_initial_creation") is True
             and result.ok

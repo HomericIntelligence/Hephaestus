@@ -1824,7 +1824,10 @@ class TestWorktreeManager:
             manager.list_worktrees(raise_on_error=True)
 
     def test_list_worktrees_timeout_is_not_a_fallback_signal(
-        self, worktree_mocks: Any, tmp_path: Any
+        self,
+        worktree_mocks: Any,
+        tmp_path: Any,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         """A timeout on the old hosts still propagates, not a plain retry."""
         worktree_mocks.repo_root.return_value = tmp_path
@@ -1833,8 +1836,11 @@ class TestWorktreeManager:
             "git worktree list --porcelain -z", timeout=5
         )
 
-        with pytest.raises(subprocess.TimeoutExpired):
+        with caplog.at_level(logging.ERROR), pytest.raises(subprocess.TimeoutExpired):
             manager.list_worktrees()
+
+        assert any(record.levelno >= logging.ERROR for record in caplog.records)
+        worktree_mocks.run.assert_called_once()
 
     def test_list_worktrees_all_forms_fail(self, worktree_mocks: Any, tmp_path: Any) -> None:
         """Both plain and ``-z`` failing yields [] or a RuntimeError."""

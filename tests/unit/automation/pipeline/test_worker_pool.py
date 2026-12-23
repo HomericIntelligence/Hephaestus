@@ -11285,6 +11285,157 @@ class TestGitOps:
         )
         assert result.value == {"source_workspace_recovery": recovery.to_dict()}
 
+    def test_rewrapped_source_workspace_failure_preserves_log_detail(
+        self, pool: WorkerPool, tmp_path: Path
+    ) -> None:
+        """A result re-wrap keeps the safe source-workspace log detail."""
+        writer = tmp_path / "build" / ".worktrees" / "auto-7-impl"
+        writer.mkdir(parents=True)
+        recovery = {
+            "kind": "dirty_worktree",
+            "item_number": 7,
+            "path": str(writer),
+            "receipt_path": str(tmp_path / "7-impl.json"),
+            "manual_action": f"Commit or stash the changes in {writer}.",
+        }
+        inner = JobResult(
+            ok=False,
+            error="worktree creation failed: writer_receipt",
+            value={
+                "source_workspace_creation_failure": "writer_receipt",
+                "source_workspace_log_detail": "post-create source receipt was invalid",
+                "source_workspace_recovery": recovery,
+            },
+        )
+        job = GitJob(
+            repo="test/repo",
+            op="create_worktree",
+            timeout_s=60,
+            deadline_s=time.monotonic() + 60,
+            kwargs={
+                "issue_number": 7,
+                "branch_name": "7-auto",
+                "repo_root": str(tmp_path),
+                "source_lane": "impl",
+            },
+        )
+        source = MagicMock()
+        source.path_for.return_value = writer
+        with (
+            patch(f"{_WP}.SourceWorkspaceManager", return_value=source),
+            patch.object(pool, "_create_or_recover_implementation_writer", return_value=inner),
+        ):
+            result = pool._git_create_worktree(job)
+
+        assert result.ok is False
+        assert result.error == "worktree creation failed: writer_receipt"
+        assert result.value["source_workspace_log_detail"] == (
+            "post-create source receipt was invalid"
+        )
+        assert result.value["source_workspace_recovery"] == recovery
+
+    def test_writer_preparation_rewrap_preserves_log_detail(
+        self, pool: WorkerPool, tmp_path: Path
+    ) -> None:
+        """A failed writer preparation result keeps its safe log detail."""
+        pin = "a" * 40
+        writer = tmp_path / "build" / ".worktrees" / "auto-7-impl"
+        writer.mkdir(parents=True)
+        recovery = {
+            "kind": "dirty_worktree",
+            "item_number": 7,
+            "path": str(writer),
+            "receipt_path": str(tmp_path / "7-impl.json"),
+            "manual_action": f"Commit or stash the changes in {writer}.",
+        }
+        job = GitJob(
+            repo="test/repo",
+            op="create_worktree",
+            timeout_s=60,
+            deadline_s=time.monotonic() + 60,
+            kwargs={
+                "issue_number": 7,
+                "branch_name": "7-auto",
+                "repo_root": str(tmp_path),
+                "source_lane": "impl",
+                "base_sha": pin,
+            },
+        )
+        manager = MagicMock()
+        manager.create_worktree.return_value = writer
+        source = MagicMock()
+        source.path_for.return_value = writer
+        prepared = JobResult(
+            ok=False,
+            error="worktree creation failed: writer_receipt",
+            value={
+                "source_workspace_creation_failure": "writer_receipt",
+                "source_workspace_log_detail": "writer preparation failed with safe detail",
+                "source_workspace_recovery": recovery,
+                WORKTREE_MATERIALIZED_KEY: True,
+            },
+        )
+        with (
+            patch.object(pool, "_prepare_direct_scope_worktree", return_value=(pin, "7-auto")),
+            patch.object(pool, "_authenticated_remote_git_configuration", return_value=({}, ())),
+            patch(f"{_WP}.WorktreeManager", return_value=manager),
+            patch(f"{_WP}.SourceWorkspaceManager", return_value=source),
+            patch.object(pool, "_finalize_created_worktree", return_value=prepared),
+        ):
+            result = pool._git_create_worktree(job)
+
+        assert result.ok is False
+        assert result.error == "worktree creation failed: writer_receipt"
+        assert result.value["source_workspace_log_detail"] == (
+            "writer preparation failed with safe detail"
+        )
+        assert result.value["source_workspace_recovery"] == recovery
+
+    def test_oversized_source_workspace_detail_is_omitted(
+        self, pool: WorkerPool, tmp_path: Path
+    ) -> None:
+        """Detail that the size bound changes is omitted from the result."""
+        pin = "a" * 40
+        writer = tmp_path / "build" / ".worktrees" / "auto-7-impl"
+        recovery = SourceWorkspaceRecovery(
+            kind=SourceWorkspaceRecoveryKind.REVISION_DRIFT,
+            item_number=7,
+            path=writer,
+            receipt_path=tmp_path / "hephaestus-source-workspaces" / "7-impl.json",
+            manual_action=f"Preserve the current checkout at {writer}. Then rerun issue #7.",
+        )
+        job = GitJob(
+            repo="test/repo",
+            op="create_worktree",
+            timeout_s=60,
+            deadline_s=time.monotonic() + 60,
+            kwargs={
+                "issue_number": 7,
+                "branch_name": "7-auto",
+                "repo_root": str(tmp_path),
+                "source_lane": "impl",
+                "base_sha": pin,
+            },
+        )
+        source = MagicMock()
+        source.path_for.return_value = writer
+        source.authorize_direct_implementation_writer_transition.side_effect = SourceWorkspaceError(
+            "source workspace revision drifted: " + "x" * 600,
+            recovery=recovery,
+        )
+        with (
+            patch.object(pool, "_prepare_direct_scope_worktree", return_value=(pin, "7-auto")),
+            patch.object(pool, "_authenticated_remote_git_configuration", return_value=({}, ())),
+            patch(f"{_WP}.SourceWorkspaceManager", return_value=source),
+        ):
+            result = pool._git_create_worktree(job)
+
+        assert result.ok is False
+        assert result.error == "worktree creation failed: writer_transition"
+        assert isinstance(result.value, dict)
+        assert "source_workspace_log_detail" not in result.value
+        assert result.value["source_workspace_recovery"] == recovery.to_dict()
+
     def test_create_implementation_source_lane_returns_typed_claim_failure(
         self,
         pool: WorkerPool,
@@ -22347,7 +22498,12 @@ def test_creation_failure_result_maps_each_terminal_category(
     assert result.value.get("direct_scope_reservation") == reservation
     for sentinel in ("credential-probe", "ENV_PROBE", "/private/probe"):
         assert sentinel not in json.dumps(result.value) + (result.error or "") + caplog.text
-    assert "source_workspace_log_detail" not in result.value
+    if boundary == "missing_writer":
+        assert result.value["source_workspace_log_detail"] == (
+            "implementation writer was not materialized"
+        )
+    else:
+        assert "source_workspace_log_detail" not in result.value
     assert result.value.get("source_workspace_creation_failure") == expected
     if boundary == "post_create":
         clean.assert_called_once()

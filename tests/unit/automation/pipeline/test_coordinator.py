@@ -612,6 +612,52 @@ def test_detailed_source_workspace_error_does_not_duplicate_cause(
     assert caplog.text.count(action) == 1
 
 
+def test_oversized_source_workspace_log_detail_is_omitted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Oversized log detail is omitted while the recovery action still logs."""
+    coordinator, _pool, _ = make_coordinator(tmp_path, monkeypatch, enable_learn=False)
+    item = _issue_item(4024, StageName.IMPLEMENTATION)
+    item.state = "WORKTREE_WAIT"
+    item.branch = "4024-auto-impl"
+    writer = tmp_path / "build" / ".worktrees" / "auto-4024-impl"
+    detail = "oversized source workspace detail: " + "x" * 600
+    action = f"Preserve the current checkout at {writer}. Then rerun issue #4024."
+    job = GitJob(
+        repo="repo-a",
+        op="create_worktree",
+        timeout_s=60,
+        kwargs={"issue_number": 4024, "branch_name": item.branch, "source_lane": "impl"},
+    )
+    handle = JobHandle(job=job, on_done_state="DIRTY_DECISION_WAIT")
+    claim_test_item(coordinator, item)
+    coordinator.in_flight[handle] = item
+    coordinator.inflight_per_repo[item.repo] = 1
+    result = JobResult(
+        ok=False,
+        error="worktree creation failed: writer_transition",
+        value={
+            "source_workspace_creation_failure": "writer_transition",
+            "source_workspace_log_detail": detail,
+            "source_workspace_recovery": {
+                "kind": "revision_drift",
+                "item_number": 4024,
+                "path": str(writer),
+                "receipt_path": str(writer.parent / "4024-impl.json"),
+                "manual_action": action,
+            },
+        },
+    )
+
+    with caplog.at_level(logging.WARNING):
+        coordinator._handle_completion(handle, result)
+
+    assert detail not in caplog.text
+    assert caplog.text.count(action) == 1
+
+
 class TestQuiescence:
     """Full-run tests driving seeded items to the finished ledger."""
 
