@@ -2693,13 +2693,36 @@ failure with bounded output and error text. A failure can retain a typed
 recovery value. Consumers must inspect that value before they select a retry.
 An unsuccessful result does not prove that no external effect occurred.
 
+Before a dirty direct claim is armed, a plan-evidence failure returns a
+successful `dirty_direct_not_applicable` result. A plan-evidence failure
+includes a closed issue, `state:skip` or `state:blocked`, an issue whose plan
+labels are not exactly `state:plan-go`, an unavailable or invalid journal, and
+a failed plan identity. The result includes the exact `preserved_worktree`
+path. The preserved lane continues through the normal writer preparation path,
+and the worker does not arm or change the claim.
+
+Other claim preparation failures return a failed result. These include
+transport failures, incomplete PR-absence evidence, claim identity failures,
+scope failures, and snapshot failures. A stale dirty-claim receipt is archived
+before the claim continues. A moved remote lane head logs a warning and
+continues from the local lane head. Publication still fails closed on plan or
+remote-head drift.
+
 A dirty direct claim preparation error with cause `GIT_TIMEOUT` produces
 `timeout` and `value=None`. Other caught claim failures return
 `dirty_direct_claim_failed`. Their value includes `preserved_worktree` when
-its path exists or is a symlink. Dirty direct publication uses `timeout` for
-the same cause. Its value retains `phase`, `reason`, `committed`, `pushed`,
-and `local_head`, as with other caught publication failures. Both operations
-propagate `InterruptedError` to
+its path exists or is a symlink. The implementation stage retries completed,
+non-interrupted failed claims with one shared two-retry budget in
+`_dirty_direct_claim_timeouts`. On exhaustion, a timeout returns
+`dirty_direct_claim_timeout`, and another failure returns
+`dirty_direct_claim_failed`. Interrupted and malformed results are not
+retried. The result keys `dirty_direct_not_applicable` and
+`preserved_worktree`, and the `_dirty_direct_claim_timeouts` payload key,
+stay as the compatibility contract.
+
+Dirty direct publication uses `timeout` for the same cause. Its value retains
+`phase`, `reason`, `committed`, `pushed`, and `local_head`, as with other
+caught publication failures. Both operations propagate `InterruptedError` to
 [`_run_git`](../hephaestus/automation/pipeline/worker_pool.py),
 which returns `interrupted` with `interrupted=True` and `value=None`.
 

@@ -7300,8 +7300,23 @@ class WorkerPool:
                 evidence = self._read_dirty_direct_state(
                     job, repo_root=repo_root, issue=issue, branch=physical_branch_name
                 )
-                plan = _dirty_plan_from_read(evidence)
-                identity = _dirty_plan_input_identity(plan)
+                try:
+                    plan = _dirty_plan_from_read(evidence)
+                    identity = _dirty_plan_input_identity(plan)
+                except SourceWorkspaceError as exc:
+                    logger.warning(
+                        "dirty direct plan evidence for #%s is unavailable (%s); "
+                        "preparing the normal writer path",
+                        issue,
+                        redact_diagnostic_text(str(exc))[:500],
+                    )
+                    return JobResult(
+                        ok=True,
+                        value={
+                            "dirty_direct_not_applicable": True,
+                            "preserved_worktree": str(original.path),
+                        },
+                    )
                 remote = self._read_remote_branch_state(
                     original.path,
                     remote="origin",
