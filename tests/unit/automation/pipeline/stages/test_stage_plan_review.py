@@ -3633,6 +3633,60 @@ class TestStalePlanRecheck:
         ]
         assert len(canonical_upserts) == 1
 
+    def test_stale_plan_nogo_plan_change_clears_marker(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A plan change during a recheck NOGO clears the stale-plan marker."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub(labels=[STATE_PLAN_GO])
+        _seed_canonical_plan(github, 5, "Plan v1")
+        item = _review_item(make_work_item, github, issue=5, state="EVAL")
+        item.attempts["plan_cycles"] = 1
+        item.attempts["plan_review_iter"] = 2
+        item.payload["review_cycle"] = 1
+        item.payload["review_round"] = 2
+        item.payload["stale_plan_recheck"] = {"plan_sha256": "a" * 64, "age_days": 9}
+        item.payload["review_verdict"] = _verdict("NOGO")
+        github.comments[5] = [
+            render_current_plan("Plan v2", revision=2),
+            render_pending_review(revision=2),
+        ]
+
+        outcome = stage.step(item, make_ctx(github=github))
+
+        assert outcome == StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+        assert "stale_plan_recheck" not in item.payload
+        assert item.payload["review_round"] == 2
+        assert item.attempts["plan_cycles"] == 1
+        assert item.attempts["plan_review_iter"] == 2
+        assert github.mutation_log == []
+
+    def test_stale_plan_recheck_error_charges_no_budget(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A recheck ERROR retries without a budget charge or marker removal."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub(labels=[STATE_PLAN_GO])
+        _seed_canonical_plan(github, 6)
+        item = _review_item(make_work_item, github, issue=6, state="EVAL")
+        item.attempts["plan_cycles"] = 1
+        item.attempts["plan_review_iter"] = 4
+        item.payload["review_cycle"] = 1
+        item.payload["review_round"] = 2
+        marker = {"plan_sha256": "a" * 64, "age_days": 9}
+        item.payload["stale_plan_recheck"] = marker
+        item.payload["review_verdict"] = _verdict("ERROR")
+
+        outcome = stage.step(item, make_ctx(github=github))
+
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition is Disposition.RETRY
+        assert item.payload["stale_plan_recheck"] == marker
+        assert item.payload["review_round"] == 2
+        assert item.attempts["plan_cycles"] == 1
+        assert item.attempts["plan_review_iter"] == 4
+        assert github.mutation_log == []
+
     def test_stale_plan_go_keeps_marker_for_implementation_handoff(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:

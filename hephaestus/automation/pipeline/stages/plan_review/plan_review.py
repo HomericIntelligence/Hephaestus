@@ -18,9 +18,10 @@ re-pointed at the pipeline (#1820):
   full ``plan_review_iter`` reviews/amends and
   ``get_plan_loop_review_prompt`` always sees a 0-based iteration in
   ``0..plan_review_iter-1``; ``plan_cycles`` bounds the number of cycles.
-- Ordinary GO/NOGO verdicts advance both cycle-control counters in EVAL and
-  ONLY for real verdicts (GO/NOGO). ERROR, unsupported, and missing verdicts
-  never burn an iteration
+- A real ordinary verdict (GO/NOGO) advances the cycle-relative
+  ``payload["review_round"]`` in EVAL. ``attempts["plan_cycles"]`` advances
+  only when a cycle's review rounds are exhausted. ERROR, unsupported, and
+  missing verdicts never burn an iteration
   (the shared ``review_types.ReviewVerdict`` doctrine: "the reviewer never ran" must
   not be mistaken for a judgement, #911/#1554/#1794); they RETRY with
   labels untouched, bounded in-stage by
@@ -1524,11 +1525,13 @@ class PlanReviewStage(Stage):
     - REVIEW_WAIT: clear any stale verdict, then submit the reviewer job;
       the verdict is parsed in-worker by ``parse_plan_review_verdict`` and lands
       in ``item.payload["review_verdict"]``.
-    - EVAL [M]: real ordinary verdicts (GO/NOGO) advance both
-      cycle-control counters; ERROR/missing verdicts never do. An armed
-      stale-plan recheck runs one out-of-cycle review: its verdict
-      increments the lifetime ``plan_review_iter`` audit count only, and a
-      recheck NOGO resets ``review_round`` to zero before AMEND_WAIT. GO with
+    - EVAL [M]: a real ordinary verdict (GO/NOGO) advances the
+      cycle-relative ``review_round``; ERROR/missing verdicts never advance
+      it. ``plan_cycles`` advances only when a cycle's rounds are
+      exhausted. An armed stale-plan recheck runs one
+      out-of-cycle review: its verdict increments the lifetime
+      ``plan_review_iter`` audit count only, and a recheck NOGO resets
+      ``review_round`` to zero before AMEND_WAIT. GO with
       non-blocking severity findings -> one bounded final planner integration pass
       (FEEDBACK_WAIT, #3643); clean GO -> durably apply
       ``state:plan-go`` (write BEFORE the advancing outcome), emit an immutable
@@ -1609,11 +1612,12 @@ class PlanReviewStage(Stage):
                 item.payload["plan_text"] = snapshot.current_plan
                 item.payload["plan_revision"] = snapshot.revision
                 item.payload[_REVIEWED_PLAN_COMMENT_BODY] = snapshot.current_plan_body
-                if item.payload.get("stale_plan_recheck"):
+                if item.payload.get("stale_plan_recheck") is not None:
                     # An armed stale-plan recheck runs one out-of-cycle
                     # review: a GO keeps the accepted plan, a NO-GO re-plans
                     # against the current tree instead of blocking for a
-                    # human.
+                    # human. The marker is a presence flag; its payload is
+                    # audit context.
                     logger.info(
                         "plan_review:%d: stale-plan recheck armed; running the "
                         "recheck round against the current tree",
@@ -2779,7 +2783,9 @@ class PlanReviewStage(Stage):
             # A stale-plan recheck is out-of-cycle: it binds to the current
             # cycle round without incrementing it. Every real verdict,
             # including a recheck, charges the lifetime audit count once.
-            recheck_armed = bool(item.payload.get("stale_plan_recheck"))
+            # The marker is a presence flag; its payload is audit context.
+            # The plan-identity checks bind the verdict to the reviewed plan.
+            recheck_armed = item.payload.get("stale_plan_recheck") is not None
             round_done = int(item.payload.get("review_round", 0))
             if not recheck_armed:
                 round_done += 1
@@ -2955,9 +2961,9 @@ class PlanReviewStage(Stage):
             return identity_outcome
 
         # A stale-plan recheck NO-GO means the accepted plan no longer
-        # applies to the current tree. Consume the marker only after label
-        # confirmation and plan-identity checks, so a retry keeps the
-        # out-of-cycle policy. Reset the cycle-relative counter so the
+        # applies to the current tree. Consume the presence marker only
+        # after label confirmation and plan-identity checks, so a retry keeps
+        # the out-of-cycle policy. Reset the cycle-relative counter so the
         # amended plan receives the full ordinary review cycle.
         if item.payload.pop("stale_plan_recheck", None) is not None:
             item.payload["review_round"] = 0
