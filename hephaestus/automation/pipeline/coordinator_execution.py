@@ -17,6 +17,11 @@ from hephaestus.resilience import is_transient_subprocess_error
 
 from .coordinator_contract import _CoordinatorHost
 from .coordinator_sessions import session_selection_error, store_agent_session_result
+from .diagnostics import (
+    _JOB_RESULT_ERROR_MAX as _ERR_MAX,
+    bounded_pipeline_diagnostic,
+    bounded_source_workspace_recovery,
+)
 from .fleet_execution import is_initial_implementation
 from .github_jobs import GitHubJob, RateBudgetRead, ReadRateBudgetRequest
 from .jobs import BuildTestJob, CompactJob
@@ -37,6 +42,36 @@ _INTAKE_STABLE_RECEIPT_FIELDS = (
     "detached",
     "branch",
 )
+
+
+def _validated_source_workspace_log_detail(value: object) -> str | None:
+    """Return safe bounded log detail, omitting text that redaction changes."""
+    if not isinstance(value, str) or not value:
+        return None
+    bounded = bounded_pipeline_diagnostic(value, limit=_ERR_MAX)
+    if bounded != value:
+        return None
+    return bounded
+
+
+def _log_source_workspace_failure(result: JobResult) -> None:
+    """Log one failed source-workspace result with its hidden cause and action."""
+    value = result.value
+    if not isinstance(value, dict):
+        return
+    recovery = bounded_source_workspace_recovery(value.get("source_workspace_recovery"))
+    detail = _validated_source_workspace_log_detail(value.get("source_workspace_log_detail"))
+    manual_action = None if recovery is None else recovery["manual_action"]
+    if detail is not None and manual_action is not None:
+        logger.warning(
+            "source workspace failure: %s; recovery: %s",
+            detail,
+            manual_action,
+        )
+    elif detail is not None:
+        logger.warning("source workspace failure: %s", detail)
+    elif manual_action is not None:
+        logger.warning("source workspace recovery action: %s", manual_action)
 
 
 def _intake_materialization_error(receipt: RepoIntakeReceipt) -> str | None:
@@ -350,6 +385,8 @@ class ExecutionCoordinator(_CoordinatorHost):
                 **self._job_result_event_fields(result, job=handle.job),
             },
         )
+        if isinstance(handle.job, GitJob) and not result.ok and not result.interrupted:
+            _log_source_workspace_failure(result)
         if not auxiliary:
             self.inflight_per_repo[item.repo] -= 1
             if self.inflight_per_repo[item.repo] <= 0:

@@ -1,5 +1,6 @@
 """Tests for worktree manager."""
 
+import logging
 import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -1739,9 +1740,47 @@ class TestWorktreeManager:
         assert issued[0] == ["git", "worktree", "list", "--porcelain", "-z"]
         assert all(cmd == ["git", "worktree", "list", "--porcelain"] for cmd in issued[1:])
 
+    def test_legacy_worktree_list_probe_emits_no_error(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The expected unsupported-flag probe stays quiet while fallback works."""
+        manager = WorktreeManager(base_dir=tmp_path / "base", repo_root=tmp_path)
+        assert manager._worktree_list_z_supported is None
+        plain_output = "worktree /repo\nHEAD abc123\nbranch refs/heads/main\n\n"
+        issued: list[list[str]] = []
+
+        def fake_shared_run_git(cmd: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+            issued.append(cmd)
+            if cmd[-1] == "-z":
+                raise subprocess.CalledProcessError(129, cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=plain_output, stderr="")
+
+        with (
+            caplog.at_level(logging.ERROR),
+            patch(
+                "hephaestus.git.runtime._shared_run_git",
+                side_effect=fake_shared_run_git,
+            ),
+        ):
+            worktrees = manager.list_worktrees()
+            assert manager.list_worktrees() == worktrees
+
+        assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+        assert manager._worktree_list_z_supported is False
+        assert worktrees == [{"path": "/repo", "commit": "abc123", "branch": "refs/heads/main"}]
+        assert issued == [
+            ["git", "worktree", "list", "--porcelain", "-z"],
+            ["git", "worktree", "list", "--porcelain"],
+            ["git", "worktree", "list", "--porcelain"],
+        ]
+
     @pytest.mark.parametrize("raise_on_error", [False, True], ids=["return-empty", "raise"])
     def test_list_worktrees_non_129_failure_does_not_fall_back(
-        self, worktree_mocks: Any, tmp_path: Any, raise_on_error: bool
+        self,
+        worktree_mocks: Any,
+        tmp_path: Any,
+        raise_on_error: bool,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         """Only an unsupported ``-z`` flag selects plain porcelain."""
         worktree_mocks.repo_root.return_value = tmp_path
@@ -1752,13 +1791,15 @@ class TestWorktreeManager:
         result.stdout = "worktree /repo\0HEAD abc123\0branch refs/heads/main\0\0"
         worktree_mocks.run.side_effect = [error, result]
 
-        if raise_on_error:
-            with pytest.raises(RuntimeError, match="Failed to list git worktrees") as captured:
-                manager.list_worktrees(raise_on_error=True)
-            assert captured.value.__cause__ is error
-        else:
-            assert manager.list_worktrees() == []
+        with caplog.at_level(logging.ERROR):
+            if raise_on_error:
+                with pytest.raises(RuntimeError, match="Failed to list git worktrees") as captured:
+                    manager.list_worktrees(raise_on_error=True)
+                assert captured.value.__cause__ is error
+            else:
+                assert manager.list_worktrees() == []
 
+        assert any(record.levelno >= logging.ERROR for record in caplog.records)
         worktree_mocks.run.assert_called_once()
         assert manager._worktree_list_z_supported is None
         assert manager.list_worktrees() == [

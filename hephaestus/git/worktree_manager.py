@@ -2935,6 +2935,7 @@ class WorktreeManager:
         z: bool,
         timeout: int | None,
         shutdown: threading.Event | None,
+        log_errors: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         """Run ``git worktree list --porcelain`` with the vetted ``-z`` flag.
 
@@ -2947,7 +2948,13 @@ class WorktreeManager:
         command: list[str] = ["git", "worktree", "list", "--porcelain"]
         if z:
             command.append("-z")
-        return run(command, cwd=self.repo_root, capture_output=True, **execution_options)
+        return run(
+            command,
+            cwd=self.repo_root,
+            capture_output=True,
+            log_errors=log_errors,
+            **execution_options,
+        )
 
     @staticmethod
     def _parse_worktree_list_z(stdout: str) -> list[dict[str, str]]:
@@ -3019,7 +3026,12 @@ class WorktreeManager:
         try:
             if support is True or support is None:
                 try:
-                    result = self._run_worktree_list(z=True, timeout=timeout, shutdown=shutdown)
+                    result = self._run_worktree_list(
+                        z=True,
+                        timeout=timeout,
+                        shutdown=shutdown,
+                        log_errors=support is not None,
+                    )
                     self._worktree_list_z_supported = True
                     return self._parse_worktree_list_z(result.stdout)
                 except subprocess.CalledProcessError as exc:

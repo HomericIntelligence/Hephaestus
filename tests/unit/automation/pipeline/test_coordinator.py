@@ -507,6 +507,111 @@ def test_dirty_recovery_completion_is_stored_before_recovery_state_routing(
     assert "_impl_source_revision" not in item.payload
 
 
+def test_source_workspace_failure_logs_cause_and_action_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A categorized writer failure logs its hidden drift cause and action once."""
+    coordinator, _pool, _ = make_coordinator(tmp_path, monkeypatch, enable_learn=False)
+    item = _issue_item(4024, StageName.IMPLEMENTATION)
+    item.state = "WORKTREE_WAIT"
+    item.branch = "4024-auto-impl"
+    writer = tmp_path / "build" / ".worktrees" / "auto-4024-impl"
+    detail = (
+        "implementation writer predecessor is invalid because source workspace "
+        f"revision drifted and is preserved: {writer}"
+    )
+    action = (
+        f"Preserve the current checkout at {writer}. Restore its branch and HEAD to "
+        f"old-writer-branch@{'a' * 40}, or use the approved source-workspace cleanup "
+        "after you preserve the work. Then rerun issue #4024."
+    )
+    job = GitJob(
+        repo="repo-a",
+        op="create_worktree",
+        timeout_s=60,
+        kwargs={"issue_number": 4024, "branch_name": item.branch, "source_lane": "impl"},
+    )
+    handle = JobHandle(job=job, on_done_state="DIRTY_DECISION_WAIT")
+    claim_test_item(coordinator, item)
+    coordinator.in_flight[handle] = item
+    coordinator.inflight_per_repo[item.repo] = 1
+    result = JobResult(
+        ok=False,
+        error="worktree creation failed: writer_transition",
+        value={
+            "source_workspace_creation_failure": "writer_transition",
+            "source_workspace_log_detail": detail,
+            "source_workspace_recovery": {
+                "kind": "revision_drift",
+                "item_number": 4024,
+                "path": str(writer),
+                "receipt_path": str(writer.parent / "4024-impl.json"),
+                "manual_action": action,
+            },
+        },
+    )
+
+    with caplog.at_level(logging.WARNING):
+        coordinator._handle_completion(handle, result)
+
+    assert caplog.text.count("source workspace revision drifted and is preserved") == 1
+    assert caplog.text.count(action) == 1
+    assert "worktree job failed: worktree creation failed: writer_transition" in caplog.text
+
+
+def test_detailed_source_workspace_error_does_not_duplicate_cause(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A detailed ownership error logs its cause once and the action once."""
+    coordinator, _pool, _ = make_coordinator(tmp_path, monkeypatch, enable_learn=False)
+    item = _issue_item(4024, StageName.IMPLEMENTATION)
+    item.state = "WORKTREE_WAIT"
+    item.branch = "4024-auto-impl"
+    writer = tmp_path / "build" / ".worktrees" / "auto-4024-impl"
+    cause = (
+        "implementation writer predecessor is invalid because source workspace "
+        f"revision drifted and is preserved: {writer}"
+    )
+    action = (
+        f"Preserve the current checkout at {writer}. Restore its branch and HEAD to "
+        f"old-writer-branch@{'a' * 40}, or use the approved source-workspace cleanup "
+        "after you preserve the work. Then rerun issue #4024."
+    )
+    job = GitJob(
+        repo="repo-a",
+        op="create_worktree",
+        timeout_s=60,
+        kwargs={"issue_number": 4024, "branch_name": item.branch, "source_lane": "impl"},
+    )
+    handle = JobHandle(job=job, on_done_state="DIRTY_DECISION_WAIT")
+    claim_test_item(coordinator, item)
+    coordinator.in_flight[handle] = item
+    coordinator.inflight_per_repo[item.repo] = 1
+    result = JobResult(
+        ok=False,
+        error=f"source_workspace_ownership_unavailable: {cause}",
+        value={
+            "source_workspace_recovery": {
+                "kind": "revision_drift",
+                "item_number": 4024,
+                "path": str(writer),
+                "receipt_path": str(writer.parent / "4024-impl.json"),
+                "manual_action": action,
+            },
+        },
+    )
+
+    with caplog.at_level(logging.WARNING):
+        coordinator._handle_completion(handle, result)
+
+    assert caplog.text.count(cause) == 1
+    assert caplog.text.count(action) == 1
+
+
 class TestQuiescence:
     """Full-run tests driving seeded items to the finished ledger."""
 
