@@ -7687,14 +7687,40 @@ class TestWriterPublicationRefresh:
             for record in warnings
         )
 
+    @pytest.mark.parametrize(
+        ("error_factory", "expected_cause"),
+        [
+            pytest.param(
+                lambda: RuntimeError("PR read failed"),
+                "PR read failed",
+                id="runtime-error",
+            ),
+            pytest.param(
+                lambda: subprocess.CalledProcessError(1, ["gh", "pr", "list"], stderr="gh failed"),
+                "returned non-zero exit status 1",
+                id="called-process-error",
+            ),
+            pytest.param(
+                lambda: subprocess.TimeoutExpired(["gh", "pr", "list"], 10),
+                "timed out after 10 seconds",
+                id="timeout-expired",
+            ),
+        ],
+    )
     def test_landed_push_pr_read_failure_reports_branch_and_rerun(
-        self, make_ctx: Any, make_work_item: Any
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+        caplog: pytest.LogCaptureFixture,
+        error_factory: Any,
+        expected_cause: str,
     ) -> None:
         """A PR read failure keeps the cause and names the landed branch and rerun."""
+        error = error_factory()
 
         class PRReadFailsGitHub(FakeStageGitHub):
             def find_pr_for_issue(self, issue_number: int) -> int | None:
-                raise RuntimeError("PR read failed")
+                raise error
 
         stage = ImplementationStage()
         ctx = make_ctx(github=PRReadFailsGitHub(open_pr=1001))
@@ -7721,7 +7747,8 @@ class TestWriterPublicationRefresh:
             ctx,
         )
         item.state = "PR_CREATE"
-        outcome = stage.step(item, ctx)
+        with caplog.at_level("WARNING", logger=implementation_module.__name__):
+            outcome = stage.step(item, ctx)
         assert isinstance(outcome, StageOutcome)
         assert outcome.disposition is Disposition.FINISH_FAIL
         assert outcome.note.startswith("commit_push_refresh_invalid:")
@@ -7732,6 +7759,15 @@ class TestWriterPublicationRefresh:
         assert "1001" not in outcome.note
         assert item.pr is None
         assert ctx.github.mutation_log == []
+        warnings = [
+            record.getMessage() for record in caplog.records if record.levelname == "WARNING"
+        ]
+        assert any(
+            "could not verify an open PR" in message
+            and type(error).__name__ in message
+            and expected_cause in message
+            for message in warnings
+        )
 
     def test_landed_push_pr_head_mismatch_does_not_name_pr(
         self, make_ctx: Any, make_work_item: Any

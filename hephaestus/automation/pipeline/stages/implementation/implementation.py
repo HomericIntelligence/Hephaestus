@@ -42,6 +42,7 @@ import math
 import re
 import secrets
 import shlex
+import subprocess
 import sys
 import uuid
 from collections.abc import Callable
@@ -1005,7 +1006,22 @@ def _landed_publication_terminal_note(item: WorkItem, ctx: StageContext, landed_
     issue = _issue_number(item)
     try:
         candidate = _eligible_agent_opened_pr(ctx, issue, item.branch, landed_head)
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+    except (
+        KeyError,
+        OSError,
+        RuntimeError,
+        subprocess.SubprocessError,
+        TypeError,
+        ValueError,
+    ) as error:
+        logger.warning(
+            "implementation:%s: could not verify an open PR after a direct-scope landed push "
+            "at %s (%s: %s); reporting the branch and rerun action",
+            issue,
+            landed_head,
+            type(error).__name__,
+            redact_diagnostic_text(str(error))[:500],
+        )
         candidate = None
     if candidate is not None:
         return (
