@@ -6645,6 +6645,41 @@ class TestCommitPushAndPrCreate:
         with pytest.raises(GitHubUnavailableError):
             ImplementationStage().step(item, make_ctx(github=github))
 
+    def test_no_commit_blocked_outcome_comment_starts_with_marker(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """The blocked-outcome comment obeys the canonical marker contract."""
+
+        class MarkerCheckingGitHub(FakeStageGitHub):
+            def upsert_issue_comment(
+                self,
+                issue_number: int,
+                marker: str,
+                body: str,
+                *,
+                legacy_marker: str | None = None,
+            ) -> None:
+                assert body.startswith(f"{marker}\n")
+                super().upsert_issue_comment(
+                    issue_number,
+                    marker,
+                    body,
+                    legacy_marker=legacy_marker,
+                )
+
+        github = MarkerCheckingGitHub()
+        item = make_work_item(issue=9, state="PR_CREATE", payload={"no_commits": True})
+        item.branch = "9-auto-impl"
+
+        result = ImplementationStage().step(item, make_ctx(github=github))
+
+        assert result == StageOutcome(
+            Disposition.FINISH_FAIL,
+            "no_commit: agent_ok=unavailable; agent_returncode=unavailable; "
+            "summary_available=false",
+        )
+        assert STATE_BLOCKED in github.labels[9]
+
     def test_no_commit_unconfirmed_blocked_label_retries(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
