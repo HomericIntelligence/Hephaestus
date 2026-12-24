@@ -531,7 +531,7 @@ def _publish_blocked_outcome(
     """Publish one blocked outcome and confirm the state label by readback."""
     if item.issue is None:
         return True
-    ctx.github.upsert_issue_comment(item.issue, marker, body)
+    ctx.github.upsert_issue_comment(item.issue, marker, f"{marker}\n\n{body}")
     ctx.github.edit_labels(item.issue, add=[STATE_BLOCKED], remove=[])
     return STATE_BLOCKED in set(_require_issue_labels(item, ctx))
 
