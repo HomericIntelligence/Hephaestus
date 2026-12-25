@@ -1210,7 +1210,7 @@ def _record_planning_wait_failure(item: WorkItem, result: JobResult) -> None:
 
 
 def _requirements_recovery_pre_agent_failure_outcome(item: WorkItem) -> StageOutcome | None:
-    """Consume a workspace failure before the requirements agent starts."""
+    """Consume a workspace failure or a prompt contract failure before the agent starts."""
     if not item.payload.pop("requirements_recovery_pre_agent_failure_pending", False):
         return None
     cause = _pre_agent_failure_cause(item, "requirements_recovery_pre_agent_failure_error")
