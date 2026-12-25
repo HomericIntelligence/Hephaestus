@@ -316,6 +316,40 @@ def test_read_rejects_symlink_and_hard_link(tmp_path: Path, kind: str) -> None:
     assert _tree(spool) == before
 
 
+def test_spool_root_creation_failure_closes_opened_descriptors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close every opened spool descriptor when root setup fails after open."""
+    spool = tmp_path / "new-spool"
+    channel = LocalStageObjectChannel(spool)
+    body = b"descriptor cleanup body"
+    digest = _digest(body)
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open = os.open
+    real_close = os.close
+
+    def tracked_open(*args: Any, **kwargs: Any) -> int:
+        descriptor = real_open(*args, **kwargs)
+        opened.append(descriptor)
+        return descriptor
+
+    def tracked_close(descriptor: int) -> None:
+        closed.append(descriptor)
+        real_close(descriptor)
+
+    def failing_fchmod(descriptor: int, mode: int) -> None:
+        raise OSError("injected chmod failure")
+
+    monkeypatch.setattr(os, "open", tracked_open)
+    monkeypatch.setattr(os, "close", tracked_close)
+    monkeypatch.setattr(os, "fchmod", failing_fchmod)
+    with pytest.raises(StageChannelError):
+        channel.write(reference=digest[:32], body=body, sha256=digest, request_id="req-1")
+    assert opened
+    assert sorted(opened) == sorted(closed)
+
+
 def test_unauthorized_spool_writer_is_rejected_before_effects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

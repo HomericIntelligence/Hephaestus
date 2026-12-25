@@ -29,7 +29,7 @@ import re
 import stat
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -118,6 +118,16 @@ def _require_private_directory(metadata: os.stat_result, label: str) -> None:
 
 
 @contextmanager
+def _open_directory(name: str, *, dir_fd: int | None = None) -> Iterator[int]:
+    """Open one directory descriptor and always close it on scope exit."""
+    descriptor = os.open(name, _DIRECTORY_FLAGS, dir_fd=dir_fd)
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
 def _open_spool_root(root: Path, *, create: bool, deadline: float | None) -> Iterator[int]:
     """Open the private spool root without following an ancestor link."""
     _check_deadline(deadline, "write")
@@ -132,27 +142,26 @@ def _open_spool_root(root: Path, *, create: bool, deadline: float | None) -> Ite
         raise StageChannelError("stage spool root must be a canonical absolute path")
     descriptors: list[int] = []
     bindings: list[tuple[int, str, tuple[int, int]]] = []
-    try:
-        anchor = os.open(parts[0], _DIRECTORY_FLAGS)
+    with ExitStack() as owned:
+        anchor = owned.enter_context(_open_directory(parts[0]))
         descriptors.append(anchor)
         for part in parts[1:-1]:
             _check_deadline(deadline, "write")
             parent = descriptors[-1]
-            child = os.open(part, _DIRECTORY_FLAGS, dir_fd=parent)
+            child = owned.enter_context(_open_directory(part, dir_fd=parent))
             descriptors.append(child)
             bindings.append((parent, part, node(os.fstat(child))))
         _check_deadline(deadline, "write")
         parent = descriptors[-1]
         leaf_name = parts[-1]
         try:
-            leaf = os.open(leaf_name, _DIRECTORY_FLAGS, dir_fd=parent)
+            leaf = owned.enter_context(_open_directory(leaf_name, dir_fd=parent))
         except FileNotFoundError as exc:
             if not create:
                 raise StageChannelError("stage spool root is missing") from exc
             os.mkdir(leaf_name, 0o700, dir_fd=parent)
-            leaf = os.open(leaf_name, _DIRECTORY_FLAGS, dir_fd=parent)
+            leaf = owned.enter_context(_open_directory(leaf_name, dir_fd=parent))
             os.fchmod(leaf, 0o700)
-        descriptors.append(leaf)
         metadata = os.fstat(leaf)
         bindings.append((parent, leaf_name, node(metadata)))
         _require_private_directory(metadata, "stage spool root")
@@ -161,9 +170,6 @@ def _open_spool_root(root: Path, *, create: bool, deadline: float | None) -> Ite
             _check_deadline(deadline, "write")
             if node(os.stat(name, dir_fd=binding_parent, follow_symlinks=False)) != expected:
                 raise StageChannelError("stage spool directory identity changed")
-    finally:
-        for descriptor in reversed(descriptors):
-            os.close(descriptor)
 
 
 @contextmanager
