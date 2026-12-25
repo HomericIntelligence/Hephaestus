@@ -337,6 +337,7 @@ class SourceWorkspaceCreationError(SourceWorkspaceError):
         legacy_migration: bool = False,
         disposition: WorktreeReceiptDisposition = WorktreeReceiptDisposition.OPERATIONAL,
         diagnostic: WorktreeReceiptDiagnostic | None = None,
+        log_detail: str | None = None,
     ) -> None:
         """Keep request details for a later lane-locked recovery attempt."""
         super().__init__(
@@ -350,6 +351,7 @@ class SourceWorkspaceCreationError(SourceWorkspaceError):
         self.requested_base_sha = requested_base_sha
         self.requested_reservation_created = requested_reservation_created
         self.creation_failure = normalize_source_workspace_creation_failure(creation_failure)
+        self.log_detail = log_detail
         self.path: Path | None = None
         self.preserve = True
 

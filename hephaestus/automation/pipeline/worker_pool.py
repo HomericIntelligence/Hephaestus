@@ -31,7 +31,7 @@ from contextlib import (
 from contextvars import copy_context
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, cast
 
 import hephaestus.agents.claude_invoke as claude_invoke
 import hephaestus.agents.codex_adapter_admission as codex_adapter_admission
@@ -87,6 +87,7 @@ from hephaestus.automation.pipeline.diagnostics import (
     _JOB_RESULT_ERROR_MAX as _ERR_MAX,
     _JOB_RESULT_TAIL as _TAIL,
     bounded_pipeline_diagnostic,
+    bounded_source_workspace_log_detail,
     redact_diagnostic_text,
 )
 from hephaestus.automation.pipeline.fleet_execution import (
@@ -552,6 +553,56 @@ def _result_receipt_metadata(
         if isinstance(field, str) and isinstance(expected, str) and isinstance(actual, str):
             diagnostic = WorktreeReceiptDiagnostic(field, expected, actual)
     return normalize_worktree_receipt_metadata(disposition, diagnostic)
+
+
+def _source_workspace_recovery_fields(exc: object) -> dict[str, object]:
+    """Return a serialized source-workspace recovery record when present."""
+    if not isinstance(exc, SourceWorkspaceError):
+        return {}
+    recovery = exc.recovery
+    if isinstance(recovery, SourceWorkspaceRecovery):
+        return {"source_workspace_recovery": recovery.to_dict()}
+    if isinstance(recovery, dict):
+        return {"source_workspace_recovery": recovery}
+    return {}
+
+
+def _source_workspace_log_detail(exc: BaseException, *, include_self: bool = False) -> str | None:
+    """Return safe detail from a source-workspace error hidden by a wrapper.
+
+    This walker reads the ``__cause__`` chain only. A wrapper must raise with
+    ``from`` or carry ``log_detail``. An implicit ``__context__`` can hold a
+    different failure, so this walker does not read it.
+    """
+    if isinstance(exc, SourceWorkspaceCreationError) and isinstance(exc.log_detail, str):
+        detail = bounded_source_workspace_log_detail(exc.log_detail)
+        if detail is not None:
+            return detail
+    causes: list[SourceWorkspaceError] = []
+    cause = exc.__cause__
+    seen = {id(exc)}
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, SourceWorkspaceError):
+            causes.append(cause)
+        cause = cause.__cause__
+    for candidate in reversed(causes):
+        detail = bounded_source_workspace_log_detail(str(candidate))
+        if detail is not None:
+            return detail
+    if include_self and isinstance(exc, SourceWorkspaceError):
+        return bounded_source_workspace_log_detail(str(exc))
+    return None
+
+
+def _raise_source_workspace_creation_failure(
+    failure: SourceWorkspaceCreationError, value: dict[str, Any]
+) -> NoReturn:
+    """Raise a creation failure and keep any safe log detail from its result."""
+    detail = value.get("source_workspace_log_detail")
+    if isinstance(detail, str):
+        failure.log_detail = bounded_source_workspace_log_detail(detail)
+    raise failure
 
 
 def _post_create_failure_category(exc: Exception) -> SourceWorkspaceCreationFailure:
@@ -2620,6 +2671,7 @@ class WorkerPool:
             return JobResult(
                 ok=False,
                 error=f"source_workspace_ownership_unavailable: {exc}",
+                value=_source_workspace_recovery_fields(exc) or None,
             )
         except _GitCheckoutBindingError as exc:
             return JobResult(ok=False, error=str(exc))
@@ -3624,7 +3676,11 @@ class WorkerPool:
         except SourceWorkspacePreparationError as exc:
             if exc.cause is SourceWorkspacePreparationCause.GIT_TIMEOUT:
                 return JobResult(ok=False, error="timeout")
-            return JobResult(ok=False, error=f"source_workspace_ownership_unavailable: {exc}")
+            return JobResult(
+                ok=False,
+                error=f"source_workspace_ownership_unavailable: {exc}",
+                value=_source_workspace_recovery_fields(exc) or None,
+            )
         except (
             SourceWorkspaceError,
             WorkspaceBindingError,
@@ -3632,7 +3688,11 @@ class WorkerPool:
             TypeError,
             ValueError,
         ) as exc:
-            return JobResult(ok=False, error=f"source_workspace_ownership_unavailable: {exc}")
+            return JobResult(
+                ok=False,
+                error=f"source_workspace_ownership_unavailable: {exc}",
+                value=_source_workspace_recovery_fields(exc) or None,
+            )
 
     def _run_source_git_with_lease(
         self,
@@ -7952,6 +8012,9 @@ class WorkerPool:
             value["source_workspace_recovery"] = (
                 recovery.to_dict() if isinstance(recovery, SourceWorkspaceRecovery) else recovery
             )
+        log_detail = _source_workspace_log_detail(exc)
+        if log_detail is not None:
+            value["source_workspace_log_detail"] = log_detail
         if exc.requested_branch is not None and exc.requested_base_sha is not None:
             value["direct_scope_reservation"] = {
                 "branch": exc.requested_branch,
@@ -7983,18 +8046,22 @@ class WorkerPool:
         ):
             path = source_manager.path_for(item_number, SourceLane.IMPLEMENTATION)
         if diagnostic is None and path is None and recovery is None:
+            failure_value = {
+                "source_workspace_creation_failure": (
+                    SourceWorkspaceCreationFailure.WRITER_TRANSITION.value
+                ),
+                **_receipt_result_fields(disposition, None),
+            }
+            log_detail = _source_workspace_log_detail(exc, include_self=True)
+            if log_detail is not None:
+                failure_value["source_workspace_log_detail"] = log_detail
             return JobResult(
                 ok=False,
                 error=(
                     "worktree creation failed: "
                     f"{SourceWorkspaceCreationFailure.WRITER_TRANSITION.value}"
                 ),
-                value={
-                    "source_workspace_creation_failure": (
-                        SourceWorkspaceCreationFailure.WRITER_TRANSITION.value
-                    ),
-                    **_receipt_result_fields(disposition, None),
-                },
+                value=failure_value,
             )
         value: dict[str, Any] = _receipt_result_fields(disposition, diagnostic)
         if diagnostic is not None:
@@ -8014,6 +8081,9 @@ class WorkerPool:
             error = (
                 f"worktree creation failed: {SourceWorkspaceCreationFailure.WRITER_RECEIPT.value}"
             )
+            log_detail = _source_workspace_log_detail(exc, include_self=True)
+            if log_detail is not None:
+                value["source_workspace_log_detail"] = log_detail
         return JobResult(ok=False, error=error, value=value)
 
     def _git_create_worktree(self, job: GitJob) -> JobResult:
@@ -8093,7 +8163,7 @@ class WorkerPool:
                         ),
                     )
                     failure.worktree_materialized = value.get(WORKTREE_MATERIALIZED_KEY) is True
-                    raise failure
+                    _raise_source_workspace_creation_failure(failure, value)
                 return result
         except SourceWorkspaceCreationError as exc:
             return WorkerPool._source_workspace_creation_error_result(
@@ -8332,7 +8402,7 @@ class WorkerPool:
                 requested_reservation_created=reservation_created,
             )
             failure.worktree_materialized = result_value.get(WORKTREE_MATERIALIZED_KEY) is True
-            raise failure
+            _raise_source_workspace_creation_failure(failure, result_value)
         if (
             job.kwargs.get("record_initial_creation") is True
             and result.ok
@@ -8538,6 +8608,11 @@ class WorkerPool:
         receipt_fields = (
             _receipt_result_fields(disposition, diagnostic) if category is not None else {}
         )
+        log_detail = (
+            _source_workspace_log_detail(exc, include_self=True) if category is not None else None
+        )
+        if log_detail is not None:
+            receipt_fields["source_workspace_log_detail"] = log_detail
         if isinstance(item_number, bool) or not isinstance(item_number, int):
             return JobResult(ok=False, error=error, value=receipt_fields or None)
         worktree_path = base_dir / source_worktree_name(item_number, "impl")
