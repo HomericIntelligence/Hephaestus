@@ -579,19 +579,23 @@ def _bounded_source_workspace_log_detail(message: str) -> str | None:
 
 def _source_workspace_log_detail(exc: BaseException, *, include_self: bool = False) -> str | None:
     """Return safe detail from a source-workspace error hidden by a wrapper."""
-    selected: SourceWorkspaceError | None = None
+    if isinstance(exc, SourceWorkspaceCreationError) and isinstance(exc.log_detail, str):
+        detail = _bounded_source_workspace_log_detail(exc.log_detail)
+        if detail is not None:
+            return detail
+    causes: list[SourceWorkspaceError] = []
     cause = exc.__cause__
     seen = {id(exc)}
     while cause is not None and id(cause) not in seen:
         seen.add(id(cause))
         if isinstance(cause, SourceWorkspaceError):
-            selected = cause
+            causes.append(cause)
         cause = cause.__cause__
-    if selected is not None:
-        detail = _bounded_source_workspace_log_detail(str(selected))
+    for candidate in reversed(causes):
+        detail = _bounded_source_workspace_log_detail(str(candidate))
         if detail is not None:
             return detail
-    if include_self and isinstance(exc, SourceWorkspaceError) and exc is not selected:
+    if include_self and isinstance(exc, SourceWorkspaceError):
         return _bounded_source_workspace_log_detail(str(exc))
     return None
 
@@ -601,8 +605,8 @@ def _raise_source_workspace_creation_failure(
 ) -> NoReturn:
     """Raise a creation failure and keep any safe log detail from its result."""
     detail = value.get("source_workspace_log_detail")
-    if isinstance(detail, str) and detail:
-        raise failure from SourceWorkspaceError(detail)
+    if isinstance(detail, str):
+        failure.log_detail = _bounded_source_workspace_log_detail(detail)
     raise failure
 
 

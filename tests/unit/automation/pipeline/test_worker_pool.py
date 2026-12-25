@@ -11391,6 +11391,37 @@ class TestGitOps:
         )
         assert result.value["source_workspace_recovery"] == recovery
 
+    def test_rewrap_uses_explicit_log_detail_without_fabricated_cause(self) -> None:
+        """A re-wrap keeps log detail on the failure without a synthetic cause."""
+        failure = SourceWorkspaceCreationError("writer creation failed: writer_receipt")
+        value = {"source_workspace_log_detail": "post-create source receipt was invalid"}
+
+        with pytest.raises(SourceWorkspaceCreationError) as raised:
+            worker_pool_module._raise_source_workspace_creation_failure(failure, value)
+
+        assert raised.value is failure
+        assert raised.value.__cause__ is None
+        assert raised.value.log_detail == "post-create source receipt was invalid"
+
+    @pytest.mark.parametrize(
+        "deepest_message",
+        [
+            pytest.param("source workspace detail: " + "x" * 600, id="oversized"),
+            pytest.param("source workspace token=credential-probe", id="redacted"),
+        ],
+    )
+    def test_nested_source_workspace_error_uses_shallow_loggable_detail(
+        self, deepest_message: str
+    ) -> None:
+        """The walker tries each cause from deepest to shallowest."""
+        shallow = SourceWorkspaceError("source workspace revision drifted")
+        deepest = SourceWorkspaceError(deepest_message)
+        shallow.__cause__ = deepest
+        wrapper = RuntimeError("worktree creation failed: writer_transition")
+        wrapper.__cause__ = shallow
+
+        assert worker_pool_module._source_workspace_log_detail(wrapper) == str(shallow)
+
     def test_oversized_source_workspace_detail_is_omitted(
         self, pool: WorkerPool, tmp_path: Path
     ) -> None:

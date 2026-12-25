@@ -43,6 +43,7 @@ from hephaestus.git.git_utils import (
 from hephaestus.git.runtime import (
     current_operation_shutdown,
     git_metadata_lock_path,
+    log_git_failure,
     operation_deadline,
     operation_file_lock,
     remaining_operation_timeout,
@@ -2929,6 +2930,14 @@ class WorktreeManager:
             shutdown=shutdown,
         )
 
+    @staticmethod
+    def _worktree_list_command(*, z: bool) -> list[str]:
+        """Return the worktree listing command for the selected output form."""
+        command = ["git", "worktree", "list", "--porcelain"]
+        if z:
+            command.append("-z")
+        return command
+
     def _run_worktree_list(
         self,
         *,
@@ -2945,9 +2954,7 @@ class WorktreeManager:
         execution_options = _timeout_kw(timeout)
         if shutdown is not None:
             execution_options["shutdown"] = shutdown
-        command: list[str] = ["git", "worktree", "list", "--porcelain"]
-        if z:
-            command.append("-z")
+        command = self._worktree_list_command(z=z)
         return run(
             command,
             cwd=self.repo_root,
@@ -3026,6 +3033,7 @@ class WorktreeManager:
         try:
             if support is True or support is None:
                 probe_log_errors = support is not None
+                probe_command = self._worktree_list_command(z=True)
                 try:
                     result = self._run_worktree_list(
                         z=True,
@@ -3037,10 +3045,12 @@ class WorktreeManager:
                     return self._parse_worktree_list_z(result.stdout)
                 except subprocess.TimeoutExpired as exc:
                     if not probe_log_errors:
-                        logger.error("Failed to list worktrees: %s", exc)
+                        log_git_failure(exc, probe_command, self.repo_root)
                     raise
                 except subprocess.CalledProcessError as exc:
                     if support is True or exc.returncode != 129:
+                        if not probe_log_errors:
+                            log_git_failure(exc, probe_command, self.repo_root)
                         raise
                     self._worktree_list_z_supported = False
             # Git older than 2.36 does not accept ``-z``: retry once plain.

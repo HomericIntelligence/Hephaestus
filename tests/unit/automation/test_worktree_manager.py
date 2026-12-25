@@ -1786,7 +1786,12 @@ class TestWorktreeManager:
         worktree_mocks.repo_root.return_value = tmp_path
         manager = WorktreeManager()
         command = ["git", "worktree", "list", "--porcelain", "-z"]
-        error = subprocess.CalledProcessError(1, command)
+        error = subprocess.CalledProcessError(
+            1,
+            command,
+            output="partial worktree output\n",
+            stderr="fatal: listing failed\n",
+        )
         result = Mock()
         result.stdout = "worktree /repo\0HEAD abc123\0branch refs/heads/main\0\0"
         worktree_mocks.run.side_effect = [error, result]
@@ -1800,6 +1805,10 @@ class TestWorktreeManager:
                 assert manager.list_worktrees() == []
 
         assert any(record.levelno >= logging.ERROR for record in caplog.records)
+        assert "Subprocess failed with exit code 1" in caplog.text
+        assert str(tmp_path) in caplog.text
+        assert "partial worktree output" in caplog.text
+        assert "fatal: listing failed" in caplog.text
         worktree_mocks.run.assert_called_once()
         assert manager._worktree_list_z_supported is None
         assert manager.list_worktrees() == [
