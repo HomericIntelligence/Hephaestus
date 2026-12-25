@@ -35,6 +35,9 @@ from hephaestus.automation.provider_transport_failures import (
     is_provider_transport_error,
     provider_transport_timeout_message,
 )
+from hephaestus.automation.requirements_recovery import (
+    RequirementsRecoveryPromptContractError,
+)
 from hephaestus.automation.review_journal import CommentJournalReadError
 from hephaestus.git.gh.client import GitHubRateLimitError, GitHubUnavailableError
 from hephaestus.git.source_worktree import (
@@ -454,12 +457,15 @@ def _agent_exception_result(exc: Exception) -> JobResult:
         )
     logger.exception("Agent job raised, returning error result")
     pre_agent_failure: (
-        Literal["source_workspace_preparation", "source_workspace_ownership"] | None
+        Literal["source_workspace_preparation", "source_workspace_ownership", "prompt_contract"]
+        | None
     ) = None
     if isinstance(exc, SourceWorkspacePreparationError):
         pre_agent_failure = "source_workspace_preparation"
     elif isinstance(exc, SourceWorkspaceError):
         pre_agent_failure = "source_workspace_ownership"
+    elif isinstance(exc, RequirementsRecoveryPromptContractError):
+        pre_agent_failure = "prompt_contract"
     return JobResult(
         ok=False,
         error=f"{type(exc).__name__}: {exc!s}"[:_ERR_MAX],
