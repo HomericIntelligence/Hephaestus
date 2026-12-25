@@ -10877,6 +10877,95 @@ class TestGitOps:
             "source_receipt": receipt.to_dict(),
         }
 
+    def test_preserve_started_lane_reuses_registered_clean_writer(
+        self,
+        pool: WorkerPool,
+        completion_q: CompletionQueue,
+        tmp_path: Path,
+    ) -> None:
+        """A preserve retry reuses a started, registered, clean writer lane."""
+        repo, head, worktree_manager, source_manager = _writer_creation_managers(
+            tmp_path, repository="test/repo"
+        )
+        writer_path = repo / "build" / ".worktrees" / "auto-7-impl"
+        base_kwargs: dict[str, object] = {
+            "issue_number": 7,
+            "branch_name": "7-auto",
+            "repo_root": str(repo),
+            "source_lane": "impl",
+        }
+        select_base = WorktreeManager.default_base_dir
+        with (
+            patch(f"{_WP}.WorktreeManager", return_value=worktree_manager) as manager_type,
+            patch(f"{_WP}.SourceWorkspaceManager", return_value=source_manager),
+            patch.object(
+                pool,
+                "_authenticated_remote_git_configuration",
+                return_value=({}, ("-c", "credential.helper=")),
+            ),
+        ):
+            manager_type.default_base_dir.side_effect = select_base
+            pool.submit(
+                GitJob(
+                    repo="test/repo",
+                    op="create_worktree",
+                    timeout_s=60,
+                    kwargs=dict(base_kwargs),
+                ),
+                StageName.REPO,
+            )
+            _, first = completion_q.get(timeout=10)
+        assert first.ok is True
+        assert first.value["path"] == str(writer_path)
+        initial_head = _git(writer_path, "rev-parse", "HEAD")
+        initial_branch = _git(writer_path, "branch", "--show-current")
+        assert initial_head == head
+        assert initial_branch == "7-auto"
+
+        second_manager = MagicMock(
+            wraps=WorktreeManager(
+                base_dir=writer_path.parent,
+                base_branch=head,
+                repo_root=repo,
+                remote_git_env={},
+                remote_git_config=("-c", "credential.helper="),
+            )
+        )
+        with (
+            patch(f"{_WP}.WorktreeManager", return_value=second_manager) as manager_type,
+            patch(f"{_WP}.SourceWorkspaceManager", return_value=source_manager),
+            patch.object(
+                pool,
+                "_authenticated_remote_git_configuration",
+                return_value=({}, ("-c", "credential.helper=")),
+            ),
+        ):
+            manager_type.default_base_dir.side_effect = select_base
+            pool.submit(
+                GitJob(
+                    repo="test/repo",
+                    op="create_worktree",
+                    timeout_s=60,
+                    kwargs={**base_kwargs, "preserve_started_lane": True},
+                ),
+                StageName.REPO,
+            )
+            _, second = completion_q.get(timeout=10)
+
+        assert second.ok is True
+        assert second.value["path"] == str(writer_path)
+        assert _git(writer_path, "rev-parse", "HEAD") == initial_head
+        assert _git(writer_path, "branch", "--show-current") == initial_branch
+        assert second_manager.create_worktree.call_args.kwargs["preserve_started_lane"] is True
+        receipt = source_manager._require_receipt(7, SourceLane.IMPLEMENTATION)
+        binding = WorkspaceBinding.from_dict(second.value["source_workspace"])
+        assert binding.cwd == writer_path
+        assert binding.revision == initial_head
+        assert receipt.path == writer_path
+        assert receipt.revision == initial_head
+        assert receipt.branch == initial_branch
+        assert second.value["source_receipt"] == receipt.to_dict()
+
     def test_create_implementation_source_lane_handoff_uses_job_repository_identity(
         self,
         pool: WorkerPool,

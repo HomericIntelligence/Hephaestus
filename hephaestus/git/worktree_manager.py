@@ -656,6 +656,9 @@ class WorktreeManager:
             preserve_started_lane: Keep a started implementation lane at its
                 exact head. Do not delete or fast-forward its branch because
                 the base advanced. Ownership and handoff checks still apply.
+                Use only with the non-isolated implementation source lane and
+                without adoption or a direct-scope base pin. A base refresh is
+                compatible because it does not move the lane branch.
             timeout: Optional timeout in seconds for each git command.
 
         Returns:
@@ -676,6 +679,9 @@ class WorktreeManager:
             isolated=isolated,
             isolated_generation=isolated_generation,
             direct_worktree_nonce=direct_worktree_nonce,
+            source_lane=source_lane,
+            implementation_adoption_head=implementation_adoption_head,
+            preserve_started_lane=preserve_started_lane,
         )
         with self.lock:
             if source_lane not in {None, "impl", "review"}:
@@ -1102,6 +1108,9 @@ class WorktreeManager:
         isolated: bool,
         isolated_generation: int,
         direct_worktree_nonce: str | None,
+        source_lane: str | None,
+        implementation_adoption_head: str | None,
+        preserve_started_lane: bool = False,
     ) -> None:
         """Validate non-I/O worktree request invariants before acquiring locks."""
         if (
@@ -1118,6 +1127,16 @@ class WorktreeManager:
             or branch_name != f"{issue_number}-auto-impl-direct-{direct_worktree_nonce}"
         ):
             raise RuntimeError("direct scope worktree nonce is invalid")
+        if preserve_started_lane and (
+            base_sha is not None
+            or isolated
+            or source_lane != "impl"
+            or implementation_adoption_head is not None
+        ):
+            raise RuntimeError(
+                "preserve_started_lane requires a non-isolated implementation lane "
+                "without adoption or a direct scope base pin"
+            )
         if base_sha is not None and (
             refresh_base
             or isolated
@@ -1310,6 +1329,94 @@ class WorktreeManager:
                 ),
             ) from exc
 
+    def _validate_registered_started_implementation_writer(
+        self,
+        *,
+        issue_number: int,
+        branch_name: str,
+        worktree_path: Path,
+        registered: dict[str, str],
+        timeout: int | None,
+    ) -> None:
+        """Validate one registered started writer lane for exact clean reuse."""
+        expected_ref = f"refs/heads/{branch_name}"
+        recovery = self._implementation_writer_recovery(
+            issue_number=issue_number,
+            worktree_path=worktree_path,
+        )
+
+        def current_revision() -> str:
+            revision = run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=worktree_path,
+                capture_output=True,
+                **_timeout_kw(timeout),
+            ).stdout.strip()
+            if not _is_full_commit_sha(revision):
+                raise _deterministic_receipt_error(
+                    "implementation writer started lane revision is invalid",
+                    recovery=recovery,
+                )
+            return revision
+
+        try:
+            registered_branch = registered.get("branch")
+            if registered_branch is None:
+                raise _deterministic_receipt_error(
+                    "implementation writer started lane is detached",
+                    recovery=recovery,
+                )
+            if registered_branch != expected_ref:
+                raise _deterministic_receipt_error(
+                    "implementation writer started lane is on a different branch",
+                    recovery=recovery,
+                )
+            initial_revision = current_revision()
+            if registered.get("commit") != initial_revision:
+                raise _deterministic_receipt_error(
+                    "implementation writer started lane changed during reuse",
+                    recovery=recovery,
+                )
+            initial_branch = self._implementation_writer_branch(worktree_path, timeout=timeout)
+            if initial_branch != expected_ref:
+                raise _deterministic_receipt_error(
+                    "implementation writer started lane is not attached to its branch",
+                    recovery=recovery,
+                )
+            if not is_clean_working_tree(worktree_path, timeout=timeout):
+                raise _deterministic_receipt_error(
+                    "implementation writer started lane is dirty",
+                    recovery=recovery,
+                )
+            self._assert_writer_transition_holder_state(
+                worktree_path=worktree_path,
+                predecessor_detached=False,
+                predecessor_branch=branch_name,
+                successor_branch=branch_name,
+                timeout=timeout,
+            )
+            if (
+                current_revision() != initial_revision
+                or self._implementation_writer_branch(worktree_path, timeout=timeout)
+                != initial_branch
+                or not is_clean_working_tree(worktree_path, timeout=timeout)
+                or self._registered_worktree_at_path(worktree_path, timeout=timeout) != registered
+            ):
+                raise _deterministic_receipt_error(
+                    "implementation writer started lane changed during reuse",
+                    recovery=recovery,
+                )
+        except WorktreeCreationReceiptError as exc:
+            if exc.recovery is None:
+                exc.recovery = recovery
+            raise
+        except Exception as exc:
+            raise _receipt_error_from_exception(
+                "implementation writer started lane changed during reuse",
+                exc,
+                recovery=recovery,
+            ) from exc
+
     def _assert_implementation_writer_is_controlled(
         self,
         *,
@@ -1321,7 +1428,11 @@ class WorktreeManager:
         timeout: int | None,
         preserve_started_lane: bool = False,
     ) -> bool:
-        """Reject every pre-existing fresh-writer path or branch before cleanup."""
+        """Reject unowned pre-existing writer paths or branches before cleanup.
+
+        A registered started implementation lane is validated and accepted
+        when preserve_started_lane is True.
+        """
         registered = self._registered_worktree_at_path(worktree_path, timeout=timeout)
         if registered is not None:
             if reserved_remote_branch_sha is not None and isinstance(
@@ -1336,6 +1447,15 @@ class WorktreeManager:
                     timeout=timeout,
                 )
                 return True
+            if preserve_started_lane:
+                self._validate_registered_started_implementation_writer(
+                    issue_number=issue_number,
+                    branch_name=branch_name,
+                    worktree_path=worktree_path,
+                    registered=registered,
+                    timeout=timeout,
+                )
+                return False
             raise _deterministic_receipt_error(
                 "deterministic implementation writer is already registered and preserved"
             )
