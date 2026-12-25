@@ -27,7 +27,7 @@ from .worker_completion import resolve_worker_future
 
 AuxiliaryJob = AthenaSkillJob | GitJob
 CleanupRunner = Callable[[GitJob], JobResult]
-_CLEANUP_OPS = frozenset({"remove_worktree", "release_branch_reservation"})
+_CLEANUP_OPS = frozenset({"remove_worktree", "cleanup_impl_lane", "release_branch_reservation"})
 
 
 class AuxiliaryWorkerPool:

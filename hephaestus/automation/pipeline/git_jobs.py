@@ -329,6 +329,7 @@ GIT_OPS: frozenset[str] = frozenset(
         "recover_dirty_worktree",
         "verify_pr_review_checkout",
         "remove_worktree",
+        "cleanup_impl_lane",
         "fetch_main",
         "rebase",
         "validate_rebase_conflict",

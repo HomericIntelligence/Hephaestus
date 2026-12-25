@@ -1402,6 +1402,186 @@ def _cleanup_partial_worktree(
     return local_result
 
 
+class _SimpleDeadline:
+    """Bounded deadline for cleanup operations."""
+
+    def __init__(self, timeout_s: int | float) -> None:
+        self._deadline = time.monotonic() + timeout_s
+
+    def remaining(self) -> float:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("The cleanup deadline expired")
+        return remaining
+
+
+def _is_clean_worktree(worktree_path: Path, timeout: int) -> bool:
+    """Return whether the worktree holds no uncommitted changes."""
+    status = run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=worktree_path,
+        timeout=timeout,
+    )
+    return status.stdout.strip() == ""
+
+
+def _expected_worktree_head_is_receipt_revision(
+    worktree_path: Path, receipt_revision: str | None, timeout: int
+) -> bool:
+    """Confirm the worktree still sits at the lane's recorded revision."""
+    if not receipt_revision:
+        return False
+    result = run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=worktree_path,
+        check=False,
+        timeout=timeout,
+    )
+    return result.returncode == 0 and result.stdout.strip() == receipt_revision
+
+
+def _validate_lane_cleanup_args(job: GitJob) -> tuple[Path, Path, int, str] | JobResult:
+    """Parse and validate the teardown request arguments."""
+    worktree_path = Path(str(job.kwargs.get("worktree_path") or ""))
+    repo_root = Path(str(job.kwargs.get("repo_root") or ""))
+    issue_number = job.kwargs.get("issue_number")
+    branch = job.kwargs.get("expected_branch")
+    if (
+        not worktree_path.is_absolute()
+        or not repo_root.is_dir()
+        or isinstance(issue_number, bool)
+        or not isinstance(issue_number, int)
+        or issue_number < 1
+        or not isinstance(branch, str)
+        or not branch
+    ):
+        return JobResult(ok=False, error="impl-lane cleanup identity is invalid")
+    if not job.transport_repository:
+        return JobResult(ok=False, error="impl-lane cleanup repository is missing")
+    return worktree_path, repo_root, issue_number, branch
+
+
+def _teardown_preserve(reason: str) -> JobResult:
+    return JobResult(ok=True, value={"preserved": True, "reason": reason})
+
+
+def _read_lane_receipt(manager: SourceWorkspaceManager, issue_number: int) -> Any:
+    """Read the durable implementation lane receipt, or None when absent."""
+    return manager._read_receipt(issue_number, SourceLane.IMPLEMENTATION)
+
+
+def _receipt_identity_problem(
+    manager: SourceWorkspaceManager,
+    receipt: Any,
+    expected_path: Path,
+    branch: str,
+    issue_number: int,
+    worktree_path: Path,
+) -> JobResult | None:
+    """Return a failure/preserve result when the receipt is not bound to this lane."""
+    try:
+        receipt_path = receipt.path.resolve()
+        worktree_lexical = worktree_path.resolve()
+    except OSError:
+        return JobResult(ok=False, error="impl-lane cleanup path changed")
+    if (
+        receipt.repository != manager.repository
+        or receipt.item_number != issue_number
+        or receipt_path != expected_path.resolve()
+        or receipt_path != worktree_lexical
+    ):
+        return JobResult(ok=False, error="impl-lane cleanup identity is invalid")
+    if receipt.branch != branch:
+        return _teardown_preserve("lane branch changed")
+    if receipt.obligations:
+        return _teardown_preserve("receipt obligations remain")
+    return None
+
+
+def _remove_teardown_worktree(
+    worktree_path: Path, repo_root: Path, timeout: int
+) -> JobResult | None:
+    """Remove a clean teardown worktree (best-effort, tolerant of absence)."""
+    if not worktree_path.exists():
+        return None
+    removed = run(
+        ["git", "worktree", "remove", str(worktree_path)],
+        cwd=repo_root,
+        check=False,
+        timeout=timeout,
+    )
+    if removed.returncode != 0:
+        error = removed.stderr.strip() or "unknown error"
+        return JobResult(ok=False, error=f"impl-lane worktree removal failed: {error}")
+    run(
+        ["git", "worktree", "prune"],
+        cwd=repo_root,
+        check=False,
+        timeout=timeout,
+    )
+    return None
+
+
+def _cleanup_impl_lane(
+    job: GitJob,
+    *,
+    admitted_metadata_lock: Path | None = None,
+) -> JobResult:
+    """Tear down a failed writer lane that holds no unique work.
+
+    Removes the worktree, the durable lane receipt, and the stale pending-rebase
+    records so the item may be retried cleanly. Nothing is removed when the lane
+    carries unique work: uncommitted changes, a recorded receipt with active
+    obligations, a worktree at any head other than the recorded revision, or a
+    missing receipt for an existing worktree. The local branch is deliberately
+    kept: it is the PR branch's birthplace and is harmless and safe to reuse.
+    """
+    from hephaestus.automation.rebase_recovery import PendingRebaseStore
+
+    validated = _validate_lane_cleanup_args(job)
+    if isinstance(validated, JobResult):
+        return validated
+    worktree_path, repo_root, issue_number, branch = validated
+    manager = SourceWorkspaceManager(repo_root, repository=job.repo)
+    try:
+        receipt = _read_lane_receipt(manager, issue_number)
+    except SourceWorkspaceError as exc:
+        return _teardown_preserve(f"receipt unreadable: {type(exc).__name__}")
+    if receipt is None:
+        if worktree_path.exists() or worktree_path.is_symlink():
+            return _teardown_preserve("worktree without a lane receipt")
+        return JobResult(ok=True, value={"preserved": False, "reason": "no-receipt"})
+    expected_path = manager.path_for(issue_number, SourceLane.IMPLEMENTATION)
+    identity_error = _receipt_identity_problem(
+        manager, receipt, expected_path, branch, issue_number, worktree_path
+    )
+    if identity_error is not None:
+        return identity_error
+    if not _is_clean_worktree(worktree_path, job.timeout_s):
+        return _teardown_preserve("uncommitted changes")
+    if not _expected_worktree_head_is_receipt_revision(
+        worktree_path, receipt.revision, job.timeout_s
+    ):
+        return _teardown_preserve("worktree head moved")
+    removal_error = _remove_teardown_worktree(worktree_path, repo_root, job.timeout_s)
+    if removal_error is not None:
+        return removal_error
+    for name in (f"{issue_number}-impl.json", f"{issue_number}-impl-transition.json"):
+        target = manager.state_dir / name
+        if target.exists():
+            target.unlink()
+    try:
+        store = PendingRebaseStore(manager.common_dir, deadline=_SimpleDeadline(job.timeout_s))
+        store.discard_records(issue_number)
+    except Exception as exc:
+        logger.warning(
+            "impl-lane cleanup: could not discard pending-rebase records for #%s: %s",
+            issue_number,
+            exc,
+        )
+    return JobResult(ok=True)
+
+
 def run_cleanup_job(  # noqa: C901 - cleanup validates independent durable receipts
     job: GitJob,
     *,
@@ -1412,6 +1592,8 @@ def run_cleanup_job(  # noqa: C901 - cleanup validates independent durable recei
     admitted_metadata_lock: Path | None = None,
 ) -> JobResult:
     """Run one validated worktree or reservation cleanup operation."""
+    if job.op == "cleanup_impl_lane":
+        return _cleanup_impl_lane(job, admitted_metadata_lock=admitted_metadata_lock)
     if job.op == "release_branch_reservation":
         return _release_branch_reservation(
             job,

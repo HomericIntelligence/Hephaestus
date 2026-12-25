@@ -465,18 +465,28 @@ class TestCleanup:
         assert isinstance(result, JobRequest)
         assert ("repo-a", 42, "/wt/recovery") in recovery_preserved
 
-    def test_fail_with_worktree_preserves_for_debugging(
+    def test_fail_submits_lane_teardown_instead_of_blind_preservation(
         self,
         stage: FinishedStage,
         preserved: list[tuple[str, int, str]],
         make_ctx: Any,
     ) -> None:
-        """Preserve-on-fail: recorded for the summary, no removal job."""
+        """Preserve-on-fail: teardown submitted, preserve recorded on preservation."""
         item = _item(passed=False, reason="boom", worktree="/wt/issue-42", state="CLEANUP")
+        item.branch = "42-auto-impl"
 
         result = stage.step(item, make_ctx())
 
-        assert isinstance(result, Continue) and result.next_state == "DONE"
+        assert isinstance(result, JobRequest)
+        assert isinstance(result.job, GitJob)
+        assert result.job.op == "cleanup_impl_lane"
+        assert preserved == []
+
+        stage.on_job_done(
+            item,
+            JobResult(ok=True, value={"preserved": True, "reason": "uncommitted changes"}),
+            make_ctx(),
+        )
         assert preserved == [("repo-a", 42, "/wt/issue-42")]
 
     def test_failed_writer_receipt_preserves_worktree_and_terminal_reason(
@@ -507,9 +517,17 @@ class TestCleanup:
         cleaned = stage.step(item, ctx)
 
         assert recorded == Continue(next_state="CLEANUP")
-        assert cleaned == Continue(next_state="DONE")
+        assert isinstance(cleaned, JobRequest)
+        assert isinstance(cleaned.job, GitJob)
+        assert cleaned.job.op == "cleanup_impl_lane"
         assert ledger == [ItemResult(passed=False, reason=reason, final_stage=StageName.MERGE_WAIT)]
         assert item.result is not None and item.result.reason == reason
+
+        stage.on_job_done(
+            item,
+            JobResult(ok=True, value={"preserved": True, "reason": "uncommitted changes"}),
+            ctx,
+        )
         assert preserved == [("repo-a", 42, "/wt/issue-42")]
 
     def test_partial_dirty_recovery_failure_preserves_commit_or_stash_evidence(
@@ -531,10 +549,19 @@ class TestCleanup:
             "current_head": "b" * 40,
             "stash_object": None,
         }
+        item.branch = "42-auto-impl"
 
         result = stage.step(item, make_ctx())
 
-        assert result == Continue(next_state="DONE")
+        assert isinstance(result, JobRequest)
+        assert isinstance(result.job, GitJob)
+        assert result.job.op == "cleanup_impl_lane"
+
+        stage.on_job_done(
+            item,
+            JobResult(ok=True, value={"preserved": True, "reason": "uncommitted changes"}),
+            make_ctx(),
+        )
         assert preserved == [("repo-a", 42, "/wt/issue-2920")]
 
     @pytest.mark.parametrize(
@@ -597,6 +624,14 @@ class TestCleanup:
         item = _item(passed=False, worktree="/wt/issue-42", state="CLEANUP")
         item.branch = "42-auto-impl"
 
+        first = stage.step(item, ctx)
+        assert isinstance(first, JobRequest)
+        stage.on_job_done(
+            item,
+            JobResult(ok=True, value={"preserved": True, "reason": "uncommitted changes"}),
+            ctx,
+        )
+        item.state = "CLEANUP"
         stage.step(item, ctx)
         item.state = "CLEANUP"
         stage.step(item, ctx)
@@ -635,7 +670,13 @@ class TestCleanup:
         stage.on_job_done(item, JobResult(ok=True, value=True), ctx)
         result = stage.step(item, ctx)
 
-        assert isinstance(result, Continue) and result.next_state == "DONE"
+        assert isinstance(result, JobRequest)
+        assert result.job.op == "cleanup_impl_lane"
+        stage.on_job_done(
+            item,
+            JobResult(ok=True, value={"preserved": True, "reason": "uncommitted changes"}),
+            ctx,
+        )
         assert preserved == [("repo-a", 42, "/wt/issue-42")]
 
     def test_passed_direct_scope_releases_before_removing_worktree(
@@ -694,8 +735,8 @@ class TestCleanup:
 
         result = stage.step(item, make_ctx())
 
-        assert isinstance(result, Continue)
-        assert result.next_state == "DONE"
+        assert isinstance(result, JobRequest)
+        assert result.job.op == "cleanup_impl_lane"
         assert item.payload["_learning_cleanup_succeeded"] is False
         assert item.payload["_learning_cleanup_error"] == "cleanup ownership changed"
 
