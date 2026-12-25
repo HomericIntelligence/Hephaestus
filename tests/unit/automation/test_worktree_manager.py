@@ -2384,7 +2384,11 @@ class TestCreateWorktreeBranchCollision:
             )
 
     def test_preserve_started_lane_reuses_unregistered_local_branch(self, tmp_path: Path) -> None:
-        """A started lane with a pruned worktree resumes its local branch head."""
+        """A started lane with a pruned worktree resumes its local branch head.
+
+        The local branch starts at the base. A later base advance must not
+        fast-forward this preserved branch.
+        """
         issue_number = 7
         repo = tmp_path / "repo"
         repo.mkdir()
@@ -2424,6 +2428,7 @@ class TestCreateWorktreeBranchCollision:
 
         assert path == manager.base_dir / f"auto-{issue_number}-impl"
         assert _run_git(path, "rev-parse", "HEAD") == started_head
+        assert _run_git(repo, "rev-parse", branch) == started_head
         assert _run_git(path, "branch", "--show-current") == branch
         assert _run_git(path, "status", "--porcelain") == ""
 
