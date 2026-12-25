@@ -42,6 +42,7 @@ import math
 import re
 import secrets
 import shlex
+import subprocess
 import sys
 import uuid
 from collections.abc import Callable
@@ -118,6 +119,11 @@ from hephaestus.automation.test_summary import (
 from hephaestus.git.commit_policy import (
     normalize_strict_conventional_title as normalize_strict_conventional_title,
 )
+from hephaestus.git.gh.client import (
+    ClaudeUsageCapError,
+    GitHubRateLimitError,
+    GitHubUnavailableError,
+)
 from hephaestus.git.source_worktree import (
     SourceWorkspaceError,
     SourceWorkspaceManager,
@@ -140,6 +146,7 @@ from hephaestus.git.worktree_receipt import (
 )
 from hephaestus.prompts import PromptCatalog
 from hephaestus.prompts.fencing import fence_content
+from hephaestus.resilience.circuit_breaker import CircuitBreakerOpenError
 from hephaestus.utils.git import _is_full_digest
 
 from ...admission import dependency_block_reason, parse_issue_dependencies
@@ -424,6 +431,7 @@ _PLAN_SCOPE_FAILURE_CAUSE = "_implementation_plan_scope_failure_cause"
 _PLAN_SCOPE_RETRIES = "_implementation_plan_scope_retries"
 _PLAN_SCOPE_RETRY_KIND = "_implementation_plan_scope_retry_kind"
 _PLAN_SCOPE_RETRY_DELAY = "_implementation_plan_scope_retry_delay"
+_NO_COMMIT_OUTCOME_MARKER = "<!-- hephaestus:implementation-no-commit -->"
 _DIRTY_FINALIZATION_INFLIGHT = "_dirty_direct_finalization_inflight"
 _DIRTY_FINALIZATION_RESULT = "_dirty_direct_finalization_result"
 _SYNC_RESTORED_WRITER_BEFORE_REBASE = "sync_restored_writer_before_rebase"
@@ -459,7 +467,7 @@ def _live_dependency_block_reason(item: WorkItem, ctx: StageContext) -> str | No
         body = snapshot.get("body")
         if not isinstance(body, str):
             raise ValueError("issue body is invalid")
-        dependencies = parse_issue_dependencies(body)
+        dependencies = parse_issue_dependencies(body, issue_number=issue)
         if not isinstance(dependencies, list) or any(
             type(dependency) is not int or dependency <= 0 for dependency in dependencies
         ):
@@ -480,7 +488,74 @@ def _live_dependency_block_reason(item: WorkItem, ctx: StageContext) -> str | No
         return f"dependency #{issue} state could not be verified"
 
 
-def _dependency_retry(item: WorkItem, reason: str) -> StageOutcome:
+_DEPENDENCY_BLOCKED_MARKER = "<!-- hephaestus:dependency-blocked -->"
+
+
+def _is_transient_github_error(error: BaseException) -> bool:
+    """Return whether an exception chain carries a transient GitHub failure."""
+    chain: list[BaseException] = []
+    current: BaseException | None = error
+    while current is not None and all(current is not seen for seen in chain):
+        chain.append(current)
+        if isinstance(
+            current,
+            (
+                ClaudeUsageCapError,
+                GitHubRateLimitError,
+                GitHubUnavailableError,
+                CircuitBreakerOpenError,
+            ),
+        ):
+            return True
+        if any(
+            cls.__name__ in {"SubprocessError", "CalledProcessError", "TimeoutExpired"}
+            for cls in type(current).__mro__
+        ):
+            return True
+        text = str(current).casefold()
+        if (
+            "strict pr absence read failed" in text
+            or "strict pr creation outcome is ambiguous" in text
+        ):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _publish_blocked_outcome(
+    item: WorkItem,
+    ctx: StageContext,
+    *,
+    marker: str,
+    body: str,
+) -> bool:
+    """Publish one blocked outcome and confirm the state label by readback."""
+    if item.issue is None:
+        return True
+    ctx.github.upsert_issue_comment(item.issue, marker, f"{marker}\n\n{body}")
+    ctx.github.edit_labels(item.issue, add=[STATE_BLOCKED], remove=[])
+    return STATE_BLOCKED in set(_require_issue_labels(item, ctx))
+
+
+def _record_dependency_blocked(item: WorkItem, ctx: StageContext | None, reason: str) -> bool:
+    """Publish a visible blocked outcome when a dependency wait exhausts."""
+    if item.issue is None or ctx is None:
+        return True
+    body = (
+        "Hephaestus implementation is blocked on an open dependency: "
+        f"{reason}.\n\n"
+        "Resolve or close the dependency, then clear `state:blocked` and rerun "
+        "the issue."
+    )
+    return _publish_blocked_outcome(
+        item,
+        ctx,
+        marker=_DEPENDENCY_BLOCKED_MARKER,
+        body=body,
+    )
+
+
+def _dependency_retry(item: WorkItem, reason: str, ctx: StageContext | None = None) -> StageOutcome:
     """Park the same item, bounded, without changing its implementation mini-state.
 
     Repeated polls are geometric, capped, and visible: the first block logs the
@@ -506,6 +581,9 @@ def _dependency_retry(item: WorkItem, reason: str) -> StageOutcome:
             attempts,
             reason,
         )
+        if not _record_dependency_blocked(item, ctx, reason):
+            item.payload["retry_delay_s"] = 1.0
+            return StageOutcome(Disposition.RETRY, "dependency blocked label was not confirmed")
         return StageOutcome(Disposition.BLOCKED, reason)
     delay = _DEPENDENCY_RETRY_BACKOFF_S[min(attempts, len(_DEPENDENCY_RETRY_BACKOFF_S) - 1)]
     if attempts == 0:
@@ -817,6 +895,7 @@ _SCOPE_CORRECTION_PATHS = "scope_correction_paths"
 
 _COMMIT_PUSH_REFRESH = "_commit_push_refresh"
 _COMMIT_PUSH_TERMINAL = "_commit_push_terminal"
+_DIRECT_FIRST_LANDED_HEAD = "_direct_first_landed_head"
 
 
 def _valid_writer_refresh(value: object) -> bool:
@@ -831,16 +910,21 @@ def _valid_writer_refresh(value: object) -> bool:
     )
 
 
+def _direct_scope_rejects_ordinary_receipt(item: WorkItem) -> bool:
+    """Return whether direct-scope publication keeps ordinary receipts closed."""
+    return DIRECT_SCOPE_RESERVATION_KEY in item.payload or (
+        item.payload.get(DIRECT_SCOPE_BASE_SHA_KEY) is not None
+        and not item.payload.get("existing_pr")
+    )
+
+
 def _valid_writer_publication_receipt(
     item: WorkItem, receipt: dict[str, Any], refresh: Any
 ) -> bool:
     """Require closed facts and exact agreement with the pending retry."""
     if not _writer_publication_matches_refresh(receipt, refresh):
         return False
-    return DIRECT_SCOPE_RESERVATION_KEY not in item.payload and not (
-        item.payload.get(DIRECT_SCOPE_BASE_SHA_KEY) is not None
-        and not item.payload.get("existing_pr")
-    )
+    return not _direct_scope_rejects_ordinary_receipt(item)
 
 
 def _ownership_probe_landed_head(probe: object) -> str | None:
@@ -869,11 +953,6 @@ def _landed_push_receipt(
     landed_head = _ownership_probe_landed_head(receipt.get("ownership_probe"))
     if landed_head is None:
         return None
-    logger.info(
-        "implementation:%s: push landed after ownership failure; treated as published (head=%s)",
-        item.issue,
-        landed_head,
-    )
     return {
         "publication_state": "remote_at_source",
         "head_sha": landed_head,
@@ -899,6 +978,7 @@ def _stay_terminal_for_ownership_failure(item: WorkItem, error_text: str, refres
 
 def _consume_writer_publication(item: WorkItem, result: JobResult) -> JobResult:
     """Validate ordinary publication facts before selecting a retry."""
+    item.payload.pop(_DIRECT_FIRST_LANDED_HEAD, None)
     receipt = result.value if isinstance(result.value, dict) else {}
     refresh = item.payload.get(_COMMIT_PUSH_REFRESH)
     failure = receipt.get("writer_refresh_failure")
@@ -913,6 +993,7 @@ def _consume_writer_publication(item: WorkItem, result: JobResult) -> JobResult:
         )
         item.payload[_COMMIT_PUSH_TERMINAL] = cause
         return result
+    synthesized: dict[str, Any] | None = None
     if "publication_state" not in receipt:
         error_text = result.error or ""
         synthesized = _landed_push_receipt(item, receipt, error_text, refresh)
@@ -929,8 +1010,30 @@ def _consume_writer_publication(item: WorkItem, result: JobResult) -> JobResult:
     valid = _valid_writer_publication_receipt(item, receipt, refresh) and result.ok is success
     if not valid:
         item.payload[_COMMIT_PUSH_TERMINAL] = "commit_push_refresh_invalid"
+        landed_head = synthesized.get("head_sha") if synthesized is not None else None
+        if (
+            isinstance(landed_head, str)
+            and is_full_commit_sha(landed_head)
+            and _direct_scope_rejects_ordinary_receipt(item)
+        ):
+            item.payload[_DIRECT_FIRST_LANDED_HEAD] = landed_head
+            logger.warning(
+                "implementation:%s: push landed after ownership failure, but the direct-scope "
+                "publication was not accepted; staying terminal at commit_push_refresh_invalid "
+                "(head=%s, branch=%s)",
+                item.issue,
+                landed_head,
+                item.branch,
+            )
         return replace(result, ok=False)
     if success:
+        if synthesized is not None:
+            logger.info(
+                "implementation:%s: push landed after ownership failure; "
+                "treated as published (head=%s)",
+                item.issue,
+                head,
+            )
         item.payload.pop(_COMMIT_PUSH_REFRESH, None)
         item.payload.pop("git_error", None)
         return replace(result, ok=True)
@@ -950,6 +1053,62 @@ def _consume_writer_publication(item: WorkItem, result: JobResult) -> JobResult:
             "expected_remote_sha": refresh["expected_remote_sha"],
         }
     return replace(result, ok=False)
+
+
+def _eligible_agent_opened_pr(
+    ctx: StageContext,
+    issue: int,
+    branch: str | None,
+    expected_head: object,
+) -> int | None:
+    """Return the open writable agent-opened PR that matches this writer."""
+    candidate = ctx.github.find_pr_for_issue(issue)
+    if candidate is None:
+        return None
+    pr_state = ctx.github.gh_pr_state(candidate)
+    if (
+        not isinstance(pr_state, dict)
+        or pr_state.get("state") != "OPEN"
+        or pr_state.get("baseRefName") != "main"
+        or ctx.github.get_pr_head_branch(candidate) != branch
+        or not ctx.github.pr_head_is_writable(candidate)
+        or (is_full_commit_sha(expected_head) and pr_state.get("headRefOid") != expected_head)
+    ):
+        return None
+    return candidate
+
+
+def _landed_publication_terminal_note(item: WorkItem, ctx: StageContext, landed_head: str) -> str:
+    """Name the open landed PR and the rerun that adopts it, or name the branch."""
+    issue = _issue_number(item)
+    try:
+        candidate = _eligible_agent_opened_pr(ctx, issue, item.branch, landed_head)
+    except (
+        KeyError,
+        OSError,
+        RuntimeError,
+        subprocess.SubprocessError,
+        TypeError,
+        ValueError,
+    ) as error:
+        logger.warning(
+            "implementation:%s: could not verify an open PR after a direct-scope landed push "
+            "at %s (%s: %s); reporting the branch and rerun action",
+            issue,
+            landed_head,
+            type(error).__name__,
+            redact_diagnostic_text(str(error))[:500],
+        )
+        candidate = None
+    if candidate is not None:
+        return (
+            f"commit_push_refresh_invalid: push landed at {landed_head} "
+            f"and PR #{candidate} is open; rerun issue #{issue} to adopt it"
+        )
+    return (
+        f"commit_push_refresh_invalid: push landed on {item.branch} at {landed_head}; "
+        f"rerun issue #{issue} to reconcile the publication"
+    )
 
 
 def _add_writer_refresh(
@@ -1158,6 +1317,51 @@ def _existing_impl_receipt(item: WorkItem) -> SourceWorkspaceReceipt:
     ):
         raise ValueError("implementation source receipt does not match its binding")
     return receipt
+
+
+def _preserved_impl_writer_ready(item: WorkItem, ctx: StageContext) -> bool:
+    """Return whether a preserved writer checkout matches its durable receipt.
+
+    Uncommitted edits do not disqualify the lane: retrying in the verified
+    checkout preserves that work instead of failing the deterministic writer
+    receipt on a second create. Path, registration, branch, and HEAD must
+    still match the current receipt exactly.
+    """
+    if item.issue is None or not item.worktree:
+        return False
+    try:
+        binding = _existing_impl_workspace(item)
+        receipt = _existing_impl_receipt(item)
+    except (KeyError, TypeError, ValueError):
+        return False
+    if (
+        binding.cwd != Path(item.worktree)
+        or receipt.path != binding.cwd
+        or receipt.dirty_claim is not None
+    ):
+        return False
+    manager = getattr(ctx.paths, "source_workspaces", None)
+    if callable(manager):
+        manager = manager()
+    if not isinstance(manager, SourceWorkspaceManager):
+        return False
+    try:
+        current = manager._require_receipt(item.issue, SourceLane.IMPLEMENTATION)
+        if current != receipt:
+            return False
+        manager._reject_foreign_owner(current, item.issue, SourceLane.IMPLEMENTATION)
+        path = current.path
+        if path.is_symlink() or not path.exists():
+            return False
+        if not manager._path_is_registered_to_repository(path):
+            return False
+        expected_branch = None if current.detached else f"refs/heads/{current.branch}"
+        return (
+            manager._head_revision(path) == current.revision
+            and manager._head_branch(path) == expected_branch
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _commit_push_request(item: WorkItem, ctx: StageContext) -> StepResult:
@@ -1506,7 +1710,7 @@ class ImplementationStage(Stage):
                 dependency_reason = _live_dependency_block_reason(item, ctx)
                 if dependency_reason is not None:
                     _restore_work_item(item, item_snapshot)
-                    return _dependency_retry(item, dependency_reason)
+                    return _dependency_retry(item, dependency_reason, ctx)
                 _clear_dependency_retry(item)
             return result
 
@@ -1560,6 +1764,25 @@ class ImplementationStage(Stage):
         restored_rebase = self._restored_post_review_rebase_outcome(item)
         if restored_rebase is not None:
             return restored_rebase
+        if (
+            item.pr is None
+            and not item.payload.get("existing_pr")
+            and not item.payload.get("manual_rebase_required")
+            and item.payload.get("implementation_started")
+            and item.payload.get("dirty_direct_checked")
+            and _preserved_impl_writer_ready(item, ctx)
+        ):
+            # A hard-failed implementer keeps its clean, receipt-verified
+            # writer lane. Re-running create_worktree would reject the already
+            # registered writer with a deterministic receipt error, so
+            # continue from the preserved lane after the dirty probe found no
+            # uncommitted continuation.
+            logger.info(
+                "implementation:%d: resuming preserved writer lane %s",
+                issue,
+                item.worktree,
+            )
+            return Continue(next_state=DIRTY_DECISION_WAIT)
         logger.info("implementation:%d: requesting worktree job", issue)
         adopted = bool(item.payload.get("existing_pr"))
         initial_source = not adopted and not item.payload.get("implementation_started")
@@ -2166,6 +2389,16 @@ class ImplementationStage(Stage):
         if item.payload.pop("rebase_error", None):
             if item.payload.pop("rebase_runner_blocked", False):
                 return self._block_rebase_runner(item, ctx)
+            if item.payload.pop("rebase_error_kind", None) == "partial_clone_missing_objects":
+                outcome = self._git_retry(
+                    item,
+                    "rebase missing Git objects",
+                    terminal_note="partial_clone_missing_objects",
+                )
+                if outcome.disposition is Disposition.RETRY:
+                    item.state = "REBASE_WAIT"
+                    item.payload["retry_delay_s"] = 1.0
+                return outcome
             return StageOutcome(Disposition.FINISH_FAIL, self._rebase_failure_note(item))
         reason = item.payload.get("rebase_reason")
         if reason not in {"implementation_start", "review_conflict", "manual"}:
@@ -2357,6 +2590,7 @@ class ImplementationStage(Stage):
                     "pre_pr_runner_unavailable",
                     "publication_failure_diagnostic",
                     _COMMIT_PUSH_TERMINAL,
+                    _DIRECT_FIRST_LANDED_HEAD,
                     _COMMIT_PUSH_REFRESH,
                     _PLAN_SCOPE_RECEIPT,
                     _PLAN_SCOPE_STATE,
@@ -4716,7 +4950,7 @@ class ImplementationStage(Stage):
 
         dependency_reason = _live_dependency_block_reason(item, ctx)
         if dependency_reason is not None:
-            return _dependency_retry(item, dependency_reason)
+            return _dependency_retry(item, dependency_reason, ctx)
         _clear_dependency_retry(item)
 
         discovery = self._first_publication_discovery(item, ctx)
@@ -4761,23 +4995,52 @@ class ImplementationStage(Stage):
         item.payload.pop(DIRECT_SCOPE_RESERVATION_KEY, None)
         return StageOutcome(Disposition.ADVANCE, f"PR #{item.pr} ready for review")
 
-    def _create_dirty_direct_pr(self, item: WorkItem, ctx: StageContext) -> StepResult:
+    @staticmethod
+    def _record_dirty_direct_blocked(
+        item: WorkItem,
+        ctx: StageContext,
+        reason: str,
+    ) -> StageOutcome:
+        """Publish a visible blocked outcome for a failed dirty-direct PR."""
+        body = (
+            "Hephaestus dirty-direct implementation publication failed: "
+            f"{reason}.\n\n"
+            "Inspect the preserved worktree and the agent transcript. Resolve "
+            "the failure, then clear `state:blocked` and rerun the issue."
+        )
+        if not _publish_blocked_outcome(
+            item,
+            ctx,
+            marker="<!-- hephaestus:implementation-dirty-direct-blocked -->",
+            body=body,
+        ):
+            item.payload["retry_delay_s"] = 1.0
+            return StageOutcome(Disposition.RETRY, "dirty_direct blocked label was not confirmed")
+        return StageOutcome(Disposition.FINISH_FAIL, reason)
+
+    def _create_dirty_direct_pr(  # noqa: C901
+        self, item: WorkItem, ctx: StageContext
+    ) -> StepResult:
         """Create one PR without adopting a concurrent PR or clearing failed work."""
         result = item.payload.get("dirty_direct_publication_result")
         if not isinstance(result, dict) or result.get("ok") is not True:
-            return StageOutcome(Disposition.FINISH_FAIL, "dirty_direct_publication_failed")
+            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_publication_failed")
         value = result.get("value")
         if not isinstance(value, dict) or value.get("pushed") is not True:
-            return StageOutcome(Disposition.FINISH_FAIL, "dirty_direct_publication_invalid")
+            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_publication_invalid")
         head = value.get("head_sha")
         if not is_full_commit_sha(head) or item.issue is None:
-            return StageOutcome(Disposition.FINISH_FAIL, "dirty_direct_pr_identity_invalid")
+            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_identity_invalid")
         if _DIRTY_FINALIZATION_RESULT in item.payload:
-            return self._complete_dirty_direct_pr(
+            outcome = self._complete_dirty_direct_pr(
                 item, item.payload.pop(_DIRTY_FINALIZATION_RESULT), head
             )
-        if item.pr is not None:
-            return StageOutcome(Disposition.FINISH_FAIL, "dirty_direct_pr_identity_invalid")
+            if isinstance(outcome, StageOutcome) and outcome.disposition is Disposition.FINISH_FAIL:
+                return self._record_dirty_direct_blocked(item, ctx, outcome.note)
+            return outcome
+        pending_pr = item.payload.get("dirty_direct_pr_pending")
+        if item.pr is not None and pending_pr != item.pr:
+            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_identity_invalid")
         try:
             binding = WorkspaceBinding.from_dict(item.payload["dirty_direct_binding"])
             if binding.reusable_root is None:
@@ -4791,21 +5054,56 @@ class ImplementationStage(Stage):
                 changes="See the PR diff for the full change set.",
                 testing=item.payload.get("test_receipt") or "Not run by the automation pipeline.",
             )
-            item.pr = ctx.github.create_pr(
-                item.issue, item.branch, title, body, strict_absence=True
-            )
-            state = ctx.github.gh_pr_state(item.pr)
-            if (
-                not isinstance(state, dict)
-                or state.get("state") != "OPEN"
-                or state.get("headRefOid") != head
-                or state.get("baseRefName") != "main"
-                or ctx.github.get_pr_head_branch(item.pr) != item.branch
-                or not ctx.github.pr_head_is_writable(item.pr)
-            ):
-                raise ValueError("dirty direct created PR head is unconfirmed")
-        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
-            return StageOutcome(Disposition.FINISH_FAIL, "dirty_direct_pr_creation_failed")
+        except (KeyError, TypeError, ValueError):
+            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_creation_failed")
+        if item.pr is None:
+            try:
+                item.pr = ctx.github.create_pr(
+                    item.issue, item.branch, title, body, strict_absence=True
+                )
+            except Exception as exc:
+                if _is_transient_github_error(exc):
+                    raise
+                if isinstance(exc, (KeyError, OSError, RuntimeError, TypeError, ValueError)):
+                    return self._record_dirty_direct_blocked(
+                        item, ctx, "dirty_direct_pr_creation_failed"
+                    )
+                raise
+            item.payload["dirty_direct_pr_pending"] = item.pr
+        state = ctx.github.gh_pr_state(item.pr)
+        if state is None:
+            raise GitHubUnavailableError("dirty direct PR state is unavailable")
+        if (
+            not isinstance(state, dict)
+            or state.get("state") != "OPEN"
+            or state.get("headRefOid") != head
+            or state.get("baseRefName") != "main"
+        ):
+            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_identity_invalid")
+        try:
+            branch = ctx.github.get_pr_head_branch(item.pr)
+            writable = ctx.github.pr_head_is_writable(item.pr)
+        except Exception as exc:
+            if _is_transient_github_error(exc):
+                raise
+            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_creation_failed")
+        if branch is None:
+            head_failures = int(item.payload.get("dirty_direct_head_failures", 0)) + 1
+            item.payload["dirty_direct_head_failures"] = head_failures
+            if head_failures < 2:
+                raise GitHubUnavailableError("dirty direct PR head read is unavailable")
+            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_identity_invalid")
+        item.payload.pop("dirty_direct_head_failures", None)
+        if branch != item.branch:
+            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_identity_invalid")
+        if not writable:
+            failures = int(item.payload.get("dirty_direct_ownership_failures", 0)) + 1
+            item.payload["dirty_direct_ownership_failures"] = failures
+            if failures < 2:
+                raise GitHubUnavailableError("dirty direct PR ownership read is unavailable")
+            return self._record_dirty_direct_blocked(item, ctx, "dirty_direct_pr_identity_invalid")
+        item.payload.pop("dirty_direct_ownership_failures", None)
+        item.payload.pop("dirty_direct_pr_pending", None)
         item.payload[_DIRTY_FINALIZATION_INFLIGHT] = True
         return JobRequest(
             GitJob(
@@ -4825,6 +5123,34 @@ class ImplementationStage(Stage):
             on_done_state=PR_CREATE,
         )
 
+    @staticmethod
+    def _record_no_commit_outcome(
+        item: WorkItem,
+        ctx: StageContext,
+        *,
+        agent_status: str,
+        returncode_status: str,
+        summary_status: str,
+    ) -> bool:
+        """Publish a visible outcome for an implementation turn without commits."""
+        if item.issue is None:
+            return True
+        body = (
+            "Hephaestus implementation finished without a commit, so it did not "
+            "open a pull request. "
+            f"agent_ok={agent_status}; agent_returncode={returncode_status}; "
+            f"summary_available={summary_status}.\n\n"
+            "Inspect the preserved worktree and the agent transcript. Resolve the "
+            "failure or confirm that no code change is required, then clear "
+            "`state:blocked` and rerun the issue."
+        )
+        return _publish_blocked_outcome(
+            item,
+            ctx,
+            marker=_NO_COMMIT_OUTCOME_MARKER,
+            body=body,
+        )
+
     def _create_pr(  # noqa: C901
         self, item: WorkItem, ctx: StageContext
     ) -> StepResult:
@@ -4838,8 +5164,18 @@ class ImplementationStage(Stage):
         if item.issue is None:  # guarded by step(); kept for type narrowing
             return StageOutcome(Disposition.FINISH_FAIL, "no issue number")
         if terminal := item.payload.pop(_COMMIT_PUSH_TERMINAL, None):
+            landed_head = item.payload.pop(_DIRECT_FIRST_LANDED_HEAD, None)
             item.payload.pop(_COMMIT_PUSH_REFRESH, None)
             item.payload.pop("git_error", None)
+            if (
+                str(terminal) == "commit_push_refresh_invalid"
+                and isinstance(landed_head, str)
+                and is_full_commit_sha(landed_head)
+            ):
+                return StageOutcome(
+                    Disposition.FINISH_FAIL,
+                    _landed_publication_terminal_note(item, ctx, landed_head),
+                )
             return StageOutcome(Disposition.FINISH_FAIL, str(terminal))
         if item.payload.get("implementation_remediation") and item.payload.get("no_commits"):
             # The agent answered and resolved the threads without a code change.
@@ -4853,28 +5189,20 @@ class ImplementationStage(Stage):
         if item.payload.get("no_commits"):
             dependency_reason = _live_dependency_block_reason(item, ctx)
             if dependency_reason is not None:
-                return _dependency_retry(item, dependency_reason)
+                return _dependency_retry(item, dependency_reason, ctx)
             _clear_dependency_retry(item)
             # The agent can commit, push, and open its PR before the host
             # examines the result. Bind that PR only when its identity matches
             # this work item. A genuine no-work result is terminal.
             adopted_pr = False
             if item.pr is None:
-                candidate = ctx.github.find_pr_for_issue(item.issue)
-                pr_state = ctx.github.gh_pr_state(candidate) if candidate is not None else None
-                local_head = item.payload.get("_worktree_cleanup_head_sha")
-                if (
-                    candidate is not None
-                    and isinstance(pr_state, dict)
-                    and pr_state.get("state") == "OPEN"
-                    and pr_state.get("baseRefName") == "main"
-                    and ctx.github.get_pr_head_branch(candidate) == item.branch
-                    and ctx.github.pr_head_is_writable(candidate)
-                    and (
-                        not is_full_commit_sha(local_head)
-                        or pr_state.get("headRefOid") == local_head
-                    )
-                ):
+                candidate = _eligible_agent_opened_pr(
+                    ctx,
+                    item.issue,
+                    item.branch,
+                    item.payload.get("_worktree_cleanup_head_sha"),
+                )
+                if candidate is not None:
                     item.pr = candidate
                     adopted_pr = True
             # Preserve the external ownership gate for retained PRs. An empty
@@ -4902,6 +5230,15 @@ class ImplementationStage(Stage):
             summary_status = (
                 "true" if item.payload.get("implement_summary_available") is True else "false"
             )
+            if not self._record_no_commit_outcome(
+                item,
+                ctx,
+                agent_status=agent_status,
+                returncode_status=returncode_status,
+                summary_status=summary_status,
+            ):
+                item.payload["retry_delay_s"] = 1.0
+                return StageOutcome(Disposition.RETRY, "no-commit outcome label was not confirmed")
             return StageOutcome(
                 Disposition.FINISH_FAIL,
                 "no_commit: "

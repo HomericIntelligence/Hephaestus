@@ -146,6 +146,7 @@ class PodmanEngine:
             "XDG_CONFIG_HOME": str(_private_directory(self.home / "config")),
             "XDG_DATA_HOME": str(_private_directory(self.home / "data")),
             "XDG_RUNTIME_DIR": str(_private_directory(self.home / "run")),
+            "GOMAXPROCS": "2",
         }
         self.attachments: list[subprocess.Popen[bytes]] = []
         self.identity()

@@ -95,6 +95,7 @@ class Engine:
                     "PATH=/usr/bin:/bin",
                     "SHELL=/bin/sh",
                     "LANG=C.UTF-8",
+                    "TOKIO_WORKER_THREADS=2",
                     "HOSTNAME=fleet-tool",
                 ],
             },

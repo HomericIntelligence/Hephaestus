@@ -13,7 +13,6 @@ import hephaestus.automation.pipeline.implementer_checkpoint as _checkpoint
 from hephaestus.automation.athena_jobs import AthenaSkillJob
 from hephaestus.automation.pipeline.jobs import AgentJob, GitJob, JobHandle, JobResult
 from hephaestus.git.repo_intake import RepoIntakeError, RepoIntakeReceipt
-from hephaestus.resilience import is_transient_subprocess_error
 
 from .coordinator_contract import _CoordinatorHost
 from .coordinator_sessions import session_selection_error, store_agent_session_result
@@ -245,6 +244,7 @@ class ExecutionCoordinator(_CoordinatorHost):
             )
             self.in_flight[handle] = item
             self.inflight_per_repo[item.repo] += 1
+        item.payload.pop("_recoverable_github_retries", None)
         self._record_event(
             "submit",
             type(job).__name__,
@@ -426,14 +426,13 @@ class ExecutionCoordinator(_CoordinatorHost):
         try:
             stage.on_job_done(item, result, ctx)
         except Exception as exc:
-            if is_transient_subprocess_error(exc):
-                logger.warning(
-                    "transient provider failure in on_job_done "
-                    "for item %s at %s; parking resumable",
-                    self._item_key(item),
-                    item.stage.value,
-                )
-                self._park_resumable(item)
+            if self._park_recoverable_exception(item, exc):
+                if item.result is None:
+                    item.payload["_pending_job_done"] = {
+                        "job": handle.job,
+                        "on_done_state": handle.on_done_state,
+                        "result": result,
+                    }
                 return
             logger.exception(
                 "on_job_done poisoned item %s at %s", self._item_key(item), item.stage.value
@@ -449,6 +448,7 @@ class ExecutionCoordinator(_CoordinatorHost):
                 return
             self._finish(item, passed=False, reason="poisoned: on_job_done raised")
             return
+        item.payload.pop("_recoverable_github_retries", None)
         self._register_pipeline_writer_worktree(item, handle.job, result)
         item.state = (
             handle.on_done_state.value

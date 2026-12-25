@@ -1,5 +1,5 @@
 {
-  "generated_by": "issue #3996",
+  "generated_by": "PR #4035",
   "severity": "LOW",
   "counts": {
     "B101": 57,
@@ -8,7 +8,7 @@
     "B112": 1,
     "B311": 1,
     "B403": 3,
-    "B404": 101,
+    "B404": 102,
     "B603": 66,
     "B607": 20
   },
@@ -72,6 +72,7 @@
     "hephaestus/automation/pipeline/repository_lock.py::B404": 1,
     "hephaestus/automation/pipeline/routing.py::B105": 1,
     "hephaestus/automation/pipeline/stages/implementation/implementation.py::B101": 1,
+    "hephaestus/automation/pipeline/stages/implementation/implementation.py::B404": 1,
     "hephaestus/automation/pipeline/stages/plan_review/plan_review.py::B101": 26,
     "hephaestus/automation/pipeline/stages/plan_review/plan_review.py::B404": 1,
     "hephaestus/automation/pipeline/stages/planning/planning.py::B101": 17,

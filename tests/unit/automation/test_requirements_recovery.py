@@ -3,9 +3,14 @@
 
 from __future__ import annotations
 
+import argparse
 import json
+from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
+from typing import TypedDict
 
 import pytest
+from jinja2 import TemplateSyntaxError, UndefinedError
 
 from hephaestus.automation.protocol import (
     PLAN_CANONICAL_MARKER,
@@ -17,6 +22,9 @@ from hephaestus.automation.requirements_recovery import (
     RECOVERED_REQUIREMENTS_MARKER,
     RecoveryDisposition,
     RecoveryVerdict,
+    RequirementsRecoveryPromptContractError,
+    build_recovery_prompt,
+    build_recovery_review_prompt,
     has_contaminated_issue_body,
     has_finalized_plan_candidate,
     is_semantic_disposition_candidate,
@@ -28,6 +36,63 @@ from hephaestus.automation.requirements_recovery import (
     select_recovery_comment,
 )
 from hephaestus.automation.review_journal import HISTORY_MARKER
+from hephaestus.prompts import PromptCatalog, add_prompt_dir_argument
+
+
+@pytest.fixture(autouse=True)
+def _clear_prompt_catalog() -> Iterator[None]:
+    """Keep one test's prompt overlay out of the next test."""
+    PromptCatalog.clear_current()
+    yield
+    PromptCatalog.clear_current()
+
+
+def _select_overlay(tmp_path: Path, templates: dict[str, str]) -> None:
+    """Install one temporary prompt overlay and select it through the CLI parser."""
+    for relative, content in templates.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    parser = argparse.ArgumentParser()
+    add_prompt_dir_argument(parser)
+    parser.parse_args(["--prompt-dir", str(tmp_path)])
+
+
+class _RecoveryArgs(TypedDict):
+    """Keyword arguments for the recovery planner builder."""
+
+    issue_number: int
+    issue_title: str
+    issue_body: str
+    repository: str
+    repository_revision: str
+
+
+class _RecoveryReviewArgs(_RecoveryArgs):
+    """Keyword arguments for the recovery reviewer builder."""
+
+    proposal_json: str
+
+
+def _recovery_args() -> _RecoveryArgs:
+    """Return the packaged recovery planner builder context."""
+    return {
+        "issue_number": 3973,
+        "issue_title": "Recover requirements",
+        "issue_body": "The original issue body.",
+        "repository": "HomericIntelligence/Hephaestus",
+        "repository_revision": "a" * 40,
+    }
+
+
+def _recovery_review_args() -> _RecoveryReviewArgs:
+    """Return the packaged recovery reviewer builder context."""
+    return {
+        **_recovery_args(),
+        "proposal_json": (
+            '{"disposition":"REQUIREMENTS","requirements":"x","reason":"y","evidence":"z"}'
+        ),
+    }
 
 
 def _finalized_body(
@@ -439,3 +504,92 @@ def test_ordinary_tasks_are_not_semantic_skip_candidates() -> None:
         )
         is False
     )
+
+
+def test_packaged_recovery_prompts_render_with_current_context() -> None:
+    """Both packaged recovery templates agree with the current builder contexts."""
+    planner_prompt = build_recovery_prompt(**_recovery_args())
+    review_prompt = build_recovery_review_prompt(**_recovery_review_args())
+
+    assert "#3973" in planner_prompt
+    assert "HomericIntelligence/Hephaestus" in planner_prompt
+    assert "BEGIN_" in planner_prompt and "ISSUE_BODY" in planner_prompt
+    assert "#3973" in review_prompt
+    assert "RECOVERY_PROPOSAL" in review_prompt
+    assert "RECOVERY_PROPOSAL" not in planner_prompt
+
+
+def test_recovery_builders_render_supported_overlay_variables(tmp_path: Path) -> None:
+    """An overlay that uses every supported builder variable renders through both builders."""
+    _select_overlay(
+        tmp_path,
+        {
+            "planning/requirements_recovery.j2": (
+                "PLANNER_OVERLAY {{ untrusted_notice }} {{ issue_number }} {{ repository }} "
+                "{{ repository_revision }} {{ issue_title_block }} {{ issue_body_block }}"
+            ),
+            "planning/requirements_recovery_review.j2": (
+                "REVIEW_OVERLAY {{ untrusted_notice }} {{ issue_number }} {{ repository }} "
+                "{{ repository_revision }} {{ issue_title_block }} {{ issue_body_block }} "
+                "{{ proposal_block }}"
+            ),
+        },
+    )
+
+    planner_prompt = build_recovery_prompt(**_recovery_args())
+    review_prompt = build_recovery_review_prompt(**_recovery_review_args())
+
+    assert "PLANNER_OVERLAY" in planner_prompt
+    assert "3973" in planner_prompt
+    assert "HomericIntelligence/Hephaestus" in planner_prompt
+    assert "a" * 40 in planner_prompt
+    assert "Recover requirements" in planner_prompt
+    assert "The original issue body." in planner_prompt
+    assert "REVIEW_OVERLAY" in review_prompt
+    assert "RECOVERY_PROPOSAL" in review_prompt
+
+
+@pytest.mark.parametrize(
+    ("builder", "template_name", "args", "variable"),
+    [
+        (
+            build_recovery_prompt,
+            "planning/requirements_recovery.j2",
+            _recovery_args,
+            "evidence_binding",
+        ),
+        (
+            build_recovery_review_prompt,
+            "planning/requirements_recovery_review.j2",
+            _recovery_review_args,
+            "source_body_digest",
+        ),
+    ],
+)
+def test_unknown_recovery_overlay_variable_raises_prompt_contract_error(
+    tmp_path: Path,
+    builder: Callable[..., str],
+    template_name: str,
+    args: Callable[[], Mapping[str, object]],
+    variable: str,
+) -> None:
+    """A legacy overlay variable fails with the template name and the cause."""
+    _select_overlay(tmp_path, {template_name: f"Legacy template: {{{{ {variable} }}}}"})
+
+    with pytest.raises(RequirementsRecoveryPromptContractError) as exc_info:
+        builder(**args())
+
+    assert template_name in str(exc_info.value)
+    assert variable in str(exc_info.value)
+    assert isinstance(exc_info.value.__cause__, UndefinedError)
+
+
+def test_recovery_overlay_syntax_error_is_not_a_prompt_contract_error(tmp_path: Path) -> None:
+    """Unrelated template errors keep their original type."""
+    _select_overlay(
+        tmp_path,
+        {"planning/requirements_recovery.j2": "{% if broken %}"},
+    )
+
+    with pytest.raises(TemplateSyntaxError):
+        build_recovery_prompt(**_recovery_args())

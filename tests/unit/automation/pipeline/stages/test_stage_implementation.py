@@ -6350,7 +6350,10 @@ class TestCommitPushAndPrCreate:
         assert item.pr is None
         assert item.state == "PR_CREATE"
         assert item.payload["no_commits"]
-        assert github.mutation_log == []
+        assert github.mutation_log == [
+            ("gh_issue_upsert_comment", (9, "<!-- hephaestus:implementation-no-commit -->")),
+            ("edit_labels", (9, (STATE_BLOCKED,), ())),
+        ]
 
     @pytest.mark.parametrize(
         ("local_head", "remote_head", "expected"),
@@ -6411,9 +6414,13 @@ class TestCommitPushAndPrCreate:
         assert item.pr == (1001 if expected.disposition is Disposition.ADVANCE else None)
         if expected.disposition is Disposition.ADVANCE:
             assert "no_commits" not in item.payload
+            assert github.mutation_log == []
         else:
             assert item.payload["no_commits"]
-        assert github.mutation_log == []
+            assert github.mutation_log == [
+                ("gh_issue_upsert_comment", (9, "<!-- hephaestus:implementation-no-commit -->")),
+                ("edit_labels", (9, (STATE_BLOCKED,), ())),
+            ]
 
     @pytest.mark.parametrize(
         ("pr_state", "expected"),
@@ -6516,6 +6523,183 @@ class TestCommitPushAndPrCreate:
         assert github.dependency_fact_requests == [(10,)]
         assert github.mutation_log == []
 
+    def test_dirty_direct_pr_creation_re_raises_transient_github_failure(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A transient GitHub failure does not mark the dirty-direct item blocked."""
+        from hephaestus.git.gh.client import GitHubUnavailableError
+
+        class FailingCreateGitHub(FakeStageGitHub):
+            def create_pr(
+                self,
+                issue_number: int,
+                branch: str,
+                title: str,
+                body: str,
+                *,
+                strict_absence: bool = False,
+            ) -> int:
+                del issue_number, branch, title, body, strict_absence
+                raise GitHubUnavailableError("GitHub unavailable")
+
+        github = FailingCreateGitHub()
+        stage = ImplementationStage()
+        item = make_work_item(issue=9, state="PR_CREATE")
+        binding = _writer_binding(item)
+        item.payload.update(
+            {
+                "dirty_direct_active": True,
+                "dirty_direct_publication_result": {
+                    "ok": True,
+                    "value": {"pushed": True, "head_sha": "a" * 40},
+                },
+                "dirty_direct_binding": binding.to_dict(),
+                "issue_title": "Fix the issue",
+            }
+        )
+
+        with pytest.raises(GitHubUnavailableError):
+            stage._create_dirty_direct_pr(item, make_ctx(github=github))
+
+        assert item.pr is None
+        assert STATE_BLOCKED not in github.labels.get(9, set())
+        assert github.mutation_log == []
+
+    def test_dirty_direct_pr_missing_head_branch_blocks_after_confirmation(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A persistent missing head branch becomes a visible blocked outcome."""
+        from hephaestus.git.gh.client import GitHubUnavailableError
+
+        class MissingHeadGitHub(FakeStageGitHub):
+            def create_pr(
+                self,
+                issue_number: int,
+                branch: str,
+                title: str,
+                body: str,
+                *,
+                strict_absence: bool = False,
+            ) -> int:
+                del issue_number, branch, title, body, strict_absence
+                return 1001
+
+            def get_pr_head_branch(self, pr_number: int) -> str | None:
+                del pr_number
+                return None
+
+        github = MissingHeadGitHub(
+            pr_state={
+                "state": "OPEN",
+                "headRefOid": "a" * 40,
+                "autoMergeRequest": None,
+                "baseRefName": "main",
+            }
+        )
+        stage = ImplementationStage()
+        item = make_work_item(issue=9, state="PR_CREATE")
+        binding = _writer_binding(item)
+        item.payload.update(
+            {
+                "dirty_direct_active": True,
+                "dirty_direct_publication_result": {
+                    "ok": True,
+                    "value": {"pushed": True, "head_sha": "a" * 40},
+                },
+                "dirty_direct_binding": binding.to_dict(),
+                "issue_title": "Fix the issue",
+            }
+        )
+        ctx = make_ctx(github=github)
+
+        with pytest.raises(GitHubUnavailableError):
+            stage._create_dirty_direct_pr(item, ctx)
+
+        outcome = stage._create_dirty_direct_pr(item, ctx)
+
+        assert outcome == StageOutcome(Disposition.FINISH_FAIL, "dirty_direct_pr_identity_invalid")
+        assert STATE_BLOCKED in github.labels[9]
+
+    def test_no_commit_publication_failure_is_not_silently_swallowed(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A failed visible-outcome write propagates for coordinator recovery."""
+        from hephaestus.git.gh.client import GitHubUnavailableError
+
+        class FailingGitHub(FakeStageGitHub):
+            def upsert_issue_comment(
+                self,
+                issue_number: int,
+                marker: str,
+                body: str,
+                *,
+                legacy_marker: str | None = None,
+            ) -> None:
+                del issue_number, marker, body, legacy_marker
+                raise GitHubUnavailableError("GitHub unavailable")
+
+        github = FailingGitHub()
+        item = make_work_item(issue=9, state="PR_CREATE", payload={"no_commits": True})
+        item.branch = "9-auto-impl"
+
+        with pytest.raises(GitHubUnavailableError):
+            ImplementationStage().step(item, make_ctx(github=github))
+
+    def test_no_commit_blocked_outcome_comment_starts_with_marker(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """The blocked-outcome comment obeys the canonical marker contract."""
+
+        class MarkerCheckingGitHub(FakeStageGitHub):
+            def upsert_issue_comment(
+                self,
+                issue_number: int,
+                marker: str,
+                body: str,
+                *,
+                legacy_marker: str | None = None,
+            ) -> None:
+                assert body.startswith(f"{marker}\n")
+                super().upsert_issue_comment(
+                    issue_number,
+                    marker,
+                    body,
+                    legacy_marker=legacy_marker,
+                )
+
+        github = MarkerCheckingGitHub()
+        item = make_work_item(issue=9, state="PR_CREATE", payload={"no_commits": True})
+        item.branch = "9-auto-impl"
+
+        result = ImplementationStage().step(item, make_ctx(github=github))
+
+        assert result == StageOutcome(
+            Disposition.FINISH_FAIL,
+            "no_commit: agent_ok=unavailable; agent_returncode=unavailable; "
+            "summary_available=false",
+        )
+        assert STATE_BLOCKED in github.labels[9]
+
+    def test_no_commit_unconfirmed_blocked_label_retries(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """An unconfirmed blocked label keeps the item retrying publication."""
+
+        class IgnoringLabelGitHub(FakeStageGitHub):
+            def edit_labels(self, issue_number: int, *, add: list[str], remove: list[str]) -> None:
+                self._log("edit_labels", issue_number, tuple(add), tuple(remove))
+
+        github = IgnoringLabelGitHub()
+        item = make_work_item(issue=9, state="PR_CREATE", payload={"no_commits": True})
+        item.branch = "9-auto-impl"
+
+        result = ImplementationStage().step(item, make_ctx(github=github))
+
+        assert isinstance(result, StageOutcome)
+        assert result.disposition is Disposition.RETRY
+        assert item.payload["retry_delay_s"] == 1.0
+        assert STATE_BLOCKED not in github.labels.get(9, set())
+
     @pytest.mark.parametrize(
         ("agent_ok", "returncode", "summary", "expected_status"),
         [
@@ -6595,8 +6779,11 @@ class TestCommitPushAndPrCreate:
         assert item.state == "PR_CREATE"
         assert item.payload["no_commits"] is True
         assert "git_error_retries" not in item.payload
-        assert github.labels.get(9, set()) == set()
-        assert github.mutation_log == []
+        assert github.labels.get(9, set()) == {STATE_BLOCKED}
+        assert github.mutation_log == [
+            ("gh_issue_upsert_comment", (9, "<!-- hephaestus:implementation-no-commit -->")),
+            ("edit_labels", (9, (STATE_BLOCKED,), ())),
+        ]
         assert "Raw agent output" not in result.note
 
     def test_push_failure_retries_without_pr(self, make_ctx: Any, make_work_item: Any) -> None:
@@ -6862,6 +7049,101 @@ class TestDirectPublicationRace:
         assert request.job.op == "claim_dirty_direct_continuation"
         assert request.job.kwargs["probe"] is True
         assert request.on_done_state == "DIRTY_DIRECT_CLAIM_WAIT"
+
+    def test_worktree_reentry_resumes_verified_clean_preserved_writer_lane(
+        self, tmp_path: Path, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Only a clean lane that matches its durable receipt is resumed."""
+        from hephaestus.git.source_worktree import SourceWorkspaceManager
+        from tests.unit.automation.test_source_worktree import _repository
+
+        repo, _, head = _repository(tmp_path)
+        manager = SourceWorkspaceManager(repo, repository="test-repo")
+        binding = manager.prepare(1, SourceLane.IMPLEMENTATION, head, branch="1-auto-impl")
+        receipt = manager._require_receipt(1, SourceLane.IMPLEMENTATION)
+        stage = ImplementationStage()
+        ctx = make_ctx(paths=SimpleNamespace(repo_root=repo, source_workspaces=manager))
+        item = make_work_item(issue=1, state="WORKTREE_WAIT")
+        item.branch = "1-auto-impl"
+        item.worktree = str(binding.cwd)
+        item.payload.update(
+            {
+                "implementation_started": True,
+                "dirty_direct_checked": True,
+                "_impl_source_workspace": binding.to_dict(),
+                "_impl_source_revision": binding.revision,
+                "_impl_source_receipt": receipt,
+            }
+        )
+
+        result = stage.step(item, ctx)
+
+        assert result == Continue(next_state="DIRTY_DECISION_WAIT")
+
+    def test_worktree_reentry_resumes_verified_dirty_preserved_writer_lane(
+        self, tmp_path: Path, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A dirty lane that still matches its receipt resumes without data loss."""
+        from hephaestus.git.source_worktree import SourceWorkspaceManager
+        from tests.unit.automation.test_source_worktree import _repository
+
+        repo, _, head = _repository(tmp_path)
+        manager = SourceWorkspaceManager(repo, repository="test-repo")
+        binding = manager.prepare(1, SourceLane.IMPLEMENTATION, head, branch="1-auto-impl")
+        (binding.cwd / "tracked.txt").write_text("dirty\n", encoding="utf-8")
+        receipt = manager._require_receipt(1, SourceLane.IMPLEMENTATION)
+        stage = ImplementationStage()
+        ctx = make_ctx(paths=SimpleNamespace(repo_root=repo, source_workspaces=manager))
+        item = make_work_item(issue=1, state="WORKTREE_WAIT")
+        item.branch = "1-auto-impl"
+        item.worktree = str(binding.cwd)
+        item.payload.update(
+            {
+                "implementation_started": True,
+                "dirty_direct_checked": True,
+                "_impl_source_workspace": binding.to_dict(),
+                "_impl_source_revision": binding.revision,
+                "_impl_source_receipt": receipt,
+            }
+        )
+
+        result = stage.step(item, ctx)
+
+        assert result == Continue(next_state="DIRTY_DECISION_WAIT")
+        assert (binding.cwd / "tracked.txt").read_text(encoding="utf-8") == "dirty\n"
+
+    def test_worktree_reentry_rejects_unmatched_dirty_preserved_writer_lane(
+        self, tmp_path: Path, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A dirty lane that does not match the requested branch is not resumed."""
+        from hephaestus.git.source_worktree import SourceWorkspaceManager
+        from tests.unit.automation.test_source_worktree import _repository
+
+        repo, _, head = _repository(tmp_path)
+        manager = SourceWorkspaceManager(repo, repository="test-repo")
+        binding = manager.prepare(1, SourceLane.IMPLEMENTATION, head, branch="1-auto-impl")
+        (binding.cwd / "tracked.txt").write_text("dirty\n", encoding="utf-8")
+        receipt = manager._require_receipt(1, SourceLane.IMPLEMENTATION)
+        stage = ImplementationStage()
+        ctx = make_ctx(paths=SimpleNamespace(repo_root=repo, source_workspaces=manager))
+        item = make_work_item(issue=1, state="WORKTREE_WAIT")
+        item.branch = "other-branch"
+        item.worktree = str(binding.cwd)
+        item.payload.update(
+            {
+                "implementation_started": True,
+                "dirty_direct_checked": True,
+                "_impl_source_workspace": binding.to_dict(),
+                "_impl_source_revision": binding.revision,
+                "_impl_source_receipt": receipt,
+            }
+        )
+
+        result = stage.step(item, ctx)
+
+        assert isinstance(result, JobRequest)
+        assert isinstance(result.job, GitJob)
+        assert result.job.op == "create_worktree"
 
     def test_dirty_direct_claim_adoption_routes_to_implement(
         self, make_ctx: Any, make_work_item: Any
@@ -7743,6 +8025,234 @@ class TestWriterPublicationRefresh:
         assert isinstance(outcome, StageOutcome)
         assert outcome.disposition is Disposition.ADVANCE
         assert item.pr == 1001
+
+    def test_first_direct_landed_push_names_pr_and_rerun(
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A rejected first direct publication names the open PR and rerun action."""
+        stage = ImplementationStage()
+        github = FakeStageGitHub(
+            open_pr=1001,
+            pr_head_branch="9-auto-impl",
+            pr_state={
+                "state": "OPEN",
+                "headRefOid": "b" * 40,
+                "autoMergeRequest": None,
+                "baseRefName": "main",
+            },
+        )
+        ctx = make_ctx(github=github)
+        item = make_work_item(
+            issue=9,
+            state="COMMIT_PUSH_WAIT",
+            payload={"_direct_scope_base_sha": "c" * 40},
+        )
+        item.branch = "9-auto-impl"
+        item.worktree = "/tmp/wt"
+        _prepared_writer(item)
+        with caplog.at_level("INFO", logger=implementation_module.__name__):
+            stage.on_job_done(
+                item,
+                JobResult(
+                    ok=False,
+                    error="source_workspace_ownership_unavailable: probe",
+                    value={
+                        "ownership_probe": {
+                            "local_head_sha": "b" * 40,
+                            "remote_head_sha": "b" * 40,
+                        }
+                    },
+                ),
+                ctx,
+            )
+        assert item.payload["_commit_push_terminal"] == "commit_push_refresh_invalid"
+        assert not any("treated as published" in message for message in caplog.messages)
+        item.state = "PR_CREATE"
+        outcome = stage.step(item, ctx)
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition is Disposition.FINISH_FAIL
+        assert outcome.note == (
+            "commit_push_refresh_invalid: push landed at "
+            + "b" * 40
+            + " and PR #1001 is open; rerun issue #9 to adopt it"
+        )
+        assert item.pr is None
+        assert "_direct_first_landed_head" not in item.payload
+        assert github.mutation_log == []
+
+    def test_rejected_direct_landed_push_does_not_log_success(
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A rejected direct publication logs the rejection, never a false success."""
+        stage = ImplementationStage()
+        ctx = make_ctx()
+        item = make_work_item(
+            issue=9,
+            state="COMMIT_PUSH_WAIT",
+            payload={"_direct_scope_base_sha": "c" * 40},
+        )
+        item.branch = "9-auto-impl"
+        item.worktree = "/tmp/wt"
+        _prepared_writer(item)
+        with caplog.at_level("INFO", logger=implementation_module.__name__):
+            stage.on_job_done(
+                item,
+                JobResult(
+                    ok=False,
+                    error="source_workspace_ownership_unavailable: probe",
+                    value={
+                        "ownership_probe": {
+                            "local_head_sha": "b" * 40,
+                            "remote_head_sha": "b" * 40,
+                        }
+                    },
+                ),
+                ctx,
+            )
+        assert not any("treated as published" in message for message in caplog.messages)
+        warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+        assert any(
+            "direct-scope publication was not accepted" in record.getMessage()
+            for record in warnings
+        )
+
+    @pytest.mark.parametrize(
+        ("error_factory", "expected_cause"),
+        [
+            pytest.param(
+                lambda: RuntimeError("PR read failed"),
+                "PR read failed",
+                id="runtime-error",
+            ),
+            pytest.param(
+                lambda: subprocess.CalledProcessError(1, ["gh", "pr", "list"], stderr="gh failed"),
+                "returned non-zero exit status 1",
+                id="called-process-error",
+            ),
+            pytest.param(
+                lambda: subprocess.TimeoutExpired(["gh", "pr", "list"], 10),
+                "timed out after 10 seconds",
+                id="timeout-expired",
+            ),
+        ],
+    )
+    def test_landed_push_pr_read_failure_reports_branch_and_rerun(
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+        caplog: pytest.LogCaptureFixture,
+        error_factory: Any,
+        expected_cause: str,
+    ) -> None:
+        """A PR read failure keeps the cause and names the landed branch and rerun."""
+        error = error_factory()
+
+        class PRReadFailsGitHub(FakeStageGitHub):
+            def find_pr_for_issue(self, issue_number: int) -> int | None:
+                raise error
+
+        stage = ImplementationStage()
+        ctx = make_ctx(github=PRReadFailsGitHub(open_pr=1001))
+        item = make_work_item(
+            issue=9,
+            state="COMMIT_PUSH_WAIT",
+            payload={"_direct_scope_base_sha": "c" * 40},
+        )
+        item.branch = "9-auto-impl"
+        item.worktree = "/tmp/wt"
+        _prepared_writer(item)
+        stage.on_job_done(
+            item,
+            JobResult(
+                ok=False,
+                error="source_workspace_ownership_unavailable: probe",
+                value={
+                    "ownership_probe": {
+                        "local_head_sha": "b" * 40,
+                        "remote_head_sha": "b" * 40,
+                    }
+                },
+            ),
+            ctx,
+        )
+        item.state = "PR_CREATE"
+        with caplog.at_level("WARNING", logger=implementation_module.__name__):
+            outcome = stage.step(item, ctx)
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition is Disposition.FINISH_FAIL
+        assert outcome.note.startswith("commit_push_refresh_invalid:")
+        assert "9-auto-impl" in outcome.note
+        assert "b" * 40 in outcome.note
+        assert "rerun issue #9" in outcome.note
+        assert "PR #" not in outcome.note
+        assert "1001" not in outcome.note
+        assert item.pr is None
+        assert ctx.github.mutation_log == []
+        warnings = [
+            record.getMessage() for record in caplog.records if record.levelname == "WARNING"
+        ]
+        assert any(
+            "could not verify an open PR" in message
+            and type(error).__name__ in message
+            and expected_cause in message
+            for message in warnings
+        )
+
+    def test_landed_push_pr_head_mismatch_does_not_name_pr(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A PR at a different head cannot be named as the landed publication."""
+        stage = ImplementationStage()
+        github = FakeStageGitHub(
+            open_pr=1001,
+            pr_head_branch="9-auto-impl",
+            pr_state={
+                "state": "OPEN",
+                "headRefOid": "a" * 40,
+                "autoMergeRequest": None,
+                "baseRefName": "main",
+            },
+        )
+        ctx = make_ctx(github=github)
+        item = make_work_item(
+            issue=9,
+            state="COMMIT_PUSH_WAIT",
+            payload={"_direct_scope_base_sha": "c" * 40},
+        )
+        item.branch = "9-auto-impl"
+        item.worktree = "/tmp/wt"
+        _prepared_writer(item)
+        stage.on_job_done(
+            item,
+            JobResult(
+                ok=False,
+                error="source_workspace_ownership_unavailable: probe",
+                value={
+                    "ownership_probe": {
+                        "local_head_sha": "b" * 40,
+                        "remote_head_sha": "b" * 40,
+                    }
+                },
+            ),
+            ctx,
+        )
+        item.state = "PR_CREATE"
+        outcome = stage.step(item, ctx)
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition is Disposition.FINISH_FAIL
+        assert outcome.note.startswith("commit_push_refresh_invalid:")
+        assert "PR #1001" not in outcome.note
+        assert "9-auto-impl" in outcome.note
+        assert "b" * 40 in outcome.note
+        assert "rerun issue #9" in outcome.note
+        assert item.pr is None
+        assert github.mutation_log == []
 
     def test_push_absent_after_ownership_failure_stays_terminal(
         self, make_ctx: Any, make_work_item: Any, caplog: pytest.LogCaptureFixture

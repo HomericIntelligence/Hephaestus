@@ -818,12 +818,14 @@ def fetch_issue_info(issue_number: int) -> IssueInfo:
     """
     issue_data = _api.gh_issue_json(issue_number)
 
+    number = issue_data["number"]
+    dependencies = _api.parse_issue_dependencies(issue_data.get("body", ""), issue_number=number)
     return IssueInfo(
-        number=issue_data["number"],
+        number=number,
         title=issue_data["title"],
         body=issue_data.get("body", ""),
         state=IssueState(issue_data["state"]),
         labels=[label["name"] for label in issue_data.get("labels", [])],
-        dependencies=_api.parse_issue_dependencies(issue_data.get("body", "")),
+        dependencies=dependencies,
         authority_sanitized=issue_data.get("authoritySanitized") is True,
     )

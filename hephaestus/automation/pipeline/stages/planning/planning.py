@@ -72,7 +72,11 @@ from hephaestus.automation.pipeline.stage_executor import (
     resolve_stage_setup,
 )
 from hephaestus.automation.pipeline.summary import record_summary_action
-from hephaestus.automation.prompts._shared import fence_content
+from hephaestus.automation.prompts._shared import (
+    bounded_prompt_field,
+    fence_content,
+    is_prompt_size_failure,
+)
 from hephaestus.automation.prompts.planning import get_plan_prompt
 from hephaestus.automation.requirements_recovery import (
     OBSOLETE_EXPLANATION_MARKER,
@@ -161,6 +165,8 @@ _CLOSED_ISSUE_DISCOVERY_RETRY_CAP = 3
 _TRANSIENT_LOCK_RETRY_BUDGET = 6
 
 PLAN_AGENT_ERROR_RETRY_CAP = 2
+PROMPT_FIELD_CHAR_LIMIT = 60_000
+COMPACT_PROMPT_FIELD_CHAR_LIMIT = 16_000
 PRE_AGENT_FAILURE_RETRY_CAP = 2
 # Terminal worker outcomes that end one immutable planning intent.
 _TERMINAL_STAGE_FAILURES = frozenset(
@@ -258,6 +264,16 @@ def build_plan_prompt(
         issue_history_block=(fenced.fence("ISSUE_HISTORY", issue_history) if issue_history else ""),
         plan_prompt=get_plan_prompt(issue_number),
     )
+
+
+def _bounded_prompt_field(item: WorkItem, value: object) -> str:
+    """Return one bounded planning prompt field for the current retry mode."""
+    limit = (
+        COMPACT_PROMPT_FIELD_CHAR_LIMIT
+        if item.payload.get("planning_compact_prompt")
+        else PROMPT_FIELD_CHAR_LIMIT
+    )
+    return bounded_prompt_field(value, limit=limit)
 
 
 def _planning_history(comments: Sequence[IssueComment]) -> str:
@@ -1060,9 +1076,11 @@ def _worker_plan_step(
     prompt = build_plan_prompt(
         issue,
         issue_title=item.payload.get("issue_title", ""),
-        issue_body=sealed_body if sealed_body is not None else str(issue_body or ""),
-        advise_findings=item.payload.get("advise_findings", ""),
-        issue_history=item.payload.get("issue_history", ""),
+        issue_body=_bounded_prompt_field(
+            item, sealed_body if sealed_body is not None else str(issue_body or "")
+        ),
+        advise_findings=_bounded_prompt_field(item, item.payload.get("advise_findings", "")),
+        issue_history=_bounded_prompt_field(item, item.payload.get("issue_history", "")),
     )
     try:
         budget = stage_timeout(
@@ -1210,7 +1228,7 @@ def _record_planning_wait_failure(item: WorkItem, result: JobResult) -> None:
 
 
 def _requirements_recovery_pre_agent_failure_outcome(item: WorkItem) -> StageOutcome | None:
-    """Consume a workspace failure before the requirements agent starts."""
+    """Consume a workspace failure or a prompt contract failure before the agent starts."""
     if not item.payload.pop("requirements_recovery_pre_agent_failure_pending", False):
         return None
     cause = _pre_agent_failure_cause(item, "requirements_recovery_pre_agent_failure_error")
@@ -1218,6 +1236,10 @@ def _requirements_recovery_pre_agent_failure_outcome(item: WorkItem) -> StageOut
     item.payload.pop("requirements_recovery_pre_agent_failure_error", None)
     if kind == "source_workspace_ownership":
         reason = f"requirements recovery source workspace ownership unavailable: {cause}"
+        logger.error("planning:%s: %s", item.issue, reason)
+        return StageOutcome(Disposition.FINISH_FAIL, reason)
+    if kind == "prompt_contract":
+        reason = f"requirements recovery prompt contract mismatch: {cause}"
         logger.error("planning:%s: %s", item.issue, reason)
         return StageOutcome(Disposition.FINISH_FAIL, reason)
     retries = int(item.payload.get("requirements_recovery_pre_agent_failure_retries", 0)) + 1
@@ -1323,7 +1345,7 @@ def _requirements_recovery_step(item: WorkItem, ctx: StageContext) -> StepResult
             prompt_kwargs={
                 "issue_number": item.issue,
                 "issue_title": item.payload.get("issue_title", ""),
-                "issue_body": item.payload.get("issue_body", ""),
+                "issue_body": _bounded_prompt_field(item, item.payload.get("issue_body", "")),
                 "repository": item.repo,
                 "repository_revision": revision,
             },
@@ -1365,7 +1387,7 @@ def _requirements_recovery_step(item: WorkItem, ctx: StageContext) -> StepResult
             prompt_kwargs={
                 "issue_number": item.issue,
                 "issue_title": item.payload.get("issue_title", ""),
-                "issue_body": item.payload.get("issue_body", ""),
+                "issue_body": _bounded_prompt_field(item, item.payload.get("issue_body", "")),
                 "proposal_json": recovered_requirements_json(proposal),
                 "repository": item.repo,
                 "repository_revision": revision or "",
@@ -1778,6 +1800,10 @@ def _planner_agent_failure_outcome(item: WorkItem) -> StageOutcome | None:
             Disposition.FINISH_FAIL,
             f"{reason}; exhausted after {PLAN_AGENT_ERROR_RETRY_CAP} retries",
         )
+    if is_prompt_size_failure(cause):
+        item.session_ids.pop(AGENT_PLANNER, None)
+        item.session_bindings.pop(AGENT_PLANNER, None)
+        item.payload["planning_compact_prompt"] = True
     logger.warning(
         "planning:%s: %s; retry %d/%d",
         item.issue,
@@ -1821,6 +1847,7 @@ def _clear_planner_agent_failure_state(item: WorkItem) -> None:
     item.payload.pop("planner_agent_error_pending", None)
     item.payload.pop("planner_agent_error", None)
     item.payload.pop("planner_agent_error_retries", None)
+    item.payload.pop("planning_compact_prompt", None)
 
 
 def _verify_plan(item: WorkItem, ctx: StageContext) -> StageOutcome:
@@ -1950,9 +1977,9 @@ def _plan_wait_step(item: WorkItem, ctx: StageContext) -> StepResult:
         prompt_kwargs={
             "issue_number": item.issue,
             "issue_title": item.payload.get("issue_title", ""),
-            "issue_body": item.payload.get("issue_body", ""),
-            "advise_findings": item.payload.get("advise_findings", ""),
-            "issue_history": item.payload.get("issue_history", ""),
+            "issue_body": _bounded_prompt_field(item, item.payload.get("issue_body", "")),
+            "advise_findings": _bounded_prompt_field(item, item.payload.get("advise_findings", "")),
+            "issue_history": _bounded_prompt_field(item, item.payload.get("issue_history", "")),
         },
         descr="plan",
     )

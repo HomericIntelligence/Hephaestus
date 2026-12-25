@@ -4926,6 +4926,51 @@ class WorkerPool:
             error="mechanical rebase hit conflicts; resolution required",
         )
 
+    def _record_missing_object_abort(
+        self,
+        job: GitJob,
+        recovery: tuple[PendingRebaseStore, PendingRebaseRecord],
+    ) -> JobResult | None:
+        """Record a verified abort before a missing-object Git retry."""
+        store, intent = recovery
+        try:
+            tree = self._verify_aborted_rebase_source(job, store, intent)
+            terminal = replace(
+                intent,
+                schema_version=2,
+                phase="aborted",
+                restored_workspace=intent.request.workspace,
+                restored_tree_sha=tree,
+            )
+            try:
+                store.write(terminal, expected=intent)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                try:
+                    store.record_abort_proof(intent, tree)
+                except (
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    subprocess.SubprocessError,
+                ) as proof_error:
+                    logger.warning(
+                        "missing-object abort proof could not be retained for issue %s: %r",
+                        intent.request.issue_number,
+                        proof_error,
+                    )
+                raise
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            return JobResult(
+                ok=False,
+                value={"failure_kind": "validation_runner"},
+                error=(
+                    "Rebase missing-object abort is unverified: "
+                    f"{redact_diagnostic_text(str(error))[:_ERR_MAX]}"
+                ),
+                interrupted=isinstance(error, InterruptedError),
+            )
+        return None
+
     def _abort_pending_rebase(
         self,
         job: GitJob,
@@ -4957,7 +5002,23 @@ class WorkerPool:
                 restored_workspace=intent.request.workspace,
                 restored_tree_sha=tree,
             )
-            store.write(terminal, expected=intent)
+            try:
+                store.write(terminal, expected=intent)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                try:
+                    store.record_abort_proof(intent, tree)
+                except (
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    subprocess.SubprocessError,
+                ) as proof_error:
+                    logger.warning(
+                        "conflict abort proof could not be retained for issue %s: %r",
+                        intent.request.issue_number,
+                        proof_error,
+                    )
+                raise
             return None
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             if isinstance(error, subprocess.TimeoutExpired):
@@ -5089,7 +5150,13 @@ class WorkerPool:
                 policy_name=policy.name if policy is not None else None,
                 phase="intent",
             )
-            store.write(record, expected=None)
+            try:
+                store.write(record, expected=None)
+            except ValueError:
+                existing = store.matching_intent(record.request.issue_number, record)
+                if existing is None:
+                    raise
+                record = existing
             return store, record
         except (OSError, RuntimeError, ValueError) as error:
             return JobResult(
@@ -5132,7 +5199,7 @@ class WorkerPool:
                 interrupted=isinstance(error, InterruptedError),
             )
 
-    def _git_rebase_once(
+    def _git_rebase_once(  # noqa: C901
         self,
         job: GitJob,
         *,
@@ -5155,15 +5222,46 @@ class WorkerPool:
         recovery = self._begin_rebase_recovery(job, base_sha)
         if isinstance(recovery, JobResult):
             return recovery
-        result = git_utils.rebase_worktree_onto(
+        fetch_env, fetch_config = self._authenticated_remote_git_configuration(
             cwd=cwd,
-            base_branch="main",
-            remote="origin",
-            base_sha=base_sha,
-            preserve_conflicts=True,
+            expected_repo=job.transport_repository,
             timeout=job.timeout_s,
-            env=signing_env,
         )
+        try:
+            result = git_utils.rebase_worktree_onto(
+                cwd=cwd,
+                base_branch="main",
+                remote="origin",
+                base_sha=base_sha,
+                preserve_conflicts=True,
+                timeout=job.timeout_s,
+                env=signing_env,
+                fetch_env=fetch_env,
+                fetch_config=fetch_config,
+            )
+        except subprocess.CalledProcessError as exc:
+            if not git_utils.is_missing_object_error(exc):
+                raise
+            abort_failure = self._record_missing_object_abort(job, recovery)
+            if abort_failure is not None:
+                return abort_failure
+            stderr = (
+                exc.stderr.decode("utf-8", errors="replace")
+                if isinstance(exc.stderr, bytes)
+                else str(exc.stderr or "")
+            )
+            stdout = (
+                exc.stdout.decode("utf-8", errors="replace")
+                if isinstance(exc.stdout, bytes)
+                else str(exc.stdout or "")
+            )
+            return JobResult(
+                ok=False,
+                error="partial_clone_missing_objects",
+                value={"failure_kind": "partial_clone_missing_objects"},
+                stdout_tail=bounded_pipeline_diagnostic(stdout, limit=_TAIL),
+                stderr_tail=bounded_pipeline_diagnostic(stderr, limit=_TAIL),
+            )
         if not result:
             return self._retain_rebase_intent(
                 self._writer_rebase_conflict(job, base_sha, signing_env, recovery=recovery),
@@ -7285,17 +7383,18 @@ class WorkerPool:
                     raise SourceWorkspaceError("dirty direct predecessor has no head branch")
                 physical_branch_name = physical_branch.removeprefix("refs/heads/")
                 if not _is_direct_writer_branch(issue, physical_branch_name):
+                    if job.kwargs.get("probe") is True:
+                        return JobResult(
+                            ok=True,
+                            value={
+                                "dirty_direct_not_applicable": True,
+                                "preserved_worktree": str(original.path),
+                            },
+                        )
                     return JobResult(
                         ok=False,
                         error="dirty direct predecessor branch is not the direct issue writer",
                     )
-                direct_nonce_pattern = rf"{issue}-auto-impl-direct-[0-9a-f]{{32}}"
-                if not re.fullmatch(direct_nonce_pattern, physical_branch_name):
-                    # Legacy stable-branch lane: the direct claim cannot prove its
-                    # identity on a branch that is not a direct-nonce lane, so
-                    # the continuation is not applicable. The original commit/push
-                    # path commits and publishes the preserved changes instead.
-                    return JobResult(ok=True, value={"dirty_direct_not_applicable": True})
                 physical_head = manager._head_revision(original.path)
                 evidence = self._read_dirty_direct_state(
                     job, repo_root=repo_root, issue=issue, branch=physical_branch_name

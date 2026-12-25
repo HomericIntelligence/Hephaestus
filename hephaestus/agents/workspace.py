@@ -179,7 +179,8 @@ class DirtyDirectClaim:
             or not isinstance(payload["nonce"], str)
             or re.fullmatch(r"[0-9a-f]{32}", payload["nonce"]) is None
             or not isinstance(payload["branch"], str)
-            or re.fullmatch(r"[1-9][0-9]*-auto-impl-direct-[0-9a-f]{32}", payload["branch"]) is None
+            or re.fullmatch(r"[1-9][0-9]*-auto-impl(?:-direct-[0-9a-f]{32})?", payload["branch"])
+            is None
             or payload["state"] not in ("armed", "consumed")
         ):
             raise WorkspaceBindingError("dirty claim identity is invalid")
@@ -335,7 +336,11 @@ def _validate_shape(binding: WorkspaceBinding) -> None:
             or binding.kind is not WorkspaceKind.SOURCE
             or binding.lane is not SourceLane.IMPLEMENTATION
             or binding.detached
-            or not claim.branch.startswith(f"{binding.item_number}-auto-impl-direct-")
+            or re.fullmatch(
+                rf"{binding.item_number}-auto-impl(?:-direct-[0-9a-f]{{32}})?",
+                claim.branch,
+            )
+            is None
             or (claim.state == "armed" and claim.reservation_base_sha != binding.revision)
         ):
             raise WorkspaceBindingError("dirty claim does not match the workspace")

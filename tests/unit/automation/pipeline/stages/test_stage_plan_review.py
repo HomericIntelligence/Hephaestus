@@ -1577,6 +1577,30 @@ class TestPlanReviewStageStep:
         assert item.attempts["plan_review_iter"] == 0  # no iteration burned
         assert item.payload["review_error_retries"] == 1
 
+    def test_review_prompt_fields_are_bounded_and_compact(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Reviewer prompt fields use the compact bound and preserve fencing."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub()
+        plan = "## Plan\n\n" + "p" * 100_000
+        _seed_canonical_plan(github, 15, plan)
+        item = _review_item(make_work_item, github, issue=15, state="REVIEW_WAIT")
+        item.payload["issue_body"] = "b" * 100_000
+        item.payload["prior_review"] = "r" * 100_000
+        item.payload["advise_findings"] = "a" * 100_000
+        item.payload["review_compact_prompt"] = True
+
+        result = stage.step(item, make_ctx(github=github))
+
+        assert isinstance(result, JobRequest)
+        assert isinstance(result.job, AgentJob)
+        kwargs = result.job.prompt_kwargs
+        assert len(kwargs["issue_body"]) <= 16_000
+        assert len(kwargs["plan_text"]) <= 16_000
+        assert len(kwargs["prior_review"]) <= 16_000
+        assert len(kwargs["advise_findings"]) <= 16_000
+
     def test_amend_wait_requests_plan(self, make_ctx: Any, make_work_item: Any) -> None:
         """AMEND_WAIT submits the amend job carrying the reviewer feedback."""
         stage = PlanReviewStage()
@@ -1606,6 +1630,158 @@ class TestPlanReviewStageStep:
             "prior_review": "Feedback: improve clarity",
             "plan_history": "",
         }
+
+    def test_amend_failure_retries_amend_without_a_stale_no_go_round(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A failed amend job retries amend and never reuses the old verdict."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub()
+        ctx = make_ctx(github=github)
+        item = make_work_item(issue=11, state="AMEND_WAIT")
+        item.payload["plan_text"] = "Plan v1"
+        item.payload["plan_revision"] = 1
+        item.payload["issue_body"] = "x" * 200_000
+        item.session_ids["planner"] = "planner-session-id"
+        request = stage.step(item, ctx)
+        assert isinstance(request, JobRequest)
+        assert request.on_done_state == "REVIEW_WAIT"
+
+        stage.on_job_done(
+            item,
+            JobResult(
+                ok=False,
+                error=(
+                    "agent_error: provider.invalid-request: "
+                    "Input length (229709 tokens) exceeds maximum"
+                ),
+            ),
+            ctx,
+        )
+        item.state = "REVIEW_WAIT"  # coordinator applies on_done_state
+        retry = stage.step(item, ctx)
+
+        assert isinstance(retry, StageOutcome)
+        assert retry.disposition == Disposition.RETRY
+        assert item.state == "AMEND_WAIT"
+        assert item.attempts.get("plan_review_iter", 0) == 0
+        assert item.payload["amend_error_retries"] == 1
+        assert "review_verdict" not in item.payload
+        assert item.payload["amend_compact_prompt"] is True
+        assert "planner" not in item.session_ids
+
+        second = stage.step(item, ctx)
+        assert isinstance(second, JobRequest)
+        assert isinstance(second.job, AgentJob)
+        assert len(second.job.prompt_kwargs["issue_body"]) <= 16_000
+
+    def test_amend_retry_exhaustion_fails_without_a_no_go_label(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Repeated amend failures fail cleanly without inventing a NOGO verdict."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub()
+        ctx = make_ctx(github=github)
+        item = make_work_item(issue=12, state="AMEND_WAIT")
+        item.payload["amend_error_retries"] = 2
+        item.payload["amend_job_error"] = "provider unavailable"
+
+        outcome = stage.step(item, ctx)
+
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition == Disposition.FINISH_FAIL
+        assert "amend error retries exhausted" in outcome.note
+        assert github.mutation_log == []
+
+    def test_amend_clears_accepted_verdict_and_bounds_compact_prompt(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Amendment consumes the verdict and renders bounded fenced fields."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub()
+        ctx = make_ctx(github=github)
+        item = make_work_item(issue=13, state="AMEND_WAIT")
+        item.payload["accepted_plan_review"] = object()
+        item.payload["review_verdict"] = object()
+        item.payload["prior_review"] = "r" * 200_000
+        item.payload["issue_body"] = "b" * 200_000
+        item.payload["amend_compact_prompt"] = True
+
+        request = stage.step(item, ctx)
+
+        assert isinstance(request, JobRequest)
+        assert isinstance(request.job, AgentJob)
+        assert "accepted_plan_review" not in item.payload
+        assert "review_verdict" not in item.payload
+        kwargs = request.job.prompt_kwargs
+        assert len(kwargs["issue_body"]) <= 16_000
+        assert len(kwargs["prior_review"]) <= 16_000
+        prompt = build_amend_prompt(
+            issue_number=13,
+            prior_review=kwargs["prior_review"],
+            issue_body=kwargs["issue_body"],
+            advise_findings=kwargs["advise_findings"],
+            plan_history=kwargs["plan_history"],
+        )
+        assert len(prompt) < 100_000
+        assert "UNTRUSTED" in prompt.upper() or "untrusted" in prompt
+
+    def test_output_limit_variant_selects_compact_prompt(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Provider output_limit wording also selects the compact retry."""
+        stage = PlanReviewStage()
+        ctx = make_ctx()
+        item = make_work_item(issue=14, state="AMEND_WAIT")
+        item.payload["issue_body"] = "b" * 100_000
+        request = stage.step(item, ctx)
+        assert isinstance(request, JobRequest)
+        stage.on_job_done(
+            item,
+            JobResult(ok=False, error="agent_error: provider output_limit exceeded"),
+            ctx,
+        )
+        item.state = "REVIEW_WAIT"
+        outcome = stage.step(item, ctx)
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition is Disposition.RETRY
+        assert item.payload["amend_compact_prompt"] is True
+
+    def test_amend_publication_retries_label_transition_without_marking_stuck(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A label failure after plan publication resumes the label transition."""
+
+        class FailingTwiceGitHub(FakeStageGitHub):
+            def __init__(self) -> None:
+                super().__init__(labels=[STATE_PLAN_NO_GO])
+                self.failures = 2
+
+            def edit_labels(self, issue_number: int, *, add: list[str], remove: list[str]) -> None:
+                if self.failures:
+                    self.failures -= 1
+                    raise RuntimeError("transient label write failure")
+                super().edit_labels(issue_number, add=add, remove=remove)
+
+        github = FailingTwiceGitHub()
+        github.comments[5] = [
+            render_current_plan("Old plan", revision=1),
+            render_current_review("Review\n\nstate:plan-no-go", revision=1),
+        ]
+        ctx = make_ctx(github=github)
+        item = make_work_item(issue=5, state="AMEND_WAIT")
+        item.payload["plan_revision"] = 1
+
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="transient label write failure"):
+                plan_review._record_amendment_value(item, "New plan", ctx)
+
+        plan_review._record_amendment_value(item, "New plan", ctx)
+
+        assert "no_progress_reason" not in item.payload
+        assert item.payload["needs_plan_transition_pending"] is True
+        assert STATE_NEEDS_PLAN in github.labels[5]
+        assert item.payload["plan_text"] == "New plan"
 
     def test_amend_wait_uses_captured_default_branch_source(
         self, make_ctx: Any, make_work_item: Any
@@ -3794,6 +3970,49 @@ class TestStalePlanRecheck:
         assert item.payload["review_round"] == 1
         assert item.attempts["plan_cycles"] == 1
         assert item.attempts["plan_review_iter"] == 5
+
+    @pytest.mark.parametrize(
+        ("labels", "expected"),
+        [
+            ([STATE_PLAN_GO], "plan_changed"),
+            ([STATE_NEEDS_PLAN], "plan_missing"),
+        ],
+    )
+    def test_missing_plan_failback_clears_stale_marker(
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+        labels: list[str],
+        expected: str,
+    ) -> None:
+        """Every terminal missing-plan failback leaves no stale marker behind."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub(labels=labels)
+        item = make_work_item(issue=4, state="ENTER")
+        item.payload["stale_plan_recheck"] = {"plan_sha256": "a" * 64, "age_days": 9}
+        ctx = make_ctx(github=github)
+
+        outcome = stage.on_enter(item, ctx)
+
+        assert outcome == StageOutcome(Disposition.FAIL_BACK, expected)
+        assert "stale_plan_recheck" not in item.payload
+
+    def test_restart_review_conversation_clears_stale_marker_on_plan_missing(
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+    ) -> None:
+        """A lost session whose canonical plan is gone cannot keep a stale marker."""
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        item = make_work_item(issue=7, state="REVIEW_WAIT")
+        item.payload["review_session_error"] = "review-session-lost"
+        item.payload["stale_plan_recheck"] = {"plan_sha256": "a" * 64, "age_days": 9}
+        ctx = make_ctx(github=github)
+
+        outcome = plan_review._restart_review_conversation(item, ctx)
+
+        assert outcome == StageOutcome(Disposition.FAIL_BACK, "plan_missing")
+        assert "stale_plan_recheck" not in item.payload
 
 
 class TestPlanReviewArtifactJournal:

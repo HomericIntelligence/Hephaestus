@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import Any, Final
 
+from jinja2 import UndefinedError
 from markdown_it import MarkdownIt
 
 from hephaestus.automation.prompts._shared import fence_content
@@ -58,6 +59,10 @@ class RecoveryVerdict(StrEnum):
 
     GO = "GO"
     NOGO = "NOGO"
+
+
+class RequirementsRecoveryPromptContractError(RuntimeError):
+    """Raised when a recovery prompt template requires an unsupported variable."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,6 +276,16 @@ def render_obsolete_explanation(reason: str) -> str:
     )
 
 
+def _render_recovery_template(template_name: str, /, **context: Any) -> str:
+    """Render one recovery template and classify unsupported variables."""
+    try:
+        return PromptCatalog.current().render(template_name, **context)
+    except UndefinedError as exc:
+        raise RequirementsRecoveryPromptContractError(
+            f"prompt contract mismatch for {template_name}: {exc}"
+        ) from exc
+
+
 def build_recovery_prompt(
     *,
     issue_number: int,
@@ -281,7 +296,7 @@ def build_recovery_prompt(
 ) -> str:
     """Build the evidence-fenced requirements reconstruction prompt."""
     fenced = fence_content()
-    return PromptCatalog.current().render(
+    return _render_recovery_template(
         "planning/requirements_recovery.j2",
         untrusted_notice=fenced.untrusted_notice,
         issue_number=issue_number,
@@ -303,7 +318,7 @@ def build_recovery_review_prompt(
 ) -> str:
     """Build the independent semantic review prompt."""
     fenced = fence_content()
-    return PromptCatalog.current().render(
+    return _render_recovery_template(
         "planning/requirements_recovery_review.j2",
         untrusted_notice=fenced.untrusted_notice,
         issue_number=issue_number,

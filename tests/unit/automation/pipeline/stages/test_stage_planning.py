@@ -3321,6 +3321,46 @@ class TestPlanningStageOnJobDone:
         assert "workspace registration changed" in outcome.note
         assert item.attempts.get("plan", 0) == 0
 
+    @pytest.mark.parametrize(
+        "state",
+        ["REQUIREMENTS_RECOVERY_WAIT", "REQUIREMENTS_RECOVERY_REVIEW_WAIT"],
+    )
+    def test_requirements_recovery_prompt_contract_failure_is_terminal(
+        self,
+        state: str,
+        make_ctx: Any,
+        make_work_item: Any,
+    ) -> None:
+        """A prompt-contract mismatch fails fast without retry, budget, or label writes."""
+        stage = PlanningStage()
+        github = FakeStageGitHub()
+        ctx = make_ctx(github=github)
+        item = make_work_item(issue=3704, state=state)
+
+        stage.on_job_done(
+            item,
+            JobResult(
+                ok=False,
+                error=(
+                    "RequirementsRecoveryPromptContractError: prompt contract mismatch for "
+                    "planning/requirements_recovery.j2: 'evidence_binding' is undefined"
+                ),
+                pre_agent_failure="prompt_contract",
+            ),
+            ctx,
+        )
+        outcome = stage.step(item, ctx)
+
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition is Disposition.FINISH_FAIL
+        assert "prompt contract" in outcome.note
+        assert "planning/requirements_recovery.j2" in outcome.note
+        assert "evidence_binding" in outcome.note
+        assert item.attempts.get("plan", 0) == 0
+        assert "requirements_recovery_pre_agent_failure_retries" not in item.payload
+        assert STATE_PLAN_NO_GO not in github.labels.get(3704, set())
+        assert github.mutation_log == []
+
     def test_advise_pre_agent_failure_retries_before_the_terminal_generic_failure(
         self,
         make_ctx: Any,
@@ -3423,6 +3463,42 @@ class TestPlanningStageOnJobDone:
         cause = item.payload["planner_agent_error"]
         assert secret not in cause
         assert len(cause) <= 500
+
+    def test_planner_prompt_size_failure_selects_compact_retry(
+        self,
+        make_ctx: Any,
+        make_work_item: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A prompt-size failure resets the planner conversation and compacts fields."""
+        stage = PlanningStage()
+        github = FakeStageGitHub(has_plan=False)
+        ctx = make_ctx(github=github)
+        item = make_work_item(issue=3682, state="PLAN_WAIT")
+        item.session_ids["planner"] = "planner-session"
+        item.payload["issue_body"] = "b" * 100_000
+
+        def unexpected_discovery(_issue: int) -> PlanDiscoveryResult:
+            raise AssertionError("planner failure must precede plan discovery")
+
+        monkeypatch.setattr(github, "discover_plan", unexpected_discovery)
+        stage.on_job_done(
+            item,
+            JobResult(ok=False, error="isolated adapter output exceeds policy"),
+            ctx,
+        )
+        item.state = "VERIFY"
+        outcome = stage.step(item, ctx)
+
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition is Disposition.RETRY
+        assert item.payload["planning_compact_prompt"] is True
+        assert "planner" not in item.session_ids
+        assert item.state == "PLAN_WAIT"
+        request = stage.step(item, ctx)
+        assert isinstance(request, JobRequest)
+        assert isinstance(request.job, AgentJob)
+        assert len(request.job.prompt_kwargs["issue_body"]) <= 16_000
 
     def test_planner_agent_failure_exhausts_its_own_retry_budget(
         self,

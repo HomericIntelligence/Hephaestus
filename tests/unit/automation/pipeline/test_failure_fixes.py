@@ -188,32 +188,80 @@ def _repository(tmp_path: Path) -> tuple[Path, str, str]:
     return repo, first, _git(repo, "rev-parse", "HEAD")
 
 
-def test_legacy_stable_branch_direct_continuation_is_not_applicable(tmp_path: Path) -> None:
-    """Covered by the wave-campaign fixes."""
-    """A legacy auto-impl lane is not a direct-nonce lane and must fall back."""
+def test_legacy_stable_branch_dirty_continuation_is_claimed(tmp_path: Path) -> None:
+    """A legacy stable issue branch can continue its dirty writer lane."""
     import queue
     import threading
+    from unittest.mock import patch
 
     from hephaestus.agents.workspace import SourceLane
+    from hephaestus.automation.pipeline.github_jobs import DirtyDirectPrStateRead, FrozenJson
     from hephaestus.automation.pipeline.jobs import GitJob
     from hephaestus.automation.pipeline.worker_pool import WorkerPool
+    from hephaestus.automation.review_journal import (
+        IssueComment,
+        render_current_plan,
+        render_current_review,
+    )
     from hephaestus.git.source_worktree import SourceWorkspaceManager
 
     repo, _first, head = _repository(tmp_path)
     manager = SourceWorkspaceManager(repo, repository="comet")
     manager.prepare(7, SourceLane.IMPLEMENTATION, head, branch="7-auto-impl")
-    pool = WorkerPool(1, threading.Event(), queue.Queue(), lock_dir=tmp_path / "locks")
+    path = manager.path_for(7, SourceLane.IMPLEMENTATION)
+    (path / "tracked.txt").write_text("dirty\n", encoding="utf-8")
+    from dataclasses import asdict
+
+    plan = "## Files to Modify\n- `tracked.txt`\n"
+    rows = [
+        asdict(IssueComment(render_current_plan(plan, revision=1), viewer_did_author=True)),
+        asdict(
+            IssueComment(
+                render_current_review("Review body\nstate:plan-go", revision=1),
+                viewer_did_author=True,
+            )
+        ),
+    ]
+
+    class Runner:
+        @property
+        def gh_timeout(self) -> int:
+            return 60
+
+        def run(self, job: object, **kwargs: object) -> DirtyDirectPrStateRead:
+            del job, kwargs
+            return DirtyDirectPrStateRead(
+                repository="LLM360/comet",
+                issue_number=7,
+                branch="7-auto-impl",
+                branch_prs=(),
+                issue_pr_number=None,
+                plan_journal=FrozenJson.snapshot(rows),
+                issue_state="OPEN",
+                issue_labels=("state:plan-go",),
+            )
+
+    pool = WorkerPool(
+        1,
+        threading.Event(),
+        queue.Queue(),
+        lock_dir=tmp_path / "locks",
+        github_job_runner=Runner(),
+    )
     job = GitJob(
         repo="comet",
         op="claim_dirty_direct_continuation",
         timeout_s=60,
+        expected_repository="LLM360/comet",
         kwargs={"issue_number": 7, "repo_root": str(repo)},
     )
 
-    result = pool._git_claim_dirty_direct_continuation(job)
+    with patch.object(pool, "_read_remote_branch_state", return_value=None):
+        result = pool._git_claim_dirty_direct_continuation(job)
 
     assert result.ok is True
-    assert result.value.get("dirty_direct_not_applicable") is True
+    assert result.value.get("dirty_direct_continuation") is True
+    assert result.value.get("branch") == "7-auto-impl"
 
 
 def test_review_workspace_wait_retries_transient_lock_contention(

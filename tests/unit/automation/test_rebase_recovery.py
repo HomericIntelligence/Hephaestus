@@ -1389,6 +1389,39 @@ def _assert_abort_failure_evidence(
         assert "cancellation" in result.error
 
 
+def test_verified_abort_proof_allows_retry_after_terminal_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A verified restored source may retry after the terminal record write fails."""
+    with _abort_worker_case(tmp_path, monkeypatch, fallback=False, fault="clean") as case:
+        module = import_module("hephaestus.automation.rebase_recovery")
+        write = module._write_receipt
+
+        def terminal_write(*args: Any, **kwargs: Any) -> Any:
+            if json.loads(args[-1])["phase"] == "aborted":
+                raise OSError("Controlled terminal write failure.")
+            return write(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(module, "_write_receipt", terminal_write)
+            result = case.pool._run_git(case.job)
+        assert not result.ok
+        target = case.job.capability_target
+        assert target is not None
+        store = _store(case.manager.common_dir)
+        retained = store.read(1, target.request_id)
+        assert retained is not None and retained.phase == "intent"
+        assert store.candidate(1) is None
+        retry_target = replace(
+            target,
+            request_id="0" * 32,
+            generation=target.generation + 1,
+        )
+        retry = replace(retained, request=retry_target)
+        written = store.write(retry, expected=None)
+        assert written == retry
+
+
 @pytest.mark.parametrize("base_changed", [False, True], ids=["admitted", "base-drift"])
 def test_worker_terminal_abort_allows_only_a_fresh_exact_base_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base_changed: bool

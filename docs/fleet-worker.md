@@ -127,6 +127,10 @@ keeps its installed packages. It validates the executable target separately.
 }
 ```
 
+The fixed container environments set `TOKIO_WORKER_THREADS=2` so each runtime
+helper does not scale its thread count to the allocation CPU count. The engine
+environment also sets `GOMAXPROCS=2` for the same bounded resource reason.
+
 The optional top-level `toolchain` object exposes a host Python toolchain in
 both `v1` and `v2` containers. `root` is an absolute directory outside the host
 home and all protected roots. The worker user must own this directory, and
@@ -315,7 +319,9 @@ current worker generation, and the matching assignment, stage, issue, and
 workspace. It checks the current containment lease before the provider turn. The
 worker checks the SHA-256 digest of the resolved prompt before any provider,
 workspace, test, commit, push, or pull-request action. One command runs at most
-one provider turn.
+one provider turn. If Codex has no rollout for the session start thread yet, the
+stage runner creates a fresh provider thread and records its identity in the
+session.
 
 The worker creates a missing workspace with `git worktree add --detach` at the
 command's `baseRevision`. The trusted workspace root identifies the admitted
