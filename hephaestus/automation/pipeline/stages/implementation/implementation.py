@@ -42,6 +42,7 @@ import math
 import re
 import secrets
 import shlex
+import subprocess
 import sys
 import uuid
 from collections.abc import Callable
@@ -894,6 +895,7 @@ _SCOPE_CORRECTION_PATHS = "scope_correction_paths"
 
 _COMMIT_PUSH_REFRESH = "_commit_push_refresh"
 _COMMIT_PUSH_TERMINAL = "_commit_push_terminal"
+_DIRECT_FIRST_LANDED_HEAD = "_direct_first_landed_head"
 
 
 def _valid_writer_refresh(value: object) -> bool:
@@ -908,16 +910,21 @@ def _valid_writer_refresh(value: object) -> bool:
     )
 
 
+def _direct_scope_rejects_ordinary_receipt(item: WorkItem) -> bool:
+    """Return whether direct-scope publication keeps ordinary receipts closed."""
+    return DIRECT_SCOPE_RESERVATION_KEY in item.payload or (
+        item.payload.get(DIRECT_SCOPE_BASE_SHA_KEY) is not None
+        and not item.payload.get("existing_pr")
+    )
+
+
 def _valid_writer_publication_receipt(
     item: WorkItem, receipt: dict[str, Any], refresh: Any
 ) -> bool:
     """Require closed facts and exact agreement with the pending retry."""
     if not _writer_publication_matches_refresh(receipt, refresh):
         return False
-    return DIRECT_SCOPE_RESERVATION_KEY not in item.payload and not (
-        item.payload.get(DIRECT_SCOPE_BASE_SHA_KEY) is not None
-        and not item.payload.get("existing_pr")
-    )
+    return not _direct_scope_rejects_ordinary_receipt(item)
 
 
 def _ownership_probe_landed_head(probe: object) -> str | None:
@@ -946,11 +953,6 @@ def _landed_push_receipt(
     landed_head = _ownership_probe_landed_head(receipt.get("ownership_probe"))
     if landed_head is None:
         return None
-    logger.info(
-        "implementation:%s: push landed after ownership failure; treated as published (head=%s)",
-        item.issue,
-        landed_head,
-    )
     return {
         "publication_state": "remote_at_source",
         "head_sha": landed_head,
@@ -976,6 +978,7 @@ def _stay_terminal_for_ownership_failure(item: WorkItem, error_text: str, refres
 
 def _consume_writer_publication(item: WorkItem, result: JobResult) -> JobResult:
     """Validate ordinary publication facts before selecting a retry."""
+    item.payload.pop(_DIRECT_FIRST_LANDED_HEAD, None)
     receipt = result.value if isinstance(result.value, dict) else {}
     refresh = item.payload.get(_COMMIT_PUSH_REFRESH)
     failure = receipt.get("writer_refresh_failure")
@@ -990,6 +993,7 @@ def _consume_writer_publication(item: WorkItem, result: JobResult) -> JobResult:
         )
         item.payload[_COMMIT_PUSH_TERMINAL] = cause
         return result
+    synthesized: dict[str, Any] | None = None
     if "publication_state" not in receipt:
         error_text = result.error or ""
         synthesized = _landed_push_receipt(item, receipt, error_text, refresh)
@@ -1006,8 +1010,30 @@ def _consume_writer_publication(item: WorkItem, result: JobResult) -> JobResult:
     valid = _valid_writer_publication_receipt(item, receipt, refresh) and result.ok is success
     if not valid:
         item.payload[_COMMIT_PUSH_TERMINAL] = "commit_push_refresh_invalid"
+        landed_head = synthesized.get("head_sha") if synthesized is not None else None
+        if (
+            isinstance(landed_head, str)
+            and is_full_commit_sha(landed_head)
+            and _direct_scope_rejects_ordinary_receipt(item)
+        ):
+            item.payload[_DIRECT_FIRST_LANDED_HEAD] = landed_head
+            logger.warning(
+                "implementation:%s: push landed after ownership failure, but the direct-scope "
+                "publication was not accepted; staying terminal at commit_push_refresh_invalid "
+                "(head=%s, branch=%s)",
+                item.issue,
+                landed_head,
+                item.branch,
+            )
         return replace(result, ok=False)
     if success:
+        if synthesized is not None:
+            logger.info(
+                "implementation:%s: push landed after ownership failure; "
+                "treated as published (head=%s)",
+                item.issue,
+                head,
+            )
         item.payload.pop(_COMMIT_PUSH_REFRESH, None)
         item.payload.pop("git_error", None)
         return replace(result, ok=True)
@@ -1027,6 +1053,62 @@ def _consume_writer_publication(item: WorkItem, result: JobResult) -> JobResult:
             "expected_remote_sha": refresh["expected_remote_sha"],
         }
     return replace(result, ok=False)
+
+
+def _eligible_agent_opened_pr(
+    ctx: StageContext,
+    issue: int,
+    branch: str | None,
+    expected_head: object,
+) -> int | None:
+    """Return the open writable agent-opened PR that matches this writer."""
+    candidate = ctx.github.find_pr_for_issue(issue)
+    if candidate is None:
+        return None
+    pr_state = ctx.github.gh_pr_state(candidate)
+    if (
+        not isinstance(pr_state, dict)
+        or pr_state.get("state") != "OPEN"
+        or pr_state.get("baseRefName") != "main"
+        or ctx.github.get_pr_head_branch(candidate) != branch
+        or not ctx.github.pr_head_is_writable(candidate)
+        or (is_full_commit_sha(expected_head) and pr_state.get("headRefOid") != expected_head)
+    ):
+        return None
+    return candidate
+
+
+def _landed_publication_terminal_note(item: WorkItem, ctx: StageContext, landed_head: str) -> str:
+    """Name the open landed PR and the rerun that adopts it, or name the branch."""
+    issue = _issue_number(item)
+    try:
+        candidate = _eligible_agent_opened_pr(ctx, issue, item.branch, landed_head)
+    except (
+        KeyError,
+        OSError,
+        RuntimeError,
+        subprocess.SubprocessError,
+        TypeError,
+        ValueError,
+    ) as error:
+        logger.warning(
+            "implementation:%s: could not verify an open PR after a direct-scope landed push "
+            "at %s (%s: %s); reporting the branch and rerun action",
+            issue,
+            landed_head,
+            type(error).__name__,
+            redact_diagnostic_text(str(error))[:500],
+        )
+        candidate = None
+    if candidate is not None:
+        return (
+            f"commit_push_refresh_invalid: push landed at {landed_head} "
+            f"and PR #{candidate} is open; rerun issue #{issue} to adopt it"
+        )
+    return (
+        f"commit_push_refresh_invalid: push landed on {item.branch} at {landed_head}; "
+        f"rerun issue #{issue} to reconcile the publication"
+    )
 
 
 def _add_writer_refresh(
@@ -2508,6 +2590,7 @@ class ImplementationStage(Stage):
                     "pre_pr_runner_unavailable",
                     "publication_failure_diagnostic",
                     _COMMIT_PUSH_TERMINAL,
+                    _DIRECT_FIRST_LANDED_HEAD,
                     _COMMIT_PUSH_REFRESH,
                     _PLAN_SCOPE_RECEIPT,
                     _PLAN_SCOPE_STATE,
@@ -5081,8 +5164,18 @@ class ImplementationStage(Stage):
         if item.issue is None:  # guarded by step(); kept for type narrowing
             return StageOutcome(Disposition.FINISH_FAIL, "no issue number")
         if terminal := item.payload.pop(_COMMIT_PUSH_TERMINAL, None):
+            landed_head = item.payload.pop(_DIRECT_FIRST_LANDED_HEAD, None)
             item.payload.pop(_COMMIT_PUSH_REFRESH, None)
             item.payload.pop("git_error", None)
+            if (
+                str(terminal) == "commit_push_refresh_invalid"
+                and isinstance(landed_head, str)
+                and is_full_commit_sha(landed_head)
+            ):
+                return StageOutcome(
+                    Disposition.FINISH_FAIL,
+                    _landed_publication_terminal_note(item, ctx, landed_head),
+                )
             return StageOutcome(Disposition.FINISH_FAIL, str(terminal))
         if item.payload.get("implementation_remediation") and item.payload.get("no_commits"):
             # The agent answered and resolved the threads without a code change.
@@ -5103,21 +5196,13 @@ class ImplementationStage(Stage):
             # this work item. A genuine no-work result is terminal.
             adopted_pr = False
             if item.pr is None:
-                candidate = ctx.github.find_pr_for_issue(item.issue)
-                pr_state = ctx.github.gh_pr_state(candidate) if candidate is not None else None
-                local_head = item.payload.get("_worktree_cleanup_head_sha")
-                if (
-                    candidate is not None
-                    and isinstance(pr_state, dict)
-                    and pr_state.get("state") == "OPEN"
-                    and pr_state.get("baseRefName") == "main"
-                    and ctx.github.get_pr_head_branch(candidate) == item.branch
-                    and ctx.github.pr_head_is_writable(candidate)
-                    and (
-                        not is_full_commit_sha(local_head)
-                        or pr_state.get("headRefOid") == local_head
-                    )
-                ):
+                candidate = _eligible_agent_opened_pr(
+                    ctx,
+                    item.issue,
+                    item.branch,
+                    item.payload.get("_worktree_cleanup_head_sha"),
+                )
+                if candidate is not None:
                     item.pr = candidate
                     adopted_pr = True
             # Preserve the external ownership gate for retained PRs. An empty
