@@ -1832,6 +1832,28 @@ class TestWorktreeManager:
         with pytest.raises(RuntimeError, match="Failed to list git worktrees"):
             manager.list_worktrees(raise_on_error=True)
 
+    def test_list_worktrees_cached_z_failure_logs_once(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A cached ``-z`` failure emits one ERROR record."""
+        manager = WorktreeManager(base_dir=tmp_path / "base", repo_root=tmp_path)
+        manager._worktree_list_z_supported = True
+        command = ["git", "worktree", "list", "--porcelain", "-z"]
+        failure = subprocess.CalledProcessError(129, command, stderr="fatal: cached failure\n")
+
+        with (
+            caplog.at_level(logging.ERROR),
+            patch("hephaestus.git.runtime._shared_run_git", side_effect=failure) as mock_run,
+            pytest.raises(RuntimeError, match="Failed to list git worktrees"),
+        ):
+            manager.list_worktrees(raise_on_error=True)
+
+        mock_run.assert_called_once()
+        errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+        assert len(errors) == 1
+        assert "Subprocess failed with exit code 129" in errors[0].getMessage()
+        assert "fatal: cached failure" in errors[0].getMessage()
+
     def test_list_worktrees_timeout_is_not_a_fallback_signal(
         self,
         worktree_mocks: Any,

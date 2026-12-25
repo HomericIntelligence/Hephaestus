@@ -87,6 +87,7 @@ from hephaestus.automation.pipeline.diagnostics import (
     _JOB_RESULT_ERROR_MAX as _ERR_MAX,
     _JOB_RESULT_TAIL as _TAIL,
     bounded_pipeline_diagnostic,
+    bounded_source_workspace_log_detail,
     redact_diagnostic_text,
 )
 from hephaestus.automation.pipeline.fleet_execution import (
@@ -566,17 +567,6 @@ def _source_workspace_recovery_fields(exc: object) -> dict[str, object]:
     return {}
 
 
-def _bounded_source_workspace_log_detail(message: str) -> str | None:
-    """Return exception detail only when bounds and redaction leave it unchanged."""
-    detail = message.strip()
-    if not detail:
-        return None
-    bounded = bounded_pipeline_diagnostic(detail, limit=_ERR_MAX)
-    if bounded != detail:
-        return None
-    return bounded
-
-
 def _source_workspace_log_detail(exc: BaseException, *, include_self: bool = False) -> str | None:
     """Return safe detail from a source-workspace error hidden by a wrapper.
 
@@ -585,7 +575,7 @@ def _source_workspace_log_detail(exc: BaseException, *, include_self: bool = Fal
     different failure, so this walker does not read it.
     """
     if isinstance(exc, SourceWorkspaceCreationError) and isinstance(exc.log_detail, str):
-        detail = _bounded_source_workspace_log_detail(exc.log_detail)
+        detail = bounded_source_workspace_log_detail(exc.log_detail)
         if detail is not None:
             return detail
     causes: list[SourceWorkspaceError] = []
@@ -597,11 +587,11 @@ def _source_workspace_log_detail(exc: BaseException, *, include_self: bool = Fal
             causes.append(cause)
         cause = cause.__cause__
     for candidate in reversed(causes):
-        detail = _bounded_source_workspace_log_detail(str(candidate))
+        detail = bounded_source_workspace_log_detail(str(candidate))
         if detail is not None:
             return detail
     if include_self and isinstance(exc, SourceWorkspaceError):
-        return _bounded_source_workspace_log_detail(str(exc))
+        return bounded_source_workspace_log_detail(str(exc))
     return None
 
 
@@ -611,7 +601,7 @@ def _raise_source_workspace_creation_failure(
     """Raise a creation failure and keep any safe log detail from its result."""
     detail = value.get("source_workspace_log_detail")
     if isinstance(detail, str):
-        failure.log_detail = _bounded_source_workspace_log_detail(detail)
+        failure.log_detail = bounded_source_workspace_log_detail(detail)
     raise failure
 
 

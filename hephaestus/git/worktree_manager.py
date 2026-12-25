@@ -41,9 +41,9 @@ from hephaestus.git.git_utils import (
     run,
 )
 from hephaestus.git.runtime import (
-    _format_git_failure_context,
     current_operation_shutdown,
     git_metadata_lock_path,
+    log_git_failure,
     operation_deadline,
     operation_file_lock,
     remaining_operation_timeout,
@@ -71,24 +71,6 @@ _AUTOMATION_PROMPT_PREFIXES = (
 def _timeout_kw(timeout: int | None) -> dict[str, Any]:
     """Return a ``run`` kwargs fragment only when a timeout was provided."""
     return {} if timeout is None else {"timeout": timeout}
-
-
-def _log_worktree_list_failure(
-    error: subprocess.TimeoutExpired | subprocess.CalledProcessError,
-    command: list[str],
-    cwd: Path | None,
-) -> None:
-    """Log one redacted worktree listing failure with full context."""
-    # The formatter redacts secrets from every field.
-    context = _format_git_failure_context(command, cwd, error)
-    if isinstance(error, subprocess.TimeoutExpired):
-        logger.error("Subprocess timed out; %s", context)
-        return
-    logger.error(
-        "Subprocess failed with exit code %s; %s",
-        error.returncode,
-        context,
-    )
 
 
 def _normalize_trunk_githash(trunk_githash: str | None) -> str | None:
@@ -3048,6 +3030,7 @@ class WorktreeManager:
 
         """
         support = self._worktree_list_z_supported
+        failure_logged = False
         try:
             if support is True or support is None:
                 probe_log_errors = support is not None
@@ -3063,22 +3046,28 @@ class WorktreeManager:
                     return self._parse_worktree_list_z(result.stdout)
                 except subprocess.TimeoutExpired as exc:
                     if not probe_log_errors:
-                        _log_worktree_list_failure(exc, probe_command, self.repo_root)
+                        log_git_failure(exc, probe_command, self.repo_root)
                     raise
                 except subprocess.CalledProcessError as exc:
                     if support is True or exc.returncode != 129:
                         if not probe_log_errors:
-                            _log_worktree_list_failure(exc, probe_command, self.repo_root)
+                            log_git_failure(exc, probe_command, self.repo_root)
+                        failure_logged = True
                         raise
                     self._worktree_list_z_supported = False
             # Git older than 2.36 does not accept ``-z``: retry once plain.
-            result = self._run_worktree_list(z=False, timeout=timeout, shutdown=shutdown)
+            try:
+                result = self._run_worktree_list(z=False, timeout=timeout, shutdown=shutdown)
+            except subprocess.CalledProcessError:
+                failure_logged = True
+                raise
             return self._parse_worktree_list(result.stdout)
 
         except (InterruptedError, subprocess.TimeoutExpired):
             raise
         except Exception as e:
-            logger.error("Failed to list worktrees: %s", e)
+            if not failure_logged:
+                logger.error("Failed to list worktrees: %s", e)
             if raise_on_error:
                 raise RuntimeError("Failed to list git worktrees") from e
             return []
