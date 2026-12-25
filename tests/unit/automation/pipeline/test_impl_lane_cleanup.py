@@ -9,11 +9,8 @@ from typing import Any
 
 from hephaestus.agents.workspace import SourceLane, WorkspaceBinding
 from hephaestus.automation.pipeline.git_cleanup import run_cleanup_job
-from hephaestus.automation.pipeline.git_jobs import (
-    CapabilityRequestTarget,
-    GitJob,
-    PendingRebaseRecord,
-)
+from hephaestus.automation.pipeline.git_jobs import GitJob, PendingRebaseRecord
+from hephaestus.automation.pipeline.host_capabilities import CapabilityRequestTarget
 from hephaestus.automation.rebase_recovery import PendingRebaseStore
 from hephaestus.git.source_worktree import (
     SourceWorkspaceManager,
