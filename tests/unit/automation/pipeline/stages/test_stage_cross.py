@@ -30,6 +30,7 @@ from hephaestus.automation.pipeline.stages.planning import PlanningStage
 from hephaestus.automation.pipeline.stages.pr_review import PrReviewStage
 from hephaestus.automation.review_journal import (
     IssueComment,
+    plan_fingerprint,
     render_current_plan,
     render_pending_review,
 )
@@ -114,7 +115,10 @@ def test_changed_recheck_plan_cannot_reuse_stale_plan_go(
     )
     ctx = make_ctx(github=github, config_overrides={"agent": "codex", "no_advise": False})
     item = make_work_item(issue=1, stage=StageName.PLAN_REVIEW, state="ENTER")
-    item.payload["stale_plan_recheck"] = {"plan_sha256": "a" * 64, "age_days": 9}
+    item.payload["stale_plan_recheck"] = {
+        "plan_sha256": plan_fingerprint(original_plan),
+        "age_days": 9,
+    }
     original_attempts = dict(item.attempts)
 
     stage = PlanReviewStage()

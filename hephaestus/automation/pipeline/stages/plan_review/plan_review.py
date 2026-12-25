@@ -33,14 +33,15 @@ re-pointed at the pipeline (#1820):
   only spend ``plan_cycles`` on more doomed reviews; labels stay untouched
   on the whole ERROR path. Invalid output keeps a bounded redacted diagnostic
   through its retry or terminal reason.
-- An armed ``payload["stale_plan_recheck"]`` runs one out-of-cycle review.
-  The recheck verdict increments the lifetime ``plan_review_iter`` audit
-  count one time. It does not increment ``payload["review_round"]`` or
-  ``attempts["plan_cycles"]``. A recheck NOGO resets ``review_round`` to
-  zero before ``AMEND_WAIT``, so the amended plan receives the full ordinary
-  review cycle. A recheck GO keeps the current cycle counters and the
-  handoff marker. Only ordinary review exhaustion produces
-  ``plan_cycles_exhausted``.
+- An armed ``payload["stale_plan_recheck"]`` runs one out-of-cycle review
+  when its ``plan_sha256`` matches the reviewed plan. A marker for a
+  different plan is cleared before the ordinary review. The recheck verdict
+  increments the lifetime ``plan_review_iter`` audit count one time. It does
+  not increment ``payload["review_round"]`` or ``attempts["plan_cycles"]``.
+  A recheck NOGO resets ``review_round`` to zero before ``AMEND_WAIT``, so
+  the amended plan receives the full ordinary review cycle. A recheck GO
+  keeps the current cycle counters and the handoff marker. Only ordinary
+  review exhaustion produces ``plan_cycles_exhausted``.
 - A configured reviewer provider or model change starts a fresh cycle from the
   durable plan and direct critique. It does not resume the old session or use a
   reviewer error retry. Genuine session loss keeps the bounded recovery path.
@@ -497,6 +498,31 @@ class _AcceptedPlanReview:
     charged_round: int | None = None
     comment_published: bool = False
     label_proposed: bool = False
+
+
+def _stale_plan_recheck_armed_for(item: WorkItem, plan_comment_body: str) -> bool:
+    """Return whether the stale-plan marker targets this exact plan.
+
+    Clear a marker that names a different plan, so an old marker cannot
+    classify one ordinary review round of the next plan as a recheck.
+    """
+    marker = item.payload.get("stale_plan_recheck")
+    if marker is None:
+        return False
+    plan_sha256 = marker.get("plan_sha256") if isinstance(marker, dict) else None
+    if (
+        isinstance(plan_sha256, str)
+        and plan_sha256
+        and plan_sha256 == plan_fingerprint(plan_comment_body)
+    ):
+        return True
+    item.payload.pop("stale_plan_recheck", None)
+    if item.issue is not None:
+        logger.info(
+            "plan_review:%d: cleared stale-plan recheck marker for a different plan",
+            item.issue,
+        )
+    return False
 
 
 def _record_pre_agent_failure(item: WorkItem, prefix: str, result: JobResult) -> None:
@@ -1608,16 +1634,16 @@ class PlanReviewStage(Stage):
                     return finalized_outcome
                 return _missing_plan_admission_outcome(item, labels)
 
+            recheck_armed = _stale_plan_recheck_armed_for(item, snapshot.current_plan_body)
             if is_exclusive_plan_state(labels, STATE_PLAN_GO):
                 item.payload["plan_text"] = snapshot.current_plan
                 item.payload["plan_revision"] = snapshot.revision
                 item.payload[_REVIEWED_PLAN_COMMENT_BODY] = snapshot.current_plan_body
-                if item.payload.get("stale_plan_recheck") is not None:
+                if recheck_armed:
                     # An armed stale-plan recheck runs one out-of-cycle
                     # review: a GO keeps the accepted plan, a NO-GO re-plans
                     # against the current tree instead of blocking for a
-                    # human. The marker is a presence flag; its payload is
-                    # audit context.
+                    # human.
                     logger.info(
                         "plan_review:%d: stale-plan recheck armed; running the "
                         "recheck round against the current tree",
@@ -2780,12 +2806,11 @@ class PlanReviewStage(Stage):
         if identity_outcome := self._review_identity_outcome(item, ctx, review):
             return identity_outcome
         if review.charged_round is None:
-            # A stale-plan recheck is out-of-cycle: it binds to the current
-            # cycle round without incrementing it. Every real verdict,
-            # including a recheck, charges the lifetime audit count once.
-            # The marker is a presence flag; its payload is audit context.
-            # The plan-identity checks bind the verdict to the reviewed plan.
-            recheck_armed = item.payload.get("stale_plan_recheck") is not None
+            # A stale-plan recheck is out-of-cycle only when its marker names
+            # the reviewed plan: it binds to the current cycle round without
+            # incrementing it. Every real verdict, including a recheck,
+            # charges the lifetime audit count once.
+            recheck_armed = _stale_plan_recheck_armed_for(item, review.plan_comment_body)
             round_done = int(item.payload.get("review_round", 0))
             if not recheck_armed:
                 round_done += 1
@@ -2961,11 +2986,13 @@ class PlanReviewStage(Stage):
             return identity_outcome
 
         # A stale-plan recheck NO-GO means the accepted plan no longer
-        # applies to the current tree. Consume the presence marker only
-        # after label confirmation and plan-identity checks, so a retry keeps
-        # the out-of-cycle policy. Reset the cycle-relative counter so the
-        # amended plan receives the full ordinary review cycle.
-        if item.payload.pop("stale_plan_recheck", None) is not None:
+        # applies to the current tree. Consume a marker that names the
+        # reviewed plan only after label confirmation and plan-identity
+        # checks, so a retry keeps the out-of-cycle policy. Reset the
+        # cycle-relative counter so the amended plan receives the full
+        # ordinary review cycle.
+        if _stale_plan_recheck_armed_for(item, review.plan_comment_body):
+            item.payload.pop("stale_plan_recheck", None)
             item.payload["review_round"] = 0
             logger.warning(
                 "plan_review:%d: stale-plan recheck failed (%s); re-planning "

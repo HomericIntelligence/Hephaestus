@@ -3507,7 +3507,10 @@ class TestStalePlanRecheck:
         github = FakeStageGitHub(labels=[STATE_PLAN_GO])
         _seed_canonical_plan(github, 1)
         item = _review_item(make_work_item, github, issue=1, state="EVAL")
-        item.payload["stale_plan_recheck"] = {"plan_sha256": "a" * 64, "age_days": 9}
+        item.payload["stale_plan_recheck"] = {
+            "plan_sha256": plan_fingerprint("Durable plan"),
+            "age_days": 9,
+        }
         item.payload["review_verdict"] = _verdict("NOGO")
 
         outcome = stage.step(item, make_ctx(github=github))
@@ -3535,7 +3538,10 @@ class TestStalePlanRecheck:
         item.attempts["plan_review_iter"] = 6
         item.payload["review_cycle"] = 1
         item.payload["review_round"] = 3
-        item.payload["stale_plan_recheck"] = {"plan_sha256": "a" * 64, "age_days": 9}
+        item.payload["stale_plan_recheck"] = {
+            "plan_sha256": plan_fingerprint("Durable plan"),
+            "age_days": 9,
+        }
         item.payload["review_verdict"] = _verdict("NOGO")
 
         outcome = stage.step(item, ctx)
@@ -3604,7 +3610,7 @@ class TestStalePlanRecheck:
         item.attempts["plan_review_iter"] = 2
         item.payload["review_cycle"] = 1
         item.payload["review_round"] = 2
-        marker = {"plan_sha256": "a" * 64, "age_days": 9}
+        marker = {"plan_sha256": plan_fingerprint("Durable plan"), "age_days": 9}
         item.payload["stale_plan_recheck"] = marker
         item.payload["review_verdict"] = _verdict("NOGO")
 
@@ -3645,7 +3651,10 @@ class TestStalePlanRecheck:
         item.attempts["plan_review_iter"] = 2
         item.payload["review_cycle"] = 1
         item.payload["review_round"] = 2
-        item.payload["stale_plan_recheck"] = {"plan_sha256": "a" * 64, "age_days": 9}
+        item.payload["stale_plan_recheck"] = {
+            "plan_sha256": plan_fingerprint("Plan v1"),
+            "age_days": 9,
+        }
         item.payload["review_verdict"] = _verdict("NOGO")
         github.comments[5] = [
             render_current_plan("Plan v2", revision=2),
@@ -3661,6 +3670,79 @@ class TestStalePlanRecheck:
         assert item.attempts["plan_review_iter"] == 2
         assert github.mutation_log == []
 
+    def test_old_plan_marker_does_not_make_new_plan_nogo_out_of_cycle(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A marker for an old plan cannot skip the new plan's round budget."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub(labels=[STATE_PLAN_GO])
+        _seed_canonical_plan(github, 7, "New plan")
+        item = _review_item(make_work_item, github, issue=7, state="EVAL")
+        item.attempts["plan_cycles"] = 0
+        item.attempts["plan_review_iter"] = 0
+        item.payload["review_round"] = 2
+        item.payload["stale_plan_recheck"] = {
+            "plan_sha256": plan_fingerprint("Old plan"),
+            "age_days": 9,
+        }
+        item.payload["review_verdict"] = _verdict("NOGO")
+
+        outcome = stage.step(item, make_ctx(github=github))
+
+        assert outcome == StageOutcome(Disposition.FAIL_BACK, "nogo")
+        assert github.labels[7] == {STATE_PLAN_NO_GO}
+        assert "stale_plan_recheck" not in item.payload
+        assert item.payload["review_round"] == 3
+        assert item.attempts["plan_cycles"] == 1
+        assert item.attempts["plan_review_iter"] == 1
+
+    def test_old_plan_marker_does_not_keep_first_new_plan_go_out_of_cycle(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A marker for an old plan cannot hide the new plan's first GO round."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub(labels=[STATE_PLAN_GO])
+        _seed_canonical_plan(github, 8, "New plan")
+        item = _review_item(make_work_item, github, issue=8, state="EVAL")
+        item.attempts["plan_cycles"] = 1
+        item.attempts["plan_review_iter"] = 4
+        item.payload["review_cycle"] = 1
+        item.payload["review_round"] = 1
+        item.payload["stale_plan_recheck"] = {
+            "plan_sha256": plan_fingerprint("Old plan"),
+            "age_days": 9,
+        }
+        item.payload["review_verdict"] = _verdict("GO")
+
+        outcome = stage.step(
+            item, make_ctx(github=github, config_overrides={"enable_learn": False})
+        )
+
+        assert outcome == StageOutcome(Disposition.ADVANCE, "plan approved")
+        assert "stale_plan_recheck" not in item.payload
+        assert item.payload["review_round"] == 2
+        assert item.attempts["plan_cycles"] == 1
+        assert item.attempts["plan_review_iter"] == 5
+
+    def test_on_enter_clears_old_plan_marker_for_new_plan(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Entering plan review for a new plan clears the old plan's marker."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 9, "New plan")
+        item = make_work_item(issue=9, state="ENTER")
+        item.payload["stale_plan_recheck"] = {
+            "plan_sha256": plan_fingerprint("Old plan"),
+            "age_days": 9,
+        }
+
+        outcome = stage.on_enter(item, make_ctx(github=github))
+
+        assert outcome is None
+        assert "stale_plan_recheck" not in item.payload
+        assert item.payload["plan_text"] == "New plan"
+
     def test_stale_plan_recheck_error_charges_no_budget(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
@@ -3673,7 +3755,7 @@ class TestStalePlanRecheck:
         item.attempts["plan_review_iter"] = 4
         item.payload["review_cycle"] = 1
         item.payload["review_round"] = 2
-        marker = {"plan_sha256": "a" * 64, "age_days": 9}
+        marker = {"plan_sha256": plan_fingerprint("Durable plan"), "age_days": 9}
         item.payload["stale_plan_recheck"] = marker
         item.payload["review_verdict"] = _verdict("ERROR")
 
@@ -3699,7 +3781,7 @@ class TestStalePlanRecheck:
         item.attempts["plan_review_iter"] = 4
         item.payload["review_cycle"] = 1
         item.payload["review_round"] = 1
-        marker = {"plan_sha256": "a" * 64, "age_days": 9}
+        marker = {"plan_sha256": plan_fingerprint("Durable plan"), "age_days": 9}
         item.payload["stale_plan_recheck"] = marker
         item.payload["review_verdict"] = _verdict("GO")
 
