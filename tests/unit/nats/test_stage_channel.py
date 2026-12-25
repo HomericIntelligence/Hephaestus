@@ -16,7 +16,7 @@ import pytest
 
 from hephaestus.nats.consumer import ConsumerInfoView, ExplicitConsumerConfig
 from hephaestus.nats.delivery_ledger import StoredLedger
-from hephaestus.nats.failure_models import sha256_hex
+from hephaestus.nats.failure_models import canonical_json, sha256_hex
 from hephaestus.nats.failure_store import (
     EXPECTED_LAST_SUBJECT_SEQUENCE_HEADER,
     ExistingStream,
@@ -470,7 +470,11 @@ def test_write_publishes_once_with_cas_and_message_id() -> None:
     assert headers is not None
     assert headers[EXPECTED_LAST_SUBJECT_SEQUENCE_HEADER] == "0"
     message_id = headers.get("Nats-Msg-Id")
-    assert message_id is not None and len(message_id) == 64
+    expected_message_id = sha256_hex(
+        canonical_json(["hephaestus-stage-msg-v1", _SUBJECT, _REQUEST])
+    )
+    assert message_id == expected_message_id
+    assert len(message_id) == 64
     assert all(c in "0123456789abcdef" for c in message_id)
     # Replaying the same request never publishes again; the broker-level
     # dedup header was asserted above, so do not re-derive it here.

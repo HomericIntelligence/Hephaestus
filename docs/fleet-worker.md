@@ -791,6 +791,88 @@ evidence.
 The journal stores execution facts;
 it is not another orchestration database.
 
+### Local stage-object spool
+
+`hephaestus/fleet/object_channel.py` supplies `LocalStageObjectChannel` for
+single-host deployments. It uses the same synchronous `StageObjectChannel`
+interface as the durable NATS channel. The interface has these methods:
+
+- `write(*, reference, body, sha256, request_id, timeout=None) -> None`
+- `read(*, reference, sha256, consumer) -> bytes`
+
+The local channel uses the stage contract for the 32-character lowercase
+reference and the separate 64-character SHA-256 digest. The reference is the
+first 32 hexadecimal characters of the body SHA-256 digest. The channel reuses
+`StageChannelError`, `StageChannelEmptyError`, `StageChannelTooLargeError`,
+`StageChannelDigestError`, and `StageChannelTimeoutError` from
+`hephaestus/nats/stage_channel.py`. It also reuses `MAX_OBJECT_BYTES` (128 KiB).
+The channel writes no log entry that contains body bytes.
+
+The caller supplies one dedicated owner-only spool root. The channel validates
+that the root is an absolute canonical directory, owned by the current
+effective user, with mode `0700`. It opens every directory with no-follow
+descriptors and checks the directory identity before and after each operation.
+Local writer authorization is the owner-only spool and the current effective
+user ID. Conflicting content under one reference is a digest error.
+The local layout is:
+
+```text
+<spool>/stage-objects/<32-hex-reference>/
+├── chunks/
+│   ├── 000
+│   └── ... up to 007
+└── complete
+```
+
+The spool directories have mode `0700`. Chunk files and the empty `complete`
+marker have mode `0600`. `MAX_CHUNK_BYTES` is 16,384 bytes and `MAX_CHUNKS` is
+8. The local channel splits a body into contiguous chunk names `000` through
+`00N-1`.
+
+`write` validates the reference, digest, request ID, and body before it changes
+the spool. It requires `reference == sha256[:32]` and verifies the body SHA-256
+digest. It creates each chunk with an exclusive no-follow descriptor open. An
+existing chunk is reused only when its bytes equal the expected chunk. A
+different existing chunk raises `StageChannelDigestError`. After all chunks
+exist, the channel reads them through the safe read path, assembles them, and
+verifies the complete digest. It then creates the empty `complete` marker with
+one exclusive no-follow open. A failure before marker creation leaves no
+published reference. Verified chunks can remain for a retry. A repeated write
+of a completed object returns without changes to chunks or the marker. The
+channel applies a supplied deadline between filesystem steps. It starts no
+thread and opens no listener.
+
+`read` validates the reference, digest, and consumer before it accesses a
+path. It requires the `complete` marker, one through eight contiguous chunk
+names, and no other chunk entries. Every chunk except the last must contain
+exactly 16,384 bytes. The last chunk must contain at least one byte. The total
+size must not exceed 128 KiB. Descriptor-based reads reject a directory, a leaf
+or ancestor symbolic link, path traversal, a non-regular file, a hard link, a
+foreign owner, a public mode, and changed metadata or bytes during the read.
+The channel verifies the complete SHA-256 digest against the supplied digest
+and reference prefix. Storage `ValueError` and `OSError` failures become
+`StageChannelError` with the cause preserved. Digest failures remain
+`StageChannelDigestError`. A read creates no file and changes no spool entry.
+
+In `hephaestus/fleet/worker_cli.py`, `_dispatch_run_stage` passes a
+`LocalStageObjectChannel` directly to `worker.run_stage`. An existing
+`AsyncStageChannelAdapter` also passes through unchanged. The worker still
+wraps a raw asynchronous NATS channel in `AsyncStageChannelAdapter`. This
+change adds no CLI option and no deployment selector. A single-host caller
+injects the local channel explicitly.
+
+The control-node spool in
+`hephaestus/automation/pipeline/fleet_execution.py` is a separate mechanism in
+the automation product layer. The library layer does not import it, and this
+module does not reuse it. The dependency arrow remains automation to library.
+
+The durable NATS contract does not change. `HEPHAESTUS_NATS_STAGE` keeps one
+stored record per reference, its CAS first-write rule, and the
+`Nats-Msg-Id` value derived from
+`sha256_hex(canonical_json(["hephaestus-stage-msg-v1", subject, request_id]))`.
+The local spool publishes no NATS message and needs no message identifier. It
+adds no stream, subject, protocol, or reference format.
+
 ## Permission and deployment gates
 
 The adapter checks the exact CLI version. It disables both Codex multi-agent

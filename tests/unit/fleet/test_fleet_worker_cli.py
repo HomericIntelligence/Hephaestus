@@ -240,7 +240,58 @@ def test_run_stage_resolves_prompt_via_the_channel_before_effects():
     ]
     _command, body, object_channel = worker.stage_prompts[0]
     assert body == b"resolved-body"
+    assert isinstance(object_channel, worker_cli.AsyncStageChannelAdapter)
+    assert object_channel._channel is channel
     assert callable(object_channel.write)
+    assert worker.control_messages == []
+
+
+def test_local_spool_feeds_worker_dispatch(tmp_path: Path) -> None:
+    """A synchronous local spool channel passes directly to the worker."""
+    from hephaestus.fleet.object_channel import LocalStageObjectChannel
+
+    class LocalStageWorker(Worker):
+        def __init__(self, channel: Any) -> None:
+            super().__init__()
+            self.stage_channel = channel
+            self.stage_calls: list[tuple[Any, Any, Any]] = []
+            self.control_messages: list[dict[str, Any]] = []
+
+        def run_stage(self, message, *, prompt_body=None, object_channel=None):
+            self.stage_calls.append((message.get("command"), prompt_body, object_channel))
+            return {"schema": "hi/fleet/stage-result/v1", "outcome": "completed"}
+
+        def handle(self, message):
+            self.control_messages.append(message)
+            return {"error": "unsupported_operation"}
+
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    spool.chmod(0o700)
+    body = b"local spool prompt"
+    digest = _digest_for_test(body)
+    ref = digest[:32]
+    channel = LocalStageObjectChannel(spool)
+    channel.write(reference=ref, body=body, sha256=digest, request_id="command-0001")
+    worker: Any = LocalStageWorker(channel)
+    result = _dispatch(
+        worker,
+        {
+            "operation": "run-stage",
+            "command": {
+                "schema": "hi/fleet/stage/v1",
+                "commandId": "command-0001",
+                "promptRef": ref,
+                "promptSha256": digest,
+            },
+        },
+    )
+    assert result["schema"] == "hi/fleet/stage-result/v1"
+    _command, prompt_body, object_channel = worker.stage_calls[0]
+    assert prompt_body == body
+    assert isinstance(object_channel, LocalStageObjectChannel)
+    assert object_channel is channel
+    assert not isinstance(object_channel, worker_cli.AsyncStageChannelAdapter)
     assert worker.control_messages == []
 
 
