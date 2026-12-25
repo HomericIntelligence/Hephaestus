@@ -7,18 +7,21 @@ planner review loop used to run before ``hephaestus-plan-issues`` was
 re-pointed at the pipeline (#1820):
 
 - States: ENTER -> REVIEW_WAIT -> EVAL -> AMEND_WAIT -> (loop) -> ADVANCE.
-- Budgets: ``plan_review_iter`` = 3 (max review iterations per cycle),
+- Budgets: ``plan_review_iter`` = 3 (max review rounds per cycle),
   ``plan_cycles`` = 2 (max plan->review->amend cycles before giving up).
-- Iteration accounting: ``item.attempts["plan_review_iter"]`` is the
-  PER-LIFETIME audit trail (routing.py contract: attempts are never reset),
-  so EVAL gates on the CYCLE-RELATIVE counter
-  ``item.payload["review_round"]``, reset by ``on_enter`` whenever the item
-  enters a new plan cycle (keyed on ``attempts["plan_cycles"]``). Cycle 2
-  therefore gets its full ``plan_review_iter`` reviews/amends and
+- Counter accounting: ``item.attempts["plan_review_iter"]`` is the
+  PER-LIFETIME audit count (routing.py contract: attempts are never reset).
+  The cycle-control counters are the CYCLE-RELATIVE
+  ``item.payload["review_round"]`` and ``item.attempts["plan_cycles"]``.
+  ``on_enter`` resets ``review_round`` whenever the item enters a new plan
+  cycle (keyed on ``attempts["plan_cycles"]``). Cycle 2 therefore gets its
+  full ``plan_review_iter`` reviews/amends and
   ``get_plan_loop_review_prompt`` always sees a 0-based iteration in
   ``0..plan_review_iter-1``; ``plan_cycles`` bounds the number of cycles.
-- Both counters advance in EVAL and ONLY for real verdicts
-  (GO/NOGO). ERROR, unsupported, and missing verdicts never burn an iteration
+- A real ordinary verdict (GO/NOGO) advances the cycle-relative
+  ``payload["review_round"]`` in EVAL. ``attempts["plan_cycles"]`` advances
+  only when a cycle's review rounds are exhausted. ERROR, unsupported, and
+  missing verdicts never burn an iteration
   (the shared ``review_types.ReviewVerdict`` doctrine: "the reviewer never ran" must
   not be mistaken for a judgement, #911/#1554/#1794); they RETRY with
   labels untouched, bounded in-stage by
@@ -30,6 +33,15 @@ re-pointed at the pipeline (#1820):
   only spend ``plan_cycles`` on more doomed reviews; labels stay untouched
   on the whole ERROR path. Invalid output keeps a bounded redacted diagnostic
   through its retry or terminal reason.
+- An armed ``payload["stale_plan_recheck"]`` runs one out-of-cycle review
+  when its ``plan_sha256`` matches the reviewed plan. A marker for a
+  different plan is cleared before the ordinary review. The recheck verdict
+  increments the lifetime ``plan_review_iter`` audit count one time. It does
+  not increment ``payload["review_round"]`` or ``attempts["plan_cycles"]``.
+  A recheck NOGO resets ``review_round`` to zero before ``AMEND_WAIT``, so
+  the amended plan receives the full ordinary review cycle. A recheck GO
+  keeps the current cycle counters and the handoff marker. Only ordinary
+  review exhaustion produces ``plan_cycles_exhausted``.
 - A configured reviewer provider or model change starts a fresh cycle from the
   durable plan and direct critique. It does not resume the old session or use a
   reviewer error retry. Genuine session loss keeps the bounded recovery path.
@@ -501,6 +513,31 @@ class _AcceptedPlanReview:
     charged_round: int | None = None
     comment_published: bool = False
     label_proposed: bool = False
+
+
+def _stale_plan_recheck_armed_for(item: WorkItem, plan_comment_body: str) -> bool:
+    """Return whether the stale-plan marker targets this exact plan.
+
+    Clear a marker that names a different plan, so an old marker cannot
+    classify one ordinary review round of the next plan as a recheck.
+    """
+    marker = item.payload.get("stale_plan_recheck")
+    if marker is None:
+        return False
+    plan_sha256 = marker.get("plan_sha256") if isinstance(marker, dict) else None
+    if (
+        isinstance(plan_sha256, str)
+        and plan_sha256
+        and plan_sha256 == plan_fingerprint(plan_comment_body)
+    ):
+        return True
+    item.payload.pop("stale_plan_recheck", None)
+    if item.issue is not None:
+        logger.info(
+            "plan_review:%d: cleared stale-plan recheck marker for a different plan",
+            item.issue,
+        )
+    return False
 
 
 def _record_pre_agent_failure(item: WorkItem, prefix: str, result: JobResult) -> None:
@@ -1660,9 +1697,14 @@ class PlanReviewStage(Stage):
     - REVIEW_WAIT: clear any stale verdict, then submit the reviewer job;
       the verdict is parsed in-worker by ``parse_plan_review_verdict`` and lands
       in ``item.payload["review_verdict"]``.
-    - EVAL [M]: real verdicts (GO/NOGO) advance both iteration
-      counters; ERROR/missing verdicts never do. GO with non-blocking
-      severity findings -> one bounded final planner integration pass
+    - EVAL [M]: a real ordinary verdict (GO/NOGO) advances the
+      cycle-relative ``review_round``; ERROR/missing verdicts never advance
+      it. ``plan_cycles`` advances only when a cycle's rounds are
+      exhausted. An armed stale-plan recheck runs one
+      out-of-cycle review: its verdict increments the lifetime
+      ``plan_review_iter`` audit count only, and a recheck NOGO resets
+      ``review_round`` to zero before AMEND_WAIT. GO with
+      non-blocking severity findings -> one bounded final planner integration pass
       (FEEDBACK_WAIT, #3643); clean GO -> durably apply
       ``state:plan-go`` (write BEFORE the advancing outcome), emit an immutable
       learning intent, then ADVANCE; NOGO within the cycle-relative iteration budget ->
@@ -1738,14 +1780,16 @@ class PlanReviewStage(Stage):
                     return finalized_outcome
                 return _missing_plan_admission_outcome(item, labels)
 
+            recheck_armed = _stale_plan_recheck_armed_for(item, snapshot.current_plan_body)
             if is_exclusive_plan_state(labels, STATE_PLAN_GO):
                 item.payload["plan_text"] = snapshot.current_plan
                 item.payload["plan_revision"] = snapshot.revision
                 item.payload[_REVIEWED_PLAN_COMMENT_BODY] = snapshot.current_plan_body
-                if item.payload.get("stale_plan_recheck"):
-                    # An armed stale-plan recheck runs one review round: a GO
-                    # keeps the accepted plan, a NO-GO re-plans against the
-                    # current tree instead of blocking for a human.
+                if recheck_armed:
+                    # An armed stale-plan recheck runs one out-of-cycle
+                    # review: a GO keeps the accepted plan, a NO-GO re-plans
+                    # against the current tree instead of blocking for a
+                    # human.
                     logger.info(
                         "plan_review:%d: stale-plan recheck armed; running the "
                         "recheck round against the current tree",
@@ -2951,10 +2995,17 @@ class PlanReviewStage(Stage):
         if identity_outcome := self._review_identity_outcome(item, ctx, review):
             return _clear_stale_failback_marker(item, identity_outcome)
         if review.charged_round is None:
-            round_done = int(item.payload.get("review_round", 0)) + 1
+            # A stale-plan recheck is out-of-cycle only when its marker names
+            # the reviewed plan: it binds to the current cycle round without
+            # incrementing it. Every real verdict, including a recheck,
+            # charges the lifetime audit count once.
+            recheck_armed = _stale_plan_recheck_armed_for(item, review.plan_comment_body)
+            round_done = int(item.payload.get("review_round", 0))
+            if not recheck_armed:
+                round_done += 1
+                item.payload["review_round"] = round_done
             review = replace(review, charged_round=round_done)
             item.payload["accepted_plan_review"] = review
-            item.payload["review_round"] = round_done
             item.attempts["plan_review_iter"] = item.attempts.get("plan_review_iter", 0) + 1
             item.payload["review_error_retries"] = 0
             item.payload.pop("review_pre_agent_failure_retries", None)
@@ -3117,19 +3168,6 @@ class PlanReviewStage(Stage):
         assert round_done is not None  # noqa: S101 - EVAL charges the review
         verdict = review.verdict
 
-        # A stale-plan recheck NO-GO means the accepted plan no longer
-        # applies to the current tree. Re-enter the planning stage for a
-        # fresh plan instead of spending amendment rounds on an obsolete
-        # plan body.
-        stale_plan_recheck = item.payload.get("stale_plan_recheck") is not None
-        if stale_plan_recheck:
-            logger.warning(
-                "plan_review:%d: stale-plan recheck failed (%s); re-planning "
-                "a fresh plan against the current tree",
-                item.issue,
-                verdict.verdict,
-            )
-
         # Every NOGO is durable control state, including rounds that can still
         # amend. The replacement plan publication transitions back to
         # state:needs-plan only after both canonical comments are updated.
@@ -3143,20 +3181,23 @@ class PlanReviewStage(Stage):
             return StageOutcome(Disposition.RETRY, "plan-no-go label was not confirmed")
         if identity_outcome := self._review_identity_outcome(item, ctx, review):
             return _clear_stale_failback_marker(item, identity_outcome)
-        if stale_plan_recheck:
+
+        # A stale-plan recheck NO-GO means the accepted plan no longer
+        # applies to the current tree. Consume a marker that names the
+        # reviewed plan only after label confirmation and plan-identity
+        # checks, so a retry keeps the out-of-cycle policy. Reset the
+        # cycle-relative counter so the amended plan receives the full
+        # ordinary review cycle.
+        if _stale_plan_recheck_armed_for(item, review.plan_comment_body):
             item.payload.pop("stale_plan_recheck", None)
-            _complete_review_cycle(item, ctx)
-            cycles = item.attempts.get("plan_cycles", 0) + 1
-            item.attempts["plan_cycles"] = cycles
-            if cycles >= ctx.budget("plan_cycles"):
-                logger.error(
-                    "plan_review:%d: plan_cycles exhausted (%d/%d)",
-                    item.issue,
-                    cycles,
-                    ctx.budget("plan_cycles"),
-                )
-                return StageOutcome(Disposition.FAIL_BACK, "plan_cycles_exhausted")
-            return StageOutcome(Disposition.FAIL_BACK, "nogo")
+            item.payload["review_round"] = 0
+            logger.warning(
+                "plan_review:%d: stale-plan recheck failed (%s); re-planning "
+                "the accepted plan against the current tree",
+                item.issue,
+                verdict.verdict,
+            )
+            return Continue(next_state="AMEND_WAIT")
 
         # NOGO: amend within the cycle-relative budget.
         budget_iter = ctx.budget("plan_review_iter")
@@ -3821,6 +3862,9 @@ class PlanReviewStage(Stage):
             labels = _require_issue_labels(item, ctx)
             if not is_exclusive_plan_state(labels, STATE_NEEDS_PLAN):
                 return StageOutcome(Disposition.RETRY, "changed plan state was not confirmed")
+        # A plan change ends the armed recheck for the old accepted plan.
+        # Clear the marker so it cannot classify one round of the next plan.
+        item.payload.pop("stale_plan_recheck", None)
         return StageOutcome(
             Disposition.FAIL_BACK, "plan_changed" if snapshot.current_plan else "plan_missing"
         )

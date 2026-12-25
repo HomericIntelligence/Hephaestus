@@ -3675,75 +3675,289 @@ class TestPreAgentFailureClassification:
 class TestStalePlanRecheck:
     """A stale-plan recheck NO-GO re-plans instead of blocking for a human."""
 
-    def test_stale_plan_nogo_routes_to_fresh_planning(
+    def test_stale_plan_nogo_amends_the_accepted_plan(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
-        """A stale-plan recheck NO-GO returns to planning instead of amending."""
+        """The armed recheck NOGO is out-of-cycle and amends with a fresh round budget."""
         stage = PlanReviewStage()
         github = FakeStageGitHub(labels=[STATE_PLAN_GO])
         _seed_canonical_plan(github, 1)
         item = _review_item(make_work_item, github, issue=1, state="EVAL")
-        item.payload["stale_plan_recheck"] = {"plan_sha256": "a" * 64, "age_days": 9}
+        item.payload["stale_plan_recheck"] = {
+            "plan_sha256": plan_fingerprint("Durable plan"),
+            "age_days": 9,
+        }
         item.payload["review_verdict"] = _verdict("NOGO")
 
         outcome = stage.step(item, make_ctx(github=github))
 
-        assert outcome == StageOutcome(Disposition.FAIL_BACK, "nogo")
+        assert outcome == Continue(next_state="AMEND_WAIT")
         assert github.labels[1] == {STATE_PLAN_NO_GO}
-        assert item.attempts["plan_cycles"] == 1
         assert "stale_plan_recheck" not in item.payload
+        assert item.payload["review_round"] == 0
+        assert item.attempts.get("plan_cycles", 0) == 0
+        assert item.attempts["plan_review_iter"] == 1
         assert not any(
             "hephaestus-stale-plan-block" in str(comment) for comment in github.comments[1]
         )
 
-    def test_stale_plan_nogo_keeps_marker_until_label_is_confirmed(
+    def test_stale_plan_nogo_after_completed_rounds_preserves_ordinary_budget(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
-        """A transient label failure does not turn a stale recheck into an amend."""
+        """A recheck at the cycle cap still leaves all three ordinary rounds."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub(labels=[STATE_PLAN_GO])
+        _seed_canonical_plan(github, 3)
+        ctx = make_ctx(github=github)
+        item = _review_item(make_work_item, github, issue=3, state="EVAL")
+        item.attempts["plan_cycles"] = 1
+        item.attempts["plan_review_iter"] = 6
+        item.payload["review_cycle"] = 1
+        item.payload["review_round"] = 3
+        item.payload["stale_plan_recheck"] = {
+            "plan_sha256": plan_fingerprint("Durable plan"),
+            "age_days": 9,
+        }
+        item.payload["review_verdict"] = _verdict("NOGO")
 
-        class FailingOnceGitHub(FakeStageGitHub):
+        outcome = stage.step(item, ctx)
+
+        assert outcome == Continue(next_state="AMEND_WAIT")
+        assert github.labels[3] == {STATE_PLAN_NO_GO}
+        assert "stale_plan_recheck" not in item.payload
+        assert item.payload["review_round"] == 0
+        assert item.attempts["plan_cycles"] == 1
+        assert item.attempts["plan_review_iter"] == 7
+
+        prompt_iterations: list[int] = []
+        for index in range(3):
+            item.state = "AMEND_WAIT"
+            amend = stage.step(item, ctx)
+            assert isinstance(amend, JobRequest)
+            stage.on_job_done(
+                item,
+                JobResult(ok=True, value=f"# Amended plan round {index + 1}"),
+                ctx,
+            )
+            item.state = "REVIEW_WAIT"
+            review_request = stage.step(item, ctx)
+            assert isinstance(review_request, JobRequest)
+            assert isinstance(review_request.job, AgentJob)
+            prompt_iterations.append(review_request.job.prompt_kwargs["iteration"])
+            stage.on_job_done(item, JobResult(ok=True, value=_verdict("NOGO")), ctx)
+            item.state = "EVAL"
+            result = stage.step(item, ctx)
+            if index < 2:
+                assert result == Continue(next_state="AMEND_WAIT")
+                assert item.payload["review_round"] == index + 1
+            else:
+                assert isinstance(result, StageOutcome)
+                assert result.disposition == Disposition.FAIL_BACK
+                assert result.note == "plan_cycles_exhausted"
+
+        assert prompt_iterations == [0, 1, 2]
+        assert item.payload["review_round"] == 3
+        assert item.attempts["plan_cycles"] == 2
+        assert item.attempts["plan_review_iter"] == 10
+
+    def test_stale_plan_nogo_publication_retry_keeps_out_of_cycle_policy(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """An unconfirmed NOGO label retries without a second audit charge."""
+
+        class UnconfirmedNoGoGitHub(FakeStageGitHub):
             def __init__(self) -> None:
                 super().__init__(labels=[STATE_PLAN_GO])
-                self.fail = True
+                self.label_writes = 0
 
             def edit_labels(self, issue_number: int, *, add: list[str], remove: list[str]) -> None:
-                if self.fail:
-                    self.fail = False
-                    raise RuntimeError("transient label write failure")
+                self.label_writes += 1
+                if self.label_writes == 1:
+                    self._log("edit_labels", issue_number, tuple(add), tuple(remove))
+                    return
                 super().edit_labels(issue_number, add=add, remove=remove)
 
         stage = PlanReviewStage()
-        github = FailingOnceGitHub()
-        _seed_canonical_plan(github, 3)
-        item = _review_item(make_work_item, github, issue=3, state="EVAL")
-        marker = {"plan_sha256": "a" * 64, "age_days": 9}
+        github = UnconfirmedNoGoGitHub()
+        _seed_canonical_plan(github, 4)
+        ctx = make_ctx(github=github)
+        item = _review_item(make_work_item, github, issue=4, state="EVAL")
+        item.attempts["plan_cycles"] = 1
+        item.attempts["plan_review_iter"] = 2
+        item.payload["review_cycle"] = 1
+        item.payload["review_round"] = 2
+        marker = {"plan_sha256": plan_fingerprint("Durable plan"), "age_days": 9}
         item.payload["stale_plan_recheck"] = marker
         item.payload["review_verdict"] = _verdict("NOGO")
-        ctx = make_ctx(github=github)
 
         first = stage.step(item, ctx)
 
         assert isinstance(first, StageOutcome)
         assert first.disposition is Disposition.RETRY
         assert item.payload["stale_plan_recheck"] == marker
-        assert item.attempts.get("plan_cycles", 0) == 0
+        assert item.payload["review_round"] == 2
+        assert item.attempts["plan_cycles"] == 1
+        assert item.attempts["plan_review_iter"] == 3
 
         item.state = "EVAL"
         second = stage.step(item, ctx)
 
-        assert second == StageOutcome(Disposition.FAIL_BACK, "nogo")
+        assert second == Continue(next_state="AMEND_WAIT")
+        assert github.labels[4] == {STATE_PLAN_NO_GO}
         assert "stale_plan_recheck" not in item.payload
+        assert item.payload["review_round"] == 0
         assert item.attempts["plan_cycles"] == 1
+        assert item.attempts["plan_review_iter"] == 3
+        canonical_upserts = [
+            entry
+            for entry in github.mutation_log
+            if entry[0] == "gh_issue_upsert_comment" and entry[1][1] == PLAN_REVIEW_CANONICAL_MARKER
+        ]
+        assert len(canonical_upserts) == 1
+
+    def test_stale_plan_nogo_plan_change_clears_marker(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A plan change during a recheck NOGO clears the stale-plan marker."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub(labels=[STATE_PLAN_GO])
+        _seed_canonical_plan(github, 5, "Plan v1")
+        item = _review_item(make_work_item, github, issue=5, state="EVAL")
+        item.attempts["plan_cycles"] = 1
+        item.attempts["plan_review_iter"] = 2
+        item.payload["review_cycle"] = 1
+        item.payload["review_round"] = 2
+        item.payload["stale_plan_recheck"] = {
+            "plan_sha256": plan_fingerprint("Plan v1"),
+            "age_days": 9,
+        }
+        item.payload["review_verdict"] = _verdict("NOGO")
+        github.comments[5] = [
+            render_current_plan("Plan v2", revision=2),
+            render_pending_review(revision=2),
+        ]
+
+        outcome = stage.step(item, make_ctx(github=github))
+
+        assert outcome == StageOutcome(Disposition.FAIL_BACK, "plan_changed")
+        assert "stale_plan_recheck" not in item.payload
+        assert item.payload["review_round"] == 2
+        assert item.attempts["plan_cycles"] == 1
+        assert item.attempts["plan_review_iter"] == 2
+        assert github.mutation_log == []
+
+    def test_old_plan_marker_does_not_make_new_plan_nogo_out_of_cycle(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A marker for an old plan cannot skip the new plan's round budget."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub(labels=[STATE_PLAN_GO])
+        _seed_canonical_plan(github, 7, "New plan")
+        item = _review_item(make_work_item, github, issue=7, state="EVAL")
+        item.attempts["plan_cycles"] = 0
+        item.attempts["plan_review_iter"] = 0
+        item.payload["review_round"] = 2
+        item.payload["stale_plan_recheck"] = {
+            "plan_sha256": plan_fingerprint("Old plan"),
+            "age_days": 9,
+        }
+        item.payload["review_verdict"] = _verdict("NOGO")
+
+        outcome = stage.step(item, make_ctx(github=github))
+
+        assert outcome == StageOutcome(Disposition.FAIL_BACK, "nogo")
+        assert github.labels[7] == {STATE_PLAN_NO_GO}
+        assert "stale_plan_recheck" not in item.payload
+        assert item.payload["review_round"] == 3
+        assert item.attempts["plan_cycles"] == 1
+        assert item.attempts["plan_review_iter"] == 1
+
+    def test_old_plan_marker_does_not_keep_first_new_plan_go_out_of_cycle(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A marker for an old plan cannot hide the new plan's first GO round."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub(labels=[STATE_PLAN_GO])
+        _seed_canonical_plan(github, 8, "New plan")
+        item = _review_item(make_work_item, github, issue=8, state="EVAL")
+        item.attempts["plan_cycles"] = 1
+        item.attempts["plan_review_iter"] = 4
+        item.payload["review_cycle"] = 1
+        item.payload["review_round"] = 1
+        item.payload["stale_plan_recheck"] = {
+            "plan_sha256": plan_fingerprint("Old plan"),
+            "age_days": 9,
+        }
+        item.payload["review_verdict"] = _verdict("GO")
+
+        outcome = stage.step(
+            item, make_ctx(github=github, config_overrides={"enable_learn": False})
+        )
+
+        assert outcome == StageOutcome(Disposition.ADVANCE, "plan approved")
+        assert "stale_plan_recheck" not in item.payload
+        assert item.payload["review_round"] == 2
+        assert item.attempts["plan_cycles"] == 1
+        assert item.attempts["plan_review_iter"] == 5
+
+    def test_on_enter_clears_old_plan_marker_for_new_plan(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """Entering plan review for a new plan clears the old plan's marker."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub(labels=[STATE_NEEDS_PLAN])
+        _seed_canonical_plan(github, 9, "New plan")
+        item = make_work_item(issue=9, state="ENTER")
+        item.payload["stale_plan_recheck"] = {
+            "plan_sha256": plan_fingerprint("Old plan"),
+            "age_days": 9,
+        }
+
+        outcome = stage.on_enter(item, make_ctx(github=github))
+
+        assert outcome is None
+        assert "stale_plan_recheck" not in item.payload
+        assert item.payload["plan_text"] == "New plan"
+
+    def test_stale_plan_recheck_error_charges_no_budget(
+        self, make_ctx: Any, make_work_item: Any
+    ) -> None:
+        """A recheck ERROR retries without a budget charge or marker removal."""
+        stage = PlanReviewStage()
+        github = FakeStageGitHub(labels=[STATE_PLAN_GO])
+        _seed_canonical_plan(github, 6)
+        item = _review_item(make_work_item, github, issue=6, state="EVAL")
+        item.attempts["plan_cycles"] = 1
+        item.attempts["plan_review_iter"] = 4
+        item.payload["review_cycle"] = 1
+        item.payload["review_round"] = 2
+        marker = {"plan_sha256": plan_fingerprint("Durable plan"), "age_days": 9}
+        item.payload["stale_plan_recheck"] = marker
+        item.payload["review_verdict"] = _verdict("ERROR")
+
+        outcome = stage.step(item, make_ctx(github=github))
+
+        assert isinstance(outcome, StageOutcome)
+        assert outcome.disposition is Disposition.RETRY
+        assert item.payload["stale_plan_recheck"] == marker
+        assert item.payload["review_round"] == 2
+        assert item.attempts["plan_cycles"] == 1
+        assert item.attempts["plan_review_iter"] == 4
+        assert github.mutation_log == []
 
     def test_stale_plan_go_keeps_marker_for_implementation_handoff(
         self, make_ctx: Any, make_work_item: Any
     ) -> None:
-        """A recheck GO keeps the marker so implementation does not re-arm the gate."""
+        """A recheck GO keeps the marker and cycle counters and adds one audit charge."""
         stage = PlanReviewStage()
         github = FakeStageGitHub(labels=[STATE_PLAN_GO])
         _seed_canonical_plan(github, 2)
         item = _review_item(make_work_item, github, issue=2, state="EVAL")
-        marker = {"plan_sha256": "a" * 64, "age_days": 9}
+        item.attempts["plan_cycles"] = 1
+        item.attempts["plan_review_iter"] = 4
+        item.payload["review_cycle"] = 1
+        item.payload["review_round"] = 1
+        marker = {"plan_sha256": plan_fingerprint("Durable plan"), "age_days": 9}
         item.payload["stale_plan_recheck"] = marker
         item.payload["review_verdict"] = _verdict("GO")
 
@@ -3753,6 +3967,9 @@ class TestStalePlanRecheck:
 
         assert outcome == StageOutcome(Disposition.ADVANCE, "plan approved")
         assert item.payload["stale_plan_recheck"] == marker
+        assert item.payload["review_round"] == 1
+        assert item.attempts["plan_cycles"] == 1
+        assert item.attempts["plan_review_iter"] == 5
 
     @pytest.mark.parametrize(
         ("labels", "expected"),

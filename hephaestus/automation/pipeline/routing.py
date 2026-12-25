@@ -108,6 +108,10 @@ ROUTES: dict[StageName, Route] = {
             # An accepted plan older than the stale age needs one recheck
             # round in plan_review before implementation continues. A GO
             # keeps the plan; a NO-GO re-plans it against the current tree.
+            # The recheck is out-of-cycle: it charges one lifetime
+            # plan_review_iter audit unit, consumes no review_round and no
+            # plan_cycles, and its NO-GO starts amendment with a full
+            # ordinary three-round cycle.
             "stale_plan_recheck": StageName.PLAN_REVIEW,
             "already_implementation_go_pr": StageName.MERGE_WAIT,
             "review_retained_after_rebase": StageName.MERGE_WAIT,
