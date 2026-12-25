@@ -431,6 +431,54 @@ class PendingRebaseStore:
                     return active[0]
                 return None
 
+    def discard_records(self, issue: int) -> int:
+        """Remove every record for *issue* and return the number removed.
+
+        The records are private, issue-qualified files owned by this store;
+        deleting them is safe because a record proves nothing durable on its
+        own and active mutation intents are re-verified by the caller before
+        re-dispatch. A failed readback or an entry-count limit keeps the
+        record and raises.
+
+        Args:
+            issue: The issue whose records are discarded.
+
+        Returns:
+            The number of records deleted.
+
+        """
+        _record_name(issue, "0" * 32)
+        self.deadline.remaining()
+        with _namespace(self.common_dir, create=False) as opened:
+            if opened is None:
+                return 0
+            _, descriptor, identities = opened
+            with _record_lock(descriptor, self.deadline):
+                names = []
+                with os.scandir(descriptor) as entries:
+                    for index, entry in enumerate(entries):
+                        self.deadline.remaining()
+                        if index >= _MAX_ENTRIES:
+                            raise ValueError(
+                                "The pending rebase namespace exceeds its entry limit."
+                            )
+                        if entry.name.startswith(f"{issue}-") and entry.name.endswith(".json"):
+                            names.append(entry.name)
+                for name in names:
+                    value = _read_record(descriptor, name, self.deadline)
+                    if value is None:
+                        raise ValueError("The pending rebase record disappeared during discovery.")
+                _require_current(self.common_dir, identities)
+                self.deadline.remaining()
+                removed = 0
+                for name in names:
+                    self.deadline.remaining()
+                    os.unlink(name, dir_fd=descriptor)
+                    removed += 1
+                _require_current(self.common_dir, identities)
+                self.deadline.remaining()
+                return removed
+
     def write(
         self, record: PendingRebaseRecord, *, expected: PendingRebaseRecord | None
     ) -> PendingRebaseRecord:

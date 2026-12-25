@@ -201,7 +201,7 @@ class FakeWorkerPool:
             (isinstance(job, AthenaSkillJob) and job.request.kind == "learn")
             or (
                 isinstance(job, GitJob)
-                and job.op in {"remove_worktree", "release_branch_reservation"}
+                and job.op in {"remove_worktree", "cleanup_impl_lane", "release_branch_reservation"}
             )
         ):
             raise TypeError("test auxiliary lane received a main-lane job")

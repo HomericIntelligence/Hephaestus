@@ -10,10 +10,13 @@ Steps:
    ledger (the coordinator injects its ledger list at construction — queue
    and ledger ownership stay with the coordinator).
 2. [W:G] CLEANUP: after all durable learning records are terminal, remove a clean
-   implementation worktree on pass. On fail, or while learning is pending,
-   preserve that writer worktree and record it in the preserved list that the
-   end-of-run summary prints. Cleanup never forces removal. A direct-scope no-op
-   also removes its local branch only when its ownership receipt still matches.
+   implementation worktree on pass. On fail, tear the failed writer lane down too:
+   remove a clean, unique-work-free worktree, its receipt, and stale pending-rebase
+   records instead of leaving state that blocks later runs. When the lane still
+   carries unique work, the item preserves that checkout and records it in the
+   preserved list that the end-of-run summary prints. Cleanup never forces removal.
+   A direct-scope no-op also removes its local branch only when its ownership
+   receipt still matches.
 
 Verdicts: terminal — no outgoing routes (the coordinator drops the item
 when the sink emits its final outcome).
@@ -394,15 +397,53 @@ class FinishedStage(Stage):
             return Continue(next_state="DONE")
 
         if not passed and not is_direct_noop:
-            entry = (item.repo, item.issue or item.pr or 0, item.worktree)
-            if entry not in self._preserved:
-                self._preserved.append(entry)
-            logger.info(
-                "finished:%s: preserving worktree for debugging: %s",
-                item.issue or item.repo,
-                item.worktree,
+            if item.issue is None:
+                # PR-only items carry no writer lane: preserving the recorded
+                # checkout for inspection is the correct terminal behaviour.
+                entry = (item.repo, item.pr or 0, item.worktree)
+                if entry not in self._preserved:
+                    self._preserved.append(entry)
+                logger.info(
+                    "finished:%s: preserving worktree for debugging: %s",
+                    item.pr or item.repo,
+                    item.worktree,
+                )
+                return Continue(next_state="DONE")
+            if item.payload.get("_worktree_cleanup_inflight", False):
+                return Continue(next_state="CLEANUP")
+            attempts = int(item.payload.get("_worktree_cleanup_attempts", 0))
+            if attempts >= _WORKTREE_CLEANUP_RETRY_CAP:
+                entry = (item.repo, item.issue or item.pr or 0, item.worktree)
+                if entry not in self._preserved:
+                    self._preserved.append(entry)
+                logger.info(
+                    "finished:%s: preserving worktree for debugging: %s",
+                    item.issue or item.repo,
+                    item.worktree,
+                )
+                return Continue(next_state="DONE")
+            # The failed lane must not leave behind state that blocks later
+            # runs: tear it down (worktree, lane receipt, stale pending-rebase
+            # records) when the lane carries no unique work. If the lane still
+            # holds unique work, the job reports the preservation and the item
+            # records it instead of claiming a removal that did not happen.
+            item.payload["_worktree_cleanup_inflight"] = True
+            return JobRequest(
+                job=GitJob(
+                    repo=item.repo,
+                    op="cleanup_impl_lane",
+                    timeout_s=stage_timeout(ctx, "metadata", GIT_JOB_TIMEOUT_S),
+                    expected_repository=f"{ctx.org}/{item.repo}",
+                    kwargs={
+                        "worktree_path": item.worktree,
+                        "repo_root": str(ctx.paths.repo_root),
+                        "issue_number": item.issue or item.pr or 0,
+                        "expected_branch": item.branch,
+                    },
+                    descr=f"tear down writer lane {item.worktree}",
+                ),
+                on_done_state="CLEANUP",
             )
-            return Continue(next_state="DONE")
 
         if ctx.dry_run:
             logger.info("[dry-run] would remove worktree %s", item.worktree)
@@ -466,6 +507,13 @@ class FinishedStage(Stage):
         """Handle one worktree cleanup attempt if the marker owns it."""
         if not item.payload.pop("_worktree_cleanup_inflight", False):
             return False
+        if isinstance(result.value, dict) and result.value.get("preserved") is True:
+            # The teardown declined to remove the worktree (unique work remains).
+            entry = (item.repo, item.issue or item.pr or 0, item.worktree)
+            if entry not in self._preserved:
+                self._preserved.append(entry)
+            item.payload["_worktree_cleanup_complete"] = True
+            return True
         if result.ok:
             item.payload["_worktree_cleanup_complete"] = True
             item.payload.pop("_direct_scope_noop_cleanup_inflight", None)

@@ -4022,7 +4022,7 @@ class WorkerPool:
 
     def run_cleanup_git(self, job: GitJob) -> JobResult:
         """Run one cleanup job through the existing serialized Git boundary."""
-        if job.op not in {"remove_worktree", "release_branch_reservation"}:
+        if job.op not in {"remove_worktree", "cleanup_impl_lane", "release_branch_reservation"}:
             raise TypeError(f"unsupported cleanup Git operation: {job.op}")
         return self._run_git(job)
 
@@ -4064,7 +4064,7 @@ class WorkerPool:
         elif job.op == "verify_pr_review_checkout":
             return self._git_verify_pr_review_checkout(job)
 
-        elif job.op == "remove_worktree":
+        elif job.op in {"remove_worktree", "cleanup_impl_lane"}:
             from .git_cleanup import run_cleanup_job
 
             return run_cleanup_job(job, worktree_manager_type=WorktreeManager)
