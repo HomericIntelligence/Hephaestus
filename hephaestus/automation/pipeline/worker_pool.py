@@ -578,7 +578,12 @@ def _bounded_source_workspace_log_detail(message: str) -> str | None:
 
 
 def _source_workspace_log_detail(exc: BaseException, *, include_self: bool = False) -> str | None:
-    """Return safe detail from a source-workspace error hidden by a wrapper."""
+    """Return safe detail from a source-workspace error hidden by a wrapper.
+
+    This walker reads the ``__cause__`` chain only. A wrapper must raise with
+    ``from`` or carry ``log_detail``. An implicit ``__context__`` can hold a
+    different failure, so this walker does not read it.
+    """
     if isinstance(exc, SourceWorkspaceCreationError) and isinstance(exc.log_detail, str):
         detail = _bounded_source_workspace_log_detail(exc.log_detail)
         if detail is not None:

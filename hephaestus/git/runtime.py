@@ -189,26 +189,6 @@ def _format_git_failure_context(
     return "; ".join(fields)
 
 
-def log_git_failure(
-    error: subprocess.TimeoutExpired | subprocess.CalledProcessError,
-    cmd: list[str],
-    cwd: Path | None,
-) -> None:
-    """Log one redacted Git subprocess failure with full context."""
-    # The formatter redacts secrets from every field.
-    context = _format_git_failure_context(cmd, cwd, error)
-    if isinstance(error, subprocess.TimeoutExpired):
-        # codeql[py/clear-text-logging-sensitive-data]
-        logger.error("Subprocess timed out; %s", context)
-        return
-    # codeql[py/clear-text-logging-sensitive-data]
-    logger.error(
-        "Subprocess failed with exit code %s; %s",
-        error.returncode,
-        context,
-    )
-
-
 def run(
     cmd: list[str],
     cwd: Path | None = None,
@@ -256,14 +236,24 @@ def run(
     except subprocess.TimeoutExpired as error:
         if log_errors:
             if is_git_command:
-                log_git_failure(error, cmd, cwd)
+                # The formatter redacts secrets from every field.
+                context = _format_git_failure_context(cmd, cwd, error)
+                # codeql[py/clear-text-logging-sensitive-data]
+                logger.error("Subprocess timed out; %s", context)
             else:
                 logger.error("Subprocess timed out")
         raise
     except subprocess.CalledProcessError as error:
         if log_errors:
             if is_git_command:
-                log_git_failure(error, cmd, cwd)
+                # The formatter redacts secrets from every field.
+                context = _format_git_failure_context(cmd, cwd, error)
+                # codeql[py/clear-text-logging-sensitive-data]
+                logger.error(
+                    "Subprocess failed with exit code %s; %s",
+                    error.returncode,
+                    context,
+                )
             else:
                 logger.error("Subprocess failed with exit code %s", error.returncode)
         raise
