@@ -202,6 +202,7 @@ def _evidence(tmp_path: Path, **changes: Any) -> Any:
         "oci_archive": b"oci-archive",
         "relay_policy": b"relay-policy",
         "adapter_wheel": b"adapter-wheel",
+        "codex_artifact": b"codex-executable",
     }
     measured = {name: hashlib.sha256(data).hexdigest() for name, data in artifacts.items()}
     measured["podman_executable"] = lock.podman_executable_sha256
@@ -209,6 +210,7 @@ def _evidence(tmp_path: Path, **changes: Any) -> Any:
     measured["oci_archive"] = lock.oci_archive_sha256
     measured["relay_policy"] = lock.relay_policy_sha256
     measured["adapter_wheel"] = lock.adapter_wheel_sha256
+    measured["codex_artifact"] = lock.codex_artifact_sha256
     root = tmp_path / "install"
     root.mkdir(exist_ok=True)
     tree = SimpleNamespace(root=root, files={})
@@ -220,8 +222,8 @@ def _evidence(tmp_path: Path, **changes: Any) -> Any:
         "measured_digests": dict(measured),
         "installed_tree": tree,
         "installed_tree_digest": lock.adapter_wheel_sha256,
-        "entry_point_name": "podman-linux",
-        "entry_point_module": "agent_isolation_adapter.lifecycle",
+        "entry_point_name": "podman-applehv",
+        "entry_point_module": "agent_isolation_adapter.applehv",
         "entry_point_factory": "factory",
     }
     values.update(changes)
@@ -240,6 +242,9 @@ def _request(tmp_path: Path, evidence: Any, **changes: Any) -> Any:
         lock.relay_policy_sha256,
         ("darwin", "arm64", "applehv"),
         (lock.resources.cpu_count, lock.resources.memory_mib, lock.resources.disk_gib),
+        str(Path(lock.install_root) / evidence.release_catalog.codex.artifact_asset),
+        evidence.measured_digests["codex_artifact"],
+        evidence.release_catalog.relay.allowed_endpoints,
         evidence.measured_digests["adapter_wheel"],
         evidence.installed_tree_digest,
     )
@@ -267,6 +272,9 @@ def _request(tmp_path: Path, evidence: Any, **changes: Any) -> Any:
         "relay_policy_digest": bindings[5],
         "supported_host": bindings[6],
         "resources": bindings[7],
+        "codex_artifact_path": bindings[8],
+        "codex_artifact_digest": bindings[9],
+        "relay_endpoints": bindings[10],
         "wheel_digest": evidence.measured_digests["adapter_wheel"],
         "installed_tree_digest": evidence.installed_tree_digest,
         "binding_digest": iso.canonical_sha256(bindings),
@@ -334,7 +342,7 @@ def test_macos_v2_admission_validates_and_imports(tmp_path: Path) -> None:
 
     admitted = _admit(module, evidence, request, _importer(calls))
 
-    assert calls == [(evidence.installed_tree, "agent_isolation_adapter.lifecycle", "factory")]
+    assert calls == [(evidence.installed_tree, "agent_isolation_adapter.applehv", "factory")]
     assert admitted.lock is evidence.deployment_lock
     assert (
         admitted.deployment_lock_sha256
@@ -454,6 +462,7 @@ def test_macos_v2_admission_rejects_unsafe_machine_and_ownership_state(
         "machine_image_digest",
         "oci_archive_digest",
         "relay_policy_digest",
+        "codex_artifact_digest",
         "wheel_digest",
         "installed_tree_digest",
     ],
@@ -477,7 +486,14 @@ def test_macos_v2_admission_rejects_a_one_byte_request_binding_change(
 
 @pytest.mark.parametrize(
     "artifact",
-    ["podman_executable", "machine_image", "oci_archive", "relay_policy", "adapter_wheel"],
+    [
+        "podman_executable",
+        "machine_image",
+        "oci_archive",
+        "relay_policy",
+        "adapter_wheel",
+        "codex_artifact",
+    ],
 )
 def test_macos_v2_admission_rejects_a_one_byte_artifact_change(
     tmp_path: Path, artifact: str
@@ -506,6 +522,64 @@ def test_macos_v2_admission_rejects_an_unknown_release_field(tmp_path: Path) -> 
     with pytest.raises(CodexAdapterDistributionError):
         ReleaseManifest.from_mapping(manifest_dict)
     assert hasattr(module, "validate_macos_v2_admission")
+
+
+def test_macos_v2_request_round_trips_through_the_isolated_value_codec(
+    tmp_path: Path,
+) -> None:
+    """The production isolated helper accepts the macOS V2 request dataclass."""
+    module = _module()
+    evidence = _evidence(tmp_path)
+    request = _request(tmp_path, evidence)
+
+    encoded = module._encode_adapter_value(request)
+
+    assert module._decode_adapter_value(encoded) == request
+
+
+def test_macos_v2_proxy_uses_the_applehv_output_limit(tmp_path: Path) -> None:
+    """The isolated V2 proxy does not apply the smaller V1 default output limit."""
+    from tests.unit.agents.test_codex_isolation_v2 import _prepared_v2, _result_v2
+
+    module = _module()
+    evidence = _evidence(tmp_path)
+    request = _request(tmp_path, evidence)
+    prepared = _prepared_v2(request)
+    result = replace(_result_v2(request, prepared), output="x" * 5000)
+
+    class Process:
+        def __init__(self) -> None:
+            self.invoke_limit = 0
+
+        def close(self) -> None:
+            pass
+
+        def request(self, operation: str, *_args: Any, **kwargs: Any) -> dict[str, Any]:
+            if operation == "prepare":
+                return {
+                    "ok": True,
+                    "cleanup_handle": "prepared-handle",
+                    "value": module._encode_adapter_value(prepared),
+                }
+            if operation == "invoke_prepared":
+                self.invoke_limit = kwargs["max_output_bytes"]
+                return {"value": module._encode_adapter_value(result)}
+            raise AssertionError(operation)
+
+    process = Process()
+    adapter = module._IsolatedAdapter(
+        process,
+        adapter_distribution="adapter",
+        adapter_version="1.0.0",
+        installed_tree_sha256="a" * 64,
+        accepted_request_schema_versions=(2,),
+    )
+
+    accepted_prepared = adapter.prepare(request)
+    accepted_result = adapter.invoke(accepted_prepared, "/auth/temporary.json")
+
+    assert accepted_result.output == "x" * 5000
+    assert process.invoke_limit == 256 * 1024
 
 
 def test_v1_admission_regression_is_retained(tmp_path: Path) -> None:

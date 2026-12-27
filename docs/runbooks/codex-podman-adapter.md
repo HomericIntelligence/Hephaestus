@@ -223,10 +223,18 @@ host and it does not remove an existing installation.
 Use an absolute, owner-only install root outside any repository worktree. The
 release evidence commands use:
 
-```text
+```bash
 CODEX_ADAPTER_INSTALL_ROOT=/Users/ci-runner/hephaestus-isolation-adapter
-CODEX_ADAPTER_RELEASE_MANIFEST=$CODEX_ADAPTER_INSTALL_ROOT/release-manifest.json
+RELEASE_ASSETS="$PWD/build/release-assets"
+CODEX_ADAPTER_RELEASE_MANIFEST="$RELEASE_ASSETS/release-manifest.json"
 ```
+
+The base install root and every child install root must be absent before the
+clean-host gate. Use `$CODEX_ADAPTER_INSTALL_ROOT/criterion-1` through
+`$CODEX_ADAPTER_INSTALL_ROOT/criterion-7` for the seven workflow criteria.
+Keep `$RELEASE_ASSETS` outside every install root. Do not move the manifest or
+another release asset into an install root. Do not delete an install root to
+make a criterion start.
 
 The adapter owns one rootless AppleHV machine named
 `hephaestus-isolation-<release-digest>`. The machine uses 4 CPUs, 8192 MiB of
@@ -235,49 +243,135 @@ change the operator default Podman connection. The runtime container uses only
 the internal Podman network. The relay container also uses a separate egress
 network.
 
-### Install and activation output
+### Build the signed release on a separate macOS build host
 
-Build the signed release only after measuring every identity. The builder
-rejects any remaining placeholder. The operator supplies the configured
-signer and the explicit HTTPS relay endpoint; no example value in this runbook
-is a substitute for real evidence.
+Use a macOS build host that is separate from the clean evidence runner. Obtain
+the locked Podman installer, the matching AppleHV machine image, and the Linux
+ARM64 Codex artifact. Measure the base-image digest and the Podman package
+signing identity. Select an explicit signer. Keep each input in `build/` and
+do not use a placeholder as a measured value.
+
+Set these variables to the measured values for the candidate release:
 
 ```bash
-uv run python scripts/build_codex_adapter_release.py \
+RELEASE_TAG=<vX.Y.Z>
+RELEASE_ID=<release-identifier>
+SOURCE_SHA="$(git rev-parse HEAD)"
+CODEX_BINARY=<absolute-path-to-the-linux-arm64-codex-artifact>
+CODEX_RELEASE_TAG=<codex-upstream-release-tag>
+CODEX_RELAY_ENDPOINT=<approved-https-relay-endpoint>
+BASE_IMAGE_DIGEST=<measured-base-image-digest>
+PODMAN_SIGNING_IDENTITY=<measured-package-signing-identity>
+RELEASE_SIGNER=<absolute-path-to-the-signer>
+```
+
+Build every release asset and save the builder summary:
+
+```bash
+uv run --locked python scripts/build_codex_adapter_release.py \
   --repo-root . \
   --output-root build/codex-adapter-release \
-  --release-id codex-adapter-3062 \
-  --source-revision "$(git rev-parse HEAD)" \
+  --release-id "$RELEASE_ID" \
+  --source-revision "$SOURCE_SHA" \
   --supported-build "$(sw_vers -buildVersion)" \
-  --codex-binary /usr/local/bin/codex \
-  --codex-release-tag rust-vX.Y.Z \
-  --relay-endpoint https://api.openai.com/v1 \
-  --base-image-digest <digest-from-the-pinned-Containerfile> \
-  --podman-signing-identity <observed-package-signing-identity> \
-  --signer /absolute/path/to/signer
+  --codex-binary "$CODEX_BINARY" \
+  --codex-release-tag "$CODEX_RELEASE_TAG" \
+  --relay-endpoint "$CODEX_RELAY_ENDPOINT" \
+  --base-image-digest "$BASE_IMAGE_DIGEST" \
+  --podman-signing-identity "$PODMAN_SIGNING_IDENTITY" \
+  --podman-installer build/codex-adapter-inputs/podman-installer-macos-arm64.pkg \
+  --machine-image build/codex-adapter-inputs/podman-machine.aarch64.applehv.raw.zst \
+  --signer "$RELEASE_SIGNER" \
+  | tee build/codex-adapter-release-summary.json
+
+python3 -c 'import json, sys; summary = json.load(sys.stdin); assert summary["signature_status"] == "signed"' \
+  < build/codex-adapter-release-summary.json
 ```
 
-The output is confined under `build/codex-adapter-release`. The manifest,
-OCI archive, checksums, SBOM, and provenance carry those measured identities.
-If no explicit signer is supplied, the builder records unsigned status and
-must not be used as signed-release evidence.
+Stop if the summary is not signed. The output directory contains the bound
+release catalog, signed manifest, adapter wheel, OCI archive, SBOM,
+provenance, checksums, Codex artifact, Podman installer, and machine image.
+The manifest and checksum records bind every released asset. Run the focused
+release-artifact tests before publication.
 
-After a signed release, download the release assets and call the installer:
+### Create, upload, and publish the signed release
+
+Use the manual-tag recovery path in [RELEASING](../RELEASING.md). The tag must
+be a signed `vX.Y.Z` tag for `$SOURCE_SHA`. Stop if the tag or release already
+exists. Do not retag another commit and do not replace an existing release.
+
+Create and push the signed tag, create a draft with the source-SHA marker, and
+upload every adapter asset while the release is still a draft:
 
 ```bash
-gh release download "$RELEASE_TAG" --pattern "$RELEASE_MANIFEST" --dir "$CODEX_ADAPTER_INSTALL_ROOT"
-hephaestus-install-agent-isolation-adapter install \
-  --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST" \
-  --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+git tag -s "$RELEASE_TAG" "$SOURCE_SHA" -m "Release $RELEASE_TAG"
+git push origin "$RELEASE_TAG"
+gh release create "$RELEASE_TAG" \
+  --draft \
+  --title "$RELEASE_TAG" \
+  --notes "<!-- hephaestus-source-sha:$SOURCE_SHA -->"
+gh release upload "$RELEASE_TAG" build/codex-adapter-release/* --clobber
+gh release view "$RELEASE_TAG" --json isDraft,body,assets
 ```
 
-The activation output names the release ID, the candidate machine, the loaded
-OCI digest, the Podman ownership class, and the deployment-lock path. Record
-that output verbatim under `build/evidence/codex-adapter-3062/`. Do not edit it.
-If Podman is absent, the installer verifies the locked official package and
-asks for explicit operator consent before privileged installation. If Podman
-is already present, the installer records it as operator-owned and does not
-change or remove it.
+Confirm that the release is a draft, that its body contains the exact source
+marker, and that every builder output asset is present. Dispatch the Release
+workflow for the same tag. The workflow publishes the existing draft after its
+checks pass:
+
+```bash
+gh workflow run release.yml -f tag="$RELEASE_TAG"
+gh run list --workflow release.yml --event workflow_dispatch \
+  --branch "$RELEASE_TAG" --limit 1
+```
+
+Watch the selected run to completion. Confirm publication and the immutable
+source marker before evidence dispatch:
+
+```bash
+gh release view "$RELEASE_TAG" --json isDraft,isImmutable,body,assets,url
+```
+
+Do not add or replace an asset after immutable publication. If an asset is
+absent or wrong, stop and make a new release.
+
+### Stage external assets on the clean evidence runner
+
+Reimage and enroll the evidence runner as described below. Configure the
+`CODEX_AUTH_JSON` secret with real provider authentication and the
+`CODEX_ADAPTER_FIXTURE_GH_TOKEN` secret with release-read access and the
+required issue, content, and pull-request access to the fixture repository.
+The workflow materializes the Codex authentication only after
+`clean-preflight`. It removes that temporary authentication directory after
+the evidence steps. It never writes either secret to an evidence artifact.
+
+Download the published assets into a directory outside every install root:
+
+```bash
+mkdir -p "$RELEASE_ASSETS"
+gh release download "$RELEASE_TAG" --dir "$RELEASE_ASSETS" --clobber
+uv run --locked pytest tests/integration/test_codex_adapter_package_artifact.py \
+  --require-codex-podman-host \
+  --codex-adapter-release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST" \
+  --override-ini="addopts=" -v --strict-markers
+```
+
+For a direct installer check, supply the same external asset directory to the
+production CLI. Use a fresh child root:
+
+```bash
+uv run --locked hephaestus-install-agent-isolation-adapter install \
+  --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST" \
+  --release-assets "$RELEASE_ASSETS" \
+  --install-root "$CODEX_ADAPTER_INSTALL_ROOT/criterion-1"
+```
+
+The activation output names the release ID, candidate machine, loaded OCI
+digest, Podman ownership class, and deployment-lock path. Record the output
+unchanged under `build/evidence/codex-adapter-3062/`. If Podman is absent, the
+installer verifies the locked official package and asks for explicit operator
+consent before privileged installation. If Podman is present, the installer
+records it as operator-owned and does not change or remove it.
 
 ### Diagnostics
 
@@ -292,9 +386,13 @@ the report with the evidence.
 
 ### Upgrade, rollback, and removal
 
+Set `NEW_RELEASE_MANIFEST` and `NEW_RELEASE_ASSETS` to the new signed manifest
+and its external asset directory before an upgrade.
+
 ```bash
 hephaestus-install-agent-isolation-adapter upgrade \
   --release-manifest "$NEW_RELEASE_MANIFEST" \
+  --release-assets "$NEW_RELEASE_ASSETS" \
   --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
 hephaestus-install-agent-isolation-adapter rollback \
   --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
@@ -339,12 +437,71 @@ whose reimage and enrollment are complete. Remove the label before any manual
 maintenance. Do not add the label to a hosted runner. The workflow cannot run
 on public Ubuntu runners.
 
-### Evidence artifacts
+### Dispatch the real-host workflow
+
+Set the fixture repository to the absolute path of a linked Git worktree on
+the evidence runner. Its `origin` remote must name the fixture GitHub
+repository. Set the fixture issue to the approved plan-implement-review
+fixture. Dispatch only after the signed release is published and the runner is
+online with the sole custom label `hephaestus-isolation-realhost`:
+
+```bash
+RELEASE_MANIFEST=release-manifest.json
+FIXTURE_REPOSITORY=<absolute-path-to-the-fixture-worktree>
+FIXTURE_ISSUE=<approved-fixture-issue-number>
+
+gh workflow run codex-adapter-real-host.yml --ref "$RELEASE_TAG" \
+  -f release_tag="$RELEASE_TAG" \
+  -f release_manifest="$RELEASE_MANIFEST" \
+  -f install_root="$CODEX_ADAPTER_INSTALL_ROOT" \
+  -f fixture_repository="$FIXTURE_REPOSITORY" \
+  -f fixture_issue="$FIXTURE_ISSUE"
+RUN_ID="$(gh run list --workflow codex-adapter-real-host.yml \
+  --event workflow_dispatch --branch "$RELEASE_TAG" --limit 1 \
+  --json databaseId --jq '.[0].databaseId')"
+gh run watch "$RUN_ID" --exit-status
+```
+
+The workflow downloads the release assets to `build/release-assets`. Each
+criterion uses a different child of the supplied base install root. The
+production installer receives `--release-assets` from the integration test or
+end-to-end driver. Between criteria, the installer `remove` command removes
+only release-owned resources from the completed criterion. No workflow step
+deletes an install root.
+
+### Download artifacts and record observed evidence
+
+Download the immutable artifacts and the complete run log without changing
+their contents:
+
+```bash
+EVIDENCE_ROOT="build/evidence/codex-adapter-3062/workflow-$RUN_ID"
+gh run download "$RUN_ID" --dir "$EVIDENCE_ROOT"
+gh run view "$RUN_ID" --log > "$EVIDENCE_ROOT/workflow.log"
+gh run view "$RUN_ID" --json url,databaseId,headSha,conclusion
+shasum -a 256 "$CODEX_ADAPTER_RELEASE_MANIFEST"
+```
+
+Record only values that these sources and the release metadata contain:
+
+- Release tag, source SHA, signed-manifest digest, and release URL.
+- Workflow URL, run ID, source SHA, and conclusion.
+- Runner name and the `hephaestus-isolation-realhost` label.
+- macOS product version and build from the preflight `sw_vers` output.
+- Each criterion command and its observed test outcome.
+- Deployment-lock path and digest, artifact identities, and session identities
+  from the end-to-end records.
+- Plan, implementation, review, accepted-remediation resume, and publication
+  receipts from the end-to-end records. Publication evidence includes the
+  observed pull-request URL and head identity.
+- Every failure, skip, or incomplete criterion. A missing required receipt is
+  a failed evidence run, not a successful result with omitted evidence.
 
 The `clean-preflight` job uploads the host identity attestation. It records the
-runner name, hostname, machine architecture, and a digest of the hardware
-serial. It does not record the raw serial. The `real-host-evidence` jobs upload
-the unmodified command output, artifact identities, session identities, and
-publication receipts from `build/evidence/codex-adapter-3062/`. The end-to-end
-runner writes those records through `scripts/codex_adapter_e2e_3062.py`. Do not
-create or commit a synthetic evidence log.
+runner name, hostname, architecture, and a digest of the hardware serial. It
+does not record the raw serial. The `real-host-evidence` job uploads the
+unmodified command output and end-to-end records from
+`build/evidence/codex-adapter-3062/`. Keep the downloaded artifacts unchanged.
+Do not create or commit a synthetic evidence log. Do not claim a real-host run,
+a signed release, a session identity, or a publication link until the matching
+observed record exists.

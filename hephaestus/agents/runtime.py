@@ -3363,9 +3363,9 @@ def _verify_codex_implementation_executable(
 
 
 def _populate_codex_implementation_profile(  # noqa: C901
-    request: CodexIsolationRequestV1 | IsolationRequestV3,
+    request: CodexIsolationRequestV1 | CodexIsolationRequestV2 | IsolationRequestV3,
 ) -> Path:
-    """Create the private profile after the adapter prepares its guest."""
+    """Create the private profile for one isolated implementation request."""
     profile = Path(request.private_profile_path)
     source_home = Path(_codex_child_env()["CODEX_HOME"])
     source = source_home / CODEX_ATHENA_CACHE_RELATIVE_PATH / CODEX_ATHENA_VERSION

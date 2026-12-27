@@ -12,6 +12,7 @@ hermetic tests exercise the whole sequence without a real host.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import platform
 import re
@@ -36,6 +37,29 @@ DIGEST_RE = re.compile(r"(sha256:)?([0-9a-f]{64})\b")
 SESSION_RE = re.compile(r"session[=: ]([0-9a-fA-F-]{36})\b")
 PUBLICATION_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 
+
+def _queue_step(executable: str, *stage_args: str) -> tuple[str, ...]:
+    """Return one local queue invocation bound to the installed adapter."""
+    return (
+        executable,
+        "--issues",
+        "{fixture_issue}",
+        *stage_args,
+        "--max-workers",
+        "1",
+        "--agent",
+        "codex",
+        "--codex-isolation-adapter",
+        "podman-applehv",
+        "--codex-isolation-deployment-lock",
+        "{deployment_lock}",
+        "--codex-isolation-deployment-lock-sha256",
+        "{deployment_lock_sha256}",
+        "--no-learn",
+        "--json",
+    )
+
+
 STEP_TEMPLATES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "install",
@@ -44,60 +68,32 @@ STEP_TEMPLATES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "install",
             "--release-manifest",
             "{manifest}",
+            "--release-assets",
+            "{release_assets}",
             "--install-root",
             "{install_root}",
         ),
     ),
-    (
-        "plan",
-        (
-            "opencode",
-            "run",
-            "--agent",
-            "codex",
-            "--prompt",
-            "Plan issue {fixture_issue} in {fixture_repository}",
-        ),
-    ),
+    ("plan", _queue_step("hephaestus-plan-issues")),
     (
         "implementation",
-        (
-            "opencode",
-            "run",
-            "--agent",
-            "codex",
-            "--prompt",
-            "Implement the approved plan for issue {fixture_issue} in {fixture_repository}",
-        ),
+        _queue_step("hephaestus-automation-loop", "--stages", "implementation"),
     ),
-    (
-        "review",
-        (
-            "opencode",
-            "run",
-            "--agent",
-            "codex",
-            "--prompt",
-            "Review the implementation for issue {fixture_issue} in {fixture_repository}",
-        ),
-    ),
+    ("review", _queue_step("hephaestus-review-prs")),
     (
         "accepted-remediation-resume",
-        (
-            "opencode",
-            "run",
-            "--agent",
-            "codex",
-            "--session",
-            "{session_id}",
-            "--resume",
-            "--prompt",
-            "Address the accepted review remediation for issue {fixture_issue}",
-        ),
+        _queue_step("hephaestus-automation-loop", "--stages", "implementation"),
     ),
     (
         "publication-receipts",
-        ("git", "-C", "{fixture_repository}", "log", "-1", "--format=%H"),
+        (
+            "gh",
+            "pr",
+            "view",
+            "{publication_url}",
+            "--json",
+            "url,number,state,headRefOid",
+        ),
     ),
     (
         "cleanup",
@@ -110,7 +106,19 @@ STEP_TEMPLATES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
 )
 
-REQUIRED_STEP_NAMES = frozenset({"install", "cleanup"})
+RECEIPT_STEP_NAMES = frozenset(
+    {"plan", "implementation", "review", "accepted-remediation-resume", "publication-receipts"}
+)
+SESSION_RECEIPT_STEP_NAMES = frozenset({"implementation", "accepted-remediation-resume"})
+REQUIRED_STEP_NAMES = frozenset({"install", "cleanup", *RECEIPT_STEP_NAMES})
+QUEUE_EXECUTABLES = frozenset(
+    {
+        "hephaestus-automation-loop",
+        "hephaestus-plan-issues",
+        "hephaestus-implement-issues",
+        "hephaestus-review-prs",
+    }
+)
 
 
 class EvidenceError(RuntimeError):
@@ -210,6 +218,26 @@ class StepRecord:
         }
 
 
+def _required_receipt_missing(
+    step: StepRecord,
+    prior_steps: Sequence[StepRecord],
+    observed_output: str,
+) -> bool:
+    """Return whether a successful command lacks its required observed receipt."""
+    if step.name not in RECEIPT_STEP_NAMES:
+        return False
+    if not observed_output.strip():
+        return True
+    if step.name == "publication-receipts" and step.publication_receipt is None:
+        return True
+    if step.name in SESSION_RECEIPT_STEP_NAMES and step.session_identity is None:
+        return True
+    if step.name == "accepted-remediation-resume":
+        implementation = next(item for item in prior_steps if item.name == "implementation")
+        return step.session_identity != implementation.session_identity
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class WorkflowReport:
     """Result of one evidence run."""
@@ -270,6 +298,21 @@ def validate_evidence_root(evidence_root: Path, repo_root: Path) -> Path:
     return resolved
 
 
+def _installed_deployment_lock(install_root: Path) -> tuple[str, str]:
+    """Return the active deployment-lock path and its measured SHA-256."""
+    active_path = install_root / "state" / "active.json"
+    try:
+        active = json.loads(active_path.read_text(encoding="utf-8"))
+        release_root = Path(active["release_directory"])
+        lock_path = release_root / "deployment-lock-v2.json"
+        if not release_root.is_absolute() or lock_path.is_symlink() or not lock_path.is_file():
+            raise EvidenceError("active deployment lock is unavailable")
+        lock_bytes = lock_path.read_bytes()
+    except (KeyError, TypeError, OSError, json.JSONDecodeError) as exc:
+        raise EvidenceError("active deployment lock is unavailable") from exc
+    return str(lock_path), hashlib.sha256(lock_bytes).hexdigest()
+
+
 def load_step_templates(step_file: Path | None) -> tuple[StepTemplate, ...]:
     """Load an operator-supplied step list or the documented workflow."""
     if step_file is None:
@@ -293,7 +336,7 @@ def load_step_templates(step_file: Path | None) -> tuple[StepTemplate, ...]:
         names.add(name)
         templates.append(StepTemplate(name, tuple(argv)))
     if not REQUIRED_STEP_NAMES.issubset(names):
-        raise EvidenceError("step file must include install and cleanup")
+        raise EvidenceError("step file must include all required evidence steps")
     return tuple(templates)
 
 
@@ -475,6 +518,7 @@ def run_workflow(
     templates = load_step_templates(steps_file)
     values: dict[str, str] = {
         "manifest": str(manifest),
+        "release_assets": str(manifest.parent),
         "install_root": str(install_root),
         "fixture_repository": str(fixture_repository),
         "fixture_issue": str(fixture_issue),
@@ -482,23 +526,43 @@ def run_workflow(
     records: list[StepRecord] = []
     failure: dict[str, Any] | None = None
     for template in templates:
-        argv = render_step_argv(template.argv, values)
-        result = command_runner(argv, cwd=repo_root, timeout=timeout)
+        if template.name == "publication-receipts" and "publication_url" not in values:
+            failure = {"step": template.name, "error": "missing-required-receipt"}
+            break
+        try:
+            argv = render_step_argv(template.argv, values)
+        except EvidenceError as exc:
+            failure = {"step": template.name, "error": str(exc)}
+            break
+        cwd = fixture_repository if argv[0] in QUEUE_EXECUTABLES else repo_root
+        result = command_runner(argv, cwd=cwd, timeout=timeout)
+        observed_output = f"{result.stdout}\n{result.stderr}"
         record = StepRecord(
             name=template.name,
             argv=argv,
             returncode=result.returncode,
             stdout=result.stdout,
             stderr=result.stderr,
-            artifact_identities=extract_artifact_identities(result.stdout),
-            session_identity=extract_session_id(result.stdout),
-            publication_receipt=extract_publication_receipt(result.stdout),
+            artifact_identities=extract_artifact_identities(observed_output),
+            session_identity=extract_session_id(observed_output),
+            publication_receipt=extract_publication_receipt(observed_output),
         )
         records.append(record)
-        if record.session_identity:
-            values["session_id"] = record.session_identity
+        if record.publication_receipt:
+            values["publication_url"] = record.publication_receipt
         if result.returncode != 0:
             failure = {"step": template.name, "returncode": result.returncode}
+            break
+        if template.name == "install":
+            try:
+                lock_path, lock_digest = _installed_deployment_lock(install_root)
+            except EvidenceError as exc:
+                failure = {"step": template.name, "error": str(exc)}
+                break
+            values["deployment_lock"] = lock_path
+            values["deployment_lock_sha256"] = lock_digest
+        if _required_receipt_missing(record, records, observed_output):
+            failure = {"step": template.name, "error": "missing-required-receipt"}
             break
 
     if failure is not None:
@@ -507,19 +571,19 @@ def run_workflow(
                 record.name == template.name for record in records
             ):
                 continue
-            result = command_runner(
-                render_step_argv(template.argv, values), cwd=repo_root, timeout=timeout
-            )
+            argv = render_step_argv(template.argv, values)
+            result = command_runner(argv, cwd=repo_root, timeout=timeout)
+            observed_output = f"{result.stdout}\n{result.stderr}"
             records.append(
                 StepRecord(
                     name=template.name,
-                    argv=render_step_argv(template.argv, values),
+                    argv=argv,
                     returncode=result.returncode,
                     stdout=result.stdout,
                     stderr=result.stderr,
-                    artifact_identities=extract_artifact_identities(result.stdout),
-                    session_identity=extract_session_id(result.stdout),
-                    publication_receipt=extract_publication_receipt(result.stdout),
+                    artifact_identities=extract_artifact_identities(observed_output),
+                    session_identity=extract_session_id(observed_output),
+                    publication_receipt=extract_publication_receipt(observed_output),
                 )
             )
 

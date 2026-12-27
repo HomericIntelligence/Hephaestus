@@ -58,6 +58,43 @@ def test_release_artifact_digests_match_manifest(
     assert _sha256(codex_adapter_artifact_paths["oci"]) == manifest["oci_archive_sha256"]
 
 
+def test_release_bundle_contains_bound_catalog_and_all_payloads(
+    codex_adapter_release_manifest: Path,
+) -> None:
+    """The published bundle contains every locked payload and non-recursive digest record."""
+    root = codex_adapter_release_manifest.parent
+    manifest = _manifest(codex_adapter_release_manifest)
+    catalog_path = root / "release-catalog.json"
+    catalog = _manifest(catalog_path)
+    assert _sha256(catalog_path) == manifest["catalog_sha256"]
+    assert "PLACEHOLDER" not in catalog_path.read_text(encoding="utf-8")
+
+    payload_digests = {
+        manifest["adapter_wheel_asset"]: manifest["adapter_wheel_sha256"],
+        manifest["oci_archive_asset"]: manifest["oci_archive_sha256"],
+        manifest["sbom_asset"]: manifest["sbom_sha256"],
+        catalog["podman"]["installer_asset"]: manifest["podman_installer_sha256"],
+        catalog["machine_image"]["asset"]: manifest["machine_image_sha256"],
+        catalog["codex"]["artifact_asset"]: manifest["codex_artifact_sha256"],
+        "release-catalog.json": manifest["catalog_sha256"],
+    }
+    for name, digest in payload_digests.items():
+        assert _sha256(root / name) == digest
+
+    provenance = _manifest(root / manifest["provenance_asset"])
+    provenance_names = {record["name"] for record in provenance["artifacts"]}
+    assert provenance_names == set(payload_digests)
+    checksum_lines = (root / manifest["checksums_asset"]).read_text(encoding="utf-8").splitlines()
+    checksums = {
+        (parts := line.split("  "))[2]: (parts[0], int(parts[1])) for line in checksum_lines
+    }
+    assert set(checksums) == set(payload_digests) | {manifest["provenance_asset"]}
+    for name, (digest, size) in checksums.items():
+        path = root / name
+        assert _sha256(path) == digest
+        assert path.stat().st_size == size
+
+
 def test_wheel_exposes_production_entry_points(
     codex_adapter_artifact_paths: dict[str, Path], tmp_path: Path
 ) -> None:

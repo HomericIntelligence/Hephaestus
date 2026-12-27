@@ -1289,6 +1289,123 @@ def test_codex_complete_selection_uses_adapter_on_supported_host(
     native.assert_not_called()
 
 
+def test_codex_complete_selection_uses_adapter_on_unsupported_host(
+    pool: WorkerPool, tmp_path: Path
+) -> None:
+    """An explicit macOS selection does not depend on mandatory host enforcement."""
+    job = _agent_job(
+        agent="codex",
+        cwd=tmp_path,
+        execution_request=ExecutionRequest(
+            AgentRole.IMPLEMENTER, AgentOperation.IMPLEMENT, SessionLifecycle.START_NEW
+        ),
+        codex_isolation_adapter="podman-applehv",
+        codex_isolation_deployment_lock=tmp_path / "deployment-lock.json",
+        codex_isolation_deployment_lock_sha256="a" * 64,
+    )
+    with (
+        patch(
+            "hephaestus.agents.codex_adapter_admission.host_requires_codex_isolation",
+            return_value=False,
+        ),
+        patch.object(
+            pool,
+            "_run_codex_implementation",
+            return_value=AgentRunResult("done", "", "session-3062"),
+        ) as isolated,
+        patch(f"{_WP}.run_agent_session") as native,
+    ):
+        result = pool._run_agent(job)
+
+    assert result.ok is True
+    assert result.value == "done"
+    isolated.assert_called_once()
+    native.assert_not_called()
+
+
+def test_macos_selection_uses_v2_admission_and_session(pool: WorkerPool, tmp_path: Path) -> None:
+    """The AppleHV selection loads, binds, admits, and runs the macOS V2 request."""
+    job = _agent_job(
+        agent="codex",
+        cwd=tmp_path,
+        execution_request=ExecutionRequest(
+            AgentRole.IMPLEMENTER, AgentOperation.IMPLEMENT, SessionLifecycle.START_NEW
+        ),
+        codex_isolation_adapter="podman-applehv",
+        codex_isolation_deployment_lock=tmp_path / "deployment-lock.json",
+        codex_isolation_deployment_lock_sha256="a" * 64,
+    )
+    deployment = MagicMock()
+    deployment.lock.protocol.adapter_api_version = 1
+    request = MagicMock(monotonic_deadline=time.monotonic() + 60)
+    adapter = MagicMock()
+    factory = MagicMock(return_value=adapter)
+    factory.codex_isolation_api_version = 1
+    admission = MagicMock(factory=factory)
+    boundary = MagicMock()
+    boundary.receipt.canonical_worktree = str(tmp_path.resolve())
+    boundary.receipt.fixed_environment = {}
+    expected = AgentRunResult("done", "", "session-3062")
+
+    with (
+        patch(f"{_WP}._codex_git_boundary", return_value=nullcontext(boundary)),
+        patch(f"{_WP}._codex_private_profile", return_value=tmp_path / "profiles"),
+        patch(
+            f"{_WP}.build_codex_implementation_child_env",
+            return_value={"CODEX_HOME": "/workspace/profile"},
+            create=True,
+        ),
+        patch(f"{_WP}.new_run_nonce", return_value="a" * 64, create=True),
+        patch(f"{_WP}.require_adapter_request_schema", create=True),
+        patch(
+            "hephaestus.automation.codex_adapter_macos.load_macos_v2_deployment",
+            return_value=deployment,
+        ) as load,
+        patch(
+            "hephaestus.automation.codex_adapter_macos.build_macos_v2_request",
+            return_value=request,
+        ) as build,
+        patch(
+            "hephaestus.agents.codex_adapter_admission.validate_macos_v2_admission",
+            return_value=admission,
+        ) as admit,
+        patch(
+            "hephaestus.agents.codex_adapter_admission.admit_codex_adapter",
+            side_effect=AssertionError("Linux admission must not run"),
+        ),
+        patch("hephaestus.agents.runtime._populate_codex_implementation_profile"),
+        patch(
+            "hephaestus.agents.runtime._run_admitted_macos_codex_session",
+            return_value=expected,
+        ) as run,
+        patch(f"{_WP}.stage_linux_executable") as stage_linux,
+    ):
+        result = pool._run_codex_implementation(job, tmp_path, deadline=time.monotonic() + 60)
+
+    assert result is expected
+    load.assert_called_once_with(
+        job.codex_isolation_deployment_lock,
+        job.codex_isolation_deployment_lock_sha256,
+        "podman-applehv",
+    )
+    build.assert_called_once()
+    assert build.call_args.kwargs["command"][0] == "/workspace/bin/codex"
+    assert build.call_args.kwargs["private_profile_path"].parts[-3:] == (
+        ".runs",
+        "a" * 64,
+        "profile",
+    )
+    admit.assert_called_once()
+    assert admit.call_args.kwargs["macos_v2_request"] is request
+    run.assert_called_once_with(
+        adapter=adapter,
+        request=request,
+        execution_request=job.execution_request,
+    )
+    stage_linux.assert_not_called()
+    adapter._close.assert_called_once_with()
+
+
 @pytest.mark.parametrize(
     "execution_request",
     [

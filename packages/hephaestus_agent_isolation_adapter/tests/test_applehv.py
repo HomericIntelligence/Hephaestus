@@ -19,6 +19,9 @@ _PODMAN_PREFIX = ("podman", "--connection", _MACHINE)
 
 def _request(tmp_path: Path) -> Any:
     iso = __import__("hephaestus.agents.codex_isolation", fromlist=["object"])
+    codex_artifact = tmp_path / "release" / "codex"
+    codex_artifact.parent.mkdir()
+    codex_artifact.write_bytes(b"\x7fELF" + b"test-codex" * 16)
     bindings = (
         "1" * 64,
         "2" * 64,
@@ -28,6 +31,9 @@ def _request(tmp_path: Path) -> Any:
         "5" * 64,
         ("darwin", "arm64", "applehv"),
         (4, 8192, 20),
+        str(codex_artifact.resolve()),
+        iso.canonical_sha256(codex_artifact.read_bytes()),
+        ("https://provider.example.invalid/v1/messages",),
         "6" * 64,
         "7" * 64,
     )
@@ -48,8 +54,11 @@ def _request(tmp_path: Path) -> Any:
         relay_policy_digest=bindings[5],
         supported_host=bindings[6],
         resources=bindings[7],
-        wheel_digest=bindings[8],
-        installed_tree_digest=bindings[9],
+        codex_artifact_path=bindings[8],
+        codex_artifact_digest=bindings[9],
+        relay_endpoints=bindings[10],
+        wheel_digest=bindings[11],
+        installed_tree_digest=bindings[12],
         binding_digest=iso.canonical_sha256(bindings),
         command=command,
         command_digest=iso.canonical_sha256(command),
@@ -77,7 +86,9 @@ class FakeSeams:
         self.commands: list[tuple[str, ...]] = []
         self.stdin_frames: list[bytes | None] = []
         self.auth_reads: list[str] = []
+        self.auth_payload = b'{"tokens":{"access_token":"not-a-real-credential"}}'
         self.written: list[str] = []
+        self.staged: list[tuple[str, str, str, str]] = []
         self.removed: list[str] = []
         self._fail_network_creates = False
 
@@ -97,10 +108,20 @@ class FakeSeams:
 
     def read_auth(self, path: str) -> bytes:
         self.auth_reads.append(path)
-        return b"not-a-real-credential"
+        return self.auth_payload
 
     def write_guest(self, path: str) -> None:
         self.written.append(path)
+
+    def stage_guest(self, guest: str, request: Any) -> None:
+        self.staged.append(
+            (
+                guest,
+                request.codex_artifact_path,
+                request.worktree_path,
+                request.private_profile_path,
+            )
+        )
 
     def remove_guest(self, path: str) -> None:
         self.removed.append(path)
@@ -111,6 +132,7 @@ def _adapter(seams: FakeSeams) -> AppleHvIsolationAdapter:
         runner=seams.run,
         read_auth=seams.read_auth,
         write_guest=seams.write_guest,
+        stage_guest=seams.stage_guest,
         remove_guest=seams.remove_guest,
         clock=lambda: 100.0,
     )
@@ -133,6 +155,14 @@ def test_prepare_uses_two_networks_nonce_ownership_and_no_host_mounts(
     runtime = next(
         c for c in seams.commands if c[:5] == (*_PODMAN_PREFIX, "run", "-d") and "runtime" in c
     )
+    assert seams.staged == [
+        (
+            f"/tmp/hephaestus-isolation-{_NONCE[:24]}",
+            request.codex_artifact_path,
+            request.worktree_path,
+            request.private_profile_path,
+        )
+    ]
     relay = next(
         c for c in seams.commands if c[:5] == (*_PODMAN_PREFIX, "run", "-d") and "relay" in c
     )
@@ -147,6 +177,15 @@ def test_prepare_uses_two_networks_nonce_ownership_and_no_host_mounts(
     assert "--security-opt=no-new-privileges" in runtime
     assert f"sha256:{request.oci_archive_digest}" in runtime
     assert f"sha256:{request.oci_archive_digest}" in relay
+    relay_nonce = f"CODEX_RELAY_NONCE={request.run_nonce}"
+    relay_endpoint = f"CODEX_RELAY_ENDPOINT={request.relay_endpoints[0]}"
+    assert relay_nonce in " ".join(relay)
+    assert relay_endpoint in " ".join(relay)
+    assert relay[-1] == "relay"
+    assert runtime[-1] == "runtime"
+    environment = " ".join(runtime)
+    for name, value in request.environment:
+        assert f"{name}={value}" in environment
     assert all(c[:3] == _PODMAN_PREFIX for c in seams.commands)
     for command in seams.commands:
         joined = " ".join(command)
@@ -154,9 +193,9 @@ def test_prepare_uses_two_networks_nonce_ownership_and_no_host_mounts(
         assert "--cap-add" not in joined
         assert str(tmp_path) not in joined
         assert "registry.invalid" not in joined
-    for command in seams.commands:
-        if command[:5] == (*_PODMAN_PREFIX, "run", "-d"):
-            assert "--workdir /workspace" in " ".join(command)
+    assert "--workdir /workspace/worktree" in " ".join(runtime)
+    assert "--workdir /opt/hephaestus-isolation" in " ".join(relay)
+    assert not any(part.startswith("--mount") for part in relay)
     assert all(_NONCE[:24] in " ".join(c) for c in seams.commands if "run" in c)
     assert seams.written == [f"/tmp/hephaestus-isolation-{_NONCE[:24]}"]
     assert prepared.machine_identity == request.machine_identity
@@ -197,21 +236,63 @@ def test_invoke_transfers_auth_to_relay_only_and_returns_v2_evidence(
 
     assert seams.auth_reads == ["/auth/temporary.json"]
     relay_exec = seams.commands.index(
-        (*_PODMAN_PREFIX, "exec", "-i", f"codex-relay-{_NONCE[:24]}", "relay", "--receive-auth")
+        (
+            *_PODMAN_PREFIX,
+            "exec",
+            "-i",
+            f"codex-relay-{_NONCE[:24]}",
+            "python3",
+            "-m",
+            "agent_isolation_adapter.container_relay",
+            "relay",
+            "--receive-auth",
+        )
     )
-    assert seams.stdin_frames[relay_exec] == b"not-a-real-credential"
-    runtime_exec = next(c for c in seams.commands if c[3] == "exec" and "-i" not in c)
+    import json
+
+    credential_frame = json.loads(seams.stdin_frames[relay_exec] or b"{}")
+    assert credential_frame == {
+        "credential": "not-a-real-credential",
+        "nonce": prepared.invocation_token,
+    }
+    runtime_exec_index = next(
+        index
+        for index, command in enumerate(seams.commands)
+        if command[3:5] == ("exec", "-i") and f"codex-runtime-{_NONCE[:24]}" in command
+    )
+    runtime_exec = seams.commands[runtime_exec_index]
     assert runtime_exec[-1] == "bound prompt"
+    assert seams.stdin_frames[runtime_exec_index] == request.prompt.encode("utf-8")
     assert all(c[:3] == _PODMAN_PREFIX for c in seams.commands)
     assert "not-a-real-credential" not in " ".join(" ".join(c) for c in seams.commands)
     api_v2.validate_result_v2(request, prepared, result)
     assert result.output == "completed output"
     assert result.exit_status == 0
     assert result.adapter_identity == "podman-applehv"
-    assert result.executable_digest == request.wheel_digest
+    assert result.executable_digest == request.codex_artifact_digest
     assert result.policy_digest == request.binding_digest
     assert not result.term_sent and not result.kill_sent
     assert result.term_timestamp == 0.0 and result.kill_timestamp == 0.0
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [b"not-json", b"{}", b'{"tokens":{"access_token":"two words"}}'],
+    ids=["invalid-json", "missing-token", "unsafe-token"],
+)
+def test_invoke_rejects_invalid_authentication_before_relay_exec(
+    tmp_path: Path, auth: bytes
+) -> None:
+    """An invalid auth document cannot start a relay or runtime exec call."""
+    seams = FakeSeams()
+    seams.auth_payload = auth
+    adapter = _adapter(seams)
+    prepared = adapter.prepare(_request(tmp_path))
+
+    with pytest.raises(AppleHvAdapterError, match="initialization"):
+        adapter.invoke(prepared, "/auth/temporary.json")
+
+    assert not any(command[3] == "exec" for command in seams.commands)
 
 
 def test_destroy_is_idempotent_and_removes_guest_directory(tmp_path: Path) -> None:
@@ -237,7 +318,7 @@ def test_invoke_caps_output_and_terminates_on_timeout(tmp_path: Path) -> None:
     def timeout_run(
         args: tuple[str, ...], *, timeout: float, stdin_data: bytes | None = None
     ) -> Any:
-        if args[3] == "exec" and "-i" not in args:
+        if args[3:5] == ("exec", "-i") and f"codex-runtime-{_NONCE[:24]}" in args:
             timeouts.append(timeout)
             raise subprocess.TimeoutExpired(args, 1.0)
         return seams.run(args, timeout=timeout)
@@ -247,6 +328,7 @@ def test_invoke_caps_output_and_terminates_on_timeout(tmp_path: Path) -> None:
         runner=timeout_run,
         read_auth=seams.read_auth,
         write_guest=seams.write_guest,
+        stage_guest=seams.stage_guest,
         remove_guest=seams.remove_guest,
         clock=lambda: 100.0,
     )
@@ -293,3 +375,40 @@ def test_default_guest_seams_stage_and_remove_only_owned_paths() -> None:
 
     with pytest.raises(AppleHvAdapterError):
         _stage_guest_directory("/tmp/unrelated-guest")
+
+
+def test_guest_staging_copies_the_locked_artifact_and_allowed_snapshots(
+    tmp_path: Path,
+) -> None:
+    """Guest staging verifies the artifact and never follows source symlinks."""
+    import hashlib
+    import tempfile
+
+    from agent_isolation_adapter.applehv import _stage_guest_directory, _stage_guest_inputs
+
+    request = _request(tmp_path)
+    worktree = Path(request.worktree_path)
+    profile = Path(request.private_profile_path)
+    worktree.mkdir()
+    profile.mkdir()
+    (worktree / "change.py").write_text("print('bound')\n", encoding="utf-8")
+    (profile / "config.toml").write_text("model = 'bound'\n", encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix="hephaestus-isolation-", dir="/tmp") as root:
+        guest = str(Path(root) / "guest")
+        _stage_guest_directory(guest)
+        _stage_guest_inputs(guest, request)
+        staged = Path(guest)
+        executable = staged / "bin" / "codex"
+        assert executable.stat().st_mode & 0o777 == 0o500
+        assert hashlib.sha256(executable.read_bytes()).hexdigest() == (
+            request.codex_artifact_digest
+        )
+        assert (staged / "worktree" / "change.py").read_text(encoding="utf-8") == (
+            "print('bound')\n"
+        )
+        assert (staged / "worktree" / "change.py").stat().st_mode & 0o777 == 0o600
+        assert (staged / "profile" / "config.toml").stat().st_mode & 0o777 == 0o400
+
+        (worktree / "escape").symlink_to(tmp_path / "release" / "codex")
+        with pytest.raises(AppleHvAdapterError, match="initialization"):
+            _stage_guest_inputs(guest, request)

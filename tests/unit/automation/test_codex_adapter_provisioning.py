@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -28,9 +29,12 @@ from hephaestus.automation.codex_adapter_distribution import (
     PodmanPaths,
     PodmanProvisioningError,
     PodmanSeams,
+    ReleaseCatalog,
+    ReleaseManifest,
     canonical_json,
     classify_podman_ownership,
     create_candidate_machine,
+    default_podman_seams,
     install_locked_package,
     observe_podman_state,
     remove_incomplete_candidate,
@@ -190,6 +194,12 @@ class FakeSeams:
         self.files.discard(path)
         self.contents.pop(path, None)
 
+    def copy_file(self, source: Path, destination: Path) -> None:
+        self.write_bytes(destination, self.contents[source])
+
+    def make_directory(self, path: Path) -> None:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+
     def seams(self) -> PodmanSeams:
         return PodmanSeams(
             run=self.run,
@@ -198,6 +208,8 @@ class FakeSeams:
             exists=self.exists,
             write_bytes=self.write_bytes,
             remove=self.remove,
+            copy_file=self.copy_file,
+            make_directory=self.make_directory,
         )
 
     def privileged_commands(self) -> list[list[str]]:
@@ -866,3 +878,227 @@ def test_operator_owned_state_is_byte_identical_after_recovery(tmp_path: Path) -
     assert fake.privileged_commands() == []
     assert fake.mutating_machine_commands() == []
     assert fake.removed == []
+
+
+def _external_bundle(root: Path) -> tuple[ReleaseCatalog, ReleaseManifest, dict[str, bytes]]:
+    """Write one complete bound release bundle below an external directory."""
+    payloads = {
+        "podman-installer-macos-arm64.pkg": b"external-podman",
+        "podman-machine.aarch64.applehv.raw.zst": b"external-machine",
+        "codex-aarch64-unknown-linux-musl": b"external-codex",
+        "adapter.whl": b"external-wheel",
+        "adapter-oci.tar.zst": b"external-oci",
+        "adapter-sbom.json": b"external-sbom",
+        "adapter-provenance.json": b"external-provenance",
+        "checksums.txt": b"external-checksums",
+    }
+    raw = _catalog_dict()
+    raw["podman"]["installer_sha256"] = hashlib.sha256(
+        payloads["podman-installer-macos-arm64.pkg"]
+    ).hexdigest()
+    raw["machine_image"]["sha256"] = hashlib.sha256(
+        payloads["podman-machine.aarch64.applehv.raw.zst"]
+    ).hexdigest()
+    raw["oci"].update(
+        {
+            "archive_asset": "adapter-oci.tar.zst",
+            "archive_sha256": hashlib.sha256(payloads["adapter-oci.tar.zst"]).hexdigest(),
+            "base_image_ref": "docker.io/library/alpine",
+            "base_image_digest": "2" * 64,
+        }
+    )
+    raw["codex"].update(
+        {
+            "release_tag": "rust-v0.172.0",
+            "artifact_asset": "codex-aarch64-unknown-linux-musl",
+            "artifact_sha256": hashlib.sha256(
+                payloads["codex-aarch64-unknown-linux-musl"]
+            ).hexdigest(),
+        }
+    )
+    raw["relay"]["allowed_endpoints"] = ["https://provider.example/v1"]
+    raw["host"]["supported_builds"] = ["25A999"]
+    manifest_raw = _manifest_dict(raw)
+    manifest_raw.update(
+        {
+            "release_id": "release-external",
+            "source_revision": "a" * 40,
+            "catalog_sha256": hashlib.sha256(canonical_json(raw)).hexdigest(),
+            "adapter_wheel_asset": "adapter.whl",
+            "adapter_wheel_sha256": hashlib.sha256(payloads["adapter.whl"]).hexdigest(),
+            "sbom_asset": "adapter-sbom.json",
+            "sbom_sha256": hashlib.sha256(payloads["adapter-sbom.json"]).hexdigest(),
+            "provenance_asset": "adapter-provenance.json",
+            "provenance_sha256": hashlib.sha256(payloads["adapter-provenance.json"]).hexdigest(),
+            "checksums_asset": "checksums.txt",
+            "checksums_sha256": hashlib.sha256(payloads["checksums.txt"]).hexdigest(),
+            "signature": {
+                "signer_identity": "TestSigner",
+                "bundle_sha256": "3" * 64,
+                "trusted_root_sha256": "4" * 64,
+                "rekor_log_index": 7,
+            },
+        }
+    )
+    assets = {
+        **payloads,
+        "release-catalog.json": canonical_json(raw),
+        "release-manifest.json": canonical_json(manifest_raw),
+    }
+    root.mkdir()
+    for name, payload in assets.items():
+        (root / name).write_bytes(payload)
+    return ReleaseCatalog.from_mapping(raw), ReleaseManifest.from_mapping(manifest_raw), assets
+
+
+def _stage_external(
+    assets_root: Path, install_root: Path, catalog: ReleaseCatalog, manifest: ReleaseManifest
+) -> None:
+    """Stage through production filesystem seams and forbid every host command."""
+    from hephaestus.automation.codex_adapter_distribution import stage_release_assets
+
+    def no_command(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        del command, timeout
+        raise AssertionError("staging must not run a host command")
+
+    stage_release_assets(
+        assets_root,
+        catalog,
+        manifest,
+        install_root,
+        replace(default_podman_seams(), run=no_command),
+        release_manifest=assets_root / "release-manifest.json",
+    )
+
+
+def test_external_release_stages_every_asset_outside_clean_state(tmp_path: Path) -> None:
+    """Verified release bytes move into confined payload paths without creating install state."""
+    assets_root = tmp_path / "downloaded-release"
+    catalog, manifest, assets = _external_bundle(assets_root)
+    install_root = tmp_path / "clean-install-root"
+
+    _stage_external(assets_root, install_root, catalog, manifest)
+
+    release_root = install_root / "releases" / manifest.release_id
+    for name, payload in assets.items():
+        if name == catalog.podman.installer_asset:
+            target = release_root / "packages" / name
+        elif name == catalog.machine_image.asset:
+            target = install_root / "images" / name
+        else:
+            target = release_root / name
+        assert target.read_bytes() == payload
+        assert (assets_root / name).read_bytes() == payload
+    assert not (install_root / "state").exists()
+    assert not (install_root / "install-state.lock").exists()
+
+
+_EXTERNAL_ASSET_NAMES = [
+    "podman-installer-macos-arm64.pkg",
+    "podman-machine.aarch64.applehv.raw.zst",
+    "codex-aarch64-unknown-linux-musl",
+    "adapter.whl",
+    "adapter-oci.tar.zst",
+    "adapter-sbom.json",
+    "adapter-provenance.json",
+    "checksums.txt",
+    "release-catalog.json",
+    "release-manifest.json",
+]
+
+
+@pytest.mark.parametrize("asset_name", _EXTERNAL_ASSET_NAMES)
+def test_external_stage_rejects_missing_asset_before_mutation(
+    tmp_path: Path, asset_name: str
+) -> None:
+    """One missing release asset prevents all staging and install-state changes."""
+    assets_root = tmp_path / "downloaded-release"
+    catalog, manifest, _ = _external_bundle(assets_root)
+    (assets_root / asset_name).unlink()
+    install_root = tmp_path / "clean-install-root"
+
+    with pytest.raises(PodmanProvisioningError):
+        _stage_external(assets_root, install_root, catalog, manifest)
+
+    assert not install_root.exists()
+
+
+@pytest.mark.parametrize("asset_name", _EXTERNAL_ASSET_NAMES)
+def test_external_stage_rejects_wrong_asset_before_mutation(
+    tmp_path: Path, asset_name: str
+) -> None:
+    """One changed release asset prevents all staging and install-state changes."""
+    assets_root = tmp_path / "downloaded-release"
+    catalog, manifest, _ = _external_bundle(assets_root)
+    (assets_root / asset_name).write_bytes(b"tampered-release-asset")
+    install_root = tmp_path / "clean-install-root"
+
+    with pytest.raises(PodmanProvisioningError):
+        _stage_external(assets_root, install_root, catalog, manifest)
+
+    assert not install_root.exists()
+
+
+def test_external_stage_rejects_asset_name_escape(tmp_path: Path) -> None:
+    """A model bypass cannot turn an asset name into a parent traversal."""
+    assets_root = tmp_path / "downloaded-release"
+    catalog, manifest, _ = _external_bundle(assets_root)
+    catalog = replace(catalog, codex=replace(catalog.codex, artifact_asset="../escape"))
+    manifest = replace(
+        manifest,
+        catalog_sha256=hashlib.sha256(canonical_json(catalog.to_mapping())).hexdigest(),
+    )
+    install_root = tmp_path / "clean-install-root"
+
+    with pytest.raises(PodmanProvisioningError, match="asset"):
+        _stage_external(assets_root, install_root, catalog, manifest)
+
+    assert not install_root.exists()
+    assert not (tmp_path / "escape").exists()
+
+
+def test_external_stage_rejects_symlink_escape(tmp_path: Path) -> None:
+    """A released name cannot follow a symlink to bytes outside the asset directory."""
+    assets_root = tmp_path / "downloaded-release"
+    catalog, manifest, assets = _external_bundle(assets_root)
+    outside = tmp_path / "outside-podman.pkg"
+    outside.write_bytes(assets[catalog.podman.installer_asset])
+    (assets_root / catalog.podman.installer_asset).unlink()
+    (assets_root / catalog.podman.installer_asset).symlink_to(outside)
+    install_root = tmp_path / "clean-install-root"
+
+    with pytest.raises(PodmanProvisioningError, match=r"symlink|confined"):
+        _stage_external(assets_root, install_root, catalog, manifest)
+
+    assert not install_root.exists()
+
+
+def test_external_stage_rejects_symlinked_install_root(tmp_path: Path) -> None:
+    """A symlinked install root cannot redirect verified assets to another directory."""
+    assets_root = tmp_path / "downloaded-release"
+    catalog, manifest, _ = _external_bundle(assets_root)
+    actual_root = tmp_path / "actual-install-root"
+    actual_root.mkdir()
+    install_root = tmp_path / "install-root-link"
+    install_root.symlink_to(actual_root, target_is_directory=True)
+
+    with pytest.raises(PodmanProvisioningError, match="install root"):
+        _stage_external(assets_root, install_root, catalog, manifest)
+
+    assert not (actual_root / "releases").exists()
+    assert not (actual_root / "images").exists()
+    assert not (actual_root / "state").exists()
+
+
+def test_external_assets_cannot_be_inside_install_root(tmp_path: Path) -> None:
+    """The clean install root cannot contain the external release source directory."""
+    install_root = tmp_path / "clean-install-root"
+    install_root.mkdir()
+    assets_root = install_root / "downloaded-release"
+    catalog, manifest, _ = _external_bundle(assets_root)
+
+    with pytest.raises(PodmanProvisioningError, match=r"outside|confined"):
+        _stage_external(assets_root, install_root, catalog, manifest)
+
+    assert not (install_root / "state").exists()
+    assert not (install_root / "releases").exists()

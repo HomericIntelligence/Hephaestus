@@ -68,6 +68,7 @@ class MacosV2Deployment:
     catalog: ReleaseCatalog
     install_state: InstallStateRecord
     package_version: str
+    codex_artifact_path: Path
     evidence: MacosV2Evidence
 
 
@@ -113,6 +114,14 @@ def _file_sha256(path: Path, label: str) -> str:
     except OSError as exc:
         raise MacosAdapterEvidenceError(f"{label} is unreadable") from exc
     return digest.hexdigest()
+
+
+def _release_asset_path(release_root: Path, asset_name: str) -> Path:
+    """Return one direct release asset without permitting path escape."""
+    asset = Path(asset_name)
+    if asset.name != asset_name or asset_name in {"", ".", ".."}:
+        raise MacosAdapterEvidenceError("release asset name is not confined")
+    return release_root / asset_name
 
 
 def _site_packages_root(release_root: Path) -> Path:
@@ -247,6 +256,10 @@ def load_macos_v2_deployment(
             "oci_archive": _file_sha256(Path(lock.oci_archive_path), "OCI archive"),
             "relay_policy": relay_policy_digest,
             "adapter_wheel": _file_sha256(Path(lock.adapter_wheel_path), "adapter wheel"),
+            "codex_artifact": _file_sha256(
+                _release_asset_path(release_root, catalog.codex.artifact_asset),
+                "Codex artifact",
+            ),
         }
         installed_tree, module_name, factory_name, package_version = _read_installed_tree(
             release_root,
@@ -276,6 +289,7 @@ def load_macos_v2_deployment(
         catalog=catalog,
         install_state=install_state,
         package_version=package_version,
+        codex_artifact_path=_release_asset_path(release_root, catalog.codex.artifact_asset),
         evidence=evidence,
     )
 
@@ -322,6 +336,9 @@ def build_macos_v2_request(
         lock.relay_policy_sha256,
         ("darwin", "arm64", "applehv"),
         resources,
+        str(deployment.codex_artifact_path),
+        lock.codex_artifact_sha256,
+        deployment.catalog.relay.allowed_endpoints,
         lock.adapter_wheel_sha256,
         evidence.installed_tree_digest,
     )
@@ -347,8 +364,11 @@ def build_macos_v2_request(
         relay_policy_digest=bindings[5],
         supported_host=bindings[6],
         resources=bindings[7],
-        wheel_digest=bindings[8],
-        installed_tree_digest=bindings[9],
+        codex_artifact_path=bindings[8],
+        codex_artifact_digest=bindings[9],
+        relay_endpoints=bindings[10],
+        wheel_digest=bindings[11],
+        installed_tree_digest=bindings[12],
         binding_digest=canonical_sha256(bindings),
         command=tuple(command),
         command_digest=canonical_sha256(tuple(command)),

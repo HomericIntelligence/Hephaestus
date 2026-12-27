@@ -11,9 +11,10 @@ import hashlib
 import json
 import logging
 import os
+import platform
 import queue as queue_mod
 import re
-import shutil  # noqa: F401  # patch seam: tests patch worker_pool.shutil module attributes
+import shutil  # patch seam: tests patch worker_pool.shutil module attributes
 import subprocess
 import sys
 import tempfile
@@ -41,10 +42,13 @@ import hephaestus.utils.subprocess_registry as subprocess_registry
 from hephaestus.agents.codex_isolation import (
     CodexIsolationError,
     close_staged_linux_executable,
+    new_run_nonce,
+    require_adapter_request_schema,
     stage_linux_executable,
 )
 from hephaestus.agents.execution_policy import (
     AgentRole,
+    SessionLifecycle,
     resolve_policy,
 )
 from hephaestus.agents.pi_session import AgentSessionBinding
@@ -70,6 +74,7 @@ from hephaestus.agents.workspace import (
     WorkspaceKind,
     validate_workspace_binding,
 )
+from hephaestus.automation import codex_adapter_macos
 from hephaestus.automation.athena_jobs import (
     AthenaSkillExecutor,
     AthenaSkillJob,
@@ -278,6 +283,7 @@ from hephaestus.automation.verified_runner import (
     build_verified_runner_argv,
 )
 from hephaestus.config.child_environments import (
+    build_codex_implementation_child_env,
     build_python_phase_env,
 )
 from hephaestus.git.commit_paths import CommitPaths
@@ -1377,6 +1383,203 @@ class WorkerPool:
             return JobResult(ok=False, value=result, error=result.error)
         return JobResult(ok=True, value=result)
 
+    @staticmethod
+    def _verify_macos_release_signature(signature: Any) -> None:
+        """Reject an unsigned or unresolved release before adapter import."""
+        if signature.signer_identity == "unsigned" or any(
+            value == "0" * 64 for value in (signature.bundle_sha256, signature.trusted_root_sha256)
+        ):
+            raise codex_adapter_admission.CodexAdapterAdmissionError(
+                "macOS release signature is not signed"
+            )
+
+    @contextmanager
+    def _owned_macos_v2_adapter(
+        self,
+        admission: codex_adapter_admission.CodexAdapterAdmission,
+        adapter_api_version: int,
+    ) -> Iterator[Any]:
+        """Initialize and close one admitted AppleHV adapter."""
+        factory = admission.factory
+        adapter: Any = None
+        try:
+            if (
+                not callable(factory)
+                or getattr(factory, "codex_isolation_api_version", None) != adapter_api_version
+            ):
+                raise CodexIsolationError("codex_adapter_protocol_mismatch")
+            try:
+                adapter = factory()
+            except CodexIsolationError:
+                raise
+            except Exception:
+                raise CodexIsolationError("codex_adapter_initialization_failed") from None
+            try:
+                require_adapter_request_schema(adapter, 2)
+            except Exception:
+                raise CodexIsolationError("codex_adapter_protocol_mismatch") from None
+            yield adapter
+        finally:
+            owner = adapter if adapter is not None else factory
+            close = getattr(owner, "_close", None)
+            if callable(close):
+                close()
+
+    def _run_macos_codex_implementation(  # noqa: C901 - admission and execution are one boundary
+        self,
+        job: AgentJob,
+        cwd: Path,
+        boundary: Any,
+        *,
+        deadline: float,
+    ) -> agent_runtime.AgentRunResult:
+        """Run one implementation job through the admitted macOS V2 adapter."""
+        if job.codex_isolation_adapter != "podman-applehv":
+            raise CodexIsolationError("codex_adapter_not_selected")
+        if (
+            job.codex_isolation_deployment_lock is None
+            or job.codex_isolation_deployment_lock_sha256 is None
+            or job.execution_request is None
+        ):
+            raise CodexIsolationError("codex_adapter_request_mismatch")
+        try:
+            deployment = codex_adapter_macos.load_macos_v2_deployment(
+                job.codex_isolation_deployment_lock,
+                job.codex_isolation_deployment_lock_sha256,
+                job.codex_isolation_adapter,
+            )
+        except codex_adapter_macos.MacosAdapterEvidenceError:
+            raise CodexIsolationError("codex_adapter_initialization_failed") from None
+
+        build_root = cwd / "build"
+        if build_root.is_symlink():
+            raise CodexIsolationError("codex_adapter_protocol_mismatch")
+        try:
+            build_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            canonical_build_root = build_root.resolve(strict=True)
+        except OSError:
+            raise CodexIsolationError("codex_adapter_protocol_mismatch") from None
+        if not canonical_build_root.is_relative_to(cwd):
+            raise CodexIsolationError("codex_adapter_protocol_mismatch")
+        private_profile = _codex_private_profile(job, canonical_build_root)
+        with plugin_skills_context(job.plugin_skills_dir):
+            prompt = job.prompt_builder(**job.prompt_kwargs)
+
+        def execute(model_reference: str) -> agent_runtime.AgentRunResult:
+            if time.monotonic() >= deadline:
+                raise CodexIsolationError("codex_adapter_timeout")
+            sandbox, allowed_tools, _workspace_write = _codex_implementation_grants(job)
+            execution = job.execution_request
+            if execution is None:
+                raise CodexIsolationError("codex_adapter_request_mismatch")
+            if execution.lifecycle is SessionLifecycle.RESUME_REQUIRED:
+                if job.resume_binding is not None or not job.resume_session_id:
+                    raise CodexIsolationError("codex_adapter_request_mismatch")
+                session_id = job.resume_session_id
+            elif job.resume_binding is not None or job.resume_session_id is not None:
+                raise CodexIsolationError("codex_adapter_request_mismatch")
+            else:
+                session_id = None
+            session = json.dumps(
+                {
+                    "allowed_tools": list(allowed_tools),
+                    "lifecycle": execution.lifecycle.value,
+                    "operation": execution.operation.value,
+                    "session_id": session_id,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            run_nonce = new_run_nonce()
+            guest_profile = Path("/workspace/profile")
+            guest_worktree = Path("/workspace/worktree")
+            host_worktree = str(boundary.receipt.canonical_worktree)
+            fixed_git_environment: dict[str, str] = {}
+            for name, value in boundary.receipt.fixed_environment.items():
+                if value == host_worktree:
+                    value = str(guest_worktree)
+                elif value.startswith(host_worktree + "/"):
+                    value = str(guest_worktree / value[len(host_worktree) + 1 :])
+                fixed_git_environment[name] = value
+            environment = tuple(
+                sorted(
+                    build_codex_implementation_child_env(
+                        codex_home=guest_profile,
+                        fixed_git_environment=fixed_git_environment,
+                    ).items()
+                )
+            )
+            relay_url = f"http://codex-relay-{run_nonce[:24]}:8080"
+            command = _codex_implementation_command(
+                executable=guest_profile.parent / "bin" / "codex",
+                worktree=guest_worktree,
+                model=job.model if model_reference is None else model_reference,
+                session_id=session_id,
+                sandbox=sandbox,
+                operation=execution.operation,
+                allowed_tools=allowed_tools,
+                config_overrides=(
+                    ("model_provider", '"hephaestus-relay"'),
+                    ("model_providers.hephaestus-relay.name", '"hephaestus-relay"'),
+                    ("model_providers.hephaestus-relay.base_url", json.dumps(relay_url)),
+                    ("model_providers.hephaestus-relay.wire_api", '"responses"'),
+                    (
+                        "model_providers.hephaestus-relay.http_headers.Authorization",
+                        json.dumps(f"Bearer {run_nonce}"),
+                    ),
+                ),
+            )
+            ephemeral_profile = private_profile / ".runs" / run_nonce / "profile"
+            request = codex_adapter_macos.build_macos_v2_request(
+                deployment,
+                run_nonce=run_nonce,
+                command=command,
+                environment=environment,
+                prompt=prompt,
+                worktree_path=cwd,
+                worktree_identity=Path(host_worktree),
+                private_profile_path=ephemeral_profile,
+                repository=job.repo,
+                issue=int(job.issue),
+                model=job.model,
+                session=session,
+                monotonic_deadline=deadline,
+            )
+            try:
+                admission = codex_adapter_admission.validate_macos_v2_admission(
+                    lock_bytes=deployment.lock_bytes,
+                    expected_sha256=job.codex_isolation_deployment_lock_sha256,
+                    selected_entry_point="podman-applehv",
+                    macos_v2_request=request,
+                    macos_v2_evidence=deployment.evidence,
+                    macos_v2_importer=codex_adapter_admission._default_importer,
+                    host_platform=sys.platform,
+                    host_machine=platform.machine(),
+                    virtualization_available=(
+                        codex_adapter_admission._virtualization_framework_available()
+                    ),
+                    podman_available=shutil.which("podman") is not None,
+                    offline_verifier=self._verify_macos_release_signature,
+                    importer=codex_adapter_admission._default_importer,
+                )
+            except codex_adapter_admission.CodexAdapterAdmissionError:
+                raise CodexIsolationError("codex_adapter_initialization_failed") from None
+            with self._owned_macos_v2_adapter(
+                admission, deployment.lock.protocol.adapter_api_version
+            ) as adapter:
+                agent_runtime._populate_codex_implementation_profile(request)
+                boundary.verify_before_launch()
+                try:
+                    return agent_runtime._run_admitted_macos_codex_session(
+                        adapter=adapter,
+                        request=request,
+                        execution_request=execution,
+                    )
+                finally:
+                    boundary.verify_after_return()
+
+        return agent_runtime.run_codex_effort_attempts(execute, job.model)
+
     def _run_codex_implementation(
         self, job: AgentJob, cwd: Path, *, deadline: float
     ) -> agent_runtime.AgentRunResult:
@@ -1388,6 +1591,8 @@ class WorkerPool:
         ):
             raise CodexIsolationError("codex_adapter_not_selected")
         with _codex_git_boundary(cwd) as boundary:
+            if job.codex_isolation_adapter == "podman-applehv":
+                return self._run_macos_codex_implementation(job, cwd, boundary, deadline=deadline)
             try:
                 admission = codex_adapter_admission.admit_codex_adapter(
                     lock_path=job.codex_isolation_deployment_lock,
