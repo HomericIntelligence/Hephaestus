@@ -443,7 +443,7 @@ Set the fixture repository to the absolute path of a linked Git worktree on
 the evidence runner. Its `origin` remote must name the fixture GitHub
 repository. Set the fixture issue to the approved plan-implement-review
 fixture. Dispatch only after the signed release is published and the runner is
-online with the sole custom label `hephaestus-isolation-realhost`:
+online with the sole custom label "hephaestus-isolation-realhost":
 
 ```bash
 RELEASE_MANIFEST=release-manifest.json
@@ -486,7 +486,7 @@ Record only values that these sources and the release metadata contain:
 
 - Release tag, source SHA, signed-manifest digest, and release URL.
 - Workflow URL, run ID, source SHA, and conclusion.
-- Runner name and the `hephaestus-isolation-realhost` label.
+- Runner name and the "hephaestus-isolation-realhost" label.
 - macOS product version and build from the preflight `sw_vers` output.
 - Each criterion command and its observed test outcome.
 - Deployment-lock path and digest, artifact identities, and session identities
