@@ -18,7 +18,7 @@ Hephaestus is the shared utilities and tooling library for the HomericIntelligen
 - **hephaestus.discovery** — Discovery of agents, skills, and code blocks
 - **hephaestus.forensics** — Coredump capture and gdb post-mortem runner
 - **hephaestus.git.github** — GitHub automation (PR merging, fleet sync, tidy, stats, rate limit)
-- **hephaestus.io** — File I/O utilities (read, write, safe_write, load/save data)
+- **hephaestus.io** — File I/O utilities (read, write, safe_write, scoped temporary paths, load/save data)
 - **hephaestus.logging** — Enhanced logging (ContextLogger, setup_logging)
 - **hephaestus.markdown** — Markdown linting, link fixing, anchor validation
 - **hephaestus.nats** — NATS JetStream subscriber for event-driven workflows
@@ -56,6 +56,7 @@ just docs        # outputs to docs/api/
 See the [README](../README.md) for installation and development setup instructions.
 
 - [Queue Architecture](architecture.md) — Stage ownership, source proof, journals, and bounded recovery
+- [Service-Owned Temporary Files](scoped-file-lifecycle.md) — Temporary path ownership, cleanup, handoff, and retained-resource boundaries
 - [Factory Mesh Worker](factory-worker.md) — Long-lived role worker for Agamemnon factory dispatches
 - [Queue Cutover](adr/0050-queue-owned-automation-cutover.md) — Current commands and stopped-owner migration
 - [MCP Integration Posture](mcp.md) — Capability boundary, alternative integration contracts, and project-scoped `.mcp.json` change control

@@ -103,6 +103,7 @@ from hephaestus.config.child_environments import (
 from hephaestus.constants import (
     agent_auth_status_timeout,
 )
+from hephaestus.io.scoped_files import OwnedFileScope
 from hephaestus.io.utils import write_secure
 from hephaestus.utils.helpers import (
     SubprocessOutputLimitExceeded,
@@ -1353,10 +1354,17 @@ def _ensure_pi_private_log_root(log_dir: Path) -> Path:
     return absolute_root
 
 
-def prepare_pi_private_log_dir(log_dir: Path) -> Path:
+def prepare_pi_private_log_dir(
+    log_dir: Path,
+    *,
+    scope: OwnedFileScope | None = None,
+) -> Path:
     """Create a unique ACL-verified private directory for one Pi smoke run."""
     root = _ensure_pi_private_log_root(log_dir)
-    run_dir = Path(tempfile.mkdtemp(prefix=PI_SMOKE_LOG_DIR_PREFIX, dir=root))
+    if scope is None:
+        run_dir = Path(tempfile.mkdtemp(prefix=PI_SMOKE_LOG_DIR_PREFIX, dir=root))
+    else:
+        run_dir = scope.temp_dir(dir=root, prefix=PI_SMOKE_LOG_DIR_PREFIX)
     try:
         _verify_pi_private_log_directory(
             run_dir,
@@ -1365,19 +1373,23 @@ def prepare_pi_private_log_dir(log_dir: Path) -> Path:
             clear_acl=True,
         )
     except BaseException:
-        with contextlib.suppress(OSError):
-            run_dir.rmdir()
+        if scope is None:
+            with contextlib.suppress(OSError):
+                run_dir.rmdir()
         raise
     return run_dir
 
 
-def _prepare_pi_private_temp_dir() -> Path:
+def _prepare_pi_private_temp_dir(scope: OwnedFileScope | None = None) -> Path:
     """Create the isolated owner-only temporary directory used by Pi itself."""
     try:
         temp_root = Path(tempfile.gettempdir()).resolve(strict=True)
     except OSError as exc:
         raise OSError("Unable to resolve Pi runtime temporary root") from exc
-    return prepare_pi_private_log_dir(temp_root / PI_RUNTIME_TEMP_ROOT_NAME)
+    return prepare_pi_private_log_dir(
+        temp_root / PI_RUNTIME_TEMP_ROOT_NAME,
+        scope=scope,
+    )
 
 
 def _verify_pi_private_prompt_file(path: Path) -> None:
@@ -5794,19 +5806,14 @@ def _run_pi_command(
     """Run Pi with prompt content attached via an ephemeral file, not argv."""
     if _internal_admission_token is not _PI_INTERNAL_ADMISSION_TOKEN:
         _require_pi_automation_admission(cwd, pi_dir=pi_dir)
-    prompt_path: Path | None = None
-    private_temp_dir: Path | None = None
-    try:
-        private_temp_dir = _prepare_pi_private_temp_dir()
-        with tempfile.NamedTemporaryFile(
-            "w",
+    with OwnedFileScope() as scope:
+        private_temp_dir = _prepare_pi_private_temp_dir(scope=scope)
+        prompt_path = scope.temp_file(
+            dir=private_temp_dir,
             prefix="pi-prompt-",
             suffix=".md",
-            encoding="utf-8",
-            delete=False,
-            dir=private_temp_dir,
-        ) as prompt_file:
-            prompt_path = Path(prompt_file.name)
+        )
+        with scope.open(prompt_path, "w", encoding="utf-8") as prompt_file:
             prompt_file.write(prompt)
         _verify_pi_private_prompt_file(prompt_path)
         cmd.extend(_pi_sandbox_args(sandbox))
@@ -5864,13 +5871,6 @@ def _run_pi_command(
             exc.stderr = redacted_stderr.encode()
             exc.args = redacted_timeout.args
             raise redacted_timeout from None
-    finally:
-        if prompt_path is not None:
-            with contextlib.suppress(OSError):
-                prompt_path.unlink()
-        if private_temp_dir is not None:
-            with contextlib.suppress(OSError):
-                shutil.rmtree(private_temp_dir)
 
 
 def _invoke_pi_session(

@@ -436,6 +436,17 @@ the next mini-state or routing to another queue. The coordinator's
 [`_route`](../hephaestus/automation/pipeline/coordinator.py) applies the
 disposition to the queue.
 
+### Service-owned temporary paths
+
+Temporary files and directories that Hephaestus services create use
+`OwnedFileScope` from
+[`hephaestus/io/scoped_files.py`](../hephaestus/io/scoped_files.py). A scope
+cleans only paths that it created, checks identity before cleanup, publishes
+atomically, and preserves changed or retained paths. The scope does not own
+agent workspace files, journals, snapshots, or recovery evidence. See
+[Service-Owned Temporary Files](scoped-file-lifecycle.md) for the lifecycle and
+boundary rules.
+
 ### Global capacity, leases, and source cursors
 
 Let `C = max(1, parallel_repos × max_workers)`. `C` is the ordinary global

@@ -13,11 +13,10 @@ Usage:
 
 import json
 import os
-import tempfile
-from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
 
+from hephaestus.io.scoped_files import OwnedFileScope
 from hephaestus.io.yaml import import_yaml
 from hephaestus.logging.utils import get_logger
 
@@ -122,24 +121,19 @@ def safe_write(
 
     data = content.encode() if isinstance(content, str) else content
 
-    # Write to a temp file in the same directory so os.replace() stays on one
+    # Write to a temp file in the same directory so publish stays on one
     # filesystem (cross-device renames are not atomic and raise OSError).
-    fd, tmp_name = tempfile.mkstemp(
-        dir=filepath.parent,
-        prefix=f".{filepath.name}.",
-        suffix=".tmp",
-    )
-    try:
-        with os.fdopen(fd, "wb") as fh:
+    with OwnedFileScope() as scope:
+        tmp_path = scope.temp_file(
+            dir=filepath.parent,
+            prefix=f".{filepath.name}.",
+            suffix=".tmp",
+        )
+        with scope.open(tmp_path, "wb") as fh:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, filepath)
-    except BaseException:
-        # On any failure, do not leave the temp file behind.
-        with suppress(OSError):
-            os.unlink(tmp_name)
-        raise
+        scope.publish(tmp_path, filepath)
 
 
 def write_secure(
@@ -168,30 +162,26 @@ def write_secure(
     filepath = Path(filepath)
     filepath.parent.mkdir(parents=True, exist_ok=True)
 
-    # Create the temp file in the same directory so os.replace() stays on one
-    # filesystem, then restrict its permissions before writing any content.
-    fd, tmp_name = tempfile.mkstemp(
-        dir=filepath.parent,
-        prefix=f".{filepath.name}.",
-        suffix=".tmp",
-    )
-    try:
-        os.chmod(tmp_name, permissions)
+    # Create the temp file in the same directory so publish stays on one
+    # filesystem, then set its permissions before writing any content.
+    with OwnedFileScope() as scope:
+        tmp_path = scope.temp_file(
+            dir=filepath.parent,
+            prefix=f".{filepath.name}.",
+            suffix=".tmp",
+            permissions=permissions,
+        )
         if isinstance(content, bytes):
-            with os.fdopen(fd, "wb") as fh:
+            with scope.open(tmp_path, "wb") as fh:
                 fh.write(content)
                 fh.flush()
                 os.fsync(fh.fileno())
         else:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            with scope.open(tmp_path, "w", encoding="utf-8") as fh:
                 fh.write(content)
                 fh.flush()
                 os.fsync(fh.fileno())
-        os.replace(tmp_name, filepath)
-    except BaseException:
-        with suppress(OSError):
-            os.unlink(tmp_name)
-        raise
+        scope.publish(tmp_path, filepath)
 
 
 def _detect_format(filepath: Path, format_hint: str | None) -> str:

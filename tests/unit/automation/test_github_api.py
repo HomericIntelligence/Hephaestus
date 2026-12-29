@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import stat
 import subprocess
 import threading
 from collections.abc import Generator
@@ -1263,6 +1264,26 @@ class TestGhIssueComment:
         assert isinstance(call_args[4], str) and call_args[4]
         # Inline body must not appear anywhere in argv.
         assert "Test comment" not in call_args
+
+    @patch("hephaestus.automation.github_api._gh_call")
+    def test_comment_body_file_is_private_and_removed_after_call(self, mock_gh_call: Any) -> None:
+        """The temporary body file is private and does not outlive the command."""
+        observed: dict[str, Any] = {}
+
+        def capture(args: list[str]) -> Mock:
+            path = Path(args[4])
+            observed["path"] = path
+            observed["content"] = path.read_text(encoding="utf-8")
+            observed["mode"] = stat.S_IMODE(path.stat().st_mode)
+            return Mock()
+
+        mock_gh_call.side_effect = capture
+
+        gh_issue_comment(123, "Test comment")
+
+        assert observed["content"] == "Test comment"
+        assert observed["mode"] == 0o600
+        assert not observed["path"].exists()
 
     @patch("hephaestus.automation.github_api._gh_call")
     def test_failed_comment(self, mock_gh_call: Any) -> None:
@@ -3293,6 +3314,40 @@ class TestGhPrReviewPost:
         # The typed body is delivered via --input to the REST reviews endpoint.
         assert "--input" in sent_args, "review body must be sent via --input"
         assert any(isinstance(a, str) and a.endswith("/reviews") for a in sent_args)
+
+    @patch("hephaestus.automation.github_api.get_repo_info", return_value=("owner", "repo"))
+    @patch("hephaestus.automation.github_api._gh_call")
+    def test_review_payload_directory_is_removed_after_post(
+        self, mock_gh_call: Any, _mock_repo: Any
+    ) -> None:
+        """The temporary review payload directory is private and removed after use."""
+        base_side_effect = self._gh_call_side_effect("REVIEW_1", [])
+        observed: dict[str, Any] = {}
+
+        def capture(args: list[str], *call_args: Any, **call_kwargs: Any) -> Any:
+            if "--input" in args:
+                path = Path(args[args.index("--input") + 1])
+                observed["path"] = path
+                observed["content"] = path.read_text(encoding="utf-8")
+                observed["file_mode"] = stat.S_IMODE(path.stat().st_mode)
+                observed["dir_mode"] = stat.S_IMODE(path.parent.stat().st_mode)
+            return base_side_effect(args, *call_args, **call_kwargs)
+
+        mock_gh_call.side_effect = capture
+
+        gh_pr_review_post(
+            pr_number=7,
+            comments=[{"path": "a.py", "line": 1, "side": "RIGHT", "body": "fix"}],
+            summary="",
+        )
+
+        path = observed["path"]
+        payload = json.loads(observed["content"])
+        assert payload["comments"] == [{"path": "a.py", "line": 1, "side": "RIGHT", "body": "fix"}]
+        assert observed["file_mode"] == 0o600
+        assert observed["dir_mode"] == 0o700
+        assert path.name == "payload.json"
+        assert not path.parent.exists()
 
     @patch("hephaestus.automation.github_api.get_repo_info", return_value=("owner", "repo"))
     @patch("hephaestus.automation.github_api._gh_call")

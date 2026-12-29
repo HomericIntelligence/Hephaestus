@@ -169,6 +169,27 @@ def test_filesystem_artifact_store_round_trips_current_and_history(tmp_path: Pat
     assert (tmp_path / "issues" / "42" / "plan.md").is_file()
 
 
+def test_filesystem_write_keeps_existing_note_when_replace_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A failed atomic replace keeps the current note and removes the temp file."""
+    store = FilesystemArtifactStore(tmp_path)
+    store.write_current(42, ArtifactKind.PLAN, "# Plan\n\nOriginal")
+    path = tmp_path / "issues" / "42" / "plan.md"
+
+    def fail_replace(*_args: object, **_kwargs: object) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+
+    with pytest.raises(OSError, match="replace failed"):
+        store.write_current(42, ArtifactKind.PLAN, "# Plan\n\nReplacement")
+
+    assert path.read_text(encoding="utf-8") == "# Plan\n\nOriginal"
+    assert list(path.parent.glob(".plan.md.*")) == []
+
+
 def test_filesystem_history_uses_note_chronology_not_digest_names(tmp_path: Path) -> None:
     """Verify filesystem history uses note chronology not digest names."""
     store = FilesystemArtifactStore(tmp_path)

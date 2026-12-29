@@ -38,6 +38,7 @@ from hephaestus.agents.execution_policy import (
     ExecutionRequest,
     SessionLifecycle,
 )
+from hephaestus.io.scoped_files import OwnedFileCleanupError
 
 PI_SMOKE_COMMAND_PREFIX = [
     "pi",
@@ -75,7 +76,7 @@ def private_pi_temp(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """Isolate prompt storage and ACL commands when a test mocks Pi itself."""
     temp_dir = tmp_path / "private-pi-temp"
     temp_dir.mkdir(mode=0o700)
-    monkeypatch.setattr(agent_runtime, "_prepare_pi_private_temp_dir", lambda: temp_dir)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(temp_dir))
     monkeypatch.setattr(agent_runtime, "_verify_pi_private_acl", lambda *_args, **_kwargs: None)
     return temp_dir
 
@@ -5747,6 +5748,34 @@ def test_run_pi_smoke_session_removes_prompt_after_write_error(
         agent_runtime.run_pi_smoke_session("\ud800", cwd=tmp_path, timeout=30)
 
     assert list(tmp_path.rglob("pi-prompt-*.md")) == []
+
+
+def test_run_pi_smoke_session_preserves_replaced_prompt_and_reports_cleanup(
+    tmp_path: Path,
+    private_pi_temp: Path,
+) -> None:
+    """A replaced prompt path is preserved and reported after the run."""
+    replaced: dict[str, Path] = {}
+
+    def fake_run(cmd: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        prompt_path = Path(next(arg[1:] for arg in cmd if arg.startswith("@")))
+        prompt_path.unlink()
+        prompt_path.write_text("foreign", encoding="utf-8")
+        replaced["path"] = prompt_path
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout='{"type":"message_end","message":{"role":"assistant","content":"OK"}}',
+            stderr="",
+        )
+
+    with patch("subprocess.run", side_effect=fake_run):
+        with pytest.raises(OwnedFileCleanupError) as exc_info:
+            agent_runtime.run_pi_smoke_session("smoke prompt", cwd=tmp_path, timeout=30)
+
+    path = replaced["path"]
+    assert path.read_text(encoding="utf-8") == "foreign"
+    assert any(item.path == path for item in exc_info.value.retained)
 
 
 def test_run_pi_smoke_session_rejects_an_unsafe_temp_root(

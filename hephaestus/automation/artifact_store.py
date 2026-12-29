@@ -10,7 +10,6 @@ import hashlib
 import json
 import os
 import re
-import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,6 +19,7 @@ from typing import Protocol
 
 from hephaestus.automation.review_audit import _redact_control
 from hephaestus.automation.review_journal import has_exact_leading_marker
+from hephaestus.io.scoped_files import OwnedFileScope
 
 MAX_REPLY_CHARS = 65_536
 _MAX_NOTE_BYTES = 1_048_576
@@ -394,19 +394,16 @@ def _digest(body: str) -> str:
 def _atomic_write(path: Path, body: str) -> None:
     """Replace one note atomically without exposing a partial document."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
-        ) as stream:
-            temporary = stream.name
+    with OwnedFileScope() as scope:
+        temporary = scope.temp_file(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+        )
+        with scope.open(temporary, "w", encoding="utf-8") as stream:
             stream.write(body)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None and os.path.exists(temporary):
-            os.unlink(temporary)
+        scope.publish(temporary, path)
 
 
 def _read_note(path: Path) -> str:

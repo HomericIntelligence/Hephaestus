@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import logging
-import os
 import re
 import subprocess
-import tempfile
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
 
 import hephaestus.automation.github_api as _api
 from hephaestus.git.gh.rate_limit import OperationDeadlineExpired
+from hephaestus.io.scoped_files import OwnedFileScope
 from hephaestus.utils.helpers import strip_null_bytes
 
 from ..comment_identity import (
@@ -45,7 +44,7 @@ def issue_body_digest(body: str) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
-@contextlib.contextmanager
+@contextmanager
 def _body_file(body: str) -> Iterator[str]:
     """Yield a path to a temporary file containing *body*, deleted on exit.
 
@@ -57,18 +56,15 @@ def _body_file(body: str) -> Iterator[str]:
     """
     build_dir = Path.cwd() / "build"
     tmp_dir = str(build_dir) if build_dir.is_dir() else None
-    fd, path = tempfile.mkstemp(
-        prefix="gh-body-",
-        suffix=".md",
-        dir=tmp_dir,
-    )
-    try:
-        with os.fdopen(fd, "w") as fh:
+    with OwnedFileScope() as scope:
+        path = scope.temp_file(
+            prefix="gh-body-",
+            suffix=".md",
+            dir=tmp_dir,
+        )
+        with scope.open(path, "w", encoding="utf-8") as fh:
             fh.write(body)
-        yield path
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(path)
+        yield str(path)
 
 
 def issue_read_failure_category(error: BaseException) -> str:
