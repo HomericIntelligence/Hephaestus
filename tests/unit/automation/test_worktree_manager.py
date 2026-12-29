@@ -679,6 +679,45 @@ class TestWorktreeManager:
             assert manager._base_ref(timeout=None) == "refs/remotes/origin/main"
             assert manager._worktree_holds_no_work(writer, timeout=None) is True
 
+    def test_base_ref_passes_raw_sha_through_unchanged(self, tmp_path: Path) -> None:
+        """A raw SHA base must reach the rev-list comparison unmangled.
+
+        The automation loop pins the base to a full commit SHA for the loop-start
+        trunk fallback (and the worker pool passes it as ``base_branch=``).
+        Rewriting it as ``refs/remotes/origin/<sha>`` produced a nonexistent
+        ref and made the receipt lane raise "unknown revision" on every such
+        launch.
+        """
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+        for key, value in (("user.email", "t@e.invalid"), ("user.name", "T")):
+            subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
+        (repo / "f.txt").write_text("one\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "first"], check=True)
+        head = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        writer = tmp_path / "writer"
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "add", "-q", "-b", "9-auto-impl", str(writer)],
+            check=True,
+        )
+
+        # Explicit base_branch=<raw sha> (worker pool path).
+        manager = WorktreeManager(repo_root=repo, base_branch=head)
+        assert manager._base_ref(timeout=None) == head
+        assert manager._worktree_holds_no_work(writer, timeout=None) is True
+
+        # Loop-trunk fallback: trunk_githash yields the same shape.
+        loop_trunk = WorktreeManager(repo_root=repo, trunk_githash=head)
+        assert loop_trunk._base_ref(timeout=None) == head
+        assert loop_trunk._worktree_holds_no_work(writer, timeout=None) is True
+
     def test_worktree_holds_no_work_accepts_a_clean_checkout_at_the_base(
         self, tmp_path: Path
     ) -> None:

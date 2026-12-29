@@ -2877,9 +2877,16 @@ class WorktreeManager:
 
         ``_resolve_base_branch`` yields either ``main`` or ``origin/main``
         depending on how it detected the trunk; both name the same remote ref.
+        A raw hex SHA (the loop-start trunk fallback, or an explicit
+        ``base_branch=<sha>``) is returned unchanged — it is not a ``refs/``
+        name, and rewriting it as ``refs/remotes/origin/<sha>`` produces a
+        ref that does not exist. Git accepts raw SHAs in ``base..ref``
+        rev-list comparisons.
         """
         base = self._resolve_base_branch(timeout=timeout)
         if base.startswith("refs/remotes/"):
+            return base
+        if _looks_like_sha(base):
             return base
         name = base.removeprefix("refs/heads/").removeprefix("origin/")
         return f"refs/remotes/origin/{name}"
