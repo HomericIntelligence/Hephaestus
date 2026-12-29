@@ -570,9 +570,17 @@ def _source_workspace_recovery_fields(exc: object) -> dict[str, object]:
 def _source_workspace_log_detail(exc: BaseException, *, include_self: bool = False) -> str | None:
     """Return safe detail from a source-workspace error hidden by a wrapper.
 
-    This walker reads the ``__cause__`` chain only. A wrapper must raise with
-    ``from`` or carry ``log_detail``. An implicit ``__context__`` can hold a
-    different failure, so this walker does not read it.
+    This walker reads ``log_detail`` and the ``__cause__`` chain only. A wrapper
+    must carry ``log_detail`` or raise with ``from``. An implicit ``__context__``
+    can hold a different failure, so this walker does not read it.
+
+    With ``include_self=True``, the walker uses the message of ``exc`` itself
+    when no ``log_detail`` or cause supplies safe text. Callers that serialize
+    a direct ``SourceWorkspaceError`` failure set it. A creation failure that
+    has no ``log_detail`` and no source-workspace cause uses its closed failure
+    category only. That rule keeps arbitrary creation-error text out of the
+    result; ``_source_workspace_creation_error_result`` leaves ``include_self``
+    unset for that reason.
     """
     if isinstance(exc, SourceWorkspaceCreationError) and isinstance(exc.log_detail, str):
         detail = bounded_source_workspace_log_detail(exc.log_detail)
