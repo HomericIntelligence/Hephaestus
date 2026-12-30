@@ -318,7 +318,7 @@ remaining narrowly approved runtime variables and the deny-by-default policy.
 
 Run any command with `--help` to see full usage.
 
-The 61 console scripts are declared in `[project.scripts]` in
+The 62 console scripts are declared in `[project.scripts]` in
 [`pyproject.toml`](pyproject.toml).
 
 ### Automation
@@ -350,6 +350,7 @@ error that names this install step (issue #3528).
 | `hephaestus-install-agent-isolation-adapter` | Install, diagnose, upgrade, roll back, or remove one released AppleHV adapter with JSON output |
 | `hephaestus-fleet-worker` | Run the private Codex worker and inspect Fleet execution receipts |
 | `hephaestus-fleet-build-artifacts` | Serve registered retained build logs over private loopback HTTPS |
+| `hephaestus-mesh-worker` | Run one long-lived factory role worker with fresh agent contexts |
 | `hephaestus-plan-issues` | Run `planning → plan_review` through the same coordinator |
 | `hephaestus-implement-issues` | Run `implementation → pr_review → merge_wait` through the same coordinator |
 | `hephaestus-review-prs` | Run the `pr_review` scope through the same coordinator |
@@ -359,6 +360,10 @@ error that names this install step (issue #3528).
 The [Fleet worker contract](docs/fleet-worker.md) describes the separate
 app-server adapter, private attachment, and recovery limits. Fleet does not
 change the existing queue's label or publication authority.
+
+The [factory mesh worker contract](docs/factory-worker.md) describes the
+long-lived role worker that claims Agamemnon factory dispatches, runs fresh
+agent contexts, and records artifacts and verdicts.
 
 The [Codex attention adapter](docs/fleet-codex-attention.md) observes unmanaged
 interactive Codex sessions through private hook metadata. It emits sanitized

@@ -3899,6 +3899,29 @@ protocol tests do not supply that evidence. Keep the existing sandbox policy
 and disabled local fallback. The [Fleet worker design and runbook](fleet-worker.md)
 records the supported contracts, bounded probes, and remaining gates.
 
+### Factory mesh worker
+
+[`factory_contract`](../hephaestus/fleet/factory_contract.py),
+[`factory_client`](../hephaestus/fleet/factory_client.py),
+[`factory_supervisor`](../hephaestus/fleet/factory_supervisor.py), and
+[`factory_runner`](../hephaestus/fleet/factory_runner.py) supply one long-lived
+worker for the Agamemnon factory contract. The worker subscribes to one
+role-addressed `hi.myrmidon` subject in the `homeric-myrmidon` stream. It claims
+one admitted generation through the Agamemnon HTTP API and renews the lease
+during the agent turn.
+
+Each stage attempt and each review round uses a new agent session key. The
+runner posts research and plan artifacts as issue comments, verifies pull
+request heads and merge commits on GitHub, and applies the deterministic
+low-risk merge policy. A high-risk change pauses on a clarification question
+for a human merge. The worker acknowledges a delivery only after Agamemnon has
+the terminal artifact, verdict, or merge receipt.
+
+The worker has no ambient environment reads. The operator supplies the token
+file path and all transport options. The [factory worker runbook](factory-worker.md)
+defines the command, payloads, merge policy, and deployment limits. Agamemnon
+remains the only scheduling authority.
+
 ### Transferable build source
 
 [`snapshot`](../hephaestus/fleet/snapshot.py) supplies optional
