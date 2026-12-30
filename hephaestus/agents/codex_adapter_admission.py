@@ -2284,7 +2284,7 @@ def decode(value, protocol):
     if value_type == "dataclass":
         name = value["name"]
         if name not in request_type_names and not (
-            name.startswith("Codex") and name.endswith("V1")
+            name.startswith("Codex") and name.endswith(("V1", "V2"))
         ):
             raise TypeError("adapter request type is invalid")
         cls = getattr(protocol, name)
@@ -2601,7 +2601,12 @@ while True:
 
 # The request records the isolated adapter bridge admits by exact type. The
 # Codex-layer *V1 rule below stays unchanged for prepared and result values.
-_ADAPTER_REQUEST_TYPES = frozenset({("hephaestus.agents.agent_isolation", "IsolationRequestV3")})
+_ADAPTER_REQUEST_TYPES = frozenset(
+    {
+        ("hephaestus.agents.agent_isolation", "IsolationRequestV3"),
+        ("hephaestus.agents.codex_isolation", "CodexIsolationRequestV2"),
+    }
+)
 
 
 def _encode_adapter_value(value: object) -> dict[str, object]:
@@ -2610,7 +2615,7 @@ def _encode_adapter_value(value: object) -> dict[str, object]:
         value_type = type(value)
         if (value_type.__module__, value_type.__name__) not in _ADAPTER_REQUEST_TYPES and not (
             value_type.__module__ == "hephaestus.agents.codex_isolation"
-            and value_type.__name__.endswith("V1")
+            and value_type.__name__.endswith(("V1", "V2"))
         ):
             raise CodexAdapterAdmissionError("isolated adapter value is invalid")
         return {
@@ -2661,7 +2666,7 @@ def _decode_adapter_value(value: object) -> object:
         if (
             isinstance(name, str)
             and name.startswith("Codex")
-            and name.endswith("V1")
+            and name.endswith(("V1", "V2"))
             and isinstance(values, dict)
             and all(isinstance(key, str) for key in values)
         ):
@@ -3097,14 +3102,18 @@ class _IsolatedAdapter:
     def prepare(self, request: object) -> object:
         """Prepare one isolated adapter request."""
         from hephaestus.agents.codex_isolation import (
+            CODEX_MACOS_V2_OUTPUT_MAX_BYTES,
             CodexExecutionPolicyV1,
             CodexIsolationRequestV1,
+            CodexIsolationRequestV2,
             IsolationRequestV3,
             _CodexPrepareCleanupError,
         )
 
         policy = getattr(request, "policy", None)
         max_output_bytes = getattr(policy, "max_output_bytes", 4096)
+        if type(request) is CodexIsolationRequestV2:
+            max_output_bytes = CODEX_MACOS_V2_OUTPUT_MAX_BYTES
         _invocation_frame_limit(max_output_bytes)
         request_deadline = getattr(request, "monotonic_deadline", None)
         if not isinstance(request_deadline, (int, float)):
@@ -3607,6 +3616,7 @@ def _admit_macos_v2_bytes(
         ("oci_archive", lock.oci_archive_sha256),
         ("relay_policy", lock.relay_policy_sha256),
         ("adapter_wheel", lock.adapter_wheel_sha256),
+        ("codex_artifact", lock.codex_artifact_sha256),
     ):
         _require_macos_v2(
             measured.get(artifact) == locked,
@@ -3651,6 +3661,18 @@ def _admit_macos_v2_bytes(
         "codex_adapter_request_binding",
     )
     _require_macos_v2(
+        request.codex_artifact_path == str(Path(lock.install_root) / catalog.codex.artifact_asset),
+        "codex_adapter_request_binding",
+    )
+    _require_macos_v2(
+        request.codex_artifact_digest == lock.codex_artifact_sha256,
+        "codex_adapter_request_binding",
+    )
+    _require_macos_v2(
+        request.relay_endpoints == catalog.relay.allowed_endpoints,
+        "codex_adapter_request_binding",
+    )
+    _require_macos_v2(
         request.wheel_digest == lock.adapter_wheel_sha256,
         "codex_adapter_request_binding",
     )
@@ -3659,7 +3681,10 @@ def _admit_macos_v2_bytes(
         "codex_adapter_request_binding",
     )
     _require_macos_v2(
-        selected_entry_point == evidence.entry_point_name == request.entry_point_name,
+        selected_entry_point
+        == evidence.entry_point_name
+        == request.entry_point_name
+        == "podman-applehv",
         "codex_adapter_entry_point_binding",
     )
 

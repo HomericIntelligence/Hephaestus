@@ -1089,8 +1089,10 @@ CommandRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
 FileHasher = Callable[[Path], str]
 FileReader = Callable[[Path], bytes]
 FileWriter = Callable[[Path, bytes], None]
+FileCopier = Callable[[Path, Path], None]
 PathExistence = Callable[[Path], bool]
 PathRemover = Callable[[Path], None]
+DirectoryCreator = Callable[[Path], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1103,6 +1105,8 @@ class PodmanSeams:
     exists: PathExistence
     write_bytes: FileWriter
     remove: PathRemover
+    copy_file: FileCopier
+    make_directory: DirectoryCreator
 
 
 def _run_host_command(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
@@ -1142,6 +1146,17 @@ def _remove_candidate_path(path: Path) -> None:
         raise PodmanProvisioningError(f"candidate path cannot be removed: {path}")
 
 
+def _copy_release_asset(source: Path, destination: Path) -> None:
+    """Copy one verified release asset without loading a large image into memory."""
+    shutil.copyfile(source, destination)
+    destination.chmod(0o600)
+
+
+def _make_release_directory(path: Path) -> None:
+    """Create one owner-only staging directory and any absent parents."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
 def default_podman_seams() -> PodmanSeams:
     """Return the real host seams for production provisioning."""
     return PodmanSeams(
@@ -1151,6 +1166,8 @@ def default_podman_seams() -> PodmanSeams:
         exists=lambda path: path.exists(),
         write_bytes=_write_marker,
         remove=_remove_candidate_path,
+        copy_file=_copy_release_asset,
+        make_directory=_make_release_directory,
     )
 
 
@@ -1588,6 +1605,252 @@ def _verify_artifact(path: Path, digest: str, label: str, seams: PodmanSeams) ->
         raise PodmanProvisioningError(f"{label} digest does not match the release")
 
 
+def _release_asset_name(name: str, label: str) -> str:
+    """Require one direct filename for a released asset."""
+    if _TOKEN_RE.fullmatch(name) is None:
+        raise PodmanProvisioningError(f"{label} asset name is not confined")
+    return name
+
+
+def _external_source_path(root: Path, name: str, label: str) -> Path:
+    """Return one direct source file that cannot escape the external asset root."""
+    candidate = root / _release_asset_name(name, label)
+    if candidate.is_symlink():
+        raise PodmanProvisioningError(f"{label} asset cannot be a symlink")
+    resolved = candidate.resolve(strict=False)
+    if resolved.parent != root:
+        raise PodmanProvisioningError(f"{label} asset escapes the release directory")
+    return candidate
+
+
+def _staging_target_path(root: Path, target: Path, label: str) -> Path:
+    """Require one staging target to remain below the clean install root."""
+    if target.is_symlink() or not target.resolve(strict=False).is_relative_to(root):
+        raise PodmanProvisioningError(f"{label} target escapes the install root")
+    return target
+
+
+def _read_external_bytes(path: Path, label: str, seams: PodmanSeams) -> bytes:
+    """Read one external release document at the provisioning boundary."""
+    try:
+        return seams.read_bytes(path)
+    except OSError as exc:
+        raise PodmanProvisioningError(f"{label} is absent or unreadable") from exc
+
+
+_SourceAsset = tuple[str, Path, str | None, str]
+_StagedAsset = tuple[Path, Path, str | None, str]
+
+
+def _confined_staging_assets(
+    specifications: tuple[_SourceAsset, ...], source_root: Path, target_root: Path
+) -> list[_StagedAsset]:
+    """Resolve all source and target names before any staging mutation."""
+    staged: list[_StagedAsset] = []
+    targets: set[Path] = set()
+    for source_name, target, expected, label in specifications:
+        source = _external_source_path(source_root, source_name, label)
+        confined_target = _staging_target_path(target_root, target, label)
+        if confined_target in targets:
+            raise PodmanProvisioningError("release asset names select one target more than once")
+        targets.add(confined_target)
+        staged.append((source, confined_target, expected, label))
+    return staged
+
+
+def _verify_external_release(
+    source_root: Path,
+    manifest_source: Path,
+    catalog: ReleaseCatalog,
+    manifest: ReleaseManifest,
+    staged: list[_StagedAsset],
+    seams: PodmanSeams,
+) -> bytes:
+    """Verify bound metadata and every digest before staging starts."""
+    catalog_bytes = _read_external_bytes(
+        source_root / RELEASE_CATALOG_FILENAME, "release catalog", seams
+    )
+    manifest_bytes = _read_external_bytes(manifest_source, "release manifest", seams)
+    try:
+        source_catalog = ReleaseCatalog.from_mapping(_parse_canonical(catalog_bytes))
+        source_manifest = parse_release_manifest(manifest_bytes)
+    except CodexAdapterDistributionError as exc:
+        raise PodmanProvisioningError("external release metadata is invalid") from exc
+    if source_catalog != catalog or source_manifest != manifest:
+        raise PodmanProvisioningError("external release metadata does not match the selection")
+    if hashlib.sha256(catalog_bytes).hexdigest() != manifest.catalog_sha256:
+        raise PodmanProvisioningError("release catalog digest does not match the release")
+    for source, _target, expected, label in staged:
+        if expected is not None:
+            _verify_artifact(source, expected, label, seams)
+    return manifest_bytes
+
+
+def _write_staged_assets(
+    staged: list[_StagedAsset],
+    target_root: Path,
+    release_root: Path,
+    manifest_bytes: bytes,
+    seams: PodmanSeams,
+) -> None:
+    """Copy verified assets and measure each staged result."""
+    for source, target, expected, label in staged:
+        _staging_target_path(target_root, target, label)
+        try:
+            seams.copy_file(source, target)
+        except OSError as exc:
+            raise PodmanProvisioningError(f"{label} could not be staged") from exc
+        if expected is not None:
+            _verify_artifact(target, expected, label, seams)
+    staged_manifest = _read_external_bytes(
+        release_root / RELEASE_MANIFEST_FILENAME, "release manifest", seams
+    )
+    if staged_manifest != manifest_bytes:
+        raise PodmanProvisioningError("staged release manifest differs from the source")
+
+
+def stage_release_assets(
+    release_assets: Path,
+    catalog: ReleaseCatalog,
+    manifest: ReleaseManifest,
+    install_root: Path,
+    seams: PodmanSeams,
+    *,
+    release_manifest: Path | None = None,
+) -> None:
+    """Verify a complete external bundle, then stage it below the install root."""
+    validate_manifest_against_catalog(manifest, catalog)
+    try:
+        if release_assets.is_symlink() or not release_assets.is_dir():
+            raise PodmanProvisioningError("release asset directory is not a real directory")
+        if install_root.is_symlink():
+            raise PodmanProvisioningError("install root cannot be a symlink")
+        source_root = release_assets.resolve(strict=True)
+        target_root = install_root.resolve(strict=False)
+    except OSError as exc:
+        raise PodmanProvisioningError("release asset directory is not readable") from exc
+    if source_root == target_root or source_root.is_relative_to(target_root):
+        raise PodmanProvisioningError("release assets must stay outside the install root")
+
+    release_root = install_root / "releases" / manifest.release_id
+    paths = podman_paths(install_root, catalog.machine_image.asset)
+    manifest_source = release_manifest or source_root / RELEASE_MANIFEST_FILENAME
+    if manifest_source.parent.resolve(strict=False) != source_root:
+        raise PodmanProvisioningError("release manifest must be a sibling of the release catalog")
+    specifications = (
+        (
+            catalog.podman.installer_asset,
+            release_root / "packages" / catalog.podman.installer_asset,
+            manifest.podman_installer_sha256,
+            "Podman installer",
+        ),
+        (
+            catalog.machine_image.asset,
+            paths.machine_image,
+            manifest.machine_image_sha256,
+            "machine image",
+        ),
+        (
+            manifest.adapter_wheel_asset,
+            release_root / manifest.adapter_wheel_asset,
+            manifest.adapter_wheel_sha256,
+            "adapter wheel",
+        ),
+        (
+            manifest.oci_archive_asset,
+            release_root / manifest.oci_archive_asset,
+            manifest.oci_archive_sha256,
+            "OCI archive",
+        ),
+        (
+            manifest.sbom_asset,
+            release_root / manifest.sbom_asset,
+            manifest.sbom_sha256,
+            "SBOM",
+        ),
+        (
+            manifest.provenance_asset,
+            release_root / manifest.provenance_asset,
+            manifest.provenance_sha256,
+            "provenance",
+        ),
+        (
+            manifest.checksums_asset,
+            release_root / manifest.checksums_asset,
+            manifest.checksums_sha256,
+            "checksums",
+        ),
+        (
+            catalog.codex.artifact_asset,
+            release_root / catalog.codex.artifact_asset,
+            manifest.codex_artifact_sha256,
+            "Codex artifact",
+        ),
+        (
+            RELEASE_CATALOG_FILENAME,
+            release_root / RELEASE_CATALOG_FILENAME,
+            manifest.catalog_sha256,
+            "release catalog",
+        ),
+        (manifest_source.name, release_root / RELEASE_MANIFEST_FILENAME, None, "release manifest"),
+    )
+    staged = _confined_staging_assets(specifications, source_root, target_root)
+    manifest_bytes = _verify_external_release(
+        source_root, manifest_source, catalog, manifest, staged, seams
+    )
+    seams.make_directory(install_root)
+    seams.make_directory(release_root / "packages")
+    seams.make_directory(install_root / "images")
+    _write_staged_assets(staged, target_root, release_root, manifest_bytes, seams)
+
+
+def _release_asset_requirements(
+    catalog: ReleaseCatalog,
+    manifest: ReleaseManifest,
+    install_root: Path,
+    paths: PodmanPaths,
+) -> tuple[tuple[Path, str, str], ...]:
+    """Return every payload whose digest is required before installation starts."""
+    release_root = install_root / "releases" / manifest.release_id
+    return (
+        (paths.machine_image, manifest.machine_image_sha256, "machine image"),
+        (
+            release_root / "packages" / catalog.podman.installer_asset,
+            manifest.podman_installer_sha256,
+            "Podman installer",
+        ),
+        (
+            release_root / manifest.adapter_wheel_asset,
+            manifest.adapter_wheel_sha256,
+            "adapter wheel",
+        ),
+        (release_root / manifest.oci_archive_asset, manifest.oci_archive_sha256, "OCI archive"),
+        (release_root / manifest.sbom_asset, manifest.sbom_sha256, "SBOM"),
+        (release_root / manifest.provenance_asset, manifest.provenance_sha256, "provenance"),
+        (release_root / manifest.checksums_asset, manifest.checksums_sha256, "checksums"),
+        (
+            release_root / catalog.codex.artifact_asset,
+            manifest.codex_artifact_sha256,
+            "Codex artifact",
+        ),
+    )
+
+
+def _verify_release_assets(
+    catalog: ReleaseCatalog,
+    manifest: ReleaseManifest,
+    install_root: Path,
+    paths: PodmanPaths,
+    seams: PodmanSeams,
+) -> None:
+    """Bind the catalog and verify every payload before host or state mutation."""
+    validate_manifest_against_catalog(manifest, catalog)
+    for path, expected, label in _release_asset_requirements(
+        catalog, manifest, install_root, paths
+    ):
+        _verify_artifact(path, expected, label, seams)
+
+
 def _start_and_verify_machine(
     release_digest: str,
     paths: PodmanPaths,
@@ -1631,7 +1894,6 @@ def install_adapter(
     timeout: float = 300.0,
 ) -> InstallStateRecord:
     """Install and activate one verified release inside a recorded transaction."""
-    install_state.initialize()
     digest = _mapping_digest(manifest)
     paths = podman_paths(install_root, catalog.machine_image.asset)
     release_root = install_root / "releases" / manifest.release_id
@@ -1640,18 +1902,9 @@ def install_adapter(
     archive_path = release_root / manifest.oci_archive_asset
     name = f"hephaestus-isolation-{digest}"
     machine_created = False
+    _verify_release_assets(catalog, manifest, install_root, paths, seams)
+    install_state.initialize()
     try:
-        for path, expected, label in (
-            (paths.machine_image, manifest.machine_image_sha256, "machine image"),
-            (package_path, manifest.podman_installer_sha256, "Podman installer"),
-            (wheel_path, manifest.adapter_wheel_sha256, "adapter wheel"),
-            (archive_path, manifest.oci_archive_sha256, "OCI archive"),
-            (release_root / manifest.sbom_asset, manifest.sbom_sha256, "SBOM"),
-            (release_root / manifest.provenance_asset, manifest.provenance_sha256, "provenance"),
-            (release_root / manifest.checksums_asset, manifest.checksums_sha256, "checksums"),
-        ):
-            _verify_artifact(path, expected, label, seams)
-        validate_manifest_against_catalog(manifest, catalog)
         observation = observe_podman_state(paths, install_state, seams, timeout=min(timeout, 30.0))
         ownership = classify_podman_ownership(observation, catalog, manifest)
         if ownership == OWNERSHIP_OPERATOR_INCOMPATIBLE:
@@ -1853,6 +2106,13 @@ def upgrade_adapter(
     timeout: float = 300.0,
 ) -> InstallStateRecord:
     """Install a candidate and restore a retained package after an explicit failure."""
+    _verify_release_assets(
+        catalog,
+        manifest,
+        install_root,
+        podman_paths(install_root, catalog.machine_image.asset),
+        seams,
+    )
     journal_start = len(install_state.read_journal())
     prior = install_state.load_active() or install_state.load_prior_active()
     if prior is None:

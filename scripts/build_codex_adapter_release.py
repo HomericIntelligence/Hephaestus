@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """Build one complete Codex Podman adapter release under the repository build root.
 
-The builder produces the adapter wheel, the OCI archive, checksums, an SBOM,
-unsigned provenance, and a strict release manifest. Every external call uses an
-injected seam so tests never start uv, Podman, a compiler, or a signer.
+The builder produces the adapter wheel, the OCI archive, the locked Codex,
+Podman, and machine payloads, a bound catalog, checksums, an SBOM, unsigned
+provenance, and a strict release manifest. Every external call uses an injected
+seam so tests never start uv, Podman, a compiler, or a signer.
 
 Usage:
     python3 scripts/build_codex_adapter_release.py \
         --output-root build/codex-adapter-release \
         --release-id codex-adapter-3062 \
-        --source-revision <40-hex-commit> [--signer /absolute/path/to/signer]
+        --source-revision <40-hex-commit> \
+        --codex-binary /absolute/path/to/codex \
+        --podman-installer /absolute/path/to/podman.pkg \
+        --machine-image /absolute/path/to/machine.raw.zst \
+        [--signer /absolute/path/to/signer]
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from hephaestus.automation.codex_adapter_distribution import (
+    RELEASE_CATALOG_FILENAME,
     CodexAdapterDistributionError,
     ManifestSignature,
     ReleaseCatalog,
@@ -48,6 +54,7 @@ SBOM_ASSET = "adapter-sbom.json"
 PROVENANCE_ASSET = "adapter-provenance.json"
 CHECKSUMS_ASSET = "checksums.txt"
 MANIFEST_ASSET = "release-manifest.json"
+CATALOG_ASSET = RELEASE_CATALOG_FILENAME
 UNSIGNED = "unsigned"
 SIGNED = "signed"
 UNSIGNED_SIGNER = UNSIGNED
@@ -203,6 +210,18 @@ def _read_input(seams: BuildSeams, path: Path, label: str) -> bytes:
     return data
 
 
+def _read_locked_input(
+    seams: BuildSeams, path: Path | None, expected_sha256: str, label: str
+) -> bytes:
+    """Read one required payload and bind its bytes to the locked catalog digest."""
+    if path is None:
+        raise BuildReleaseError(f"{label} input is required")
+    data = _read_input(seams, path, label)
+    if hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise BuildReleaseError(f"{label} digest does not match the locked catalog")
+    return data
+
+
 def _canonical_document(data: bytes | str, label: str) -> dict[str, Any]:
     """Parse one bounded canonical JSON object."""
     raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
@@ -238,11 +257,11 @@ def _bind_catalog_inputs(
     *,
     supported_build: str | None,
     codex_binary: Path | None,
+    codex_binary_bytes: bytes | None,
     codex_release_tag: str | None,
     relay_endpoint: str | None,
     base_image_digest: str | None,
     containerfile_bytes: bytes,
-    seams: BuildSeams,
 ) -> dict[str, Any]:
     """Bind explicitly measured catalog inputs instead of leaving placeholders."""
     document = dict(document)
@@ -263,13 +282,22 @@ def _bind_catalog_inputs(
     if codex_binary is not None:
         if document["codex"]["release_tag"].startswith("PLACEHOLDER"):
             raise BuildReleaseError("Codex release tag is required with a Codex binary")
-        binary = _read_input(seams, codex_binary, "Codex binary")
+        if codex_binary_bytes is None:
+            raise BuildReleaseError("Codex binary input is required")
+        binary = codex_binary_bytes
         if len(binary) < 64 or binary[:4] != b"\x7fELF":
             raise BuildReleaseError("Codex binary is not a Linux ELF executable")
         if binary[4] != 2 or binary[5] != 1 or int.from_bytes(binary[18:20], "little") != 183:
             raise BuildReleaseError("Codex binary is not aarch64 Linux")
+        asset = document["codex"]["artifact_asset"]
+        if not asset.startswith("PLACEHOLDER") and asset != codex_binary.name:
+            raise BuildReleaseError("Codex artifact name does not match the locked catalog")
+        measured = hashlib.sha256(binary).hexdigest()
+        locked = document["codex"]["artifact_sha256"]
+        if not _ZERO_DIGEST_RE.fullmatch(locked) and locked != measured:
+            raise BuildReleaseError("Codex binary digest does not match the locked catalog")
         document["codex"]["artifact_asset"] = codex_binary.name
-        document["codex"]["artifact_sha256"] = hashlib.sha256(binary).hexdigest()
+        document["codex"]["artifact_sha256"] = measured
     image = re.search(
         r"^FROM\s+(?:--platform=\S+\s+)?(?P<image>[^\s@]+)@sha256:(?P<digest>[0-9a-f]{64})$",
         containerfile_bytes.decode("utf-8"),
@@ -346,6 +374,8 @@ def build_release(
     adapter_package: Path | None = None,
     supported_build: str | None = None,
     codex_binary: Path | None = None,
+    podman_installer: Path | None = None,
+    machine_image: Path | None = None,
     codex_release_tag: str | None = None,
     relay_endpoint: str | None = None,
     base_image_digest: str | None = None,
@@ -369,16 +399,19 @@ def build_release(
     ReleaseCatalog.from_mapping(catalog_document)
     containerfile_source = containerfile if containerfile is not None else DEFAULT_CONTAINERFILE
     containerfile_bytes = _read_input(boundary, containerfile_source, "Containerfile")
+    codex_binary_bytes = (
+        _read_input(boundary, codex_binary, "Codex binary") if codex_binary is not None else None
+    )
     catalog_document = _bind_catalog_inputs(
         catalog_document,
         release_id,
         supported_build=supported_build,
         codex_binary=codex_binary,
+        codex_binary_bytes=codex_binary_bytes,
         codex_release_tag=codex_release_tag,
         relay_endpoint=relay_endpoint,
         base_image_digest=base_image_digest,
         containerfile_bytes=containerfile_bytes,
-        seams=boundary,
     )
     if podman_signing_identity is not None:
         if _SIGNING_IDENTITY_RE.fullmatch(podman_signing_identity) is None:
@@ -391,6 +424,20 @@ def build_release(
     del pending_validation["oci"]["archive_sha256"]
     _reject_unresolved(pending_validation, "release catalog")
     catalog = ReleaseCatalog.from_mapping(catalog_document)
+    if codex_binary_bytes is None:
+        raise BuildReleaseError("Codex binary input is required")
+    podman_installer_bytes = _read_locked_input(
+        boundary,
+        podman_installer,
+        catalog.podman.installer_sha256,
+        "Podman installer",
+    )
+    machine_image_bytes = _read_locked_input(
+        boundary,
+        machine_image,
+        catalog.machine_image.sha256,
+        "machine image",
+    )
 
     package_source = adapter_package if adapter_package is not None else DEFAULT_ADAPTER_PACKAGE
     wheel_argv = (
@@ -440,9 +487,15 @@ def build_release(
 
     catalog_document["oci"]["archive_asset"] = archive_name
     catalog_document["oci"]["archive_sha256"] = archive_record.sha256
+    _reject_unresolved(catalog_document, "release catalog")
     catalog = ReleaseCatalog.from_mapping(catalog_document)
-    catalog_digest = hashlib.sha256(canonical_json(catalog_document)).hexdigest()
+    catalog_bytes = canonical_json(catalog_document)
+    catalog_digest = hashlib.sha256(catalog_bytes).hexdigest()
     wheel_record = _record(wheel_name, wheel_bytes)
+    codex_record = _record(catalog.codex.artifact_asset, codex_binary_bytes)
+    podman_record = _record(catalog.podman.installer_asset, podman_installer_bytes)
+    machine_record = _record(catalog.machine_image.asset, machine_image_bytes)
+    catalog_record = _record(CATALOG_ASSET, catalog_bytes)
     sbom_document: dict[str, Any] = {
         "schema_version": 1,
         "release_id": release_id,
@@ -452,6 +505,9 @@ def build_release(
         "components": [
             wheel_record.to_mapping(),
             archive_record.to_mapping(),
+            codex_record.to_mapping(),
+            podman_record.to_mapping(),
+            machine_record.to_mapping(),
         ],
     }
     sbom_bytes = canonical_json(sbom_document)
@@ -474,6 +530,10 @@ def build_release(
         "artifacts": [
             wheel_record.to_mapping(),
             archive_record.to_mapping(),
+            codex_record.to_mapping(),
+            podman_record.to_mapping(),
+            machine_record.to_mapping(),
+            catalog_record.to_mapping(),
             sbom_record.to_mapping(),
         ],
     }
@@ -483,7 +543,16 @@ def build_release(
     checksum_lines = [
         f"{record.sha256}  {record.size}  {record.name}"
         for record in sorted(
-            (wheel_record, archive_record, sbom_record, provenance_record),
+            (
+                wheel_record,
+                archive_record,
+                codex_record,
+                podman_record,
+                machine_record,
+                catalog_record,
+                sbom_record,
+                provenance_record,
+            ),
             key=lambda record: record.name,
         )
     ]
@@ -548,6 +617,10 @@ def build_release(
     manifest_record = _record(MANIFEST_ASSET, manifest_bytes)
 
     for name, data in (
+        (catalog.codex.artifact_asset, codex_binary_bytes),
+        (catalog.podman.installer_asset, podman_installer_bytes),
+        (catalog.machine_image.asset, machine_image_bytes),
+        (CATALOG_ASSET, catalog_bytes),
         (SBOM_ASSET, sbom_bytes),
         (PROVENANCE_ASSET, provenance_bytes),
         (CHECKSUMS_ASSET, checksums_bytes),
@@ -561,6 +634,10 @@ def build_release(
         artifacts=(
             wheel_record,
             archive_record,
+            codex_record,
+            podman_record,
+            machine_record,
+            catalog_record,
             sbom_record,
             provenance_record,
             checksums_record,
@@ -583,6 +660,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--adapter-package", type=Path, default=DEFAULT_ADAPTER_PACKAGE)
     parser.add_argument("--supported-build")
     parser.add_argument("--codex-binary", type=Path)
+    parser.add_argument("--podman-installer", type=Path, required=True)
+    parser.add_argument("--machine-image", type=Path, required=True)
     parser.add_argument("--codex-release-tag")
     parser.add_argument("--relay-endpoint")
     parser.add_argument("--base-image-digest")
@@ -605,6 +684,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             adapter_package=args.adapter_package,
             supported_build=args.supported_build,
             codex_binary=args.codex_binary,
+            podman_installer=args.podman_installer,
+            machine_image=args.machine_image,
             codex_release_tag=args.codex_release_tag,
             relay_endpoint=args.relay_endpoint,
             base_image_digest=args.base_image_digest,

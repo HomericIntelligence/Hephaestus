@@ -49,6 +49,7 @@ def _seams(catalog: ReleaseCatalog, manifest: ReleaseManifest, root: Path) -> Fa
         (release / manifest.sbom_asset, manifest.sbom_sha256),
         (release / manifest.provenance_asset, manifest.provenance_sha256),
         (release / manifest.checksums_asset, manifest.checksums_sha256),
+        (release / catalog.codex.artifact_asset, manifest.codex_artifact_sha256),
     ):
         fake.files.add(path)
         fake.hashes[path] = digest
@@ -281,6 +282,95 @@ def test_json_upgrade_command_uses_the_same_atomic_activation(tmp_path: Path) ->
 
     assert json.loads(output)["command"] == "upgrade"
     assert json.loads(output)["release_id"] == manifest.release_id
+
+
+def test_cli_loads_sibling_catalog_and_stages_external_assets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The optional asset directory supplies the bound catalog and staged payloads."""
+    from hephaestus.automation import codex_adapter_install_cli as cli
+
+    catalog, manifest = _models()
+    root = tmp_path / "install-root"
+    assets = tmp_path / "downloaded-release"
+    assets.mkdir()
+    manifest_path = assets / "release-manifest.json"
+    manifest_path.write_bytes(canonical_json(manifest.to_mapping()))
+    ignored_catalog = tmp_path / "tracked-catalog.json"
+    loader_paths: list[Path | None] = []
+    staged: list[tuple[Path, Path, Path]] = []
+
+    def load_catalog(path: Path | None) -> ReleaseCatalog:
+        loader_paths.append(path)
+        return catalog
+
+    def stage(
+        release_assets: Path,
+        staged_catalog: ReleaseCatalog,
+        staged_manifest: ReleaseManifest,
+        install_root: Path,
+        _seams: object,
+        *,
+        release_manifest: Path,
+    ) -> None:
+        assert staged_catalog == catalog
+        assert staged_manifest == manifest
+        staged.append((release_assets, install_root, release_manifest))
+
+    record = InstallStateRecord(
+        schema_version=1,
+        release_id=manifest.release_id,
+        release_manifest_sha256=hashlib.sha256(canonical_json(manifest.to_mapping())).hexdigest(),
+        machine_name="hephaestus-isolation-" + "a" * 64,
+        podman_ownership="operator-owned-compatible",
+        release_directory=str(root / "releases" / manifest.release_id),
+    )
+    monkeypatch.setattr(cli, "stage_release_assets", stage, raising=False)
+    monkeypatch.setattr(cli, "install_adapter", lambda **_kwargs: record)
+
+    output = cli.run_codex_adapter_command(
+        [
+            "install",
+            "--install-root",
+            str(root),
+            "--release-manifest",
+            str(manifest_path),
+            "--catalog",
+            str(ignored_catalog),
+            "--release-assets",
+            str(assets),
+        ],
+        seams=FakeSeams().seams(),
+        catalog_loader=load_catalog,
+    )
+
+    assert json.loads(output)["command"] == "install"
+    assert loader_paths == [assets / "release-catalog.json"]
+    assert staged == [(assets, root, manifest_path)]
+
+
+def test_install_verifies_all_assets_before_any_mutation(tmp_path: Path) -> None:
+    """A wrong digest cannot create install state or start a Podman command."""
+    catalog, manifest = _models()
+    root = tmp_path / "clean-install-root"
+    store = InstallStateStore(root, lock_timeout_seconds=0.01)
+    fake_seams = _seams(catalog, manifest, root)
+    paths = podman_paths(root, catalog.machine_image.asset)
+    fake_seams.hashes[paths.machine_image] = "0" * 64
+
+    with pytest.raises(PodmanProvisioningError, match="machine image digest"):
+        install_adapter(
+            catalog=catalog,
+            manifest=manifest,
+            install_root=root,
+            install_state=store,
+            seams=fake_seams.seams(),
+            operator_home=tmp_path / "home",
+        )
+
+    assert not root.exists()
+    assert fake_seams.commands == []
+    assert fake_seams.written == {}
 
 
 def test_diagnose_command_does_not_require_a_release_manifest(tmp_path: Path) -> None:

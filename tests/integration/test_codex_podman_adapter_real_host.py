@@ -56,6 +56,8 @@ def runtime_container(
             "install",
             "--release-manifest",
             str(codex_adapter_release_manifest),
+            "--release-assets",
+            str(codex_adapter_release_manifest.parent),
             "--install-root",
             str(codex_adapter_install_root),
         ],

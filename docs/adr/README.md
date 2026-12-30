@@ -88,7 +88,7 @@ confirm all three.
 | [0072](0072-codex-admission-artifact-identity.md) | Codex admission keeps one reviewed artifact manifest and one unsigned-tree digest | Accepted |
 | [0073](0073-github-throttle-waits-on-the-reported-budget.md) | The GitHub throttle waits on the reported budget | Accepted |
 | [0074](0074-worker-pool-leaves-own-patch-seams.md) | Worker pool leaves own patch seams and one-way dependencies | Accepted |
-| [0075](0075-podman-codex-isolation-backend.md) | Podman codex isolation backend | Accepted |
+| [0075](0075-podman-codex-isolation-backend.md) | Podman codex isolation backend | Accepted (runner-label clause superseded by 0087) |
 | [0076](0076-linux-podman-codex-adapter.md) | Linux x86_64 Podman Codex adapter | Accepted (optional-by-default stance superseded by 0086) |
 | [0077](0077-review-exchange-carrier-reconciliation-retired.md) | Review-exchange carrier reconciliation is retired | Accepted |
 | [0078](0078-worker-owned-stage-execution.md) | A Fleet stage belongs to the worker that runs it | Proposed |
@@ -100,3 +100,4 @@ confirm all three.
 | [0084](0084-neutral-isolation-adapter-package.md) | Neutral isolation contract module and adapter package identity | Accepted (optional stance superseded on linux x86_64 by 0086) |
 | [0085](0085-host-mounted-isolation-relay.md) | Host-mounted isolation relay for the Linux Podman guest | Accepted |
 | [0086](0086-mandatory-codex-isolation-enforcement.md) | Mandatory Codex isolation enforcement on linux x86_64 | Accepted |
+| [0087](0087-macos-real-host-runner-label.md) | macOS real-host runner label | Accepted (runner-label clause of 0075 superseded) |

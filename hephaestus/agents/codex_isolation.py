@@ -670,6 +670,7 @@ def validate_result(
 # The version-2 contracts bind one darwin/arm64 AppleHV Podman deployment.
 # They carry no credential field: temporary authentication stays in the relay.
 CODEX_MACOS_V2_HOST: tuple[str, str, str] = ("darwin", "arm64", "applehv")
+CODEX_MACOS_V2_OUTPUT_MAX_BYTES = 256 * 1024
 _CODEX_MACOS_V2_RESOURCE_BOUNDS: tuple[tuple[int, int], ...] = (
     (1, 64),
     (1024, 262144),
@@ -697,6 +698,23 @@ def _require_resources_v2(value: object) -> None:
             raise ValueError("resources are out of range")
 
 
+def _require_relay_endpoints_v2(value: object) -> None:
+    if type(value) is not tuple or not 1 <= len(value) <= 16:
+        raise ValueError("relay_endpoints must contain 1 to 16 endpoints")
+    for endpoint in cast(tuple[object, ...], value):
+        if (
+            not isinstance(endpoint, str)
+            or len(endpoint.encode("utf-8")) > 256
+            or re.fullmatch(
+                r"https://[A-Za-z0-9.-]+(?::[1-9][0-9]{0,4})?(?:/[^\s]*)?",
+                endpoint,
+            )
+            is None
+            or "placeholder" in endpoint.casefold()
+        ):
+            raise ValueError("relay_endpoints must contain bounded HTTPS endpoints")
+
+
 @dataclass(frozen=True, slots=True)
 class CodexIsolationRequestV2:
     """Bind the accepted version-2 macOS Podman request field set."""
@@ -714,6 +732,9 @@ class CodexIsolationRequestV2:
     relay_policy_digest: str
     supported_host: tuple[str, str, str]
     resources: tuple[int, int, int]
+    codex_artifact_path: str
+    codex_artifact_digest: str
+    relay_endpoints: tuple[str, ...]
     wheel_digest: str
     installed_tree_digest: str
     binding_digest: str
@@ -749,6 +770,7 @@ class CodexIsolationRequestV2:
             "machine_image_digest",
             "oci_archive_digest",
             "relay_policy_digest",
+            "codex_artifact_digest",
             "wheel_digest",
             "installed_tree_digest",
             "binding_digest",
@@ -767,11 +789,16 @@ class CodexIsolationRequestV2:
             self.relay_policy_digest,
             self.supported_host,
             self.resources,
+            self.codex_artifact_path,
+            self.codex_artifact_digest,
+            self.relay_endpoints,
             self.wheel_digest,
             self.installed_tree_digest,
         )
         _require_supported_host_v2(self.supported_host)
         _require_resources_v2(self.resources)
+        _require_absolute_path(self.codex_artifact_path, "codex_artifact_path")
+        _require_relay_endpoints_v2(self.relay_endpoints)
         if canonical_sha256(bindings) != self.binding_digest:
             raise ValueError("binding_digest does not match the bound objects")
         _require_string_tuple(self.command, "command")
@@ -947,7 +974,7 @@ def validate_result_v2(
         (result.machine_identity, request.machine_identity),
         (result.relay_policy_digest, request.relay_policy_digest),
         (result.policy_digest, request.binding_digest),
-        (result.executable_digest, request.wheel_digest),
+        (result.executable_digest, request.codex_artifact_digest),
     )
     if any(actual != required for actual, required in expected):
         _fail("codex_adapter_request_mismatch")
@@ -1370,6 +1397,7 @@ __all__ = [
     "CODEX_LINUX_TARGET",
     "CODEX_LINUX_X86_64_TARGET",
     "CODEX_MACOS_V2_HOST",
+    "CODEX_MACOS_V2_OUTPUT_MAX_BYTES",
     "CODEX_V3_ROLES",
     "CODEX_VERSION_OUTPUT_PATTERN",
     "CODEX_VERSION_PROBE_ARGS",

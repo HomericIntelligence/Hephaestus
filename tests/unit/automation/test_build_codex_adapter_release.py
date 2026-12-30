@@ -29,6 +29,9 @@ from hephaestus.automation.codex_adapter_distribution import (
 _SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "build_codex_adapter_release.py"
 _WHEEL = b"wheel-bytes-produced-by-uv"
 _OCI = b"oci-archive-bytes-produced-by-podman"
+_PODMAN = b"locked-podman-installer"
+_MACHINE = b"locked-machine-image"
+_CODEX_NAME = "codex-aarch64-unknown-linux-musl"
 ELF_AARCH64 = b"\x7fELF" + bytes([2, 1]) + b"\x00" * 12 + b"\xb7\x00" + b"\x00" * 46
 _WHEEL_NAME = "hephaestus_agent_isolation_adapter-1.0.0-py3-none-any.whl"
 _REVISION = "a" * 40
@@ -129,8 +132,10 @@ def _resolved_catalog(oci_sha256: str) -> dict[str, Any]:
     """Return one catalog with every tracked placeholder resolved."""
     raw = load_release_catalog().to_mapping()
     raw["codex"]["release_tag"] = "v0.172.0"
-    raw["codex"]["artifact_asset"] = "codex-aarch64-linux-musl.tar.zst"
-    raw["codex"]["artifact_sha256"] = "1" * 64
+    raw["codex"]["artifact_asset"] = _CODEX_NAME
+    raw["codex"]["artifact_sha256"] = hashlib.sha256(ELF_AARCH64).hexdigest()
+    raw["podman"]["installer_sha256"] = hashlib.sha256(_PODMAN).hexdigest()
+    raw["machine_image"]["sha256"] = hashlib.sha256(_MACHINE).hexdigest()
     raw["host"]["supported_builds"] = ["23.6.0"]
     raw["oci"]["archive_asset"] = "adapter-oci-archive.tar"
     raw["oci"]["archive_sha256"] = oci_sha256
@@ -149,9 +154,15 @@ def _fixture(tmp_path: Path, module: Any, **kwargs: Any) -> dict[str, Any]:
     containerfile = tmp_path / "Containerfile"
     repo_root = tmp_path
     output_root = tmp_path / "build" / "release-3062"
+    podman_installer = tmp_path / "podman-installer-macos-arm64.pkg"
+    machine_image = tmp_path / "podman-machine.aarch64.applehv.raw.zst"
+    codex_binary = tmp_path / _CODEX_NAME
     files = {
         catalog_path: canonical_json(catalog),
         containerfile: b"FROM scratch\n",
+        podman_installer: _PODMAN,
+        machine_image: _MACHINE,
+        codex_binary: ELF_AARCH64,
     }
     fs = MemoryFs(files)
     runner = FakeRunner(fs, **kwargs)
@@ -174,6 +185,9 @@ def _fixture(tmp_path: Path, module: Any, **kwargs: Any) -> dict[str, Any]:
         "containerfile": containerfile,
         "catalog": catalog,
         "oci_sha256": oci_sha256,
+        "podman_installer": podman_installer,
+        "machine_image": machine_image,
+        "codex_binary": codex_binary,
     }
 
 
@@ -186,10 +200,136 @@ def _build(module: Any, fixture: dict[str, Any], **overrides: Any) -> Any:
         "source_revision": _REVISION,
         "catalog_path": fixture["catalog_path"],
         "containerfile": fixture["containerfile"],
+        "podman_installer": fixture["podman_installer"],
+        "machine_image": fixture["machine_image"],
+        "codex_binary": fixture["codex_binary"],
+        "codex_release_tag": "v0.172.0",
         "seams": fixture["seams"],
     }
     arguments.update(overrides)
     return module.build_release(**arguments)
+
+
+def _complete_local_inputs(fixture: dict[str, Any]) -> dict[str, Path]:
+    """Supply local bytes for every payload that a complete release must contain."""
+    podman = fixture["repo_root"] / "podman-installer-macos-arm64.pkg"
+    machine = fixture["repo_root"] / "podman-machine.aarch64.applehv.raw.zst"
+    codex = fixture["repo_root"] / "codex-aarch64-unknown-linux-musl"
+    fixture["fs"].files[podman] = b"locked-podman-installer"
+    fixture["fs"].files[machine] = b"locked-machine-image"
+    fixture["fs"].files[codex] = ELF_AARCH64
+    catalog = _resolved_catalog(fixture["oci_sha256"])
+    catalog["podman"]["installer_sha256"] = hashlib.sha256(b"locked-podman-installer").hexdigest()
+    catalog["machine_image"]["sha256"] = hashlib.sha256(b"locked-machine-image").hexdigest()
+    catalog["codex"]["artifact_asset"] = codex.name
+    catalog["codex"]["artifact_sha256"] = hashlib.sha256(ELF_AARCH64).hexdigest()
+    fixture["fs"].files[fixture["catalog_path"]] = canonical_json(catalog)
+    fixture["catalog"] = catalog
+    return {"podman_installer": podman, "machine_image": machine, "codex_binary": codex}
+
+
+def test_parser_accepts_explicit_locked_asset_inputs(tmp_path: Path, module: Any) -> None:
+    """The command surface accepts each local payload needed for a complete bundle."""
+    arguments = module._build_parser().parse_args(
+        [
+            "--output-root",
+            str(tmp_path / "build" / "release"),
+            "--release-id",
+            _RELEASE_ID,
+            "--source-revision",
+            _REVISION,
+            "--codex-binary",
+            str(tmp_path / _CODEX_NAME),
+            "--podman-installer",
+            str(tmp_path / "podman.pkg"),
+            "--machine-image",
+            str(tmp_path / "machine.raw.zst"),
+        ]
+    )
+
+    assert arguments.codex_binary == tmp_path / _CODEX_NAME
+    assert arguments.podman_installer == tmp_path / "podman.pkg"
+    assert arguments.machine_image == tmp_path / "machine.raw.zst"
+
+
+def test_complete_bundle_emits_bound_catalog_and_every_payload(tmp_path: Path, module: Any) -> None:
+    """A complete release publishes each input and its non-recursive integrity records."""
+    fixture = _fixture(tmp_path, module)
+    inputs = _complete_local_inputs(fixture)
+    source_catalog = fixture["fs"].files[fixture["catalog_path"]]
+
+    result = _build(module, fixture, **inputs)
+
+    root = fixture["output_root"]
+    catalog = fixture["catalog"]
+    expected_payloads = {
+        _WHEEL_NAME: _WHEEL,
+        "adapter-oci-archive.tar": _OCI,
+        inputs["codex_binary"].name: ELF_AARCH64,
+        catalog["podman"]["installer_asset"]: b"locked-podman-installer",
+        catalog["machine_image"]["asset"]: b"locked-machine-image",
+    }
+    for name, payload in expected_payloads.items():
+        assert fixture["fs"].files[root / name] == payload
+    bound_catalog_bytes = fixture["fs"].files[root / "release-catalog.json"]
+    assert bound_catalog_bytes == canonical_json(catalog)
+    assert b"PLACEHOLDER" not in bound_catalog_bytes
+    assert fixture["fs"].files[fixture["catalog_path"]] == source_catalog
+
+    provenance = json.loads(fixture["fs"].files[root / "adapter-provenance.json"])
+    provenance_names = {record["name"] for record in provenance["artifacts"]}
+    assert provenance_names == {
+        *expected_payloads,
+        "release-catalog.json",
+        "adapter-sbom.json",
+    }
+    checksum_lines = fixture["fs"].files[root / "checksums.txt"].decode().splitlines()
+    checksum_names = {line.split("  ")[2] for line in checksum_lines}
+    assert checksum_names == provenance_names | {"adapter-provenance.json"}
+    for line in checksum_lines:
+        digest, size, name = line.split("  ")
+        payload = fixture["fs"].files[root / name]
+        assert digest == hashlib.sha256(payload).hexdigest()
+        assert int(size) == len(payload)
+    assert {record.name for record in result.artifacts} == checksum_names | {
+        "checksums.txt",
+        "release-manifest.json",
+    }
+
+
+@pytest.mark.parametrize("input_name", ["podman_installer", "machine_image", "codex_binary"])
+def test_wrong_local_asset_digest_stops_before_build_commands(
+    tmp_path: Path, module: Any, input_name: str
+) -> None:
+    """A local payload that differs from its bound digest cannot start a build."""
+    fixture = _fixture(tmp_path, module)
+    inputs = _complete_local_inputs(fixture)
+    path = inputs[input_name]
+    payload = bytearray(fixture["fs"].files[path])
+    payload[-1] ^= 1
+    fixture["fs"].files[path] = bytes(payload)
+
+    with pytest.raises(module.BuildReleaseError, match="digest"):
+        _build(module, fixture, **inputs)
+
+    assert fixture["runner"].calls == []
+    assert fixture["fs"].writes == []
+
+
+@pytest.mark.parametrize("input_name", ["podman_installer", "machine_image", "codex_binary"])
+def test_missing_local_asset_stops_before_build_commands(
+    tmp_path: Path, module: Any, input_name: str
+) -> None:
+    """A missing local payload cannot start a build or publish a partial bundle."""
+    fixture = _fixture(tmp_path, module)
+    inputs = _complete_local_inputs(fixture)
+    del fixture["fs"].files[inputs[input_name]]
+
+    with pytest.raises(module.BuildReleaseError, match="not readable"):
+        _build(module, fixture, **inputs)
+
+    assert fixture["runner"].calls == []
+    assert fixture["fs"].writes == []
 
 
 def test_output_root_outside_build_is_rejected(tmp_path: Path, module: Any) -> None:
@@ -227,7 +367,7 @@ def test_unresolved_placeholder_catalog_is_rejected(tmp_path: Path, module: Any)
     catalog["codex"]["artifact_asset"] = "PLACEHOLDER-codex-artifact"
     fixture["fs"].files[fixture["catalog_path"]] = canonical_json(catalog)
     with pytest.raises(module.BuildReleaseError, match="PLACEHOLDER"):
-        _build(module, fixture)
+        _build(module, fixture, codex_binary=None)
     assert fixture["runner"].calls == []
     assert fixture["fs"].writes == []
 
@@ -239,7 +379,7 @@ def test_all_zero_digest_is_rejected(tmp_path: Path, module: Any) -> None:
     catalog["codex"]["artifact_sha256"] = "0" * 64
     fixture["fs"].files[fixture["catalog_path"]] = canonical_json(catalog)
     with pytest.raises(module.BuildReleaseError, match="unresolved"):
-        _build(module, fixture)
+        _build(module, fixture, codex_binary=None)
 
 
 def test_build_produces_artifacts_with_real_digests_and_sizes(tmp_path: Path, module: Any) -> None:
@@ -274,6 +414,10 @@ def test_checksums_asset_is_correct_and_sorted(tmp_path: Path, module: Any) -> N
         "adapter-oci-archive.tar",
         "adapter-sbom.json",
         "adapter-provenance.json",
+        "release-catalog.json",
+        _CODEX_NAME,
+        fixture["catalog"]["podman"]["installer_asset"],
+        fixture["catalog"]["machine_image"]["asset"],
     }
 
 
@@ -366,6 +510,10 @@ def test_build_output_is_deterministic(tmp_path: Path, module: Any) -> None:
         "adapter-provenance.json",
         "checksums.txt",
         "release-manifest.json",
+        "release-catalog.json",
+        _CODEX_NAME,
+        "podman-installer-macos-arm64.pkg",
+        "podman-machine.aarch64.applehv.raw.zst",
     )
     snapshots: list[dict[str, bytes]] = []
     for _index in range(2):
@@ -404,6 +552,8 @@ def test_explicit_identity_bindings_resolve_the_locked_catalog(tmp_path: Path, m
     """Explicit host evidence binds every released identity without a placeholder."""
     fixture = _fixture(tmp_path, module)
     raw = load_release_catalog().to_mapping()
+    raw["podman"]["installer_sha256"] = hashlib.sha256(_PODMAN).hexdigest()
+    raw["machine_image"]["sha256"] = hashlib.sha256(_MACHINE).hexdigest()
     inputs = _resolved_inputs(fixture)
     containerfile = fixture["containerfile"]
     fixture["fs"].files[containerfile] = (
@@ -416,6 +566,11 @@ def test_explicit_identity_bindings_resolve_the_locked_catalog(tmp_path: Path, m
     assert catalog.catalog_sha256 != hashlib.sha256(canonical_json(raw)).hexdigest()
     assert result.manifest.oci_archive_sha256 == catalog.oci_archive_sha256
     assert not any("PLACEHOLDER" in str(value) for value in result.manifest.to_mapping().values())
+    bound_catalog = fixture["fs"].files[fixture["output_root"] / "release-catalog.json"]
+    assert b"PLACEHOLDER" not in bound_catalog
+    assert bound_catalog != canonical_json(raw)
+    assert hashlib.sha256(bound_catalog).hexdigest() == catalog.catalog_sha256
+    assert fixture["fs"].files[fixture["catalog_path"]] == canonical_json(raw)
 
 
 def test_unresolved_input_still_fails_closed(tmp_path: Path, module: Any) -> None:
@@ -509,7 +664,7 @@ def test_codex_binary_requires_an_explicit_release_tag(tmp_path: Path, module: A
     )
     fixture["fs"].files[tmp_path / "codex"] = ELF_AARCH64
     with pytest.raises(module.BuildReleaseError, match="release tag"):
-        _build(module, fixture, codex_binary=tmp_path / "codex")
+        _build(module, fixture, codex_binary=tmp_path / "codex", codex_release_tag=None)
 
 
 @pytest.mark.parametrize(

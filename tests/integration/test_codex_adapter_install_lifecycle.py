@@ -8,13 +8,27 @@ default and fail closed under ``--require-codex-podman-host``.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import re
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+from hephaestus.agents.execution_policy import (
+    AgentOperation,
+    AgentRole,
+    ExecutionRequest,
+    SessionLifecycle,
+)
+from hephaestus.agents.workspace import WorkspaceBinding
+from hephaestus.automation.pipeline.jobs import AgentJob
+from hephaestus.automation.pipeline.worker_pool import WorkerPool
 
 pytestmark = pytest.mark.codex_podman_host
 
@@ -60,6 +74,8 @@ def _install(
             "install",
             "--release-manifest",
             str(manifest),
+            "--release-assets",
+            str(manifest.parent),
             "--install-root",
             str(install_root),
         ],
@@ -85,7 +101,7 @@ def test_clean_host_installs_complete_backend_and_runs_prepare_invoke_destroy(
     codex_adapter_release_manifest: Path,
     codex_adapter_install_root: Path,
 ) -> None:
-    """A clean host can install the release and run one real container lifecycle."""
+    """The admitted worker runs and destroys one real macOS V2 Codex session."""
     _install(codex_host_command, codex_adapter_release_manifest, codex_adapter_install_root)
     active, lock = _active_lock(codex_adapter_install_root)
     machine = lock["machine_name"]
@@ -99,30 +115,68 @@ def test_clean_host_installs_complete_backend_and_runs_prepare_invoke_destroy(
     assert candidate["CPUs"] == 4
     assert candidate["Memory"] == 8192
 
-    image = lock["oci_loaded_digest"]
-    name = "codex-adapter-3062-lifecycle"
-    _run(
+    fixture_repository = Path(os.environ["FIXTURE_REPOSITORY"]).resolve(strict=True)
+    remote = _run(
         codex_host_command,
-        [
-            "podman",
-            "--connection",
-            machine,
-            "run",
-            "--name",
-            name,
-            image,
-            "python3",
-            "-c",
-            "print('lifecycle-ok')",
-        ],
+        ["git", "-C", str(fixture_repository), "remote", "get-url", "origin"],
+    ).strip()
+    repository = remote.removeprefix("git@github.com:").removeprefix("https://github.com/")
+    repository = repository.removesuffix(".git")
+    assert re.fullmatch(r"[\w.-]+/[\w.-]+", repository), (
+        "fixture origin must be a GitHub repository"
     )
-    assert "lifecycle-ok" in _run(
-        codex_host_command, ["podman", "--connection", machine, "logs", name]
+    fixture_issue = int(os.environ["FIXTURE_ISSUE"])
+    codex_home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+    assert (codex_home / "auth.json").is_file(), "real Codex authentication is required"
+    lock_path = Path(active["release_directory"]) / "deployment-lock-v2.json"
+    job = AgentJob(
+        repo=repository,
+        issue=fixture_issue,
+        agent="codex",
+        model="gpt-5.6-sol",
+        prompt_builder=lambda: "Return a concise readiness confirmation without changing files.",
+        cwd=fixture_repository,
+        workspace=WorkspaceBinding.external(fixture_repository),
+        timeout_s=900,
+        session_agent="implementer",
+        session_key="codex-adapter-real-host-lifecycle",
+        require_new_session=True,
+        execution_request=ExecutionRequest(
+            AgentRole.IMPLEMENTER,
+            AgentOperation.IMPLEMENT,
+            SessionLifecycle.START_NEW,
+        ),
+        codex_isolation_adapter="podman-applehv",
+        codex_isolation_deployment_lock=lock_path,
+        codex_isolation_deployment_lock_sha256=hashlib.sha256(lock_path.read_bytes()).hexdigest(),
+        descr="real-host admitted prepare, invoke, and destroy evidence",
     )
-    _run(codex_host_command, ["podman", "--connection", machine, "rm", "--force", name])
-    assert name not in _run(
-        codex_host_command, ["podman", "--connection", machine, "ps", "-a", "--format", "json"]
+    worker = WorkerPool.__new__(WorkerPool)
+    result = worker._run_codex_implementation(
+        job,
+        fixture_repository,
+        deadline=time.monotonic() + job.timeout_s,
     )
+
+    assert result.session_id
+    assert "thread.started" in result.stdout
+    remaining = _json_documents(
+        _run(
+            codex_host_command,
+            [
+                "podman",
+                "--connection",
+                machine,
+                "ps",
+                "-a",
+                "--filter",
+                "label=hephaestus.run-nonce",
+                "--format",
+                "json",
+            ],
+        )
+    )
+    assert remaining == []
     assert active["machine_name"] == machine
 
 
@@ -179,6 +233,8 @@ def test_candidate_failure_leaves_prior_active(
             "install",
             "--release-manifest",
             str(tampered),
+            "--release-assets",
+            str(codex_adapter_release_manifest.parent),
             "--install-root",
             str(codex_adapter_install_root),
         ],
@@ -205,6 +261,8 @@ def test_interrupted_upgrade_recovers_prior_deployment(
             "upgrade",
             "--release-manifest",
             str(codex_adapter_release_manifest),
+            "--release-assets",
+            str(codex_adapter_release_manifest.parent),
             "--install-root",
             str(codex_adapter_install_root),
         ],

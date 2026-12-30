@@ -47,6 +47,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
           RELEASE_MANIFEST: ${{ inputs.release_manifest }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           test "$(uname -m)" = "arm64"
@@ -142,8 +143,8 @@ jobs:
       INSTALL_ROOT: ${{ inputs.install_root }}
       FIXTURE_REPOSITORY: ${{ inputs.fixture_repository }}
       FIXTURE_ISSUE: ${{ inputs.fixture_issue }}
-      CODEX_ADAPTER_RELEASE_MANIFEST: build/release-assets/release-manifest.json
-      CODEX_ADAPTER_INSTALL_ROOT: ${{ inputs.install_root }}
+      RELEASE_ASSETS: build/release-assets
+      CODEX_ADAPTER_RELEASE_MANIFEST: build/release-assets/${{ inputs.release_manifest }}
     steps:
       - name: Check out the signed release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -162,117 +163,140 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --all-groups --all-extras --locked
 
-      - name: Download the exact signed release assets
+      - name: Prepare private Codex authentication
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
         run: |
           set -eu
-          mkdir -p build/release-assets
+          test -n "$CODEX_AUTH_JSON"
+          auth_home="$GITHUB_WORKSPACE/build/codex-auth"
+          mkdir -p "$auth_home"
+          chmod 0700 "$auth_home"
+          umask 077
+          printf '%s' "$CODEX_AUTH_JSON" > "$auth_home/auth.json"
+          chmod 0600 "$auth_home/auth.json"
+          python3 -c 'import json, pathlib, sys; json.loads(pathlib.Path(sys.argv[1]).read_text())' \
+            "$auth_home/auth.json"
+          echo "CODEX_HOME=$auth_home" >> "$GITHUB_ENV"
+
+      - name: Download the exact signed release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p "$RELEASE_ASSETS"
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --dir build/release-assets --clobber
-          mv "build/release-assets/$RELEASE_MANIFEST" "$CODEX_ADAPTER_RELEASE_MANIFEST"
+            --dir "$RELEASE_ASSETS" --clobber
 
       - name: Criterion 1 - clean host installs the complete backend
         run: >
-          uv run pytest
+          uv run --locked pytest
           tests/integration/test_codex_adapter_install_lifecycle.py::test_clean_host_installs_complete_backend_and_runs_prepare_invoke_destroy
           --require-codex-podman-host
           --codex-adapter-release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
-          --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --codex-adapter-install-root "$INSTALL_ROOT/criterion-1"
           --override-ini="addopts=" -v --strict-markers
 
-      - name: Remove release-owned state before the next criterion
+      - name: Remove criterion 1 release-owned state
         if: always()
         run: >
-          uv run hephaestus-install-agent-isolation-adapter remove
+          uv run --locked hephaestus-install-agent-isolation-adapter remove
           --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
-          --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --install-root "$INSTALL_ROOT/criterion-1"
 
       - name: Criterion 2 - install lifecycle, recovery, rollback, and removal
         run: >
-          uv run pytest tests/integration/test_codex_adapter_install_lifecycle.py
+          uv run --locked pytest tests/integration/test_codex_adapter_install_lifecycle.py
           --require-codex-podman-host
           --codex-adapter-release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
-          --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --codex-adapter-install-root "$INSTALL_ROOT/criterion-2"
           --override-ini="addopts=" -v --strict-markers
 
-      - name: Remove release-owned state before the next criterion
+      - name: Remove criterion 2 release-owned state
         if: always()
         run: >
-          uv run hephaestus-install-agent-isolation-adapter remove
+          uv run --locked hephaestus-install-agent-isolation-adapter remove
           --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
-          --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --install-root "$INSTALL_ROOT/criterion-2"
 
       - name: Criterion 3 - only bound job data reaches the runtime
         run: >
-          uv run pytest
+          uv run --locked pytest
           tests/integration/test_codex_podman_adapter_real_host.py::test_runtime_receives_only_bound_job_data
           --require-codex-podman-host
           --codex-adapter-release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
-          --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --codex-adapter-install-root "$INSTALL_ROOT/criterion-3"
           --override-ini="addopts=" -v --strict-markers
 
-      - name: Remove release-owned state before the next criterion
+      - name: Remove criterion 3 release-owned state
         if: always()
         run: >
-          uv run hephaestus-install-agent-isolation-adapter remove
+          uv run --locked hephaestus-install-agent-isolation-adapter remove
           --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
-          --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --install-root "$INSTALL_ROOT/criterion-3"
 
       - name: Criterion 4 - exact session binding and accepted remediation resume
         run: >
-          uv run pytest
+          uv run --locked pytest
           tests/integration/test_codex_podman_adapter_real_host.py::test_start_and_resume_require_exact_bound_identity
           --require-codex-podman-host
           --codex-adapter-release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
-          --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --codex-adapter-install-root "$INSTALL_ROOT/criterion-4"
           --override-ini="addopts=" -v --strict-markers
 
-      - name: Remove release-owned state before the next criterion
+      - name: Remove criterion 4 release-owned state
         if: always()
         run: >
-          uv run hephaestus-install-agent-isolation-adapter remove
+          uv run --locked hephaestus-install-agent-isolation-adapter remove
           --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
-          --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --install-root "$INSTALL_ROOT/criterion-4"
 
       - name: Criterion 5 - filesystem, network, process, timeout, and publication guarantees
         run: >
-          uv run pytest tests/integration/test_codex_podman_adapter_real_host.py
+          uv run --locked pytest tests/integration/test_codex_podman_adapter_real_host.py
           -k "filesystem or network or process_lifetime or timeout or cleanup or git_boundary or publication"
           --require-codex-podman-host
           --codex-adapter-release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
-          --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --codex-adapter-install-root "$INSTALL_ROOT/criterion-5"
           --override-ini="addopts=" -v --strict-markers
 
-      - name: Remove release-owned state before the next criterion
+      - name: Remove criterion 5 release-owned state
         if: always()
         run: >
-          uv run hephaestus-install-agent-isolation-adapter remove
+          uv run --locked hephaestus-install-agent-isolation-adapter remove
           --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
-          --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --install-root "$INSTALL_ROOT/criterion-5"
 
       - name: Criterion 6 - real-host success, resume, failure, and cleanup matrix
         run: >
-          uv run pytest tests/integration/test_codex_podman_adapter_real_host.py
+          uv run --locked pytest tests/integration/test_codex_podman_adapter_real_host.py
           -m codex_podman_host
           --require-codex-podman-host
           --codex-adapter-release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
-          --codex-adapter-install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --codex-adapter-install-root "$INSTALL_ROOT/criterion-6"
           --override-ini="addopts=" -v --strict-markers
 
-      - name: Remove release-owned state before the full workflow
+      - name: Remove criterion 6 release-owned state
         if: always()
         run: >
-          uv run hephaestus-install-agent-isolation-adapter remove
+          uv run --locked hephaestus-install-agent-isolation-adapter remove
           --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
-          --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --install-root "$INSTALL_ROOT/criterion-6"
 
       - name: Criterion 7 - full clean-host workflow evidence
+        env:
+          GH_TOKEN: ${{ secrets.CODEX_ADAPTER_FIXTURE_GH_TOKEN }}
         run: >
-          uv run python scripts/codex_adapter_e2e_3062.py run --require-clean-host
+          uv run --locked python scripts/codex_adapter_e2e_3062.py run --require-clean-host
           --release-manifest "$CODEX_ADAPTER_RELEASE_MANIFEST"
-          --install-root "$CODEX_ADAPTER_INSTALL_ROOT"
+          --install-root "$INSTALL_ROOT/criterion-7"
           --fixture-repository "$FIXTURE_REPOSITORY"
           --fixture-issue "$FIXTURE_ISSUE"
           --evidence-root build/evidence/codex-adapter-3062
+
+      - name: Remove temporary provider authentication
+        if: always()
+        run: rm -rf -- "$GITHUB_WORKSPACE/build/codex-auth"
 
       - name: Upload verbatim evidence
         if: always()

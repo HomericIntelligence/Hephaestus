@@ -107,3 +107,68 @@ def test_relay_command_has_no_credential_or_shell() -> None:
     assert all(" " not in part for part in args)
     assert "sh" not in args
     assert "bash" not in args
+
+
+def test_container_entry_commands_dispatch_without_a_shell(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The image entry point supports the runtime, relay, and auth roles."""
+    import agent_isolation_adapter.container_relay as relay_module
+
+    calls: list[tuple[str, object]] = []
+
+    def record(kind: str, payload: object) -> int:
+        calls.append((kind, payload))
+        return 0
+
+    monkeypatch.setattr(
+        relay_module,
+        "_run_container_runtime",
+        lambda: record("runtime", None),
+    )
+    monkeypatch.setattr(
+        relay_module,
+        "_run_container_relay",
+        lambda environment: record("relay", environment),
+    )
+    monkeypatch.setattr(
+        relay_module,
+        "_receive_container_auth",
+        lambda environment, raw: record("auth", (environment, raw)),
+    )
+    environment = {
+        "CODEX_RELAY_NONCE": _NONCE,
+        "CODEX_RELAY_ENDPOINT": _ENDPOINT,
+        "CODEX_RELAY_ENDPOINTS": f'["{_ENDPOINT}"]',
+    }
+
+    assert relay_module.main(["runtime"], environ={}) == 0
+    assert relay_module.main(["relay"], environ=environment) == 0
+    assert (
+        relay_module.main(
+            ["relay", "--receive-auth"],
+            environ=environment,
+            stdin_data=b'{"credential":"secret","nonce":"' + _NONCE.encode() + b'"}',
+        )
+        == 0
+    )
+    assert calls[0] == ("runtime", None)
+    assert calls[1] == ("relay", environment)
+    assert calls[2][0] == "auth"
+    assert _CREDENTIAL not in str(calls)
+
+
+def test_container_auth_frame_rejects_invalid_json_and_credentials() -> None:
+    """The relay control boundary accepts only one bounded credential frame."""
+    import agent_isolation_adapter.container_relay as relay_module
+
+    with pytest.raises(RelayError, match="relay_config_invalid"):
+        relay_module._decode_credential_frame(b"{}")
+    with pytest.raises(RelayError, match="relay_credential_invalid"):
+        relay_module._decode_credential_frame(
+            b'{"credential":"","nonce":"' + _NONCE.encode() + b'"}'
+        )
+    with pytest.raises(RelayError, match="relay_nonce_invalid"):
+        relay_module._decode_credential_frame(b'{"credential":"secret","nonce":"bad"}')
+    with pytest.raises(RelayError, match="relay_credential_invalid"):
+        relay_module._decode_credential_frame(
+            b'{"credential":"two words","nonce":"' + _NONCE.encode() + b'"}'
+        )

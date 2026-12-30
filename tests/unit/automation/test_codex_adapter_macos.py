@@ -37,6 +37,7 @@ _ARTIFACTS = {
     "machine": b"machine-image",
     "archive": b"oci-archive",
     "wheel": b"adapter-wheel",
+    "codex_artifact": b"codex-executable",
 }
 
 
@@ -44,9 +45,15 @@ def _fixture(tmp_path: Path) -> tuple[MacosV2Deployment, str, dict[str, str]]:
     raw_catalog: dict[str, Any] = _catalog_dict()
     raw_catalog["machine_image"]["sha256"] = hashlib.sha256(_ARTIFACTS["machine"]).hexdigest()
     raw_catalog["oci"]["archive_sha256"] = hashlib.sha256(_ARTIFACTS["archive"]).hexdigest()
+    raw_catalog["codex"]["artifact_asset"] = "codex-aarch64-unknown-linux-musl"
+    raw_catalog["codex"]["artifact_sha256"] = hashlib.sha256(
+        _ARTIFACTS["codex_artifact"]
+    ).hexdigest()
+    raw_catalog["relay"]["allowed_endpoints"] = ["https://provider.example.invalid/v1"]
     raw_manifest = _manifest_dict(raw_catalog)
     raw_manifest["release_id"] = "codex-adapter-test"
     raw_manifest["adapter_wheel_sha256"] = hashlib.sha256(_ARTIFACTS["wheel"]).hexdigest()
+    raw_manifest["codex_artifact_sha256"] = raw_catalog["codex"]["artifact_sha256"]
     release_id = raw_manifest["release_id"]
     root = tmp_path / "install-root"
     root.mkdir(mode=0o700)
@@ -67,6 +74,8 @@ def _fixture(tmp_path: Path) -> tuple[MacosV2Deployment, str, dict[str, str]]:
     archive_path.write_bytes(_ARTIFACTS["archive"])
     wheel_path = release_root / raw_manifest["adapter_wheel_asset"]
     wheel_path.write_bytes(_ARTIFACTS["wheel"])
+    codex_path = release_root / raw_catalog["codex"]["artifact_asset"]
+    codex_path.write_bytes(_ARTIFACTS["codex_artifact"])
     raw_lock = _lock_dict(raw_catalog, raw_manifest)
     archive_digest = hashlib.sha256(_ARTIFACTS["archive"]).hexdigest()
     raw_lock.update(
@@ -135,6 +144,7 @@ def test_load_macos_v2_deployment_reconstructs_host_evidence(tmp_path: Path) -> 
             canonical_json(deployment.catalog.relay.to_mapping())
         ).hexdigest(),
         "adapter_wheel": hashes["wheel"],
+        "codex_artifact": hashes["codex_artifact"],
     }
     assert evidence.installed_tree_digest == deployment.lock.adapter_wheel_sha256
     assert "agent_isolation_adapter/applehv.py" in evidence.installed_tree.files
@@ -196,6 +206,11 @@ def test_build_macos_v2_request_passes_production_admission(tmp_path: Path) -> N
     assert request.entry_point_name == "podman-applehv"
     assert request.supported_host == ("darwin", "arm64", "applehv")
     assert request.resources == (4, 8192, 20)
+    assert request.codex_artifact_path == str(
+        Path(deployment.lock.install_root) / deployment.catalog.codex.artifact_asset
+    )
+    assert request.codex_artifact_digest == deployment.lock.codex_artifact_sha256
+    assert request.relay_endpoints == deployment.catalog.relay.allowed_endpoints
     assert admitted.deployment_lock_sha256 == lock_digest
     close = getattr(admitted.factory, "_close", None)
     if callable(close):

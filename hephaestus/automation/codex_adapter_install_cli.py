@@ -10,6 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from hephaestus.automation.codex_adapter_distribution import (
+    RELEASE_CATALOG_FILENAME,
     InstallStateStore,
     PodmanSeams,
     ReleaseCatalog,
@@ -22,6 +23,7 @@ from hephaestus.automation.codex_adapter_distribution import (
     parse_release_manifest,
     remove_adapter,
     rollback_adapter,
+    stage_release_assets,
     upgrade_adapter,
 )
 from hephaestus.cli.utils import add_json_arg, add_version_arg
@@ -36,6 +38,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("command", choices=("install", "diagnose", "upgrade", "rollback", "remove"))
     parser.add_argument("--release-manifest", type=Path)
     parser.add_argument("--catalog", type=Path)
+    parser.add_argument("--release-assets", type=Path)
     parser.add_argument("--install-root", type=Path, default=_DEFAULT_ROOT)
     parser.add_argument("--operator-home", type=Path, default=Path.home())
     return parser
@@ -58,8 +61,22 @@ def run_codex_adapter_command(
         return remove_adapter(None, None, args.install_root, store, seams)
     if args.release_manifest is None:
         raise ValueError("--release-manifest is required for install and upgrade")
-    catalog = catalog_loader(args.catalog)
+    catalog_path = (
+        args.release_assets / RELEASE_CATALOG_FILENAME
+        if args.release_assets is not None
+        else args.catalog
+    )
+    catalog = catalog_loader(catalog_path)
     manifest = parse_release_manifest(args.release_manifest.read_bytes())
+    if args.release_assets is not None:
+        stage_release_assets(
+            args.release_assets,
+            catalog,
+            manifest,
+            args.install_root,
+            seams,
+            release_manifest=args.release_manifest,
+        )
     installer = upgrade_adapter if args.command == "upgrade" else install_adapter
     record = installer(
         catalog=catalog,

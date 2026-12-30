@@ -29,6 +29,9 @@ def _request_v2(tmp_path: Path, **changes: Any) -> Any:
         "5" * 64,
         ("darwin", "arm64", "applehv"),
         (4, 8192, 20),
+        str((tmp_path / "release" / "codex").resolve()),
+        "8" * 64,
+        ("https://provider.example.invalid/v1",),
         "6" * 64,
         "7" * 64,
     )
@@ -45,7 +48,7 @@ def _request_v2(tmp_path: Path, **changes: Any) -> Any:
     values: dict[str, Any] = {
         "schema_version": 2,
         "run_nonce": "a" * 64,
-        "entry_point_name": "podman-linux",
+        "entry_point_name": "podman-applehv",
         "adapter_api_version": 1,
         "package_version": "1.0.0",
         "release_manifest_digest": bindings[0],
@@ -56,6 +59,9 @@ def _request_v2(tmp_path: Path, **changes: Any) -> Any:
         "relay_policy_digest": bindings[5],
         "supported_host": bindings[6],
         "resources": bindings[7],
+        "codex_artifact_path": bindings[8],
+        "codex_artifact_digest": bindings[9],
+        "relay_endpoints": bindings[10],
         "wheel_digest": "6" * 64,
         "installed_tree_digest": "7" * 64,
         "binding_digest": _digest(bindings),
@@ -137,7 +143,7 @@ def _result_v2(request: Any, prepared: Any, **changes: Any) -> Any:
         "output": "completed",
         "error_code": None,
         "policy_digest": request.binding_digest,
-        "executable_digest": request.wheel_digest,
+        "executable_digest": request.codex_artifact_digest,
         "term_sent": False,
         "term_timestamp": 0.0,
         "kill_sent": False,
@@ -159,6 +165,8 @@ def test_v2_request_accepts_exact_darwin_applehv_bindings(tmp_path: Path) -> Non
     assert request.resources == (4, 8192, 20)
     assert not hasattr(request, "credential")
     assert not hasattr(request, "auth_token")
+    assert request.codex_artifact_digest == "8" * 64
+    assert request.relay_endpoints == ("https://provider.example.invalid/v1",)
 
 
 @pytest.mark.parametrize("schema_version", [1, 3, "2", True])
@@ -199,6 +207,7 @@ def test_v2_request_rejects_invalid_resources(tmp_path: Path, resources: Any) ->
         "machine_image_digest",
         "oci_archive_digest",
         "relay_policy_digest",
+        "codex_artifact_digest",
         "wheel_digest",
         "installed_tree_digest",
     ],
@@ -242,6 +251,9 @@ def test_v2_result_binds_request_and_prepared_and_rejects_a_changed_binding(
     changed = dataclasses.replace(result, relay_policy_digest="9" * 64)
     with pytest.raises(iso.CodexIsolationError, match="codex_adapter_request_mismatch"):
         iso.validate_result_v2(request, prepared, changed)
+    wrong_executable = dataclasses.replace(result, executable_digest=request.wheel_digest)
+    with pytest.raises(iso.CodexIsolationError, match="codex_adapter_request_mismatch"):
+        iso.validate_result_v2(request, prepared, wrong_executable)
 
 
 def test_v2_result_requires_two_complete_empty_inventories(tmp_path: Path) -> None:
