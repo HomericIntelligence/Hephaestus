@@ -261,7 +261,7 @@ def test_runner_rejects_invalid_agent_and_timeout() -> None:
     with pytest.raises(ValueError, match="invalid factory agent timeout"):
         AgentFactoryStageRunner(timeout=0)
     with pytest.raises(ValueError, match="invalid factory agent timeout"):
-        AgentFactoryStageRunner(timeout=True)  # type: ignore[arg-type]
+        AgentFactoryStageRunner(timeout=True)
 
 
 def test_research_stage_posts_artifact_and_returns_comment_digest(tmp_path: Path) -> None:
@@ -317,9 +317,12 @@ def test_stage_rejects_invalid_completion_shapes(tmp_path: Path, raw: str, code:
 def test_stage_rejects_missing_empty_or_oversized_artifact(tmp_path: Path) -> None:
     """Stage artifacts must exist, be non-empty text, and stay bounded."""
     harness = Harness(tmp_path / "ws")
-    harness._execute = lambda **kwargs: '{"status":"completed"}'
+
+    def execute_completed(**_kwargs: object) -> str:
+        return '{"status":"completed"}'
+
     harness.runner = AgentFactoryStageRunner(
-        execute=harness._execute,
+        execute=execute_completed,
         read_issue=harness._read_issue,
         post_comment=harness._post_comment,
         prepare_workspace=harness._prepare,
@@ -1004,11 +1007,12 @@ def test_default_prepare_workspace_clones_and_checks_out_pr_branch(
 
     monkeypatch.setattr(factory_runner, "_gh_call", fake_gh)
     monkeypatch.setattr(factory_runner, "build_remote_git_env", lambda: {"GIT": "1"})
-    monkeypatch.setattr(
-        factory_runner,
-        "run_git",
-        lambda args, **kwargs: calls.append((args, kwargs)) or SimpleNamespace(stdout=""),
-    )
+
+    def fake_run_git(args: list[str], **kwargs: object) -> SimpleNamespace:
+        calls.append((args, kwargs))
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(factory_runner, "run_git", fake_run_git)
     dispatch = make_dispatch(role="implementation", artifact=_HEAD)
     factory_runner._default_prepare_workspace(dispatch, workspace)
     assert gh_calls[0] == ["repo", "clone", "owner/name", str(workspace)]
@@ -1025,7 +1029,7 @@ def test_default_prepare_workspace_clones_and_checks_out_pr_branch(
 
 def test_clarification_parser_rejects_malformed_requests() -> None:
     """Agent clarification objects enforce exact shape and bounds."""
-    cases = [
+    cases: list[dict[str, object]] = [
         {"clarification": []},
         {"clarification": {"question": "q", "extra": 1}},
         {"clarification": {"question": ""}},

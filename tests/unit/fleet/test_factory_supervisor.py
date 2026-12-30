@@ -858,7 +858,7 @@ def test_supervisor_rejects_invalid_configuration(
 ) -> None:
     """Invalid role, identity, lease, or heartbeat settings fail at construction."""
     with pytest.raises(ValueError, match=message):
-        make_supervisor(tmp_path, **kwargs)
+        make_supervisor(tmp_path, **kwargs)  # type: ignore[arg-type]
 
 
 def test_implementation_author_defaults_without_go_verdict(tmp_path: Path) -> None:

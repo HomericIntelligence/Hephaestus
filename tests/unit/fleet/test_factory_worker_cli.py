@@ -112,7 +112,7 @@ def test_read_token_file_rejects_missing_and_unsafe_files(tmp_path: Path) -> Non
     real_getuid = os.getuid
     monkeypatch = pytest.MonkeyPatch()
     try:
-        monkeypatch.setattr(factory_worker_cli.os, "getuid", lambda: real_getuid() + 1)
+        monkeypatch.setattr(os, "getuid", lambda: real_getuid() + 1)
         with pytest.raises(ValueError, match="owned by the worker user"):
             _read_token_file(token)
     finally:
@@ -163,7 +163,7 @@ def test_private_workspace_root_rejects_unsafe_paths(tmp_path: Path) -> None:
     real_getuid = os.getuid
     monkeypatch = pytest.MonkeyPatch()
     try:
-        monkeypatch.setattr(factory_worker_cli.os, "getuid", lambda: real_getuid() + 1)
+        monkeypatch.setattr(os, "getuid", lambda: real_getuid() + 1)
         with pytest.raises(ValueError, match="owned by the worker user"):
             _private_workspace_root(root)
     finally:
@@ -309,7 +309,7 @@ def test_install_stop_handlers_maps_signals_to_stop_event(
     """SIGINT and SIGTERM handlers set the local stop event."""
     registered: dict[int, Any] = {}
     monkeypatch.setattr(
-        factory_worker_cli.signal,
+        signal,
         "signal",
         lambda signum, handler: registered.__setitem__(signum, handler),
     )
@@ -329,13 +329,13 @@ def test_install_stop_handlers_skips_non_main_thread(
 ) -> None:
     """A worker started off the main thread installs no signal handlers."""
     calls: list[object] = []
-    monkeypatch.setattr(factory_worker_cli.signal, "signal", lambda *args: calls.append(args))
+    monkeypatch.setattr(signal, "signal", lambda *args: calls.append(args))
     monkeypatch.setattr(
-        factory_worker_cli.threading,
+        threading,
         "current_thread",
         lambda: object(),
     )
-    monkeypatch.setattr(factory_worker_cli.threading, "main_thread", lambda: "main")
+    monkeypatch.setattr(threading, "main_thread", lambda: "main")
     _install_stop_handlers(threading.Event())
     assert calls == []
 

@@ -203,7 +203,7 @@ def test_ask_clarification_posts_scoped_question() -> None:
 def test_submit_work_request_and_merge_receipt_post_bounded_bodies() -> None:
     """WorkRequest and merge receipt bodies pass through unchanged."""
     client, transport = client_with()
-    request = {"id": "req-1", "type": "rework", "scope": "plan"}
+    request: dict[str, object] = {"id": "req-1", "type": "rework", "scope": "plan"}
     client.submit_work_request("task-1", request)
     client.record_merge_receipt(
         "task-1",
@@ -327,7 +327,10 @@ def loopback_server() -> Iterator[str]:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        host, port = server.server_address[0], server.server_address[1]
+        host = server.server_address[0]
+        port = server.server_address[1]
+        if isinstance(host, bytes):
+            host = host.decode("ascii")
         yield f"http://{host}:{port}"
     finally:
         server.shutdown()
