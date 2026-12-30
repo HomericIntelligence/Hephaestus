@@ -206,6 +206,7 @@ class DriveGreenResult:
     changed_paths: tuple[str, ...] = ()
     model_escalated: bool = False
     human_approved: bool = False
+    pr_number: int | None = None
 
 
 class _LeaseHeartbeat:
@@ -543,6 +544,8 @@ class FactoryWorkerSupervisor:
         if (
             not isinstance(result.merged_sha, str)
             or _MERGED_SHA.fullmatch(result.merged_sha) is None
+            or type(result.pr_number) is not int
+            or result.pr_number < 1
         ):
             raise FactoryWorkerError("invalid_merge_receipt")
         try:
@@ -553,6 +556,7 @@ class FactoryWorkerSupervisor:
                 worker_id=self._worker_id,
                 merged_sha=result.merged_sha,
                 pr_head=dispatch.artifact,
+                pr_number=result.pr_number,
                 changed_paths=result.changed_paths,
                 model_escalated=result.model_escalated,
                 human_approved=result.human_approved,

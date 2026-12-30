@@ -563,6 +563,7 @@ def test_drive_green_returns_existing_merge_commit_without_agent(tmp_path: Path)
     assert result.merged_sha == _HEAD
     assert result.changed_paths == ("src/app.py",)
     assert result.human_approved is True
+    assert result.pr_number == 7
     assert harness.prompts == []
 
 
@@ -652,6 +653,7 @@ def test_drive_green_autonomous_merge_verifies_merge_commit(tmp_path: Path) -> N
     assert result.merged_sha == _HEAD
     assert result.changed_paths == ("src/app.py", "tests/test_app.py")
     assert result.human_approved is False
+    assert result.pr_number == 7
     assert harness.prompts[0]["tool_scope"] == "Read,Glob,Grep,Bash"
     prompt = harness.prompts[0]["prompt"]
     assert isinstance(prompt, str)

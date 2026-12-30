@@ -712,6 +712,7 @@ class AgentFactoryStageRunner:
                 changed_paths=files,
                 model_escalated=model_escalated,
                 human_approved=True,
+                pr_number=number,
             )
         decision = classify_merge_risk(
             files,
@@ -774,7 +775,10 @@ class AgentFactoryStageRunner:
         if after.merge_commit != merged:
             raise _error("merge_sha_mismatch")
         return DriveGreenResult(
-            merged_sha=merged, changed_paths=changed_paths, model_escalated=model_escalated
+            merged_sha=merged,
+            changed_paths=changed_paths,
+            model_escalated=model_escalated,
+            pr_number=number,
         )
 
     def _local_head(self, workspace: Path) -> str:

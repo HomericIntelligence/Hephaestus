@@ -147,7 +147,7 @@ class FakeRunner:
             verdict="research-go"
         )
         self.drive: DriveGreenResult | Callable[[DriveGreenContext], DriveGreenResult] = (
-            DriveGreenResult(merged_sha=_HEAD, changed_paths=("src/app.py",))
+            DriveGreenResult(merged_sha=_HEAD, changed_paths=("src/app.py",), pr_number=7)
         )
         self.stage_calls: list[StageContext] = []
         self.review_calls: list[ReviewContext] = []
@@ -733,6 +733,7 @@ def test_drive_green_records_verified_merge_receipt(tmp_path: Path) -> None:
         "worker_id": "worker-1",
         "merged_sha": _HEAD,
         "pr_head": _HEAD,
+        "pr_number": 7,
         "changed_paths": ("src/app.py",),
         "model_escalated": False,
         "human_approved": False,
@@ -825,7 +826,17 @@ def test_drive_green_requires_one_terminal_outcome(
 def test_drive_green_rejects_invalid_merge_sha(tmp_path: Path) -> None:
     """An invalid merged SHA is rejected before the receipt call."""
     supervisor, client, runner = make_supervisor(tmp_path, role="drive-green")
-    runner.drive = DriveGreenResult(merged_sha="not-a-sha")
+    runner.drive = DriveGreenResult(merged_sha="not-a-sha", pr_number=7)
+    with pytest.raises(FactoryWorkerError, match="invalid_merge_receipt"):
+        supervisor.process_dispatch(make_dispatch(role="drive-green", artifact=_HEAD))
+    assert "record_merge_receipt" not in client.names()
+
+
+@pytest.mark.parametrize("pr_number", [None, 0, True])
+def test_drive_green_rejects_missing_pr_number(tmp_path: Path, pr_number: object) -> None:
+    """A merge receipt must identify the pull request for Agamemnon readback."""
+    supervisor, client, runner = make_supervisor(tmp_path, role="drive-green")
+    runner.drive = DriveGreenResult(merged_sha=_HEAD, pr_number=pr_number)  # type: ignore[arg-type]
     with pytest.raises(FactoryWorkerError, match="invalid_merge_receipt"):
         supervisor.process_dispatch(make_dispatch(role="drive-green", artifact=_HEAD))
     assert "record_merge_receipt" not in client.names()

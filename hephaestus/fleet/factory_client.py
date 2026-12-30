@@ -323,6 +323,7 @@ class AgamemnonFactoryClient:
         worker_id: str,
         merged_sha: str,
         pr_head: str,
+        pr_number: int,
         changed_paths: Sequence[str] | None = None,
         model_escalated: bool = False,
         human_approved: bool = False,
@@ -334,6 +335,7 @@ class AgamemnonFactoryClient:
             "workerId": worker_id,
             "mergedSha": merged_sha,
             "prHead": pr_head,
+            "prNumber": pr_number,
         }
         if changed_paths is not None:
             body["changedPaths"] = list(changed_paths)

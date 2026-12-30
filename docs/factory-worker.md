@@ -59,7 +59,9 @@ configuration from command-line options and the token file.
   The review uses a new session key and a read-only tool scope.
 - A successful review records one verdict with the generation, lease identity,
   reviewer identity, and author identity. The author and reviewer identities
-  differ.
+  differ. A no-go verdict consumes the stage remediation budget; when the
+  budget is exhausted, Agamemnon routes the task to `state:needs-human` and
+  stops dispatching it.
 - A no-go finding with an upstream scope (`plan` or `requirements`) becomes a
   WorkRequest of type `rework`. Agamemnon validates the scope and routes the
   rework.
@@ -100,9 +102,11 @@ starts a research or plan review.
 
 A drive-green turn returns `{"mergedSha": "<full sha>"}` after it merges the
 pull request. The runner reads the pull request again and requires state
-`MERGED` and a merge commit equal to the reported SHA. When validation fails,
-the turn returns findings, which the runner records as an
-`implementation-no-go` verdict or an upstream rework request.
+`MERGED` and a merge commit equal to the reported SHA. The supervisor records
+the merge receipt with the pull request number, head SHA, merged SHA, changed
+paths, model escalation, and human approval flags. When validation fails, the
+turn returns findings, which the runner records as an `implementation-no-go`
+verdict or an upstream rework request.
 
 ## Autonomous merge policy
 
@@ -126,6 +130,15 @@ question instead of merging. The task pauses until a human merges the pull
 request and answers the question. On resume, the runner reads the merged state
 from GitHub and records the receipt. When the pull request is already merged,
 the runner records the verified merge commit without a new merge action.
+
+Agamemnon does not accept the receipt on changed paths alone. It reads back
+the current pull request head, required checks from branch rules and classic
+protection, unresolved review threads, approving reviews, signature
+verification, merge queue use, and auto-merge ownership. Any missing,
+unverifiable, or failing gate rejects the receipt. A merge queue rule requires
+queue admission and removal evidence. If auto-merge is enabled, its actor must
+match the configured `AGAMEMNON_FACTORY_MERGE_IDENTITY`; otherwise Agamemnon
+denies the receipt.
 
 ## Boundaries and limits
 
