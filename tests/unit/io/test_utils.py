@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from hephaestus.io.scoped_files import OwnedFileError
 from hephaestus.io.utils import (
     _detect_format,
     ensure_directory,
@@ -189,6 +190,13 @@ class TestWriteSecure:
         write_secure(f, "data", permissions=0o644)
         assert oct(f.stat().st_mode & 0o777) == oct(0o644)
 
+    def test_read_only_permissions_are_applied_after_write(self, tmp_path: Path) -> None:
+        """Read-only permissions are applied after the content is written."""
+        f = tmp_path / "readonly.txt"
+        write_secure(f, "immutable", permissions=0o400)
+        assert f.read_text() == "immutable"
+        assert f.stat().st_mode & 0o777 == 0o400
+
     def test_creates_parent_dirs(self, tmp_path: Path) -> None:
         """Creates missing parent directories."""
         f = tmp_path / "sub" / "dir" / "secret.txt"
@@ -242,6 +250,76 @@ class TestWriteSecure:
             write_secure(f, "data")
 
         assert list(tmp_path.iterdir()) == []
+
+
+def _write_for_test(writer_name: str, path: Path, content: str) -> None:
+    """Call one atomic writer with a stable test signature."""
+    if writer_name == "safe_write":
+        safe_write(path, content, backup=False)
+    else:
+        write_secure(path, content)
+
+
+@pytest.mark.parametrize("writer_name", ["safe_write", "write_secure"])
+def test_replaced_temp_path_is_preserved(
+    writer_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A replaced temporary path is not published or deleted."""
+    target = tmp_path / "target.txt"
+    target.write_text("original", encoding="utf-8")
+    replaced: list[Path] = []
+    real_fsync = os.fsync
+
+    def replace_temp(fd: int) -> None:
+        candidates = list(tmp_path.glob(f".{target.name}.*.tmp"))
+        assert len(candidates) == 1
+        temp = candidates[0]
+        temp.unlink()
+        temp.write_text("foreign", encoding="utf-8")
+        replaced.append(temp)
+        real_fsync(fd)
+
+    with monkeypatch.context() as patch_context:
+        patch_context.setattr(os, "fsync", replace_temp)
+        with pytest.raises(OwnedFileError, match="identity") as exc_info:
+            _write_for_test(writer_name, target, "replacement")
+
+    assert target.read_text(encoding="utf-8") == "original"
+    assert len(replaced) == 1
+    assert replaced[0].read_text(encoding="utf-8") == "foreign"
+    notes = getattr(exc_info.value, "__notes__", [])
+    assert any(str(replaced[0]) in note for note in notes)
+
+
+@pytest.mark.parametrize("writer_name", ["safe_write", "write_secure"])
+def test_cleanup_failure_preserves_original_io_error(
+    writer_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A failed write keeps the original error when temp cleanup also fails."""
+    target = tmp_path / "target.txt"
+    target.write_text("original", encoding="utf-8")
+
+    def fail_replace(*_args: object, **_kwargs: object) -> None:
+        raise OSError("replace failed")
+
+    def fail_unlink(*_args: object, **_kwargs: object) -> None:
+        raise OSError("unlink failed")
+
+    with monkeypatch.context() as patch_context:
+        patch_context.setattr(os, "replace", fail_replace)
+        patch_context.setattr(os, "unlink", fail_unlink)
+        with pytest.raises(OSError, match="replace failed") as exc_info:
+            _write_for_test(writer_name, target, "replacement")
+
+    assert target.read_text(encoding="utf-8") == "original"
+    notes = getattr(exc_info.value, "__notes__", [])
+    assert any("cleanup is incomplete" in note for note in notes)
+    leftovers = [path for path in tmp_path.iterdir() if path != target]
+    assert len(leftovers) == 1
 
 
 class TestDetectFormat:

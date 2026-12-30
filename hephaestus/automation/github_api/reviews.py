@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
-import os
 import re
 import subprocess
-import tempfile
 from collections.abc import Callable
 from difflib import SequenceMatcher
-from pathlib import Path
 from typing import Any
 
 import hephaestus.automation.github_api as _api
 from hephaestus.git.github.policy.pagination import collect_graphql_connection_nodes
+from hephaestus.io.scoped_files import OwnedFileScope
 
 ReviewCommentIndexKey = tuple[str, Any] | tuple[str, Any, str]
 
@@ -528,10 +525,10 @@ def gh_pr_review_post(
     ]
 
     request_body = json.dumps({"event": event, "comments": review_comments})
-    fd, input_path = tempfile.mkstemp(prefix="gh-review-", suffix=".json")
-    try:
-        os.close(fd)
-        _api.write_secure(Path(input_path), request_body)
+    with OwnedFileScope() as scope:
+        payload_dir = scope.temp_dir(prefix="gh-review-")
+        input_path = payload_dir / "payload.json"
+        _api.write_secure(input_path, request_body)
         result = _api._gh_call(
             [
                 "api",
@@ -539,12 +536,9 @@ def gh_pr_review_post(
                 "POST",
                 f"repos/{owner}/{repo}/pulls/{pr_number}/reviews",
                 "--input",
-                input_path,
+                str(input_path),
             ]
         )
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(input_path)
 
     review = json.loads(result.stdout)
     # The REST payload returns both the numeric ``id`` and the GraphQL global
