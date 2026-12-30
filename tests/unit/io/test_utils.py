@@ -190,6 +190,13 @@ class TestWriteSecure:
         write_secure(f, "data", permissions=0o644)
         assert oct(f.stat().st_mode & 0o777) == oct(0o644)
 
+    def test_read_only_permissions_are_applied_after_write(self, tmp_path: Path) -> None:
+        """Read-only permissions are applied after the content is written."""
+        f = tmp_path / "readonly.txt"
+        write_secure(f, "immutable", permissions=0o400)
+        assert f.read_text() == "immutable"
+        assert f.stat().st_mode & 0o777 == 0o400
+
     def test_creates_parent_dirs(self, tmp_path: Path) -> None:
         """Creates missing parent directories."""
         f = tmp_path / "sub" / "dir" / "secret.txt"

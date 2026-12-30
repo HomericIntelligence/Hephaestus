@@ -141,14 +141,15 @@ def write_secure(
     content: str | bytes,
     permissions: int = 0o600,
 ) -> None:
-    """Write content to a file atomically and with restrictive permissions.
+    """Write content to a file atomically and apply permissions after writing.
 
-    The content is written to a temporary file in the same directory —
-    ``chmod``-ed to ``permissions`` before any content is written so it is never
-    world-readable — then moved into place with :func:`os.replace`, which is
-    atomic on Linux and macOS. An interrupted write therefore never leaves a
-    partial or wrongly-permissioned file at ``filepath``. Bytes are written
-    without text encoding or decoding.
+    The content is written to a temporary file created with private ``0o600``
+    permissions in the same directory. After the write finishes and the handle
+    closes, the file is ``chmod``-ed to ``permissions`` and moved into place
+    with :func:`os.replace`, which is atomic on Linux and macOS. An interrupted
+    write therefore never leaves a partial file at ``filepath`` or exposes it
+    under less restrictive final permissions. Bytes are written without text
+    encoding or decoding.
 
     Args:
         filepath: Path to file
@@ -163,13 +164,13 @@ def write_secure(
     filepath.parent.mkdir(parents=True, exist_ok=True)
 
     # Create the temp file in the same directory so publish stays on one
-    # filesystem, then set its permissions before writing any content.
+    # filesystem, write it with private permissions, and only then apply the
+    # requested final permissions before publishing.
     with OwnedFileScope() as scope:
         tmp_path = scope.temp_file(
             dir=filepath.parent,
             prefix=f".{filepath.name}.",
             suffix=".tmp",
-            permissions=permissions,
         )
         if isinstance(content, bytes):
             with scope.open(tmp_path, "wb") as fh:
@@ -181,6 +182,7 @@ def write_secure(
                 fh.write(content)
                 fh.flush()
                 os.fsync(fh.fileno())
+        scope.chmod(tmp_path, permissions)
         scope.publish(tmp_path, filepath)
 
 

@@ -19,27 +19,32 @@ accept an arbitrary path for deletion.
 ## Lifetime and cleanup
 
 Use `OwnedFileScope` as a context manager. Create files with `temp_file` and
-directories with `temp_dir`. Use `open` to write an owned file after identity
-verification. On exit, the scope closes tracked handles and removes active
-resources in reverse creation order.
+directories with `temp_dir`. `temp_file` always creates a private `0o600` file.
+Use `open` to write an owned file after identity verification. After the write
+finishes, use `chmod` to apply the file's final permissions before publishing
+it. `chmod` verifies identity and a single hard link through the bound parent
+descriptor, then updates the open file descriptor. On exit, the scope closes
+tracked handles and removes active resources in reverse creation order.
 
 Cleanup removes a regular file only when the device, inode, type, and owner ID
 still match and the file has one hard link. Cleanup removes an owned directory
 tree through no-follow directory descriptors. It does not follow symbolic links.
-If a path is missing or was replaced, cleanup preserves the path and records the
-reason.
+A missing path is ignored. A path that was replaced, linked, or is otherwise
+foreign is preserved, and cleanup records the reason in a `RetainedPath`.
 
 `publish(source, destination)` is the atomic handoff for an owned file.
 `publish` verifies the source identity, renames it to the destination, and
 removes the source from automatic cleanup only after the rename succeeds. If the
 rename fails, cleanup never deletes the destination.
 
-Use `retain(path)` for a deliberate handoff that must remain in place. A retained
-child also keeps its owned parent directory. A scope reports retained paths with
-`RetainedPath` records. On normal exit, remaining paths raise
-`OwnedFileCleanupError`. When another exception is active, cleanup adds
-diagnostic notes to that exception and does not replace the primary exception.
-Repeated `close()` calls are no-ops.
+Use `retain(path)` for a deliberate handoff that must remain in place. Explicitly
+retained paths are skipped without a `RetainedPath` record or cleanup error. A
+retained child also keeps its owned parent directory; that parent remains
+without a report or error. `RetainedPath` and `OwnedFileCleanupError` report
+cleanup failures only. On normal exit, paths that fail ownership verification
+or removal raise `OwnedFileCleanupError`. When another exception is active,
+cleanup adds diagnostic notes to that exception and does not replace the primary
+exception. Repeated `close()` calls are no-ops.
 
 ## Resources outside this lifecycle
 
@@ -69,3 +74,7 @@ The scope owns temporary files in these service boundaries:
   [`artifact_store.py`](../hephaestus/automation/artifact_store.py);
 - the Pi prompt file and private runtime directory in
   [`runtime.py`](../hephaestus/agents/runtime.py).
+
+`write_secure` writes its temporary file privately at `0o600`, applies the
+requested final permissions only after the write completes, and then publishes
+the file atomically.

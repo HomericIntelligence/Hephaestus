@@ -227,6 +227,38 @@ def test_cleanup_preserves_shared_parent_directory(tmp_path: Path) -> None:
     assert not created.exists()
 
 
+def test_chmod_applies_final_permissions_after_write(tmp_path: Path) -> None:
+    """Final permissions are set after content is written and survive publish."""
+    destination = tmp_path / "result.txt"
+    with OwnedFileScope() as scope:
+        source = scope.temp_file(dir=tmp_path, prefix="secret-")
+        with scope.open(source, "w", encoding="utf-8") as handle:
+            handle.write("immutable")
+        scope.chmod(source, 0o400)
+        assert stat.S_IMODE(source.stat().st_mode) == 0o400
+        published = scope.publish(source, destination)
+
+    assert published == destination
+    assert destination.read_text(encoding="utf-8") == "immutable"
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o400
+
+
+def test_chmod_rejects_replaced_file_without_changing_foreign_file(tmp_path: Path) -> None:
+    """Changing permissions never applies to a replacement file."""
+    path: Path | None = None
+    with pytest.raises(OwnedFileError, match="identity"):
+        with OwnedFileScope() as scope:
+            path = scope.temp_file(dir=tmp_path)
+            path.unlink()
+            path.write_text("foreign", encoding="utf-8")
+            path.chmod(0o644)
+            scope.chmod(path, 0o600)
+
+    assert path is not None
+    assert path.read_text(encoding="utf-8") == "foreign"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644
+
+
 def test_scope_rejects_preexisting_paths(tmp_path: Path) -> None:
     """A scope cannot accept an arbitrary pre-existing path for cleanup."""
     existing = tmp_path / "existing.txt"

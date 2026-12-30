@@ -6,9 +6,10 @@ Owned paths clean up in reverse creation order. Cleanup removes a path only
 when its identity still matches. A replaced, linked, or foreign path is
 preserved and reported.
 
-Callers can hand off an owned path with :meth:`OwnedFileScope.publish` or
-:meth:`OwnedFileScope.retain`. These operations remove the path from automatic
-cleanup. Agent-created workspace files do not belong in this scope.
+Callers can use :meth:`OwnedFileScope.chmod` to set final permissions after a
+write. :meth:`OwnedFileScope.publish` and :meth:`OwnedFileScope.retain` hand
+off an owned path and remove it from automatic cleanup. Agent-created workspace
+files do not belong in this scope.
 """
 
 from __future__ import annotations
@@ -586,14 +587,11 @@ class OwnedFileScope:
         dir: str | os.PathLike[str] | None = None,
         prefix: str = "tmp-",
         suffix: str = "",
-        permissions: int = 0o600,
     ) -> Path:
-        """Create a private temporary file and register it for cleanup."""
+        """Create a private 0o600 temporary file and register it for cleanup."""
         self._ensure_open()
         _validate_name_part(prefix, "prefix")
         _validate_name_part(suffix, "suffix")
-        if permissions < 0 or permissions > 0o777:
-            raise ValueError("permissions must be between 0o000 and 0o777")
         parent, parent_fd = self._new_parent(dir)
         try:
             for _ in range(_MAX_NAME_ATTEMPTS):
@@ -602,13 +600,13 @@ class OwnedFileScope:
                     descriptor = os.open(
                         name,
                         _CREATE_FILE_FLAGS,
-                        permissions,
+                        0o600,
                         dir_fd=parent_fd,
                     )
                 except FileExistsError:
                     continue
                 try:
-                    os.fchmod(descriptor, permissions)
+                    os.fchmod(descriptor, 0o600)
                     metadata = os.fstat(descriptor)
                     if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid():
                         raise OSError("created temporary path is not an owned regular file")
@@ -717,6 +715,36 @@ class OwnedFileScope:
             raise
         record.handles.append(handle)
         return handle
+
+    def chmod(
+        self,
+        path: str | os.PathLike[str],
+        permissions: int,
+    ) -> None:
+        """Apply final permissions to an owned file after verifying its identity."""
+        self._ensure_open()
+        if permissions < 0 or permissions > 0o777:
+            raise ValueError("permissions must be between 0o000 and 0o777")
+        record = self._require_active_file(path)
+        handle_problems = _close_handles(record)
+        if handle_problems:
+            raise OwnedFileError(
+                f"could not close open handle before chmod: {'; '.join(handle_problems)}"
+            )
+        _verify_owned_file(record, require_single_link=True, action="chmod")
+        descriptor = os.open(
+            record.name,
+            os.O_RDONLY | _CREATE_FLAGS,
+            dir_fd=record.parent_fd,
+        )
+        try:
+            opened = os.fstat(descriptor)
+            problem = _ownership_problem(record, opened, require_single_link=True)
+            if problem is not None:
+                raise OwnedFileError(f"refusing to chmod {record.path}: {problem}")
+            os.fchmod(descriptor, permissions)
+        finally:
+            os.close(descriptor)
 
     def publish(
         self,
