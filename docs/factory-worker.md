@@ -57,14 +57,18 @@ configuration from command-line options and the token file.
   without a verdict.
 - The worker records the stage artifact before the independent review starts.
   The review uses a new session key and a read-only tool scope.
-- A successful review records one verdict with the generation, lease identity,
-  reviewer identity, and author identity. The author and reviewer identities
-  differ. A no-go verdict consumes the stage remediation budget; when the
-  budget is exhausted, Agamemnon routes the task to `state:needs-human` and
-  stops dispatching it.
+- A successful review records one verdict with a stable `verdictId`, generation,
+  lease identity, reviewer identity, and author identity. The author and
+  reviewer identities differ. Agamemnon stores the verdict identity and
+  replays an identical retry without admitting the stage attempt twice. A no-go
+  verdict consumes the stage remediation budget; when the budget is exhausted,
+  Agamemnon routes the task to `state:needs-human` and stops dispatching it.
 - A no-go finding with an upstream scope (`plan` or `requirements`) becomes a
-  WorkRequest of type `rework`. Agamemnon validates the scope and routes the
-  rework.
+  WorkRequest of type `rework`. The request carries the requester role,
+  session, worker, requested role and stage, finding scope, requested budget,
+  and causation/correlation IDs. Agamemnon validates the active claim,
+  requester identity, role authority, budget, and equivalent active requests,
+  then routes the rework.
 - A clarification request pauses the task through the factory clarification
   API. The worker first checks the question length, option count, and scope
   revision.

@@ -75,6 +75,11 @@ _SCOPE_OWNER_ROLE: dict[str, str] = {
     "plan": "plan",
     "requirements": "research",
 }
+_SCOPE_REQUEST_STAGE: dict[str, str] = {
+    "implementation": "state:implementation-no-go",
+    "plan": "state:plan-no-go",
+    "requirements": "state:research-no-go",
+}
 
 
 class FactoryWorkerError(RuntimeError):
@@ -649,6 +654,7 @@ class FactoryWorkerSupervisor:
             :12
         ]
         request_id = f"rework-{dispatch.task_id}-g{dispatch.generation}-{scope}-{digest}"
+        requested_role = _SCOPE_OWNER_ROLE[scope]
         body: dict[str, object] = {
             "id": request_id,
             "type": "rework",
@@ -657,10 +663,17 @@ class FactoryWorkerSupervisor:
             "parentTask": dispatch.task_id,
             "attemptGeneration": str(dispatch.generation),
             "requester": review.reviewer_id,
-            "requestedStage": dispatch.state,
-            "artifact": review.artifact,
+            "requesterRole": self._role,
+            "requesterSession": review.session_id,
+            "requesterWorker": self._worker_id,
+            "requestedStage": _SCOPE_REQUEST_STAGE[scope],
+            "requestedRole": requested_role,
             "scope": scope,
+            "requestedBudget": 1,
+            "artifact": review.artifact,
             "findingsRef": findings_ref,
+            "causationId": dispatch.outbox_id,
+            "correlationId": dispatch.task_id,
         }
         if findings is not None:
             body["findings"] = findings
@@ -680,12 +693,17 @@ class FactoryWorkerSupervisor:
         findings_ref: str | None,
         findings: dict[str, object] | None,
     ) -> None:
+        verdict_digest = hashlib.sha256(
+            f"{dispatch.task_id}:{dispatch.generation}:{verdict}:{review.artifact}".encode()
+        ).hexdigest()[:32]
+        verdict_id = f"verdict-{verdict_digest}"
         try:
             self._client.record_verdict(
                 dispatch.task_id,
                 generation=dispatch.generation,
                 lease_id=lease_id,
                 worker_id=self._worker_id,
+                verdict_id=verdict_id,
                 kind=verdict,
                 artifact=review.artifact,
                 reviewer=review.reviewer_id,

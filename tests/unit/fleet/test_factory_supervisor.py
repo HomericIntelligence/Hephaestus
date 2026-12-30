@@ -316,11 +316,13 @@ def test_research_stage_records_artifact_and_go_verdict(tmp_path: Path) -> None:
     assert review.artifact == _DIGEST
     assert review.artifact_kind == "research-digest"
 
+    verdict_digest = hashlib.sha256(f"task-1:2:research-go:{_DIGEST}".encode()).hexdigest()[:32]
     _, verdict_kwargs = client.call("record_verdict")
     assert verdict_kwargs == {
         "generation": 2,
         "lease_id": "lease-1",
         "worker_id": "worker-1",
+        "verdict_id": f"verdict-{verdict_digest}",
         "kind": "research-go",
         "artifact": _DIGEST,
         "reviewer": review.reviewer_id,
@@ -534,12 +536,30 @@ def test_upstream_no_go_routes_work_request_instead_of_verdict(
     assert request["issue"] == 42
     assert request["parentTask"] == "task-1"
     assert request["attemptGeneration"] == "2"
-    assert request["requester"] == runner.review_calls[0].reviewer_id
-    assert request["requestedStage"] == state
+    review = runner.review_calls[0]
+    assert request["requester"] == review.reviewer_id
+    assert request["requesterRole"] == role
+    assert request["requesterSession"] == review.session_id
+    assert request["requesterWorker"] == "worker-1"
+    expected_role = {
+        "requirements": "research",
+        "plan": "plan",
+        "implementation": "implementation",
+    }[scope]
+    expected_stage = {
+        "requirements": "state:research-no-go",
+        "plan": "state:plan-no-go",
+        "implementation": "state:implementation-no-go",
+    }[scope]
+    assert request["requestedStage"] == expected_stage
+    assert request["requestedRole"] == expected_role
+    assert request["requestedBudget"] == 1
     assert request["artifact"] == artifact
     assert request["scope"] == scope
     assert request["findingsRef"] == _FINDINGS
     assert request["findings"] == {"summary": "upstream defect"}
+    assert request["causationId"] == dispatch.outbox_id
+    assert request["correlationId"] == dispatch.task_id
     digest = hashlib.sha256(f"{artifact}:{_FINDINGS}:{scope}".encode()).hexdigest()[:12]
     assert request["id"] == f"rework-task-1-g2-{scope}-{digest}"
 
