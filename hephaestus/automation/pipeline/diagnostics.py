@@ -23,6 +23,7 @@ __all__ = [
     "_JOB_RESULT_ERROR_MAX",
     "_JOB_RESULT_TAIL",
     "bounded_pipeline_diagnostic",
+    "bounded_source_workspace_log_detail",
     "bounded_source_workspace_recovery",
     "rebase_conflict_event_fields",
     "redact_bounded_diagnostic_tails",
@@ -142,6 +143,18 @@ def redact_bounded_diagnostic_tails(
         for key, tail in (("stdout_tail", stdout_tail), ("stderr_tail", stderr_tail))
         if tail
     }
+
+
+def bounded_source_workspace_log_detail(value: object) -> str | None:
+    """Return safe log detail only when redaction and size bounds keep it unchanged."""
+    if not isinstance(value, str):
+        return None
+    detail = value.strip()
+    if not detail:
+        return None
+    if bounded_pipeline_diagnostic(detail, limit=_JOB_RESULT_ERROR_MAX) != detail:
+        return None
+    return detail
 
 
 def bounded_source_workspace_recovery(value: object) -> dict[str, object] | None:
