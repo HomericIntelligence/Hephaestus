@@ -11,6 +11,7 @@ import pytest
 from hephaestus.automation import prompts
 from hephaestus.automation.prompts._review_rubric import get_full_sweep_suffix
 from hephaestus.automation.prompts._shared import get_untrusted_notice
+from hephaestus.automation.prompts.planning import get_plan_review_aggregate_prompt
 from hephaestus.automation.review_audit import parse_review_audit
 
 _FENCE_RE = re.compile(
@@ -390,6 +391,114 @@ def test_repository_validation_prompt_does_not_truncate_evidence(builder_name: s
     )
     with pytest.raises(PrReviewPromptSizeError):
         getattr(prompts, builder_name)(**kwargs, repository_validation_json=summary)
+
+
+def _plan_loop_clarification_prompt() -> str:
+    return prompts.get_plan_loop_review_prompt(
+        issue_number=1,
+        issue_title="title",
+        issue_body="body",
+        plan_text="plan",
+        learnings="",
+        iteration=0,
+        prior_review=None,
+        review_transcript="Review without a verdict.",
+        verdict_followup=True,
+        verdict_followup_attempt=1,
+        verdict_followup_attempts=3,
+    )
+
+
+def _plan_review_aggregate_clarification_prompt() -> str:
+    return get_plan_review_aggregate_prompt(
+        issue_number=1,
+        issue_title="title",
+        issue_body="body",
+        plan_text="plan",
+        learnings="",
+        iteration=0,
+        prior_review=None,
+        participant_reviews=["participant review"],
+        verdict_followup=True,
+        verdict_followup_attempt=1,
+        verdict_followup_attempts=3,
+        invalid_review="Aggregate without a verdict.",
+    )
+
+
+def _read_only_review_prompts() -> list[str]:
+    return [
+        prompts.get_plan_prompt(issue_number=1),
+        prompts.get_plan_review_prompt(
+            issue_number=1,
+            issue_title="title",
+            issue_body="body",
+            plan_text="plan",
+        ),
+        _plan_loop_clarification_prompt(),
+        _plan_review_aggregate_clarification_prompt(),
+        prompts.get_pr_review_analysis_prompt(
+            pr_number=1,
+            issue_number=1,
+            pr_diff="diff",
+            issue_body="body",
+        ),
+        prompts.get_pr_review_analysis_prompt(
+            pr_number=1,
+            issue_number=1,
+            pr_diff="diff",
+            issue_body="body",
+            reviewer_provider="opencode",
+        ),
+        prompts.get_review_validation_prompt(
+            pr_number=1,
+            issue_number=1,
+            prior_comments_json="[]",
+            diff_text="diff",
+        ),
+        prompts.get_impl_loop_review_prompt(
+            issue_number=1,
+            issue_title="title",
+            issue_body="body",
+            diff_text="diff",
+            files_changed="module.py",
+            iteration=0,
+            prior_review=None,
+        ),
+    ]
+
+
+def test_read_only_review_prompts_leave_delivery_to_the_host() -> None:
+    """Read-only loop prompts never invoke skills or request host-owned actions."""
+    for rendered in _read_only_review_prompts():
+        assert "$athena:" not in rendered
+        assert "gh pr merge" not in rendered
+        assert "state label" not in rendered.lower()
+        assert "The host owns" in rendered
+
+
+def test_plan_review_clarification_requests_a_json_verdict() -> None:
+    """Plan-review clarification asks for the JSON verdict contract."""
+    for rendered in (
+        _plan_loop_clarification_prompt(),
+        _plan_review_aggregate_clarification_prompt(),
+    ):
+        assert "did not end with a plan-review JSON verdict" in rendered
+        assert "state label" not in rendered.lower()
+
+
+def test_resume_feedback_prompt_leaves_review_delivery_to_the_host() -> None:
+    """The write-resume prompt returns fixes without posting or merging."""
+    rendered = prompts.get_impl_resume_feedback_prompt(
+        issue_number=1,
+        prev_iteration=0,
+        review_feedback="Fix the failing behavior.",
+    )
+
+    assert "$athena:" not in rendered
+    assert "gh pr merge" not in rendered
+    assert "The host owns" in rendered
+    assert "Do not post review comments" in rendered
 
 
 def test_dirty_worktree_decision_prompt_offers_only_accepted_tokens() -> None:

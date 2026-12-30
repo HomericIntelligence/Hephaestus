@@ -1,4 +1,7 @@
-Run `$athena:issue-review` on the plan for GitHub issue #{{ issue_number }}.
+Review the plan for GitHub issue #{{ issue_number }}.
+
+The host owns publication, labels, and merge. Do not publish, apply labels, or
+edit files; return the review and JSON verdict only.
 
 Review the PLAN against the TASK (the issue title and body). An earlier review
 or conclusion line is never the plan.
@@ -25,6 +28,6 @@ or conclusion line is never the plan.
 Say whether the plan meets the issue requirements, is well scoped, and names
 concrete files and symbols. Cite the plan section and file path for each finding
 instead of repeating code. If the plan conflicts with the architecture, say so
-and name the conflicting document so `$athena:realign` can fix it.
+and name the conflicting document so the planner can realign the plan.
 
 {{ output_format }}

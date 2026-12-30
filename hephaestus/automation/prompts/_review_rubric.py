@@ -34,12 +34,9 @@ def _skill_reference(skills_dir: Path | None = None) -> str:
 
 
 def build_review_rubric(skills_dir: Path | None = None) -> str:
-    """Render the review rubric with its runtime skill reference."""
-    skill_ref = _skill_reference(skills_dir)
-    skill_line = (
-        f"`$athena:pr-review` (full skill at `{skill_ref}`)" if skill_ref else "`$athena:pr-review`"
-    )
-    return PromptCatalog.current().render("review_rubrics/reviewer.j2", skill_line=skill_line)
+    """Render the self-contained review rubric for read-only reviewers."""
+    del skills_dir
+    return PromptCatalog.current().render("review_rubrics/reviewer.j2")
 
 
 def _fragment(name: str) -> str:
@@ -53,7 +50,7 @@ def get_review_output_format() -> str:
 
 
 def get_plan_review_output_format() -> str:
-    """Return the exact state-label contract used by plan reviewers."""
+    """Return the exact JSON verdict contract used by plan reviewers."""
     return _fragment("plan_review_output_format")
 
 

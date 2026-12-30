@@ -1,5 +1,4 @@
-Run `$athena:pr-review` on PR #{{ pr_number }}, using {{ review_context_kind }} #{{ issue_number }}
-as context.
+Review PR #{{ pr_number }}, using {{ review_context_kind }} #{{ issue_number }} as context.
 
 {{ untrusted_notice }}
 
@@ -36,20 +35,16 @@ read-only review.
 
 Review the PR for correctness, completeness, and quality. Try to break it:
 trace each changed path and check that the tests would fail if the change were
-wrong. Make each finding an inline comment on a changed line with the defect and
-the expected behavior.
+wrong. Report each finding as an inline comment in the `comments` array on a
+changed line with the defect and the expected behavior.
 
 {{ nitpick_directive }}
 
-Respond to and resolve every earlier review thread whose concern is fixed, and
-reply on any you leave open. Do not write pipeline labels. The host applies
-`state:implementation-go` when no thread stays open and no finding remains.
-Otherwise it applies `state:implementation-no-go`. Return `GO` only in the
-first case and `NOGO` in the second. The review body states the same verdict.
-After `state:implementation-go` is on the PR, arm auto-merge with
-`gh pr merge --auto --squash` unless it is already armed. After
-`state:implementation-no-go`, run `gh pr merge --disable-auto`. If your sandbox
-cannot run `gh`, skip these steps: the host does them.
+The host owns publication, labels, thread decisions, and merge. Do not reply to
+or resolve threads, apply pipeline labels, or arm/disable auto-merge. Return `GO`
+only when the code meets the review criteria, no thread stays open, and no
+finding remains; otherwise return `NOGO`. The host publishes the review and
+applies the label.
 
 End with one fenced JSON object:
 

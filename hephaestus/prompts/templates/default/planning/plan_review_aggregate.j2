@@ -12,6 +12,9 @@ Combine the supported findings into one review of the Current Plan against the
 TASK. Drop a finding that the plan or the issue evidence does not support.
 Keep the strongest severity for each finding. Then decide one verdict.
 
+The host owns publication, labels, and merge. Do not publish, apply labels, or
+edit files; return the aggregate review and JSON verdict only.
+
 {{ terse_output_directive }}
 
 {{ untrusted_notice }}
@@ -56,7 +59,7 @@ Cite plan sections and file paths for each finding. Do not include diffs.
 {% if verdict_followup %}
 # Verdict clarification
 
-Your previous aggregate response did not end with a plan-review state label.
+Your previous aggregate response did not end with a plan-review JSON verdict.
 This is clarification attempt {{ verdict_followup_attempt | default(1) }} of at
 most {{ verdict_followup_attempts | default(3) }}. Do not write a new review.
 

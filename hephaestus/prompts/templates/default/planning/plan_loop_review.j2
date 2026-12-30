@@ -2,8 +2,11 @@
 
 # Iteration {{ iteration_label }}
 
-Run `$athena:issue-review` on the plan for GitHub issue #{{ issue_number }}.
+Review the plan for GitHub issue #{{ issue_number }}.
 This is iteration {{ iteration }} of at most 3. {{ iteration_guidance }}
+
+The host owns publication, labels, and merge. Do not publish, apply labels, or
+edit files; return the review and JSON verdict only.
 
 Review the **Current Plan** against the TASK (the issue title and description).
 Prior review text is context only: use it to confirm that earlier findings were
@@ -50,7 +53,7 @@ Cite plan sections and file paths for each finding. Do not include diffs.
 {% if verdict_followup %}
 # Verdict clarification
 
-Your previous response did not end with a plan-review state label. This is
+Your previous response did not end with a plan-review JSON verdict. This is
 clarification attempt {{ verdict_followup_attempt | default(1) }} of at most
 {{ verdict_followup_attempts | default(3) }}. Do not write a new review.
 
