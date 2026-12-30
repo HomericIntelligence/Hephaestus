@@ -91,7 +91,7 @@ may change incompatibly in a minor release.
 
 ## Console-Script Stability Tiers
 
-The 61 console scripts registered in `[project.scripts]` are classified into one
+The 62 console scripts registered in `[project.scripts]` are classified into one
 of three tiers:
 
 The installed script inventory is `[project.scripts]` in `pyproject.toml`.
@@ -120,6 +120,7 @@ inventory or table before commit.
 |-----|------|-------|
 | `hephaestus-fleet-worker` | Provisional | Private Codex runtime, receipts, and allocation-local attachment |
 | `hephaestus-fleet-build-artifacts` | Provisional | Private HTTPS reads of explicitly registered retained build logs |
+| `hephaestus-mesh-worker` | Provisional | Long-lived Agamemnon factory role worker with fresh agent contexts |
 | `hephaestus-automation-loop` | Provisional | Dispatches to `hephaestus.automation` (provisional subpackage) |
 | `hephaestus-install-agent-isolation-adapter` | Provisional | Installs and recovers one released AppleHV Codex adapter with canonical JSON output |
 | `hephaestus-install-pi-plugins` | Provisional | Installs and verifies the pinned Pi package/capability contract |
