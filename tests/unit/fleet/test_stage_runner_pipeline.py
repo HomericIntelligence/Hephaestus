@@ -779,6 +779,53 @@ class TestUncertainIntentRecovery:
 class TestPlanningAndReview:
     """Planning and review complete with content references, nothing published."""
 
+    def test_planning_result_round_trips_through_local_spool(
+        self, worker: FleetWorker, tmp_path: Path
+    ) -> None:
+        from hephaestus.fleet.object_channel import LocalStageObjectChannel
+
+        spool = tmp_path / "spool"
+        spool.mkdir(mode=0o700)
+        spool.chmod(0o700)
+        channel = LocalStageObjectChannel(spool)
+        git = FakeGitOps()
+        pr = FakePR()
+        runner = make_runner(
+            worker,
+            git,
+            pr,
+            tests_command=None,
+            object_channel=channel,
+        )
+        planning_prompt = "Plan the implementation"
+        body_text = "Plan body for local spool"
+        inject_final_answer(worker, body_text)
+        planning_command = command(
+            stage="planning",
+            branch=None,
+            promptSha256=_digest(planning_prompt.encode()),
+        )
+        result = runner.run(planning_command, planning_prompt)
+
+        binding = bind_result(planning_command, result)
+        body = body_text.encode()
+        body_digest = _digest(body)
+        assert result["outcome"] == "completed"
+        assert result["resultRef"] == body_digest[:32]
+        assert result["sha256"] == digest(
+            {key: value for key, value in result.items() if key != "sha256"}
+        )
+        assert result["sha256"] != body_digest
+        assert binding["resultRef"] == result["resultRef"]
+        assert (
+            channel.read(
+                reference=result["resultRef"],
+                sha256=body_digest,
+                consumer="control-reader",
+            )
+            == body
+        )
+
     def test_planning_returns_completed_result_ref(self, worker: FleetWorker) -> None:
         git = FakeGitOps()
         pr = FakePR()

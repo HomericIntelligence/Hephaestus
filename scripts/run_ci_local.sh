@@ -220,7 +220,7 @@ prepare_candidate_snapshot() {
     while IFS=$'\t' read -r -d '' metadata path; do
         mode="${metadata%% *}"
         case "${path}" in
-            ci|ci/Containerfile|uv.lock|pyproject.toml|.pre-commit-config.yaml|README.md|hephaestus|hephaestus/*)
+            ci|ci/Containerfile|uv.lock|pyproject.toml|.pre-commit-config.yaml|README.md|hephaestus|hephaestus/*|packages|packages/*)
                 case "${mode}" in
                     100644|100755) ;;
                     *)
@@ -384,6 +384,10 @@ build_ci_image() {
         return 1
     fi
     if ! cp -R "${CANDIDATE_TREE}/hephaestus" "${build_context}/hephaestus"; then
+        log_error "Unable to prepare the local CI build context."
+        return 1
+    fi
+    if ! cp -R "${CANDIDATE_TREE}/packages" "${build_context}/packages"; then
         log_error "Unable to prepare the local CI build context."
         return 1
     fi

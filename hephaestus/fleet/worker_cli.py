@@ -19,6 +19,7 @@ from typing import Any
 from hephaestus.cli.localization import text
 from hephaestus.cli.utils import add_json_arg, add_version_arg
 from hephaestus.errors import boundary_main
+from hephaestus.fleet.object_channel import LocalStageObjectChannel
 from hephaestus.fleet.request_evidence import read_request_evidence
 from hephaestus.fleet.runtime import ContainedRuntime
 from hephaestus.fleet.session_output import export_session_output
@@ -268,11 +269,10 @@ def _dispatch_run_stage(worker: FleetWorker, message: dict[str, Any]) -> dict[st
     channel = getattr(worker, "stage_channel", None)
     adapter = None
     if channel is not None:
-        adapter = (
-            channel
-            if isinstance(channel, AsyncStageChannelAdapter)
-            else AsyncStageChannelAdapter(channel)
-        )
+        if isinstance(channel, (LocalStageObjectChannel, AsyncStageChannelAdapter)):
+            adapter = channel
+        else:
+            adapter = AsyncStageChannelAdapter(channel)
     injected = message.get("prompt")
     if injected is not None:
         if not isinstance(injected, str) or not injected:
