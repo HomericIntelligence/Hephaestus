@@ -147,7 +147,7 @@ class FakeRunner:
             verdict="research-go"
         )
         self.drive: DriveGreenResult | Callable[[DriveGreenContext], DriveGreenResult] = (
-            DriveGreenResult(merged_sha=_HEAD)
+            DriveGreenResult(merged_sha=_HEAD, changed_paths=("src/app.py",))
         )
         self.stage_calls: list[StageContext] = []
         self.review_calls: list[ReviewContext] = []
@@ -733,6 +733,9 @@ def test_drive_green_records_verified_merge_receipt(tmp_path: Path) -> None:
         "worker_id": "worker-1",
         "merged_sha": _HEAD,
         "pr_head": _HEAD,
+        "changed_paths": ("src/app.py",),
+        "model_escalated": False,
+        "human_approved": False,
     }
     assert "record_artifact" not in client.names()
 

@@ -212,6 +212,9 @@ def test_submit_work_request_and_merge_receipt_post_bounded_bodies() -> None:
         worker_id="worker-1",
         merged_sha=_HEAD,
         pr_head="e" * 40,
+        changed_paths=("src/app.py", "tests/test_app.py"),
+        model_escalated=True,
+        human_approved=True,
     )
     assert transport.calls == [
         ("POST", "/v1/factory/tasks/task-1/work-requests", request),
@@ -224,6 +227,9 @@ def test_submit_work_request_and_merge_receipt_post_bounded_bodies() -> None:
                 "workerId": "worker-1",
                 "mergedSha": _HEAD,
                 "prHead": "e" * 40,
+                "changedPaths": ["src/app.py", "tests/test_app.py"],
+                "modelEscalated": True,
+                "humanApproved": True,
             },
         ),
     ]

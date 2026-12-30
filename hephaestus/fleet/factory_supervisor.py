@@ -203,6 +203,9 @@ class DriveGreenResult:
     findings: dict[str, object] | None = None
     scope: str | None = None
     clarification: ClarificationRequest | None = None
+    changed_paths: tuple[str, ...] = ()
+    model_escalated: bool = False
+    human_approved: bool = False
 
 
 class _LeaseHeartbeat:
@@ -550,6 +553,9 @@ class FactoryWorkerSupervisor:
                 worker_id=self._worker_id,
                 merged_sha=result.merged_sha,
                 pr_head=dispatch.artifact,
+                changed_paths=result.changed_paths,
+                model_escalated=result.model_escalated,
+                human_approved=result.human_approved,
             )
         except FactoryClientError as error:
             if error.code in _TERMINAL_CODES:

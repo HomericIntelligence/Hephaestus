@@ -702,14 +702,20 @@ class AgentFactoryStageRunner:
         snapshot = self._read_pr(context.dispatch.repository, number)
         if snapshot.head != context.artifact:
             raise _error("pull_request_head_mismatch")
+        files = tuple(self._read_pr_files(context.dispatch.repository, number))
+        model_escalated = _model_escalated(context.task)
         if snapshot.state == "MERGED":
             if snapshot.merge_commit is None or _SHA.fullmatch(snapshot.merge_commit) is None:
                 raise _error("invalid_merge_receipt")
-            return DriveGreenResult(merged_sha=snapshot.merge_commit)
-        files = self._read_pr_files(context.dispatch.repository, number)
+            return DriveGreenResult(
+                merged_sha=snapshot.merge_commit,
+                changed_paths=files,
+                model_escalated=model_escalated,
+                human_approved=True,
+            )
         decision = classify_merge_risk(
             files,
-            model_escalated=_model_escalated(context.task),
+            model_escalated=model_escalated,
             protected_paths=self._protected_paths,
             submodule_prefixes=_submodule_paths(context.workspace),
         )
@@ -738,7 +744,7 @@ class AgentFactoryStageRunner:
         if clarification is not None:
             return DriveGreenResult(clarification=clarification)
         if "mergedSha" in raw:
-            return self._verify_merge(context, raw, number)
+            return self._verify_merge(context, raw, number, files, model_escalated)
         if set(raw) - {"findingsRef", "findings", "scope"}:
             raise _error("invalid_agent_result")
         findings_ref, findings, scope = _findings_from(raw, require_reference=True)
@@ -750,7 +756,12 @@ class AgentFactoryStageRunner:
         return DriveGreenResult(findings_ref=findings_ref, findings=findings, scope=scope)
 
     def _verify_merge(
-        self, context: DriveGreenContext, raw: dict[str, object], number: int
+        self,
+        context: DriveGreenContext,
+        raw: dict[str, object],
+        number: int,
+        changed_paths: tuple[str, ...],
+        model_escalated: bool,
     ) -> DriveGreenResult:
         merged = raw.get("mergedSha")
         if set(raw) != {"mergedSha"}:
@@ -762,7 +773,9 @@ class AgentFactoryStageRunner:
             raise _error("merge_not_verified")
         if after.merge_commit != merged:
             raise _error("merge_sha_mismatch")
-        return DriveGreenResult(merged_sha=merged)
+        return DriveGreenResult(
+            merged_sha=merged, changed_paths=changed_paths, model_escalated=model_escalated
+        )
 
     def _local_head(self, workspace: Path) -> str:
         result = run_git(

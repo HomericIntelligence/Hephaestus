@@ -323,19 +323,25 @@ class AgamemnonFactoryClient:
         worker_id: str,
         merged_sha: str,
         pr_head: str,
+        changed_paths: Sequence[str] | None = None,
+        model_escalated: bool = False,
+        human_approved: bool = False,
     ) -> dict[str, object]:
-        """Record the verified merged SHA for a drive-green claim."""
-        return self._request(
-            "POST",
-            self._task_path(task_id, "merge-receipt"),
-            {
-                "generation": generation,
-                "leaseId": lease_id,
-                "workerId": worker_id,
-                "mergedSha": merged_sha,
-                "prHead": pr_head,
-            },
-        )
+        """Record the verified merged SHA and risk evidence for a drive-green claim."""
+        body: dict[str, object] = {
+            "generation": generation,
+            "leaseId": lease_id,
+            "workerId": worker_id,
+            "mergedSha": merged_sha,
+            "prHead": pr_head,
+        }
+        if changed_paths is not None:
+            body["changedPaths"] = list(changed_paths)
+        if model_escalated:
+            body["modelEscalated"] = True
+        if human_approved:
+            body["humanApproved"] = True
+        return self._request("POST", self._task_path(task_id, "merge-receipt"), body)
 
 
 __all__ = ["AgamemnonFactoryClient", "FactoryClientError", "Transport", "json_http_transport"]
