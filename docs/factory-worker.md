@@ -64,11 +64,11 @@ configuration from command-line options and the token file.
   verdict consumes the stage remediation budget; when the budget is exhausted,
   Agamemnon routes the task to `state:needs-human` and stops dispatching it.
 - A no-go finding with an upstream scope (`plan` or `requirements`) becomes a
-  WorkRequest of type `rework`. The request carries the requester role,
-  session, worker, requested role and stage, finding scope, requested budget,
-  and causation/correlation IDs. Agamemnon validates the active claim,
-  requester identity, role authority, budget, and equivalent active requests,
-  then routes the rework.
+  WorkRequest of type `rework`. The request carries the active claim `leaseId`,
+  requester role, session, worker, requested role and stage, finding scope,
+  requested budget, and causation/correlation IDs. Agamemnon validates the
+  active claim and lease, requester identity, role authority, budget, and
+  equivalent active requests, then routes the rework.
 - A clarification request pauses the task through the factory clarification
   API. The worker first checks the question length, option count, and scope
   revision.

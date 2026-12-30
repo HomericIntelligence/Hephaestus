@@ -640,11 +640,14 @@ class FactoryWorkerSupervisor:
             return
         if findings_ref is None:
             raise FactoryWorkerError("missing_findings")
-        self._submit_rework_request(dispatch, review, target_scope, findings_ref, bounded_findings)
+        self._submit_rework_request(
+            dispatch, lease_id, review, target_scope, findings_ref, bounded_findings
+        )
 
     def _submit_rework_request(
         self,
         dispatch: FactoryDispatch,
+        lease_id: str,
         review: ReviewContext,
         scope: str,
         findings_ref: str,
@@ -666,6 +669,7 @@ class FactoryWorkerSupervisor:
             "requesterRole": self._role,
             "requesterSession": review.session_id,
             "requesterWorker": self._worker_id,
+            "leaseId": lease_id,
             "requestedStage": _SCOPE_REQUEST_STAGE[scope],
             "requestedRole": requested_role,
             "scope": scope,
