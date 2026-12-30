@@ -333,7 +333,7 @@ def test_install_stop_handlers_skips_non_main_thread(
     monkeypatch.setattr(
         threading,
         "current_thread",
-        lambda: object(),
+        object,
     )
     monkeypatch.setattr(threading, "main_thread", lambda: "main")
     _install_stop_handlers(threading.Event())

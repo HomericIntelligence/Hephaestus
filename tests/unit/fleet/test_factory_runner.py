@@ -33,7 +33,6 @@ pytestmark = pytest.mark.precommit
 
 _HEAD = "a" * 40
 _OTHER_HEAD = "c" * 40
-_DIGEST = "sha256:" + "b" * 64
 _URL = "https://github.com/owner/name/issues/42#issuecomment-1"
 _PR_URL = "https://github.com/owner/name/pull/7"
 
