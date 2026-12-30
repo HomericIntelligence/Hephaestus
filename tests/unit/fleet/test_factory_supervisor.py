@@ -541,6 +541,7 @@ def test_upstream_no_go_routes_work_request_instead_of_verdict(
     assert request["requesterRole"] == role
     assert request["requesterSession"] == review.session_id
     assert request["requesterWorker"] == "worker-1"
+    assert request["leaseId"] == "lease-1"
     expected_role = {
         "requirements": "research",
         "plan": "plan",
@@ -805,6 +806,7 @@ def test_drive_green_upstream_findings_route_rework(tmp_path: Path) -> None:
     assert isinstance(request, dict)
     assert request["scope"] == "plan"
     assert request["findingsRef"] == _FINDINGS
+    assert request["leaseId"] == "lease-1"
     assert "record_verdict" not in client.names()
 
 
