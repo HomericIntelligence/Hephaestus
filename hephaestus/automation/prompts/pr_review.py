@@ -264,13 +264,13 @@ def get_pr_review_analysis_prompt(
     host_verification_bootstrap_json: str = "",
     repository_validation_json: str = "",
 ) -> str:
-    """Get the `$athena:pr-review` analysis prompt for inline review comments.
+    """Get the read-only PR analysis prompt for inline review comments.
 
     All free-text fields are fenced as untrusted (see module docstring).
 
-    This is the loop's only automated review gate. When the Athena skill is
-    available, the prompt directs the reviewer to run its default profile;
-    otherwise the inline-review contract below is the fallback.
+    This is the loop's only automated review gate. The host owns publication,
+    labels, thread decisions, and merge; the prompt returns findings and a JSON
+    verdict.
 
     Args:
         pr_number: GitHub PR number

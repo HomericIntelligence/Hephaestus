@@ -2,12 +2,13 @@
 
 # Iteration {{ iteration_label }}
 
-Run `$athena:change-review` on the implementation for GitHub issue #{{ issue_number }}.
+Review the implementation for GitHub issue #{{ issue_number }}.
 This is iteration {{ iteration }} of at most 3. {{ iteration_guidance }}
 
 Judge the diff against the TASK (the issue below) and the approved plan on the
-issue. Post concrete findings as inline PR review comments, then end with the
-JSON object defined at the bottom.
+issue. Return concrete findings in the JSON `comments` array, then end with the
+JSON object defined at the bottom. The host owns publication, labels, thread
+decisions, and merge; do not post comments, apply labels, or edit files.
 
 {{ terse_output_directive }}
 

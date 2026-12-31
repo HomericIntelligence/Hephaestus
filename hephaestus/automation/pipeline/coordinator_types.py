@@ -300,6 +300,7 @@ class PipelineConfig:
     gh_extra_path_root: Path | None = None
     rate_guard_enabled: bool = True
     rate_guard_threshold: int = 200
+    # Obsolete compatibility option; review prompts use self-contained rubrics.
     plugin_skills_dir: Path | None = None
     planner_timeout: int = 1800
     # Programmatic configs own an explicit planner budget (the legacy default).

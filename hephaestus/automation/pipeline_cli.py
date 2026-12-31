@@ -1114,7 +1114,7 @@ def build_parser(*, profile: str = "full") -> argparse.ArgumentParser:
         "--plugin-skills-dir",
         type=Path,
         default=None,
-        help=text("Directory of installed automation skills."),
+        help=text("Obsolete compatibility option; review prompts use self-contained rubrics."),
     )
     parser.add_argument(
         "--evidence-receipt-dir",

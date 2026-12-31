@@ -1,9 +1,13 @@
-Run `$athena:plan-issue` for GitHub issue #{{ issue_number }}.
+Draft an implementation plan for GitHub issue #{{ issue_number }}.
 
 The issue (the source of truth for requirements), any prior plan, and any prior
 `## 🔍 Plan Review` are in the context above. When a prior review is present,
-re-plan to address it. If the plan and the repository architecture disagree, run
-`$athena:realign` first and plan against the realigned architecture.
+re-plan to address it. If the plan and the repository architecture disagree,
+follow the existing architecture and record the conflict in the plan; do not
+edit files.
+
+The host owns publication, labels, and merge. Do not publish, apply labels, or
+edit files; return the plan markdown only.
 
 {% include "shared/terse_output_directive.j2" %}
 
@@ -12,7 +16,7 @@ Your final message IS the complete plan, as markdown, starting with the
 post issue comments yourself and do not return a summary of what you did. Cover
 the objective, the approach and its evidence, the files to create and modify
 (real paths, `file.py:line` where known), the implementation order, one runnable
-verification command per acceptance criterion, and the skills you used. Do not
+verification command per acceptance criterion, and the evidence you used. Do not
 include diffs. When you re-plan, output the full revised plan and end it with a
 short `## Changes from Review` list of the improvements made.
 

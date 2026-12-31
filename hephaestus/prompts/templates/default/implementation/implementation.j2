@@ -1,4 +1,4 @@
-Run `$athena:implement` for GitHub issue #{{ issue_number }}.
+Implement the approved plan for GitHub issue #{{ issue_number }}.
 
 {{ untrusted_notice }}
 
@@ -14,8 +14,8 @@ Run `$athena:implement` for GitHub issue #{{ issue_number }}.
 
 The plan and its review are in the issue comments:
 `gh issue view {{ issue_number }} --comments`. Implement the approved plan. If
-the plan and the architecture conflict, run `$athena:realign` and continue from
-the realigned plan.
+the plan and the architecture conflict, follow the existing architecture and
+report the conflict in your summary.
 
 {{ terse_output_directive }}
 
@@ -28,7 +28,7 @@ edited, commit with `git commit -S -s`, and push the branch.
 commands. List the commands you ran and their results in your summary. Report only
 runs that happened.
 
-**Reviews.** Respond to and resolve every review thread on the PR as you fix it.
-After the `state:implementation-go` label is applied, make sure auto-merge is
-armed: run `gh pr merge --auto --squash` unless it is already armed. If
-`state:implementation-no-go` is applied, run `gh pr merge --disable-auto`.
+**Reviews.** The host owns review publication, labels, thread decisions, and
+merge. Address review findings in code and tests. Do not reply to or resolve
+review threads unless a separate host prompt asks you to return thread decisions.
+Do not apply labels or arm/disable auto-merge.

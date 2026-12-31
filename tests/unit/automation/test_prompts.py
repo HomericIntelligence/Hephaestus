@@ -11,7 +11,15 @@ import pytest
 from hephaestus.automation import prompts
 from hephaestus.automation.prompts._review_rubric import get_full_sweep_suffix
 from hephaestus.automation.prompts._shared import get_untrusted_notice
+from hephaestus.automation.prompts.implementation import get_dirty_direct_continuation_prompt
+from hephaestus.automation.prompts.planning import get_plan_review_aggregate_prompt
+from hephaestus.automation.requirements_recovery import (
+    build_recovery_prompt,
+    build_recovery_review_prompt,
+)
 from hephaestus.automation.review_audit import parse_review_audit
+from hephaestus.automation.review_journal import parse_plan_review_state
+from hephaestus.prompts import PromptCatalog
 
 _FENCE_RE = re.compile(
     r"BEGIN_(?P<nonce>[0-9A-F]+)_(?P<label>[A-Z0-9_]+)\n"
@@ -390,6 +398,250 @@ def test_repository_validation_prompt_does_not_truncate_evidence(builder_name: s
     )
     with pytest.raises(PrReviewPromptSizeError):
         getattr(prompts, builder_name)(**kwargs, repository_validation_json=summary)
+
+
+def _plan_loop_review_prompt(*, verdict_followup: bool = False, review_transcript: str = "") -> str:
+    return prompts.get_plan_loop_review_prompt(
+        issue_number=1,
+        issue_title="title",
+        issue_body="body",
+        plan_text="plan",
+        learnings="",
+        iteration=0,
+        prior_review=None,
+        review_transcript=review_transcript,
+        verdict_followup=verdict_followup,
+        verdict_followup_attempt=1 if verdict_followup else 0,
+        verdict_followup_attempts=3 if verdict_followup else 0,
+    )
+
+
+def _plan_review_aggregate_prompt(
+    *, verdict_followup: bool = False, invalid_review: str = ""
+) -> str:
+    return get_plan_review_aggregate_prompt(
+        issue_number=1,
+        issue_title="title",
+        issue_body="body",
+        plan_text="plan",
+        learnings="",
+        iteration=0,
+        prior_review=None,
+        participant_reviews=["participant review"],
+        verdict_followup=verdict_followup,
+        verdict_followup_attempt=1 if verdict_followup else 0,
+        verdict_followup_attempts=3 if verdict_followup else 0,
+        invalid_review=invalid_review,
+    )
+
+
+def _plan_loop_clarification_prompt() -> str:
+    return _plan_loop_review_prompt(
+        verdict_followup=True, review_transcript="Review without a verdict."
+    )
+
+
+def _plan_review_aggregate_clarification_prompt() -> str:
+    return _plan_review_aggregate_prompt(
+        verdict_followup=True, invalid_review="Aggregate without a verdict."
+    )
+
+
+def _read_only_review_prompts() -> list[str]:
+    return [
+        prompts.get_plan_prompt(issue_number=1),
+        prompts.get_plan_review_prompt(
+            issue_number=1,
+            issue_title="title",
+            issue_body="body",
+            plan_text="plan",
+        ),
+        _plan_loop_review_prompt(),
+        _plan_loop_clarification_prompt(),
+        _plan_review_aggregate_prompt(),
+        _plan_review_aggregate_clarification_prompt(),
+        build_recovery_prompt(
+            issue_number=1,
+            issue_title="title",
+            issue_body="body",
+            repository="repo",
+            repository_revision="revision",
+        ),
+        build_recovery_review_prompt(
+            issue_number=1,
+            issue_title="title",
+            issue_body="body",
+            proposal_json="{}",
+            repository="repo",
+            repository_revision="revision",
+        ),
+        prompts.get_pr_review_analysis_prompt(
+            pr_number=1,
+            issue_number=1,
+            pr_diff="diff",
+            issue_body="body",
+        ),
+        prompts.get_pr_review_analysis_prompt(
+            pr_number=1,
+            issue_number=1,
+            pr_diff="diff",
+            issue_body="body",
+            reviewer_provider="opencode",
+        ),
+        prompts.get_review_validation_prompt(
+            pr_number=1,
+            issue_number=1,
+            prior_comments_json="[]",
+            diff_text="diff",
+        ),
+        prompts.get_impl_loop_review_prompt(
+            issue_number=1,
+            issue_title="title",
+            issue_body="body",
+            diff_text="diff",
+            files_changed="module.py",
+            iteration=0,
+            prior_review=None,
+        ),
+    ]
+
+
+_FORBIDDEN_REVIEW_DELIVERY = (
+    "$athena:",
+    "gh pr ",
+    "gh api ",
+    "state:plan-go",
+    "state:plan-no-go",
+    "state:implementation-go",
+    "state:implementation-no-go",
+    "state label",
+    "Post the review",
+    "Post concrete findings",
+    "Reply to and resolve",
+    "reply on the thread",
+    "Resolve a thread that is",
+    "arm auto-merge with",
+    "run `gh pr merge`",
+    "Respond to and resolve",
+)
+
+
+def _normalized(text: str) -> str:
+    """Collapse prompt line wrapping so contract phrases match across lines."""
+    return " ".join(text.split())
+
+
+def test_read_only_review_prompts_leave_delivery_to_the_host() -> None:
+    """Read-only loop prompts return findings without requesting delivery."""
+    for rendered in _read_only_review_prompts():
+        normalized = _normalized(rendered)
+        assert "The host owns" in normalized
+        assert "do not " in normalized.lower()
+        for forbidden in _FORBIDDEN_REVIEW_DELIVERY:
+            assert forbidden not in normalized
+
+
+def test_pr_review_prompts_prohibit_publication_and_shell_commands() -> None:
+    """PR review prompts state the explicit read-only prohibitions."""
+    rendered_prompts = [
+        prompts.get_pr_review_analysis_prompt(
+            pr_number=1,
+            issue_number=1,
+            pr_diff="diff",
+            issue_body="body",
+        ),
+        prompts.get_pr_review_analysis_prompt(
+            pr_number=1,
+            issue_number=1,
+            pr_diff="diff",
+            issue_body="body",
+            reviewer_provider="opencode",
+        ),
+        prompts.get_review_validation_prompt(
+            pr_number=1,
+            issue_number=1,
+            prior_comments_json="[]",
+            diff_text="diff",
+        ),
+    ]
+    for rendered in rendered_prompts:
+        normalized = _normalized(rendered)
+        assert "The host owns" in normalized
+        assert "Do not post a review" in normalized
+        assert "Do not run shell commands" in normalized
+
+
+def test_plan_review_prompts_expose_a_parseable_json_verdict() -> None:
+    """Plan-review examples and clarifications satisfy the production parser."""
+    for rendered in (
+        prompts.get_plan_review_prompt(
+            issue_number=1,
+            issue_title="title",
+            issue_body="body",
+            plan_text="plan",
+        ),
+        _plan_loop_review_prompt(),
+        _plan_loop_clarification_prompt(),
+        _plan_review_aggregate_prompt(),
+        _plan_review_aggregate_clarification_prompt(),
+    ):
+        assert "state label" not in rendered.lower()
+        json_examples = _JSON_FENCE_RE.findall(rendered)
+        assert json_examples
+        assert all(parse_plan_review_state(example) == "state:plan-go" for example in json_examples)
+    for rendered in (
+        _plan_loop_clarification_prompt(),
+        _plan_review_aggregate_clarification_prompt(),
+    ):
+        assert "did not end with a plan-review JSON verdict" in rendered
+
+
+def test_write_prompts_leave_review_delivery_to_the_host() -> None:
+    """Write prompts return fixes without posting reviews or merging."""
+    implementation = prompts.get_implementation_prompt(
+        issue_number=1,
+        issue_title="title",
+        issue_body="body",
+        branch_name="branch",
+        worktree_path="/tmp/wt",
+    )
+    resume = prompts.get_impl_resume_feedback_prompt(
+        issue_number=1,
+        prev_iteration=0,
+        review_feedback="Fix the failing behavior.",
+    )
+    dirty = get_dirty_direct_continuation_prompt(
+        plan="plan",
+        review="review",
+        status="",
+        diff="",
+        allowed_paths=("module.py",),
+    )
+    for rendered in (implementation, resume, dirty):
+        normalized = _normalized(rendered)
+        assert "$athena:" not in normalized
+        assert "gh pr merge" not in normalized
+        assert "The host owns" in normalized
+        assert "Do not " in normalized
+    assert "Do not reply to or resolve review threads" in _normalized(implementation)
+    assert "Do not apply labels or arm/disable auto-merge" in _normalized(implementation)
+    assert "Do not reply to or resolve review threads" in _normalized(dirty)
+    assert "Do not post review comments" in _normalized(resume)
+
+
+def test_review_rubric_keeps_legacy_skill_line_override_compatible(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An old prompt-dir override that still references skill_line still renders."""
+    from hephaestus.automation.prompts._review_rubric import build_review_rubric
+
+    override = tmp_path / "review_rubrics" / "reviewer.j2"
+    override.parent.mkdir(parents=True)
+    override.write_text("Legacy rubric {{ skill_line }} ready\n", encoding="utf-8")
+    catalog = PromptCatalog(override_root=tmp_path)
+    monkeypatch.setattr(PromptCatalog, "current", classmethod(lambda cls: catalog))
+
+    assert "Legacy rubric  ready" in build_review_rubric()
 
 
 def test_dirty_worktree_decision_prompt_offers_only_accepted_tokens() -> None:

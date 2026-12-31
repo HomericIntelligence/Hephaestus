@@ -57,7 +57,9 @@ def test_complete_agent_prompt_carries_the_writing_standard() -> None:
 
     assert WRITING_STANDARD_SENTINEL in rendered
     assert rendered.startswith("## Writing standard\n\n")
-    assert rendered.index(WRITING_STANDARD_SENTINEL) < rendered.index("plan-issue")
+    assert rendered.index(WRITING_STANDARD_SENTINEL) < rendered.index(
+        "Draft an implementation plan"
+    )
 
 
 def test_harness_template_replaces_only_the_matching_default(tmp_path: Path) -> None:
@@ -110,7 +112,8 @@ def test_default_catalog_has_no_implicit_override() -> None:
     rendered = PromptCatalog.current().render("planning/plan.j2", issue_number=12)
 
     assert rendered.startswith("## Writing standard\n\n")
-    assert "\nRun `$athena:plan-issue`" in rendered
+    assert "\nDraft an implementation plan" in rendered
+    assert "$athena:plan-issue" not in rendered
 
 
 def test_environment_does_not_select_a_prompt_override(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -121,7 +124,8 @@ def test_environment_does_not_select_a_prompt_override(monkeypatch: pytest.Monke
     rendered = PromptCatalog.current().render("planning/plan.j2", issue_number=12)
 
     assert rendered.startswith("## Writing standard\n\n")
-    assert "\nRun `$athena:plan-issue`" in rendered
+    assert "\nDraft an implementation plan" in rendered
+    assert "$athena:plan-issue" not in rendered
 
 
 def test_prompt_dir_cli_flag_selects_the_optional_override(tmp_path: Path) -> None:
@@ -157,7 +161,8 @@ def test_later_cli_parse_without_prompt_dir_resets_prior_override(tmp_path: Path
 
     rendered = PromptCatalog.current().render("planning/plan.j2", issue_number=42)
     assert rendered.startswith("## Writing standard\n\n")
-    assert "\nRun `$athena:plan-issue`" in rendered
+    assert "\nDraft an implementation plan" in rendered
+    assert "$athena:plan-issue" not in rendered
 
 
 def test_from_cli_builds_a_catalog_with_the_requested_override(tmp_path: Path) -> None:
@@ -172,7 +177,8 @@ def test_from_cli_builds_a_catalog_with_the_requested_override(tmp_path: Path) -
     assert catalog.render("planning/plan.j2", issue_number=7).endswith("FACTORY 7\n")
     # The factory result must not become the ambient selection.
     ambient = PromptCatalog.current().render("planning/plan.j2", issue_number=7)
-    assert "$athena:plan-issue" in ambient
+    assert "Draft an implementation plan" in ambient
+    assert "$athena:plan-issue" not in ambient
 
 
 def test_apply_writing_standard_composes_the_directive() -> None:

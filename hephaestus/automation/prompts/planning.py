@@ -28,7 +28,7 @@ from ._shared import (
 
 _PLAN_REVIEW_TERMINAL_OUTPUT_CONTRACT = (
     "For plan review, do not add a separate conclusion line. Follow the "
-    "plan-state contract below; its final state label is the only decision."
+    "JSON verdict contract below; its final JSON verdict is the only decision."
 )
 
 

@@ -844,13 +844,13 @@ merge queue to whatever head is current. If the merge reports a real conflict,
 the agent rebases and continues. A residual auto-merge race remains after the
 host coverage check. While the auto-merge is armed, a cycle that GitHub reports
 `BLOCKED` with open review threads routes the item back to `pr_review` and names
-the thread count in the run event, so the implementation agent answers and
-resolves those threads instead of the stage waiting for a merge that cannot
-happen. A cycle that GitHub reports `BLOCKED` with failing required checks
-routes the item back to `implementation` and names those checks, so the
-implementer agent repairs the tree and drives the checks green. Uncovered
-content makes zero enablement calls, disarms a host-armed request when
-possible, and returns to review. When `state:implementation-no-go` is applied,
+the thread count in the run event, so the implementation agent returns a
+decision for each thread and the host applies the replies and resolves the
+threads instead of the stage waiting for a merge that cannot happen. A cycle
+that GitHub reports `BLOCKED` with failing required checks routes the item back
+to `implementation` and names those checks, so the implementer agent repairs
+the tree and drives the checks green. Uncovered content makes zero enablement
+calls, disarms a host-armed request when possible, and returns to review. When `state:implementation-no-go` is applied,
 Hephaestus disarms auto-merge with the containment mutation
 ([`merge_wait.py`](../hephaestus/automation/pipeline/stages/merge_wait/merge_wait.py),
 [`pipeline_github_jobs.py`](../hephaestus/automation/pipeline_github_jobs.py)).

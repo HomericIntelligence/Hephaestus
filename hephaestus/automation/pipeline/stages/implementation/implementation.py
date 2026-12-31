@@ -6,7 +6,8 @@ or recover the PR. See ``docs/architecture.md`` for the queue contract.
 
 Source jobs use the accepted workspace binding. Host results update the
 source receipt. Plan scope reads use typed jobs. The address-review agent
-replies to and resolves its own review threads on GitHub.
+returns one decision for each review thread; the host applies replies and
+resolves threads on GitHub.
 
 Only three events permit a rebase: initial implementation, base synchronization
 at an exact reviewed GO head, or an explicit rebase request. Base
@@ -5178,8 +5179,8 @@ class ImplementationStage(Stage):
                 )
             return StageOutcome(Disposition.FINISH_FAIL, str(terminal))
         if item.payload.get("implementation_remediation") and item.payload.get("no_commits"):
-            # The agent answered and resolved the threads without a code change.
-            # GitHub holds the thread state, so the next review round judges it.
+            # The agent answered the threads without a code change; the host
+            # applied the thread decisions. The next review round judges it.
             item.payload.pop("no_commits", None)
             _refresh_pr_body_testing(item, ctx)
             _clear_remediation_cycle(item)

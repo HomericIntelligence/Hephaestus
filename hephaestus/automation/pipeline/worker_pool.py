@@ -266,7 +266,6 @@ from hephaestus.automation.pipeline.worker_git_inspection import (
 )
 from hephaestus.automation.pipeline_github_review_validation import validation_plan_for_workspace
 from hephaestus.automation.podman_machine_supervisor import validate_podman_machine_name
-from hephaestus.automation.prompts._review_rubric import plugin_skills_context
 from hephaestus.automation.rebase_recovery import PendingRebaseStore
 from hephaestus.automation.repository_validation_runtime import (
     AdmittedRuntime,
@@ -1420,8 +1419,7 @@ class WorkerPool:
                         executable_target=admission.lock.codex_target,
                     )
                     try:
-                        with plugin_skills_context(job.plugin_skills_dir):
-                            prompt = job.prompt_builder(**job.prompt_kwargs)
+                        prompt = job.prompt_builder(**job.prompt_kwargs)
 
                         def execute(model_reference: str) -> agent_runtime.AgentRunResult:
                             """Run one fresh request within the original deadline."""
@@ -1663,8 +1661,7 @@ class WorkerPool:
         validate_agent_execution_support(agent, job.execution_request)
         session_agent = job.session_agent or job.agent
         session_key = job.session_key or session_agent
-        with plugin_skills_context(job.plugin_skills_dir):
-            prompt = job.prompt_builder(**job.prompt_kwargs)
+        prompt = job.prompt_builder(**job.prompt_kwargs)
         remaining_timeout()
 
         def _invoke() -> tuple[str, str | None, AgentSessionBinding | None, tuple[str, ...]]:
