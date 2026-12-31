@@ -219,9 +219,10 @@ class MergeWaitStage(Stage):
             return StageOutcome(Disposition.FAIL_BACK, outcome)
         if outcome == "merge_blocked_by_unresolved_threads":
             # GitHub will not merge while a review thread is unresolved. Name the
-            # count and send the item back to review, so the implementation
-            # agent answers and resolves the threads instead of this stage
-            # waiting for a merge that cannot happen.
+            # count and send the item back to review, so the implementation agent
+            # returns a decision for each thread and the host applies replies and
+            # resolves threads instead of this stage waiting for a merge that
+            # cannot happen.
             logger.warning(
                 "merge_wait:%s: PR #%s is blocked by %d unresolved review thread(s); "
                 "routing back to review",

@@ -107,7 +107,7 @@ options use seconds. Neither option reduces the Git network-operation time.
 | Advise, learn, follow-up, and outer plan-stage timeout variables | Retired from the modern queue CLI because host-owned advise/learn and disconnected legacy follow-up/outer-plan paths have no corresponding queue subprocess; legacy free functions use fixed defaults with injectable typed parameters |
 | Rate-guard variables | `--rate-guard` / `--no-rate-guard` and `--rate-guard-threshold` |
 | Import-time log format | `--log-format {text,json}`; `--json` remains the independent result-output flag |
-| Plugin/repository/project paths | `--plugin-skills-dir`, `--repo-root`, `--projects-dir`, or an explicit `Path` argument |
+| Plugin/repository/project paths | `--plugin-skills-dir` (obsolete compatibility option; review prompts use self-contained rubrics), `--repo-root`, `--projects-dir`, or an explicit `Path` argument |
 | Fleet target variables | `--org`, `--repos`, or `.fleet.yml` |
 | Coredump target directories | Repeatable `--target-dir` in candidate order |
 | Legacy per-thread GitHub pacing | Removed; use `--gh-global-rate` and `--gh-global-burst` |

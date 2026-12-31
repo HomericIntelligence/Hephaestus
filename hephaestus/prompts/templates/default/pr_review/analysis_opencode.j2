@@ -33,10 +33,11 @@ changed path in the current checkout. Report findings as inline comments in the
 
 {{ terse_output_directive }}
 
-The host owns publication, labels, thread decisions, and merge. Do not reply to
-or resolve threads, apply pipeline labels, or arm/disable auto-merge. Return `GO`
-only when no thread stays open and no finding remains; otherwise return `NOGO`.
-The host publishes the review and applies the label.
+The host owns publication, labels, thread decisions, and merge. Do not post a
+review, reply to or resolve threads, apply pipeline labels, or arm/disable
+auto-merge. Do not run shell commands. Return `GO` only when no thread stays
+open and no finding remains; otherwise return `NOGO`. The host publishes the
+review and applies the label.
 
 End with one fenced JSON object:
 

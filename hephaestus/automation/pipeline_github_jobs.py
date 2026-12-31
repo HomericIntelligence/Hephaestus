@@ -603,7 +603,8 @@ class PipelineGitHubJobRunner:
             if blocked_threads:
                 # GitHub reports the pull request blocked and lists open review
                 # threads. Name the count: the merge cannot happen until the
-                # review loop answers and resolves those threads.
+                # review loop returns decisions and the host applies replies and
+                # resolves those threads.
                 return complete(
                     "merge_blocked_by_unresolved_threads",
                     unresolved_thread_count=blocked_threads,

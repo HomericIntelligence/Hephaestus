@@ -94,6 +94,7 @@ class AgentJob:
     codex_isolation_deployment_lock_sha256: str | None = None
     codex_isolation_request: CodexIsolationRequestV1 | None = None
     fallback_model: str | None = None
+    # Obsolete compatibility field; review prompts use self-contained rubrics.
     plugin_skills_dir: Path | None = None
     session_agent: str = ""
     # Stable cycle-scoped identity.  Unlike ``session_agent`` this must not

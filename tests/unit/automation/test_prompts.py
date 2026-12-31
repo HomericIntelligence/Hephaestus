@@ -526,13 +526,49 @@ _FORBIDDEN_REVIEW_DELIVERY = (
 )
 
 
+def _normalized(text: str) -> str:
+    """Collapse prompt line wrapping so contract phrases match across lines."""
+    return " ".join(text.split())
+
+
 def test_read_only_review_prompts_leave_delivery_to_the_host() -> None:
     """Read-only loop prompts return findings without requesting delivery."""
     for rendered in _read_only_review_prompts():
-        assert "The host owns" in rendered
-        assert "do not " in rendered.lower()
+        normalized = _normalized(rendered)
+        assert "The host owns" in normalized
+        assert "do not " in normalized.lower()
         for forbidden in _FORBIDDEN_REVIEW_DELIVERY:
-            assert forbidden not in rendered
+            assert forbidden not in normalized
+
+
+def test_pr_review_prompts_prohibit_publication_and_shell_commands() -> None:
+    """PR review prompts state the explicit read-only prohibitions."""
+    rendered_prompts = [
+        prompts.get_pr_review_analysis_prompt(
+            pr_number=1,
+            issue_number=1,
+            pr_diff="diff",
+            issue_body="body",
+        ),
+        prompts.get_pr_review_analysis_prompt(
+            pr_number=1,
+            issue_number=1,
+            pr_diff="diff",
+            issue_body="body",
+            reviewer_provider="opencode",
+        ),
+        prompts.get_review_validation_prompt(
+            pr_number=1,
+            issue_number=1,
+            prior_comments_json="[]",
+            diff_text="diff",
+        ),
+    ]
+    for rendered in rendered_prompts:
+        normalized = _normalized(rendered)
+        assert "The host owns" in normalized
+        assert "Do not post a review" in normalized
+        assert "Do not run shell commands" in normalized
 
 
 def test_plan_review_prompts_expose_a_parseable_json_verdict() -> None:
@@ -562,37 +598,35 @@ def test_plan_review_prompts_expose_a_parseable_json_verdict() -> None:
 
 def test_write_prompts_leave_review_delivery_to_the_host() -> None:
     """Write prompts return fixes without posting reviews or merging."""
-    rendered_prompts = [
-        prompts.get_implementation_prompt(
-            issue_number=1,
-            issue_title="title",
-            issue_body="body",
-            branch_name="branch",
-            worktree_path="/tmp/wt",
-        ),
-        prompts.get_impl_resume_feedback_prompt(
-            issue_number=1,
-            prev_iteration=0,
-            review_feedback="Fix the failing behavior.",
-        ),
-        get_dirty_direct_continuation_prompt(
-            plan="plan",
-            review="review",
-            status="",
-            diff="",
-            allowed_paths=("module.py",),
-        ),
-    ]
-    for rendered in rendered_prompts:
-        assert "$athena:" not in rendered
-        assert "gh pr merge" not in rendered
-        assert "The host owns" in rendered
-        assert "Do not " in rendered
-    assert "Do not post review comments" in prompts.get_impl_resume_feedback_prompt(
+    implementation = prompts.get_implementation_prompt(
+        issue_number=1,
+        issue_title="title",
+        issue_body="body",
+        branch_name="branch",
+        worktree_path="/tmp/wt",
+    )
+    resume = prompts.get_impl_resume_feedback_prompt(
         issue_number=1,
         prev_iteration=0,
         review_feedback="Fix the failing behavior.",
     )
+    dirty = get_dirty_direct_continuation_prompt(
+        plan="plan",
+        review="review",
+        status="",
+        diff="",
+        allowed_paths=("module.py",),
+    )
+    for rendered in (implementation, resume, dirty):
+        normalized = _normalized(rendered)
+        assert "$athena:" not in normalized
+        assert "gh pr merge" not in normalized
+        assert "The host owns" in normalized
+        assert "Do not " in normalized
+    assert "Do not reply to or resolve review threads" in _normalized(implementation)
+    assert "Do not apply labels or arm/disable auto-merge" in _normalized(implementation)
+    assert "Do not reply to or resolve review threads" in _normalized(dirty)
+    assert "Do not post review comments" in _normalized(resume)
 
 
 def test_review_rubric_keeps_legacy_skill_line_override_compatible(
