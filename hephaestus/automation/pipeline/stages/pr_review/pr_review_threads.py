@@ -2,8 +2,9 @@
 
 The review stage reads a review, posts its comments, and reads the unresolved
 threads back from GitHub. Any unresolved thread sends the pull request to the
-implementation agent, which answers and resolves each one. No unresolved thread
-means the pull request is approved. The host keeps no record of its own.
+implementation agent, which returns one decision for each thread; the host
+applies replies and resolves threads. No unresolved thread means the pull
+request is approved. The host keeps no record of its own.
 """
 
 from __future__ import annotations

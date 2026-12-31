@@ -2,41 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
 from pathlib import Path
 
 from hephaestus.prompts import PromptCatalog
-
-_DEFAULT_PLUGIN_SKILLS_SUBPATH = Path(".claude/plugins/marketplaces/Hephaestus/skills")
-_PR_REVIEW_SKILL_NAME = "pr-review"
-_PLUGIN_SKILLS_DIR: ContextVar[Path | None] = ContextVar("plugin_skills_dir", default=None)
-
-
-@contextmanager
-def plugin_skills_context(skills_dir: Path | None) -> Iterator[None]:
-    """Set the per-invocation skill root and reliably restore prior state."""
-    token = _PLUGIN_SKILLS_DIR.set(skills_dir)
-    try:
-        yield
-    finally:
-        _PLUGIN_SKILLS_DIR.reset(token)
-
-
-def _skill_reference(skills_dir: Path | None = None) -> str:
-    """Resolve the installed Athena pr-review skill when available."""
-    skills_dir = (
-        skills_dir or _PLUGIN_SKILLS_DIR.get() or Path.home() / _DEFAULT_PLUGIN_SKILLS_SUBPATH
-    )
-    candidate = skills_dir / _PR_REVIEW_SKILL_NAME / "SKILL.md"
-    return str(candidate) if candidate.is_file() else ""
 
 
 def build_review_rubric(skills_dir: Path | None = None) -> str:
     """Render the self-contained review rubric for read-only reviewers."""
     del skills_dir
-    return PromptCatalog.current().render("review_rubrics/reviewer.j2")
+    return PromptCatalog.current().render("review_rubrics/reviewer.j2", skill_line="")
 
 
 def _fragment(name: str) -> str:
@@ -111,5 +85,4 @@ __all__ = [
     "get_plan_review_rubric",
     "get_pr_review_rubric",
     "get_review_output_format",
-    "plugin_skills_context",
 ]

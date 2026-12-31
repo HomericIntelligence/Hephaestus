@@ -831,8 +831,9 @@ class PrReviewJobs(_PrReviewHost):
     def _handoff_implementation(self, item: WorkItem, ctx: StageContext) -> StepResult:
         """Mark the pull request no-go and hand its open threads to the implementation agent.
 
-        The implementation agent answers and resolves each thread. The review
-        stage never writes source.
+        The implementation agent addresses each thread and returns one decision
+        with a reply. The host applies the replies and resolves the threads. The
+        review stage never writes source.
         """
         if item.pr is None:
             return StageOutcome(Disposition.FINISH_FAIL, "no_pr")

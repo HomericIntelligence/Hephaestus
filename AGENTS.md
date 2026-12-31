@@ -21,8 +21,8 @@ reach them.
 - **Agents handle the working tree.** A dirty worktree, a stale branch, a
   rebase, or a merge conflict is work for the agent, not a reason for the host
   to stop. The agent inspects what it finds, keeps its own changes, and
-  continues. Use the `$athena:realign` skill when the plan and the architecture
-  disagree.
+  continues. When the plan and the architecture disagree, follow the existing
+  architecture and record the conflict in the plan.
 - **Flexible over rigid.** Prefer a warning and a recovery over a refusal.
   Review comments are free-form text. A reviewer may add a grade and a
   per-comment severity. The host only shows them. Never gate on them, and do
@@ -468,8 +468,9 @@ cannot apply a label or resolve a thread. The host publishes the one canonical
 mono-review through GitHub. The host applies `state:implementation-go` only
 when the aggregate verdict is `GO`, no review thread is unresolved, and the
 current content is covered. The host applies `state:implementation-no-go` when
-review work remains. The author agent runs `$athena:address-review`, which
-replies to every thread and resolves it.
+review work remains. The author agent addresses the findings through the
+address-review job and returns one decision for each thread; the host applies
+each reply and resolves the thread.
 
 Review coverage compares the current PR content with the content that the
 canonical review covered. The decisions are `unchanged`, `delta`,

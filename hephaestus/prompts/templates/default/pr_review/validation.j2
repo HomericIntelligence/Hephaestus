@@ -4,9 +4,10 @@ Validate how the implementation handled earlier review threads on PR #{{ pr_numb
 For each thread with `implementation_reply_submitted: true`, decide whether the
 implementation reply answers the comment with a coherent explanation that matches
 the current diff. Do not re-review the original concern. The host owns
-publication, labels, thread decisions, and merge. Do not resolve or reply to
-threads. Threads with `implementation_reply_submitted: false` are still open work:
-read them and leave them out of the result.
+publication, labels, thread decisions, and merge. Do not post a review, reply to
+or resolve threads, or apply a label. Do not run shell commands. Threads with
+`implementation_reply_submitted: false` are still open work: read them and leave
+them out of the result.
 
 {{ terse_output_directive }}
 
