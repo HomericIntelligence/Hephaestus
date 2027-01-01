@@ -391,6 +391,7 @@ def test_implementation_stage_verifies_pr_head_and_local_commit(
     result = harness.runner.run_stage(stage_context(dispatch, tmp_path / "ws"))
     assert result.artifact_kind == "pr-head"
     assert result.artifact == _HEAD
+    assert result.pr_number == 7
     assert harness.prompts[0]["tool_scope"] == "Read,Write,Edit,Glob,Grep,Bash"
 
 

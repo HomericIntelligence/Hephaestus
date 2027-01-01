@@ -150,6 +150,7 @@ class StageResult:
     artifact_kind: str | None = None
     artifact: str | None = None
     clarification: ClarificationRequest | None = None
+    pr_number: int | None = None
 
 
 @dataclass(frozen=True)
@@ -479,7 +480,9 @@ class FactoryWorkerSupervisor:
         except ValueError as error:
             raise FactoryWorkerError("invalid_stage_artifact") from error
         heartbeat.check()
-        self._record_artifact(dispatch, lease_id, result.artifact_kind, result.artifact)
+        self._record_artifact(
+            dispatch, lease_id, result.artifact_kind, result.artifact, result.pr_number
+        )
         heartbeat.check()
 
         review_session = self._session_id("review", dispatch)
@@ -573,17 +576,33 @@ class FactoryWorkerSupervisor:
         return "completed"
 
     def _record_artifact(
-        self, dispatch: FactoryDispatch, lease_id: str, kind: str, artifact: str
+        self,
+        dispatch: FactoryDispatch,
+        lease_id: str,
+        kind: str,
+        artifact: str,
+        pr_number: int | None = None,
     ) -> None:
         try:
-            self._client.record_artifact(
-                dispatch.task_id,
-                generation=dispatch.generation,
-                lease_id=lease_id,
-                worker_id=self._worker_id,
-                artifact_kind=kind,
-                artifact=artifact,
-            )
+            if pr_number is None:
+                self._client.record_artifact(
+                    dispatch.task_id,
+                    generation=dispatch.generation,
+                    lease_id=lease_id,
+                    worker_id=self._worker_id,
+                    artifact_kind=kind,
+                    artifact=artifact,
+                )
+            else:
+                self._client.record_artifact(
+                    dispatch.task_id,
+                    generation=dispatch.generation,
+                    lease_id=lease_id,
+                    worker_id=self._worker_id,
+                    artifact_kind=kind,
+                    artifact=artifact,
+                    pr_number=pr_number,
+                )
         except FactoryClientError as error:
             if error.code in _TERMINAL_CODES:
                 raise _LeaseLostError from error

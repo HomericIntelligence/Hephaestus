@@ -616,7 +616,7 @@ class AgentFactoryStageRunner:
         if _SHA.fullmatch(snapshot.head) is None:
             raise _error("invalid_pull_request_response")
         kind = ROLE_ARTIFACT_KINDS["implementation"]
-        return StageResult(artifact_kind=kind, artifact=snapshot.head)
+        return StageResult(artifact_kind=kind, artifact=snapshot.head, pr_number=number)
 
     def _artifact_result(
         self, context: StageContext, raw: dict[str, object], issue: IssueSnapshot

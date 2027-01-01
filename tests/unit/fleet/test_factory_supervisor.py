@@ -908,3 +908,26 @@ def test_implementation_author_defaults_without_go_verdict(tmp_path: Path) -> No
         )
         == "implementation"
     )
+
+
+def test_implementation_stage_records_artifact_with_pr_number(tmp_path: Path) -> None:
+    """Implementation artifact recording binds the PR number alongside the head."""
+    supervisor, client, runner = make_supervisor(tmp_path, role="implementation")
+    dispatch = make_dispatch(
+        role="implementation",
+        state="state:plan-go",
+        artifact=_HEAD,
+        artifacts={"implementation": _HEAD},
+    )
+    runner.stage = StageResult(artifact_kind="pr-head", artifact=_HEAD, pr_number=7)
+    runner.review = ReviewResult(verdict="implementation-go")
+    assert supervisor.process_dispatch(dispatch) == "completed"
+    _, artifact_kwargs = client.call("record_artifact")
+    assert artifact_kwargs == {
+        "generation": 2,
+        "lease_id": "lease-1",
+        "worker_id": "worker-1",
+        "artifact_kind": "pr-head",
+        "artifact": _HEAD,
+        "pr_number": 7,
+    }
