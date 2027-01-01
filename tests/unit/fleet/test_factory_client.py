@@ -125,6 +125,28 @@ def test_record_artifact_posts_kind_and_digest() -> None:
     }
 
 
+def test_record_artifact_posts_pr_number_when_present() -> None:
+    """PR-head artifacts carry their pull request number for replay fencing."""
+    client, transport = client_with()
+    client.record_artifact(
+        "task-1",
+        generation=2,
+        lease_id="lease-1",
+        worker_id="worker-1",
+        artifact_kind="pr-head",
+        artifact=_HEAD,
+        pr_number=7,
+    )
+    assert transport.calls[0][2] == {
+        "generation": 2,
+        "leaseId": "lease-1",
+        "workerId": "worker-1",
+        "artifactKind": "pr-head",
+        "artifact": _HEAD,
+        "prNumber": 7,
+    }
+
+
 def test_record_verdict_includes_required_lease_fields_and_optional_findings() -> None:
     """Verdict requests always carry generation and lease identity."""
     client, transport = client_with()

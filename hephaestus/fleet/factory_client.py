@@ -239,19 +239,19 @@ class AgamemnonFactoryClient:
         worker_id: str,
         artifact_kind: str,
         artifact: str,
+        pr_number: int | None = None,
     ) -> dict[str, object]:
         """Bind a stage artifact digest or PR head to the task."""
-        return self._request(
-            "POST",
-            self._task_path(task_id, "artifacts"),
-            {
-                "generation": generation,
-                "leaseId": lease_id,
-                "workerId": worker_id,
-                "artifactKind": artifact_kind,
-                "artifact": artifact,
-            },
-        )
+        body: dict[str, object] = {
+            "generation": generation,
+            "leaseId": lease_id,
+            "workerId": worker_id,
+            "artifactKind": artifact_kind,
+            "artifact": artifact,
+        }
+        if pr_number is not None:
+            body["prNumber"] = pr_number
+        return self._request("POST", self._task_path(task_id, "artifacts"), body)
 
     def record_verdict(
         self,
