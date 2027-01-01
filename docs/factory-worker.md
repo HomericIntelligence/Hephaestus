@@ -94,7 +94,9 @@ A stage turn either returns a clarification object or writes its artifact:
 - `implementation` commits and pushes the change, then opens or updates the
   pull request. The turn returns `{"prNumber": <number>}`. The runner reads the
   pull request from GitHub and requires an open pull request whose head SHA
-  equals the local `HEAD`. It records that head SHA as the `pr-head` artifact.
+  equals the local `HEAD`. It records that head SHA as the `pr-head` artifact
+  and binds the pull request number so external head changes can invalidate
+  implementation approval.
 
 A review turn returns `{"verdict": "<kind>", "findings": {...}}` or a
 clarification object. A no-go verdict must include findings or a findings
